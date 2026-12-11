@@ -18,7 +18,7 @@ use crate::{config::Config, process};
 
 pub const REPO: &str = match option_env!("TEQUILA_UPDATE_REPO") {
     Some(r) => r,
-    None => "",
+    None => "recompdev/tequila",
 };
 
 /// Where releases are published when `TEQUILA_UPDATE_REPO` is configured at build time.
@@ -460,7 +460,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
+        ("scripts" | "licenses" | "shader-replace" | "docs", Some(_)) => Some(clean),
         _ => None,
     }
 }
