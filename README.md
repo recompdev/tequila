@@ -1,10 +1,29 @@
-# Tequila (`tequila.exe`)
+# Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
-**Tequila** is a frametime- and 1%-low-focused community fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (based on `v0.5.4`) and `larp`, compiled with **Fat LTO (`x86-64-v3` / AVX2)** and engineered to eliminate micro-stutters, cutscene/transition freezes, and hybrid-CPU scheduling bottlenecks on Windows 11.
+**Tequila** is a high-performance Windows D3D12 compatibility layer and custom desktop launcher (community fork of [skuza-oss/vodka](https://github.com/skuza-oss/vodka) `v0.5.4` and `larp`), compiled with **Fat LTO (`x86-64-v3` / AVX2)** and tuned for **stability, smooth pacing, and stutter reduction on mid-to-high-end NVIDIA RTX systems**.
+
+> **Honest Hardware Expectations**  
+> Tequila is **not** a low-spec or "potato PC" optimization pack. Several of its core anti-stutter features (such as keeping graphics PSOs resident in RAM via `LARP_KEEP_GRAPHICS_PIPELINES=base`, keeping DLSS SR resident alongside Ray Reconstruction via `LARP_RR_KEEP_SR=1`, and enlarged VRAM mip caching) deliberately trade **higher RAM (32 GB recommended) and VRAM (12–16 GB+ recommended)** for smoother frametimes and fewer cutscene/combat hitches.  
+> Direct A/B benchmarks were conducted on an **RTX 4080 SUPER 16 GB + Intel Core i5-14600KF + 32 GB RAM** system; other hardware tiers below are honest technical recommendations based on the layer's measured memory footprint and built-in hardware checks.
 
 > **License & Upstream Attribution (GPL-3.0)**  
 > Tequila is licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)), derived from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) and the upstream `larp` project. Full source code is provided in this repository in compliance with GPL-3.0.  
 > **No game files, copyrighted assets, or proprietary NVIDIA/DLSS/Streamline DLLs are distributed in this repository or its releases.**
+
+---
+
+## System Requirements (Honest Recommendations)
+
+| Component | Minimum (Playable) | Recommended (Full Tequila Experience) | Reference / Ultra (1440p UW / 4K, RT + RR + FG) |
+|---|---|---|---|
+| **GPU (NVIDIA)** | **RTX 2060 / 3060 (8–10 GB VRAM)** *(Series S profile; 6 GB requires texture detail `-2`)* | **RTX 4070 / 4070 SUPER (12 GB VRAM)** *(auto-enables `LARP_RR_KEEP_SR=1` + native DLSS FG 2×)* | **RTX 4080 / 4080 SUPER / 4090 / 5070 Ti+ (16 GB+ VRAM)** *(enables `LARP_KEPT_MIPS_MB=2048` + Ultra textures)* |
+| **CPU** | **6C/12T with AVX2 (`x86-64-v3`)** *(Intel 10th Gen / AMD Ryzen 3600+)* | **Intel 12th–14th Gen Hybrid** *(i5-13600K / 14600K)* or **AMD Ryzen 7 5800X3D / 7700X / 7800X3D** | **i5-14600K / i7-14700K** or **AMD Ryzen 7 7800X3D / 9800X3D / 7950X3D** |
+| **RAM** | **16 GB** *(use `LARP_KEEP_GRAPHICS_PIPELINES=0` + System-Managed pagefile)* | **32 GB** *(required for `LARP_KEEP_GRAPHICS_PIPELINES=base` RAM PSO retention)* | **32 GB+** |
+| **Storage** | SATA / NVMe SSD | **NVMe SSD** *(DirectStorage streaming + large shader/PSO cache)* | **PCIe 4.0 NVMe SSD** |
+| **OS & Driver** | Windows 10/11 64-bit, **NVIDIA >= 572.16** | **Windows 11 64-bit**, **NVIDIA >= 572.16**, HAGS enabled | **Windows 11 64-bit**, **NVIDIA >= 572.16**, HAGS + VRR/G-Sync |
+
+- **AMD CPUs (Ryzen):** Fully supported (`x86-64-v3` AVX2). Dual-CCD Ryzen CPUs (e.g. `7950X3D` / `9950X3D`) automatically offload DirectStorage decompression & in-world pipeline compiles to the secondary CCD while keeping the game on the V-Cache CCD.
+- **AMD GPUs (Radeon):** Not officially supported (like upstream VODKA, the shader compiler & DLSS/RR/FG stack target NVIDIA RTX; AMD GPU users should look at LarpCity).
 
 ---
 
@@ -60,7 +79,7 @@ Deterministic 65-second 360° 3D world pan (~6,500 draws/frame):
 
 ## Quick Usage
 
-1. Download `tequila-v0.1.0-win64.zip` from **Releases** and extract it into a folder (`tequila-launcher.exe`, `tequila.exe`, `shader-replace/`, and docs).
+1. Download `tequila-win64.zip` from **Releases** and extract it into a folder (`tequila-launcher.exe`, `tequila.exe`, `shader-replace/`, and docs).
 2. Run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes (`D3D12`, `DLSS`, `Streamline`, `SDL3`) from the **Runtimes** tab (or reuse your existing runtime folders).
 3. See [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md) for recommended `settings.ini` and environment variables (`LARP_*`).
 4. **First launch note:** Because the red smoke compiler fix (`opt.rs`) updates ~5% of shader permutations (~5,520 PSOs), run `tequila.exe prepare-shaders "<game_dir>" --pipelines --jobs 8` once or allow ~5 min on first launch; >92% of your existing pipeline blob cache is preserved.
