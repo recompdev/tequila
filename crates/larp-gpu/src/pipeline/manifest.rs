@@ -279,6 +279,12 @@ const RUNTIME_ONLY: &[&str] = &[
     // presentation only, never a pipeline description.
     "LARP_SWAP_BUFFERS",
     "LARP_FLIP_REBASE",
+    "LARP_UPLOAD_OVERLAP",
+    "LARP_BUFFER_COPY_UNGATED",
+    "LARP_DEFER_POOL_RESET",
+    "LARP_PLACED_RECLAIM",
+    "LARP_SMALL_CARD_HEADROOM",
+    "LARP_REFLEX_FRAME_LIMIT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1068,6 +1074,9 @@ mod tests {
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
             "LARP_SWAP_BUFFERS", "LARP_FLIP_REBASE",
+            "LARP_UPLOAD_OVERLAP", "LARP_BUFFER_COPY_UNGATED",
+            "LARP_DEFER_POOL_RESET", "LARP_PLACED_RECLAIM",
+            "LARP_SMALL_CARD_HEADROOM", "LARP_REFLEX_FRAME_LIMIT",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

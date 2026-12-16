@@ -564,7 +564,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440.",
+        about: "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Quality. Native DLAA on Series S is experimental up to 2560x1440.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -1082,7 +1082,7 @@ mod tests {
         assert!(lines(mode.about, 74) <= 2);
         assert_eq!(mode.target.layer_default(), None);
         assert!(mode.about.contains("Series S defaults to Quality"));
-        assert!(mode.about.contains("Series X to Performance"));
+        assert!(mode.about.contains("Series X to Quality"));
         assert!(mode.is_default_value("Auto") && mode.is_default_value("default"));
         assert!(!mode.is_default_value("performance"));
         assert!(!SETTINGS.iter().find(|s| s.key == "perf_alerts").unwrap().is_default_value("auto"));
