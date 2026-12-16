@@ -456,6 +456,22 @@ pub(crate) fn twin_plane_resource<'a>(
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
 /// otherwise. Without a twin such views stay null.
+///
+/// **Made with the host copy, not at its first unordered use.** A twin
+/// made later would save its bytes (up to 100 to 300 MB at 4K) for the
+/// depth textures no unordered access view is ever made of, but every
+/// reader finds it through [`host_side`], which the barriers call for each
+/// barrier naming the texture (`crate::barriers` `Read::twins`: the copy of
+/// the depth texture into the twin as it enters the unordered access
+/// layout, and back as it leaves) and which every shader view of it calls
+/// too (`crate::descriptor` `TextureSide::of`). Made there, it would be
+/// made for nearly every such texture anyway. Made only by the unordered
+/// access views ([`twin_resource`]), a barrier into that layout recorded
+/// before the title writes the view (the order of a list that writes its
+/// views as it records) would find no twin and copy nothing in, and the
+/// barrier out of it, finding one, would copy the twin's zeros over the
+/// depth texture. Telling the barriers' layouts apart needs `host_side` to
+/// know them, so the twin stays eager here.
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -3177,7 +3193,57 @@ impl Drop for Placed {
 }
 
 type Descriptions = FastMap<[u32; 14], Arc<Placed>>;
-static PLACED_TEXTURES: LazyLock<RwLock<FastMap<u64, Descriptions>>> = LazyLock::new(RwLock::default);
+
+/// [`PLACED_TEXTURES`]: the descriptions by address (looked up by hash),
+/// and the same addresses in order, for the textures in a range of memory
+/// that is unmapped ([`placed_unmapped`]).
+#[derive(Default)]
+struct PlacedTable {
+    by_address: FastMap<u64, Descriptions>,
+    ordered: std::collections::BTreeSet<u64>,
+}
+
+impl PlacedTable {
+    fn get(&self, address: &u64) -> Option<&Descriptions> {
+        self.by_address.get(address)
+    }
+
+    fn get_mut(&mut self, address: &u64) -> Option<&mut Descriptions> {
+        self.by_address.get_mut(address)
+    }
+
+    fn contains_key(&self, address: &u64) -> bool {
+        self.by_address.contains_key(address)
+    }
+
+    fn or_default(&mut self, address: u64) -> &mut Descriptions {
+        self.by_address.entry(address).or_insert_with(|| {
+            self.ordered.insert(address);
+            Descriptions::default()
+        })
+    }
+
+    fn remove(&mut self, address: &u64) -> Option<Descriptions> {
+        let removed = self.by_address.remove(address)?;
+        self.ordered.remove(address);
+        Some(removed)
+    }
+
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn values(&self) -> impl Iterator<Item = &Descriptions> {
+        self.by_address.values()
+    }
+
+    /// The addresses in `[at, end)`, in order: O(log n) plus their count.
+    fn within(&self, at: u64, end: u64) -> Vec<u64> {
+        if end <= at {
+            return Vec::new();
+        }
+        self.ordered.range(at..end).copied().collect()
+    }
+}
+
+static PLACED_TEXTURES: LazyLock<RwLock<PlacedTable>> = LazyLock::new(RwLock::default);
 
 fn placed_at(address: u64) -> Vec<Arc<Placed>> {
     let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
@@ -3194,9 +3260,18 @@ fn streamed(address: u64) -> bool {
 }
 
 fn remove_unused<T>(entries: &mut FastMap<[u32; 14], Arc<T>>, unused: impl Fn(&T) -> bool) -> Vec<T> {
+    remove_unused_of(entries, |_| true, unused)
+}
+
+/// [`remove_unused`] of the entries whose key is `of`'s.
+fn remove_unused_of<T>(
+    entries: &mut FastMap<[u32; 14], Arc<T>>,
+    of: impl Fn(&[u32; 14]) -> bool,
+    unused: impl Fn(&T) -> bool,
+) -> Vec<T> {
     let mut removed = Vec::new();
     let keys: Vec<_> = entries.iter().filter_map(|(key, entry)| {
-        (Arc::strong_count(entry) == 1 && unused(entry)).then_some(*key)
+        (of(key) && Arc::strong_count(entry) == 1 && unused(entry)).then_some(*key)
     }).collect();
     for key in keys {
         // Atomically exclude weak TLS upgrades. A successful lookup can
@@ -3236,11 +3311,155 @@ fn placed_eviction_rechecks_a_concurrent_handoff() {
     assert_eq!(*map[&[1; 14]], 7);
 }
 
-pub(crate) fn sweep_placed() {
+/// Placed textures of memory unmapped (`crate::pager`) taken out of
+/// [`PLACED_TEXTURES`] by [`placed_unmapped_take`]: when dropped, the staged
+/// views of their addresses are made again at their next use and the
+/// textures retired (kept until the submissions running now have run).
+/// Dropped with no lock of the allocator's or the title's held.
+#[must_use]
+#[derive(Default)]
+pub(crate) struct PlacedEvicted {
+    changed: Vec<u64>,
+    removed: Vec<Placed>,
+}
+
+impl PlacedEvicted {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
+impl Drop for PlacedEvicted {
+    fn drop(&mut self) {
+        for &address in &self.changed {
+            object_changed(address);
+        }
+        if !self.removed.is_empty() {
+            crate::host::retire(std::mem::take(&mut self.removed));
+        }
+    }
+}
+
+/// Textures placed in memory unmapped, taken out of [`PLACED_TEXTURES`] at
+/// the unmap (`LARP_PLACED_UNMAP_EVICT`, default on).
+fn unmap_evict() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| crate::optimization("LARP_PLACED_RECLAIM")) {
+    crate::perf_flags::env_bool(&ON, "LARP_PLACED_UNMAP_EVICT", "placed textures of unmapped memory let go at the unmap")
+}
+
+/// Whether the placed texture `entry`, of memory unmapped, may go: none was
+/// made for it (or the making was refused), or no staged view and no list
+/// holds its host copy (only the resource does), or it has none yet. Its
+/// contents need not be kept: the memory they were of is gone. Whether a
+/// thread holds the entry itself is [`remove_unused`]'s check.
+fn unmapped_unused(entry: &Placed) -> bool {
+    let Some(p) = entry.get() else { return true };
+    resource(p).host.made.get().is_none_or(|(h, _)| Arc::strong_count(h) == 1)
+}
+
+/// Placed textures of memory unmapped that were in use at the unmap (a
+/// thread held the entry, or a staged view or list its host copy): their
+/// address, description, entry, and the frame of the unmap. Looked at
+/// again by [`sweep_placed`] while the memory stays unmapped.
+static PLACED_UNMAPPED_LATER: Mutex<Vec<(u64, [u32; 14], std::sync::Weak<Placed>, u64)>> = Mutex::new(Vec::new());
+
+/// How long (frames) [`PLACED_UNMAPPED_LATER`] keeps looking at an entry,
+/// and how many it keeps; past either it is left to the scan.
+const UNMAPPED_LATER_FRAMES: u64 = 600;
+const UNMAPPED_LATER_MOST: usize = 4096;
+
+/// The title's memory `[at, at + len)` was unmapped (`crate::pager`, a
+/// release of GPU chunks; [`placed_unmapped_take`] with the allocator's
+/// lock held, this where no lock is held).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn placed_unmapped(at: u64, len: u64) {
+    drop(placed_unmapped_take(at, len));
+}
+
+/// The placed textures in `[at, at + len)`, memory unmapped: taken out of
+/// [`PLACED_TEXTURES`] now, before the allocator can hand the addresses
+/// out again (its warm pool gives the block freed last first), and told
+/// and retired when the result is dropped ([`PlacedEvicted`]). The scan
+/// ([`sweep_placed`]) looks at 64 addresses a frame and keeps any whose
+/// memory is mapped again, so a texture whose address was handed out again
+/// before the scan came to it was never let go: its host copy stayed for
+/// the run (300 MB to 2.5 GB over a 15 to 60 minute drive).
+///
+/// Entries in use at the unmap stay and are looked at again
+/// ([`PLACED_UNMAPPED_LATER`]). An address with no entries left stays in
+/// the table, empty, until the scan comes to it (its scan entry is queued
+/// once per address in the table).
+pub(crate) fn placed_unmapped_take(at: u64, len: u64) -> PlacedEvicted {
+    let mut out = PlacedEvicted::default();
+    if len == 0 || !unmap_evict() {
+        return out;
+    }
+    let end = at.saturating_add(len);
+    let mut later = Vec::new();
+    {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        for address in map.within(at, end) {
+            let Some(entries) = map.get_mut(&address) else { continue };
+            let removed = remove_unused(entries, unmapped_unused);
+            if !removed.is_empty() {
+                out.changed.push(address);
+                out.removed.extend(removed);
+            }
+            if entries.is_empty() {
+                // Give the hash table's room back.
+                *entries = Descriptions::default();
+            } else {
+                later.extend(entries.iter().map(|(key, entry)| (address, *key, Arc::downgrade(entry))));
+            }
+        }
+    }
+    if !later.is_empty() {
+        let frame = crate::frame::current();
+        let mut queue = PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner());
+        let room = UNMAPPED_LATER_MOST.saturating_sub(queue.len());
+        queue.extend(later.into_iter().take(room).map(|(a, k, w)| (a, k, w, frame)));
+    }
+    out
+}
+
+/// [`PLACED_UNMAPPED_LATER`]'s entries whose memory is still unmapped and
+/// that are no longer in use: let go. One whose address is mapped again
+/// (it may be the same texture again) or that waited too long is left to
+/// the scan.
+fn sweep_placed_unmapped(frame: u64) {
+    let queue = std::mem::take(&mut *PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    if queue.is_empty() {
         return;
     }
+    let mut again = Vec::new();
+    let mut evicted = PlacedEvicted::default();
+    for (address, key, weak, at) in queue {
+        if weak.strong_count() == 0 || frame.saturating_sub(at) > UNMAPPED_LATER_FRAMES || streamed(address) {
+            continue;
+        }
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entries) = map.get_mut(&address) else { continue };
+        if !entries.get(&key).is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), weak.as_ptr())) {
+            continue;
+        }
+        let removed = remove_unused_of(entries, |k| *k == key, unmapped_unused);
+        drop(map);
+        if removed.is_empty() {
+            again.push((address, key, weak, at));
+        } else {
+            evicted.changed.push(address);
+            evicted.removed.extend(removed);
+        }
+    }
+    if !again.is_empty() {
+        let mut queue = PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner());
+        let room = UNMAPPED_LATER_MOST.saturating_sub(queue.len());
+        queue.extend(again.into_iter().take(room));
+    }
+    drop(evicted);
+}
+
+pub(crate) fn sweep_placed() {
     static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let frame = crate::frame::current();
     // The host submission lock serializes sweeps.
@@ -3248,6 +3467,11 @@ pub(crate) fn sweep_placed() {
         return;
     }
     FRAME.store(frame, Ordering::Relaxed);
+    sweep_placed_unmapped(frame);
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::optimization("LARP_PLACED_RECLAIM")) {
+        return;
+    }
     let mut scan = PLACED_SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let n = scan.len().min(64);
     let batch: Vec<_> = scan.drain(..n).collect();
@@ -3409,7 +3633,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<Arc<Placed>> {
     let entry = found.unwrap_or_else(|| {
         let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let first = !map.contains_key(&address);
-        let by_desc = map.entry(address).or_default();
+        let by_desc = map.or_default(address);
         let entry = by_desc.entry(*desc).or_default().clone();
         drop(map);
         if first {
@@ -3452,6 +3676,118 @@ fn concurrent_placed_misses_share_one_identity() {
     let object = entries[&desc].get().unwrap() as usize;
     drop(entries);
     assert!(!textures().contains(&object));
+}
+
+#[cfg(test)]
+pub(crate) fn placed_keys_at(address: u64) -> Option<Vec<[u32; 14]>> {
+    let map = PLACED_TEXTURES.read().unwrap();
+    map.get(&address).map(|d| d.keys().copied().collect())
+}
+
+#[cfg(test)]
+pub(crate) fn forget_placed(address: u64) {
+    PLACED_TEXTURES.write().unwrap().remove(&address);
+    PLACED_SCAN.lock().unwrap().retain(|&(a, _)| a != address);
+}
+
+/// A table entry at `address` for which no texture is made (none is read).
+#[cfg(test)]
+pub(crate) fn place_unmade(address: u64, desc: [u32; 14]) {
+    PLACED_TEXTURES.write().unwrap().or_default(address).insert(desc, Arc::new(Placed::default()));
+}
+
+/// The warm pool hands a freed block's address out again first, and the
+/// scan keeps an address mapped again: the texture placed there before
+/// stayed for the run. Let go at the unmap, a new texture at the same
+/// address is the only one there.
+#[test]
+fn unmapped_placed_textures_go_before_their_address_is_handed_out_again() {
+    let memory = Box::new([0u8; 4096]);
+    let address = memory.as_ptr() as u64;
+    let old = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+    let object = texture_at(address, &old).unwrap();
+    texture_at_cache::handed_off(object);
+    // The scan was never going to see it (the memory is "mapped" again).
+    assert!(textures().contains(&(object as usize)));
+    let evicted = placed_unmapped_take(address, 4096);
+    assert!(!evicted.is_empty());
+    // Out of the table at once; the address stays, empty, for the scan.
+    assert_eq!(placed_keys_at(address), Some(Vec::new()));
+    assert!(PLACED_TEXTURES.read().unwrap().within(address, address + 1) == [address]);
+    drop(evicted);
+    assert!(!textures().contains(&(object as usize)));
+    // The block is handed out again, for a texture of another shape.
+    let new = [3, 0, 0, 0, 8, 0, 8, 0x10001, 28, 1, 0, 0, 0, 0];
+    let again = texture_at(address, &new).unwrap();
+    texture_at_cache::handed_off(again);
+    assert_eq!(placed_keys_at(address), Some(vec![new]));
+    // Its address was not queued for the scan a second time.
+    assert_eq!(PLACED_SCAN.lock().unwrap().iter().filter(|&&(a, _)| a == address).count(), 1);
+    // The same description again is a new texture, not the old one.
+    drop(placed_unmapped_take(address, 1));
+    let third = texture_at(address, &old).unwrap();
+    texture_at_cache::handed_off(third);
+    assert_eq!(placed_keys_at(address), Some(vec![old]));
+    forget_placed(address);
+    assert!(!textures().contains(&(third as usize)));
+}
+
+/// Entries never made (or whose making is not done) went round the scan
+/// for good; at the unmap they go. Only the range is looked at, and an
+/// entry a thread holds waits for the next sweep.
+#[test]
+fn unmapped_range_takes_unmade_entries_and_retries_held_ones() {
+    // Addresses nothing maps: no texture is made for them.
+    let base = 0x7ff0_dead_0000_u64;
+    let desc = |n: u32| [3, 0, 0, 0, n, 0, n, 0x10001, 28, 1, 0, 0, 0, 0];
+    let held = Arc::new(Placed::default());
+    {
+        let mut map = PLACED_TEXTURES.write().unwrap();
+        for (i, at) in [base, base + 0x1000, base + 0x2000].into_iter().enumerate() {
+            map.or_default(at).insert(desc(4 + i as u32), Arc::new(Placed::default()));
+        }
+        map.or_default(base + 0x1000).insert(desc(64), held.clone());
+    }
+    let evicted = placed_unmapped_take(base + 0x1000, 0x1000);
+    assert_eq!((evicted.changed.clone(), evicted.removed.len()), (vec![base + 0x1000], 1));
+    drop(evicted);
+    assert_eq!(placed_keys_at(base), Some(vec![desc(4)]));
+    assert_eq!(placed_keys_at(base + 0x1000), Some(vec![desc(64)]));
+    assert_eq!(placed_keys_at(base + 0x2000), Some(vec![desc(6)]));
+    // Still held at the sweep: kept, and looked at again.
+    sweep_placed_unmapped(crate::frame::current());
+    assert_eq!(placed_keys_at(base + 0x1000), Some(vec![desc(64)]));
+    let weak = Arc::downgrade(&held);
+    drop(held);
+    sweep_placed_unmapped(crate::frame::current());
+    assert_eq!(placed_keys_at(base + 0x1000), Some(Vec::new()));
+    assert!(weak.upgrade().is_none());
+    assert!(!PLACED_UNMAPPED_LATER.lock().unwrap().iter().any(|e| e.0 == base + 0x1000));
+    // Nothing for an empty range; the rest go with theirs.
+    assert!(placed_unmapped_take(base, 0).is_empty());
+    placed_unmapped(base, 0x3000);
+    for at in [base, base + 0x1000, base + 0x2000] {
+        assert_eq!(placed_keys_at(at), Some(Vec::new()));
+        forget_placed(at);
+    }
+    assert!(PLACED_TEXTURES.read().unwrap().within(base, base + 0x3000).is_empty());
+}
+
+#[test]
+fn placed_table_keeps_its_addresses_in_order() {
+    let mut t = PlacedTable::default();
+    for at in [30, 10, 20] {
+        t.or_default(at);
+    }
+    t.or_default(10).insert([1; 14], Arc::new(Placed::default()));
+    assert_eq!(t.within(10, 30), [10, 20]);
+    assert_eq!(t.within(0, u64::MAX), [10, 20, 30]);
+    assert!(t.within(20, 20).is_empty() && t.within(30, 10).is_empty());
+    assert_eq!(t.remove(&20).map(|d| d.len()), Some(0));
+    assert!(t.remove(&20).is_none());
+    assert_eq!(t.within(0, 40), [10, 30]);
+    assert_eq!(t.values().map(|d| d.len()).sum::<usize>(), 1);
+    assert!(t.contains_key(&10) && !t.contains_key(&20));
 }
 
 fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {

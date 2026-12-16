@@ -1880,6 +1880,7 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    let mut unmapped = Unmapped::default();
     for i in 0..virtuals + physicals {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
@@ -1896,7 +1897,7 @@ pub unsafe fn free_map(map: *mut u8) {
         t.release_used(bytes);
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            unmap_block(at, bytes as usize);
+            unmap_block(at, bytes as usize, &mut unmapped);
         }
     }
     let freed_budget = t.used() < used_before;
@@ -1904,14 +1905,50 @@ pub unsafe fn free_map(map: *mut u8) {
     let pending = st.take_pending();
     drop(g);
     drop(t);
+    unmapped.finish();
     decommit_off_thread(pending, decommit_urgent());
     notify_freed(freed_budget, freed_slots);
 }
 
-fn unmap_block(at: usize, len: usize) {
+/// What the GPU blocks a release unmapped still owe the layer once the
+/// allocator's lock and the title's are let go: the placed textures taken
+/// out of the table under them (`crate::resource::placed_unmapped_take`),
+/// told and retired when dropped, and the ranges whose loose windows go
+/// (`crate::shadow::unmapped`). Neither may run under those locks: the
+/// retirement may release resources at once, and the windows' table is
+/// locked by threads that read title memory.
+#[derive(Default)]
+struct Unmapped {
+    placed: Vec<crate::resource::PlacedEvicted>,
+    ranges: Vec<(u64, u64)>,
+}
+
+impl Unmapped {
+    /// With no lock of the allocator's or the title's held.
+    fn finish(self) {
+        #[cfg(test)]
+        tests::LAST_UNMAP_FINISH.set(Some((self.ranges.clone(), STATE.try_lock().is_ok())));
+        drop(self.placed);
+        for (at, len) in self.ranges {
+            crate::shadow::unmapped(at, len);
+        }
+    }
+}
+
+/// The GPU block `[at, at + len)` went back (with the allocator's lock and the
+/// title's held). The placed textures over it leave the table now: the
+/// block goes to the warm pool, which hands the block freed last out
+/// first, and a texture still in the table once its address is handed out
+/// again is never let go (`crate::resource::placed_unmapped_take`).
+fn unmap_block(at: usize, len: usize, after: &mut Unmapped) {
     #[cfg(test)]
     tests::LAST_BLOCK_UNMAP.set(Some((at, len)));
     crate::texevents::unmapped(at, len);
+    let evicted = crate::resource::placed_unmapped_take(at as u64, len as u64);
+    if !evicted.is_empty() {
+        after.placed.push(evicted);
+    }
+    after.ranges.push((at as u64, len as u64));
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -2536,6 +2573,9 @@ mod tests {
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     thread_local! {
         pub(super) static LAST_BLOCK_UNMAP: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+        /// The ranges of the last [`super::Unmapped::finish`] on this thread,
+        /// and whether the allocator's lock was free then.
+        pub(super) static LAST_UNMAP_FINISH: std::cell::RefCell<Option<(Vec<(u64, u64)>, bool)>> = const { std::cell::RefCell::new(None) };
     }
     static TEST_TITLE_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static TEST_WRITING: AtomicUsize = AtomicUsize::new(0);
@@ -3477,6 +3517,35 @@ mod tests {
             assert_eq!(t.used(), 0);
             assert_eq!(BREACHES.load(Relaxed), before + 1);
         });
+    }
+
+    /// A released GPU block leaves the placed textures' table under the
+    /// allocator's lock, before the warm pool can hand its address out
+    /// again (it hands the block freed last out first); what is owed for
+    /// it runs once the locks are let go.
+    #[test]
+    fn released_gpu_blocks_leave_the_placed_table_before_their_address_is_reused() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let _arena = TestArena::open(4, 4 * page);
+        let mut map = single_physical_map(2 * page);
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        let at = map_dest(&map) as u64;
+        let desc = [3, 0, 0, 0, 4, 0, 4, 0x10001, 28, 1, 0, 0, 0, 0];
+        crate::resource::place_unmade(at + 0x100, desc);
+        LAST_BLOCK_UNMAP.set(None);
+        LAST_UNMAP_FINISH.set(None);
+        unsafe { free_map(map.as_mut_ptr()) };
+        let (unmapped_at, len) = LAST_BLOCK_UNMAP.take().expect("a GPU block unmapped");
+        assert_eq!(unmapped_at as u64, at);
+        assert_eq!(crate::resource::placed_keys_at(at + 0x100), Some(Vec::new()));
+        assert_eq!(LAST_UNMAP_FINISH.take(), Some((vec![(at, len as u64)], true)));
+        // The next map of that shape is given the same block.
+        let mut again = single_physical_map(2 * page);
+        assert!(unsafe { alloc_map(again.as_mut_ptr()) });
+        assert_eq!(map_dest(&again) as u64, at);
+        unsafe { free_map(again.as_mut_ptr()) };
+        crate::resource::forget_placed(at + 0x100);
     }
 
     #[test]
