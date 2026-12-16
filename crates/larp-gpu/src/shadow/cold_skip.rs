@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Pages of a chunk: 2 MiB of 64 KiB pages.
 pub(crate) const CHUNK_PAGES: usize = 32;
@@ -37,27 +38,88 @@ pub(crate) fn fresh(taken: u64, write: u64) -> bool {
     taken != 0 && write <= taken
 }
 
-/// A journal shard's written pages (`page -> asking`) together with per-2 MiB
-/// chunk write marks when `LARP_COLD_SKIP` is active.
+// A shadow can keep an old per-page timestamp even after its clean-span
+// entry is evicted. Pin every chunk it can read, from construction until
+// the last Arc dies. Hash collisions only keep extra history alive.
+const PIN_BUCKETS: usize = 1 << 16;
+static PINS: [AtomicUsize; PIN_BUCKETS] = [const { AtomicUsize::new(0) }; PIN_BUCKETS];
+
+fn prune_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_WATCH_PRUNE"))
+}
+
+pub(super) struct JournalPins(Range<usize>);
+
+impl JournalPins {
+    pub(super) fn new(first: usize, pages: usize) -> Self {
+        if pages == 0 || !prune_enabled() {
+            return Self(0..0);
+        }
+        let start = first / CHUNK_PAGES;
+        let end = (first + pages).div_ceil(CHUNK_PAGES);
+        let chunks = start..end.min(start + PIN_BUCKETS);
+        for c in chunks.clone() {
+            PINS[c % PIN_BUCKETS].fetch_add(1, Ordering::AcqRel);
+        }
+        Self(chunks)
+    }
+}
+
+impl Drop for JournalPins {
+    fn drop(&mut self) {
+        for c in self.0.clone() {
+            PINS[c % PIN_BUCKETS].fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+const PRUNE_FROM: usize = 4096;
+const PRUNE_BATCH: usize = 64;
+const KEEP_ASKS: u64 = 65_536;
+
+#[derive(Default)]
+struct PageWrite {
+    asking: u64,
+    previous: u64,
+    // None until the kernel reports subpages. A whole-page note then
+    // promotes an existing mask, including within the same asking.
+    mask: Option<u16>,
+}
+
+pub(crate) type Subpage = (usize, u64, u64, u16);
+
+/// One tree traversal supplies page timestamps and their matching masks.
 pub(crate) struct Written {
-    pages: BTreeMap<usize, u64>,
+    pages: BTreeMap<usize, PageWrite>,
     marks: BTreeMap<usize, u64>,
     notes: u64,
+    prune_at: usize,
+    since_prune: usize,
 }
 
 impl Written {
-    /// Creates an empty journal shard.
     pub(crate) const fn new() -> Self {
         Written {
             pages: BTreeMap::new(),
             marks: BTreeMap::new(),
             notes: 0,
+            prune_at: 0,
+            since_prune: 0,
         }
     }
 
-    /// Notes `page` found written at `asking`, returning any prior asking.
-    pub(crate) fn insert(&mut self, page: usize, asking: u64) -> Option<u64> {
-        self.note(page, asking, mode() != 0)
+    pub(crate) fn insert(&mut self, page: usize, asking: u64) {
+        self.record(page, asking, None);
+    }
+
+    pub(crate) fn record(&mut self, page: usize, asking: u64, mask: Option<u16>) -> u64 {
+        self.note_masked(page, asking, mode() != 0, mask)
+    }
+
+    #[cfg(test)]
+    fn note(&mut self, page: usize, asking: u64, mark: bool) {
+        self.note_masked(page, asking, mark, None);
     }
 
     /// Clears tracked pages and chunk marks overlapping `[first, last)` in tests.
@@ -77,16 +139,64 @@ impl Written {
         }
     }
 
-    fn note(&mut self, page: usize, asking: u64, mark: bool) -> Option<u64> {
+    fn note_masked(&mut self, page: usize, asking: u64, mark: bool, mask: Option<u16>) -> u64 {
         if mark {
             self.notes += 1;
             self.marks.insert(page / CHUNK_PAGES, self.notes);
         }
-        self.pages.insert(page, asking)
+        let entry = self.pages.entry(page).or_default();
+        let before = entry.asking;
+        if before == asking {
+            if let Some(bits) = &mut entry.mask {
+                *bits |= mask.unwrap_or(u16::MAX);
+            }
+        } else {
+            entry.previous = before;
+            entry.asking = asking;
+            entry.mask = mask.or_else(|| entry.mask.map(|_| u16::MAX));
+        }
+        if before == 0 && self.pages.len() >= PRUNE_FROM && prune_enabled() {
+            self.since_prune += 1;
+            // Advance faster than a stream of ascending new pages.
+            if self.since_prune >= PRUNE_BATCH / 2 {
+                self.since_prune = 0;
+                self.prune(asking);
+            }
+        }
+        before
     }
 
-    /// Appends `[first, last)` written `(page, asking)` entries into `out` and,
-    /// when `marks` is `Some`, appends the covering `(chunk, mark)` pairs.
+    // Bounded work under the shard write lock. A racing new shadow starts
+    // with all pages untaken and must acquire this shard before its first
+    // snapshot. A shadow that already read it has published its pins via
+    // that lock. Never discard an entry on age alone.
+    fn prune(&mut self, asking: u64) {
+        let cutoff = asking.saturating_sub(KEEP_ASKS);
+        let mut expired = smallvec::SmallVec::<[usize; PRUNE_BATCH]>::new();
+        let mut next = 0;
+        for (&page, entry) in self.pages.range(self.prune_at..).take(PRUNE_BATCH) {
+            next = page + 1;
+            if entry.asking < cutoff && PINS[page / CHUNK_PAGES % PIN_BUCKETS].load(Ordering::Acquire) == 0 {
+                expired.push(page);
+            }
+        }
+        self.prune_at = next;
+        for pages in expired.chunk_by(|a, b| a / CHUNK_PAGES == b / CHUNK_PAGES) {
+            for page in pages {
+                self.pages.remove(page);
+            }
+            let chunk = pages[0] / CHUNK_PAGES;
+            if self.pages.range(chunk * CHUNK_PAGES..(chunk + 1) * CHUNK_PAGES).next().is_none() {
+                self.marks.remove(&chunk);
+            }
+        }
+    }
+
+    pub(crate) fn any(&self, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        self.pages.range(first..last).any(|(&p, w)| pred(p, w.asking))
+    }
+
+    #[cfg(test)]
     pub(crate) fn extend_noted(
         &self,
         first: usize,
@@ -94,19 +204,32 @@ impl Written {
         marks: Option<&mut Vec<(usize, u64)>>,
         out: &mut Vec<(usize, u64)>,
     ) {
+        self.extend_snapshot(first, last, marks, out, None);
+    }
+
+    /// Append a coherent snapshot, reporting writes newer than the asking
+    /// so the caller can decline to cache a standing (older) answer.
+    pub(crate) fn extend_snapshot(
+        &self,
+        first: usize,
+        last: usize,
+        marks: Option<&mut Vec<(usize, u64)>>,
+        out: &mut Vec<(usize, u64)>,
+        mut subs: Option<&mut Vec<Subpage>>,
+    ) -> u64 {
         if let Some(marks) = marks {
             let chunks = first / CHUNK_PAGES..last.div_ceil(CHUNK_PAGES);
             marks.extend(self.marks.range(chunks).map(|(&c, &m)| (c, m)));
         }
-        out.extend(self.pages.range(first..last).map(|(&p, &w)| (p, w)));
-    }
-}
-
-impl std::ops::Deref for Written {
-    type Target = BTreeMap<usize, u64>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.pages
+        let mut newest = 0;
+        for (&page, w) in self.pages.range(first..last) {
+            newest = newest.max(w.asking);
+            out.push((page, w.asking));
+            if let (Some(subs), Some(mask)) = (&mut subs, w.mask) {
+                subs.push((page, w.asking, w.previous, mask));
+            }
+        }
+        newest
     }
 }
 
@@ -261,6 +384,62 @@ mod tests {
     }
 
     #[test]
+    fn periodic_pruning_preserves_dirty_pages_for_overlapping_and_cold_readers() {
+        let base = 950 * CHUNK_PAGES;
+        let mut rig = Rig::new(base, 2 * CHUNK_PAGES);
+        let old = JournalPins::new(base + CHUNK_PAGES - 1, 2);
+        let other = JournalPins::new(base, 2 * CHUNK_PAGES);
+        rig.refresh(base, base + 63, true);
+        rig.write(base + 31);
+        rig.write(base + 32);
+        drop(other);
+        // An unpinned chunk can expire. Both sides of the live range
+        // must keep the writes and marks even after thousands of new notes.
+        rig.write(base + 64);
+        rig.asked += KEEP_ASKS + 1;
+        for page in base + 96..base + 96 + PRUNE_FROM + PRUNE_BATCH {
+            rig.write(page);
+        }
+        if !prune_enabled() {
+            assert!(rig.written.any(base + 64, base + 65, |_, _| true));
+            assert_eq!(rig.refresh(base, base + 63, true).0, [base + 31..base + 33]);
+            return;
+        }
+        assert!(!rig.written.any(base + 64, base + 65, |_, _| true));
+        assert!(!rig.written.marks.contains_key(&(base / CHUNK_PAGES + 2)));
+        assert!(rig.written.any(base + 96, base + 97, |_, _| true));
+        assert_eq!(rig.refresh(base, base + 63, true).0, [base + 31..base + 33]);
+        drop(old);
+        rig.written.prune_at = base;
+        rig.written.prune(rig.asked);
+        assert!(!rig.written.any(base, base + 64, |_, _| true));
+        // A newly created shadow has no prior timestamps or verified chunks.
+        rig.copied.fill(0);
+        rig.verified.clear();
+        assert_eq!(rig.refresh(base, base + 63, true).0, [base..base + 64]);
+    }
+
+    #[test]
+    fn merged_snapshot_preserves_same_asking_whole_writes_and_previous_ask() {
+        let mut journal = Written::new();
+        journal.record(1, 9, None);
+        journal.record(1, 9, Some(4));
+        journal.record(2, 4, Some(2));
+        journal.record(2, 9, Some(8));
+        journal.record(2, 9, None);
+        journal.record(2, 9, Some(16));
+        journal.record(3, 7, None);
+        journal.record(3, 10, Some(1));
+        journal.record(3, 10, Some(4));
+        let mut subs = Vec::new();
+        let mut writes = Vec::new();
+        let newest = journal.extend_snapshot(1, 4, None, &mut writes, Some(&mut subs));
+        assert_eq!(newest, 10);
+        assert_eq!(writes, [(1, 9), (2, 9), (3, 10)]);
+        assert_eq!(subs, [(2, 9, 4, u16::MAX), (3, 10, 7, 5)]);
+    }
+
+    #[test]
     fn spans_are_cut_where_chunks_begin() {
         assert_eq!(spans(5, 5).collect::<Vec<_>>(), [5..6]);
         assert_eq!(
@@ -386,6 +565,6 @@ mod tests {
         noted.clear();
         w.extend_noted(0, 32, Some(&mut marks), &mut noted);
         assert_eq!(marks, [(0, 3)]);
-        assert_eq!(w.get(&33), Some(&9), "read as the map it holds");
+        assert!(w.any(33, 34, |p, ask| (p, ask) == (33, 9)));
     }
 }
