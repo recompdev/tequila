@@ -237,6 +237,15 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
             i += 1;
             continue;
         }
+        // A raw string (`r"..."`, `r#"..."#`, `br##"..."##`, `cr"..."`) has
+        // no escapes: kept verbatim to its own closing quote and hashes, so a
+        // `\"` or `"` inside can neither end nor keep open an ordinary string.
+        if let Some(end) = raw_string_end(bytes, i) {
+            norm.extend_from_slice(&bytes[i..end]);
+            last_ws = false;
+            i = end;
+            continue;
+        }
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -271,6 +280,29 @@ fn hash_source_normalized(hash: &mut blake3::Hasher, source: &str) {
     }
     hash.update(&(norm.len() as u64).to_le_bytes());
     hash.update(&norm);
+}
+
+/// Where the raw string literal whose `r` is at `at` ends (one past its
+/// closing quote and hashes, or the end of `bytes` when unterminated); `None`
+/// when no raw string starts there. The `r` must begin a token, or follow a
+/// `b` or `c` prefix that does: `for"` or a raw identifier `r#name` is none.
+fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    if bytes[at] != b'r' {
+        return None;
+    }
+    let starts_token = |i: usize| i == 0 || !ident(bytes[i - 1]);
+    let prefixed = at >= 1 && matches!(bytes[at - 1], b'b' | b'c') && starts_token(at - 1);
+    if !starts_token(at) && !prefixed {
+        return None;
+    }
+    let hashes = bytes[at + 1..].iter().take_while(|&&b| b == b'#').count();
+    let open = at + 1 + hashes;
+    if bytes.get(open) != Some(&b'"') {
+        return None;
+    }
+    let closes = |i: usize| bytes[i] == b'"' && bytes[i + 1..].iter().take(hashes).filter(|&&b| b == b'#').count() == hashes;
+    Some((open + 1..bytes.len()).find(|&i| closes(i)).map_or(bytes.len(), |i| i + 1 + hashes))
 }
 
 // Shared by the translation cache and the warm pipeline manifest.
@@ -593,16 +625,12 @@ fn cache_key(
     container: &[u8],
 ) -> CacheKey {
     let _zone = larp_tracy::zone!("cache: look up");
-    let input = [
-        &build[..],
-        &[u8::from(wave32)],
-        &[u8::from(diagnostics)],
-        &rules[..],
-        container,
-    ]
-    .concat();
+    // Streamed into the hash, never copied together: the key is that of the
+    // concatenation (`CacheKey::for_version(id, 2, &input)`), without a heap
+    // copy of the whole container per lookup.
+    let parts: [&[u8]; 5] = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container];
     // Version 2 distinguishes translations made for 32-lane hosts.
-    CacheKey::for_version(id, 2, &input)
+    CacheKey::for_version_parts(id, 2, &parts)
 }
 
 fn read_shader(path: &Path, key: &CacheKey) -> Option<HostShader> {
@@ -1010,6 +1038,73 @@ mod tests {
             }
         }
         assert!(!use_replacement_abi(None, |_| false, || unreachable!(), || unreachable!()));
+    }
+
+    fn normalized(source: &str) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash_source_normalized(&mut hash, source);
+        hash.finalize()
+    }
+
+    #[test]
+    fn comments_and_spacing_do_not_change_the_normalized_source() {
+        assert_eq!(normalized("let a = 1; // one\nlet b = \"x\";"), normalized("let a = 1;   // two\n\nlet b = \"x\";"));
+        assert_eq!(normalized("f(/* a /* nested */ b */ 1)"), normalized("f( 1)"));
+        assert_ne!(normalized("let b = \"x\";"), normalized("let b = \"y\";"));
+        // Comment markers inside strings are kept.
+        assert_ne!(normalized("let b = \"// x\";"), normalized("let b = \"// y\";"));
+    }
+
+    #[test]
+    fn raw_strings_never_desync_the_normalizer() {
+        // A backslash before the closing quote ends a raw string: the
+        // comment after it is a comment, not the string's text.
+        assert_eq!(
+            normalized("let a = r\"\\\"; // one\nlet b = 1;"),
+            normalized("let a = r\"\\\"; // two\nlet b = 1;"),
+        );
+        // A quote inside `r#"..."#` does not end it; the comment marker in it
+        // is the string's text.
+        assert_ne!(normalized("let a = r#\"a\"// x\"#;"), normalized("let a = r#\"a\"// y\"#;"));
+        assert_eq!(
+            normalized("let a = r#\"a\"b\"#; /* one */ let c = 2;"),
+            normalized("let a = r#\"a\"b\"#; /* two */ let c = 2;"),
+        );
+        // More hashes, byte and C prefixes, and `"#` short of the hashes.
+        assert_eq!(
+            normalized("let a = br##\"x\"#\\\"##; // one\n"),
+            normalized("let a = br##\"x\"#\\\"##; // two\n"),
+        );
+        assert_eq!(normalized("let a = cr\"\\\"; // one\n"), normalized("let a = cr\"\\\"; // two\n"));
+        // Whitespace inside a raw string is its own.
+        assert_ne!(normalized("r\"a  b\""), normalized("r\"a b\""));
+        // Not raw strings: a raw identifier, an identifier ending in r.
+        assert_eq!(raw_string_end(b"r#type", 0), None);
+        assert_eq!(raw_string_end(b"ar\"x\"", 1), None);
+        assert_eq!(raw_string_end(b"br\"x\" y", 1), Some(5));
+        assert_eq!(raw_string_end(b"r##\"a\"#b\"##z", 0), Some(11));
+        assert_eq!(raw_string_end(b"r\"open", 0), Some(6));
+    }
+
+    /// The v0.7.2 entry key: version 2 of the concatenated input, which
+    /// [`cache_key`] streams (`tests/v072_cache_compat.rs` guards this line).
+    fn v072_key(id: &str, input: Vec<u8>) -> CacheKey {
+        CacheKey::for_version(id, 2, &input)
+    }
+
+    #[test]
+    fn a_streamed_key_is_the_key_of_the_concatenated_input() {
+        let (build, rules) = ([3; 32], [7; 32]);
+        for (wave32, diagnostics) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut input = build.to_vec();
+            input.extend([u8::from(wave32), u8::from(diagnostics)]);
+            input.extend(rules);
+            input.extend(b"container");
+            assert_eq!(
+                cache_key("shader.dxil", &build, wave32, diagnostics, &rules, b"container"),
+                v072_key("shader.dxil", input)
+            );
+        }
     }
 
     struct Fixture {

@@ -73,8 +73,9 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), under vkd3d-proton one for each host the blobs are
+/// made for ([`vkd3d_host`]), and on Windows one for each adapter and
+/// user-mode driver version ([`Driver::folder`]).
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -85,12 +86,154 @@ fn entries() -> Option<&'static Path> {
                     dir.join("blobs-pix")
                 } else if let Some(host) = vkd3d_host() {
                     dir.join(format!("blobs-{host}"))
+                } else if let Some(folder) = driver().folder() {
+                    driver_entries(dir, driver(), &folder)
                 } else {
                     dir.join("blobs")
                 }
             })
             .as_path(),
     )
+}
+
+/// The host adapter (PCI vendor and device) and its user-mode driver's
+/// version, as DXGI gives them (`CheckInterfaceSupport(IDXGIDevice)`).
+///
+/// A blob's layout is the driver's own: a driver update refuses every blob
+/// the previous one made (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`), while the
+/// D3D12 runtime's modules (which the warm manifest hashes) stay as they were.
+/// Without this in the folder's name and the manifest's identity a start
+/// after the update passed every pipeline over as warm, and the title then
+/// compiled each one at its first draw. All zeros when it is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Driver {
+    pub(crate) vendor: u32,
+    pub(crate) device: u32,
+    pub(crate) umd: u64,
+}
+
+impl Driver {
+    /// The warm manifest's part (`super::manifest`): vendor, device and
+    /// version, little-endian.
+    pub(crate) fn identity(self) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..4].copy_from_slice(&self.vendor.to_le_bytes());
+        out[4..8].copy_from_slice(&self.device.to_le_bytes());
+        out[8..].copy_from_slice(&self.umd.to_le_bytes());
+        out
+    }
+
+    /// `blobs-<vendor>-<device>-<driver version>` in hex (4, 4 and 16
+    /// digits); `None` when the adapter is not known.
+    fn folder(self) -> Option<String> {
+        (self.vendor != 0 || self.device != 0)
+            .then(|| format!("blobs-{:04x}-{:04x}-{:016x}", self.vendor, self.device, self.umd))
+    }
+
+    /// The vendor, device and driver version of a folder [`Driver::folder`]
+    /// names; `None` for any other name.
+    fn of_folder(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix("blobs-")?;
+        let mut fields = rest.split('-');
+        let (vendor, device, umd) = (fields.next()?, fields.next()?, fields.next()?);
+        let hex = |s: &str, len: usize| {
+            (s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                .then(|| u64::from_str_radix(s, 16).ok())
+                .flatten()
+        };
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(Self { vendor: hex(vendor, 4)? as u32, device: hex(device, 4)? as u32, umd: hex(umd, 16)? })
+    }
+
+    /// Whether the entries in `other`'s folder were made by an earlier (or
+    /// later) driver of this same adapter: never to be read again by it.
+    fn superseded(self, other: Self) -> bool {
+        self.umd != 0 && other.umd != 0 && (self.vendor, self.device) == (other.vendor, other.device) && self.umd != other.umd
+    }
+}
+
+/// The host adapter's [`Driver`], read once from the host's device. All
+/// zeros under unit tests, with no host device, or when DXGI cannot say.
+pub(crate) fn driver() -> Driver {
+    static DRIVER: OnceLock<Driver> = OnceLock::new();
+    *DRIVER.get_or_init(|| {
+        if cfg!(test) {
+            return Driver::default();
+        }
+        let Some(host) = crate::host::host() else { return Driver::default() };
+        let found = adapter_driver(&host.device);
+        match found {
+            Some(driver) => tracing::info!(
+                vendor = format_args!("{:#06x}", driver.vendor),
+                device = format_args!("{:#06x}", driver.device),
+                umd = format_args!("{}.{}.{}.{}", driver.umd >> 48, driver.umd >> 32 & 0xffff, driver.umd >> 16 & 0xffff, driver.umd & 0xffff),
+                "pipeline blobs: this adapter's driver keys the pipelines kept on disk"
+            ),
+            None => tracing::warn!("pipeline blobs: the adapter's driver version is not known; a driver update will not set the kept pipelines apart"),
+        }
+        found.unwrap_or_default()
+    })
+}
+
+/// The adapter of `device` and its user-mode driver's version; the version
+/// is 0 if DXGI does not give it.
+fn adapter_driver(device: &ID3D12Device) -> Option<Driver> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4,
+    };
+    use windows::core::Interface;
+    // SAFETY: plain calls on live objects; the description is copied out.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        let umd = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map_or(0, |v| v as u64);
+        Some(Driver { vendor: desc.VendorId, device: desc.DeviceId, umd })
+    }
+}
+
+/// The folder `folder` under `dir` for `driver`'s entries. The first start
+/// after an upgrade takes over the flat `blobs` of earlier builds (renamed,
+/// in place: the driver itself refuses any blob of another version in it,
+/// and then the entry is replaced). Folders of this adapter's earlier
+/// drivers can never be read again, and are removed on a thread of their own.
+fn driver_entries(dir: &Path, driver: Driver, folder: &str) -> PathBuf {
+    let entries = dir.join(folder);
+    let legacy = dir.join("blobs");
+    if !entries.exists() && legacy.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        match std::fs::rename(&legacy, &entries) {
+            Ok(()) => tracing::info!(folder, "pipeline blobs: the kept pipelines of earlier builds now keyed by this driver"),
+            Err(e) => tracing::debug!(error = %e, "pipeline blobs: earlier builds' folder left as it is"),
+        }
+    }
+    let stale = superseded_folders(dir, driver);
+    if !stale.is_empty() {
+        let _ = std::thread::Builder::new().name("larp-blob-prune".into()).spawn(move || {
+            for path in stale {
+                match std::fs::remove_dir_all(&path) {
+                    Ok(()) => tracing::info!(path = %path.display(), "pipeline blobs: removed an earlier driver's pipelines"),
+                    Err(e) => tracing::debug!(error = %e, path = %path.display(), "pipeline blobs: an earlier driver's pipelines not removed"),
+                }
+            }
+        });
+    }
+    entries
+}
+
+/// The folders under `dir` of `driver`'s adapter made by another version of
+/// its driver ([`Driver::superseded`]); nothing that is not a folder of that
+/// exact form, nor a link.
+fn superseded_folders(dir: &Path, driver: Driver) -> Vec<PathBuf> {
+    let Ok(list) = std::fs::read_dir(dir) else { return Vec::new() };
+    list.flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|entry| {
+            entry.file_name().to_str().and_then(Driver::of_folder).is_some_and(|other| driver.superseded(other))
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -1481,6 +1624,70 @@ mod tests {
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn a_driver_names_its_own_folder_and_reads_it_back() {
+        let driver = Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1234 };
+        let folder = driver.folder().unwrap();
+        assert_eq!(folder, "blobs-10de-2684-00200010000f1234");
+        assert_eq!(Driver::of_folder(&folder), Some(driver));
+        assert_eq!(Driver { umd: 0, ..driver }.folder().as_deref(), Some("blobs-10de-2684-0000000000000000"));
+        assert_eq!(Driver::default().folder(), None, "an unknown adapter keeps the flat folder");
+        for other in [
+            "blobs", "blobs-pix", "blobs-0123456789abcdef", "blobs-10de-2684", "blobs-10DE-2684-00200010000f1234",
+            "blobs-10de-2684-00200010000f12345", "blobs-10de-2684-00200010000f1234-x", "blobs-10de-268-00200010000f1234",
+        ] {
+            assert_eq!(Driver::of_folder(other), None, "{other}");
+        }
+        assert_eq!(driver.identity()[..4], 0x10de_u32.to_le_bytes());
+        assert_ne!(driver.identity(), Driver { umd: driver.umd + 1, ..driver }.identity());
+    }
+
+    #[test]
+    fn only_another_version_of_the_same_adapters_driver_is_superseded() {
+        let driver = Driver { vendor: 0x1002, device: 0x7550, umd: 0x001f_0000_0001_0002 };
+        assert!(driver.superseded(Driver { umd: 0x001f_0000_0001_0001, ..driver }));
+        assert!(driver.superseded(Driver { umd: 0x0020_0000_0000_0000, ..driver }));
+        assert!(!driver.superseded(driver));
+        assert!(!driver.superseded(Driver { device: 0x744c, umd: 1, ..driver }), "another card's pipelines are kept");
+        assert!(!driver.superseded(Driver { vendor: 0x10de, umd: 1, ..driver }));
+        assert!(!driver.superseded(Driver { umd: 0, ..driver }), "an unknown version is never removed");
+        assert!(!Driver { umd: 0, ..driver }.superseded(Driver { umd: 1, ..driver }));
+    }
+
+    #[test]
+    fn a_driver_update_takes_over_the_flat_folder_and_prunes_its_predecessor() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-blob-driver-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let old = Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1000 };
+        let new = Driver { umd: 0x0020_0010_000f_2000, ..old };
+        let other_card = Driver { device: 0x2704, ..old };
+        // An earlier build's flat folder, with an entry.
+        let entry = path_of(&root.join("blobs"), "01000000000000000000000000000000");
+        std::fs::create_dir_all(entry.parent().unwrap())?;
+        std::fs::write(&entry, b"kept")?;
+        let first = driver_entries(&root, old, &old.folder().unwrap());
+        assert_eq!(first, root.join("blobs-10de-2684-00200010000f1000"));
+        assert!(!root.join("blobs").exists(), "taken over in place");
+        assert_eq!(std::fs::read(path_of(&first, "01000000000000000000000000000000"))?, b"kept");
+        std::fs::create_dir(root.join(other_card.folder().unwrap()))?;
+        std::fs::create_dir(root.join("blobs-pix"))?;
+        std::fs::write(root.join("blobs-10de-2684-00200010000f0fff"), b"a file, not a folder")?;
+        // The driver is updated: its predecessor's folder goes, nothing else.
+        let second = driver_entries(&root, new, &new.folder().unwrap());
+        assert_eq!(second, root.join("blobs-10de-2684-00200010000f2000"));
+        let began = Instant::now();
+        while first.exists() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!first.exists(), "the earlier driver's folder is removed");
+        assert!(root.join(other_card.folder().unwrap()).is_dir());
+        assert!(root.join("blobs-pix").is_dir());
+        assert!(root.join("blobs-10de-2684-00200010000f0fff").is_file());
+        assert!(superseded_folders(&root, new).is_empty());
+        std::fs::remove_dir_all(root)
     }
 
     const MIB: u64 = 1 << 20;

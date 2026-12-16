@@ -852,6 +852,14 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// A stick byte (0 to 255, the hardware's centre 128) as -1 to 1 with the
+/// centre exactly 0: 128 steps below it, 127 above. Centred on 127.5 instead,
+/// a stick at rest read +0.0039 on every axis.
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -869,7 +877,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     }
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -2225,8 +2233,25 @@ mod tests {
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
     }
 
+    #[test]
+    fn a_centred_stick_reads_exactly_zero_and_the_ends_reach_one() {
+        assert_eq!(stick_axis(128), 0.0);
+        assert_eq!((stick_axis(0), stick_axis(255)), (-1.0, 1.0));
+        assert_eq!((stick_axis(64), stick_axis(192)), (-0.5, 64.0 / 127.0));
+        // Monotonic, and symmetric in sign about the centre.
+        for v in 0..255u8 {
+            assert!(stick_axis(v) < stick_axis(v + 1), "{v}");
+        }
+        assert!((1..=127u8).all(|d| stick_axis(128 - d) < 0.0 && stick_axis(128 + d) > 0.0));
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[1..5].copy_from_slice(&[128; 4]);
+        let pad = parse(Sony::DualSense, &report, false).unwrap();
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 0.0, 0.0, 0.0));
+    }
+
     // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-    // this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // this reader: sticks centre at 128 here, which reads as exactly 0.
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.
