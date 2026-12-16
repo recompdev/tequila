@@ -16,7 +16,8 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -39,17 +40,21 @@ pub(crate) use host;
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator, no NUL).
-static DRIVES: Mutex<Vec<(u16, Vec<u16>)>> = Mutex::new(Vec::new());
+static DRIVES: RwLock<Vec<(u16, Vec<u16>)>> = RwLock::new(Vec::new());
+// Mounts are only added or replaced. Publish the bit while holding the
+// writer lock so a matching reader always finds a complete root.
+static MOUNTED_MASK: AtomicU32 = AtomicU32::new(0);
 
-fn drives() -> MutexGuard<'static, Vec<(u16, Vec<u16>)>> {
-    DRIVES.lock().unwrap_or_else(|e| e.into_inner())
+fn mounted(letter: u8) -> bool {
+    let index = letter.to_ascii_uppercase().wrapping_sub(b'A');
+    index < 26 && MOUNTED_MASK.load(Ordering::Acquire) & (1 << index) != 0
 }
 
 /// Gives the host folder `root` a drive letter (the same one if it already
 /// has one): the highest letter neither the host nor another mount uses.
 pub fn mount(root: &Path) -> Option<char> {
     let wide = root_wide(root);
-    let mut drives = drives();
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
     if let Some(&(letter, _)) = drives.iter().find(|(_, r)| *r == wide) {
         return char::from_u32(letter.into());
     }
@@ -60,6 +65,7 @@ pub fn mount(root: &Path) -> Option<char> {
     })?;
     tracing::debug!(drive = %char::from(letter), root = %root.display(), "virtual drive: mounted");
     drives.push((letter.into(), wide));
+    MOUNTED_MASK.fetch_or(1 << (letter - b'A'), Ordering::Release);
     Some(letter.into())
 }
 
@@ -77,9 +83,10 @@ pub fn mount_at(letter: char, root: &Path) {
     // SAFETY: no arguments.
     let hides_host_drive = unsafe { GetLogicalDrives() } >> index & 1 != 0;
     tracing::debug!(drive = %letter, root = %root.display(), hides_host_drive, "virtual drive: mounted");
-    let mut drives = drives();
+    let mut drives = DRIVES.write().unwrap_or_else(|e| e.into_inner());
     drives.retain(|(l, _)| u32::from(*l) != u32::from(letter));
     drives.push((letter as u16, root_wide(root)));
+    MOUNTED_MASK.fetch_or(1 << index, Ordering::Release);
 }
 
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
@@ -148,9 +155,9 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     if colon != u16::from(b':') {
         return None;
     }
-    let letter = u8::try_from(letter).ok().filter(u8::is_ascii_alphabetic)?;
+    let letter = u8::try_from(letter).ok().filter(|&l| mounted(l))?;
     let letter = u16::from(letter.to_ascii_uppercase());
-    let drives = drives();
+    let drives = DRIVES.read().unwrap_or_else(|e| e.into_inner());
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
@@ -219,7 +226,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     // The drive part is ASCII in every code page; decode only candidates.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
-        [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
+        [letter, b':', ..] if mounted(*letter) => {}
         _ => {
             tracing::trace!(path = %String::from_utf8_lossy(bytes), "title path: passed to the host");
             return None;
@@ -815,5 +822,35 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn unmounted_host_paths_skip_even_a_held_writer() {
+        let _writer = DRIVES.write().unwrap();
+        assert!(!mounted(b'C'));
+        assert!(!mounted(b'@'));
+        assert!(!mounted(b'['));
+        assert!(translate(&r"\\?\c:\host".encode_utf16().collect::<Vec<_>>()).is_none());
+        assert!(narrow(c"C:/host".as_ptr()).is_none());
+    }
+
+    #[test]
+    fn fixed_mount_publishes_and_replaces_a_case_insensitive_root() {
+        let path = "q:/child".encode_utf16().collect::<Vec<_>>();
+        for root in [r"C:\one", r"C:\two"] {
+            mount_at('q', Path::new(root));
+            assert!(mounted(b'Q') && mounted(b'q'));
+            let expected: Vec<u16> = format!("{root}/child\0").encode_utf16().collect();
+            assert_eq!(translate(&path).unwrap(), expected);
+            assert_eq!(narrow(c"Q:/child".as_ptr()).unwrap(), expected);
+        }
+        let mut drives = DRIVES.write().unwrap();
+        drives.retain(|(l, _)| *l != u16::from(b'Q'));
+        MOUNTED_MASK.fetch_and(!(1 << (b'Q' - b'A')), Ordering::Release);
     }
 }
