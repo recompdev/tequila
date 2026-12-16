@@ -74,6 +74,16 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Both options default on within the opt-in submit worker.
+fn enabled(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+pub(crate) fn send_as_prepared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED"))
+}
+
 /// A call queued for `larp-submit-ahead`.
 enum Work {
     /// A detached title submission.
@@ -276,11 +286,16 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
+    if enabled("LARP_SUBMIT_AHEAD_UNTHROTTLE") {
+        crate::host::disable_thread_power_throttling();
+    }
     // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        if let Err(error) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) {
+            tracing::warn!(%error, "submit ahead: could not raise worker priority");
+        }
     }
     let mut line = lock();
     loop {

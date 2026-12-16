@@ -1639,7 +1639,12 @@ impl PromotedStageCache {
         let set_idx = promoted_stage_set(stage_ptr);
         let set = &mut sets[set_idx];
         let generation = self.generation;
-        for (way_idx, entry) in set.ways.iter().enumerate() {
+        // A repeated stage usually hits the last way. Probe it first,
+        // retaining every epoch, PSO and per-table validation.
+        const _: () = assert!(PROMOTED_STAGE_WAYS == 2);
+        let first = if fast_draw_bindings() { usize::from(set.mru) } else { 0 };
+        for way_idx in [first, first ^ 1] {
+            let entry = &set.ways[way_idx];
             if entry.generation == generation
                 && entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
@@ -1712,6 +1717,13 @@ impl PromotedStageCache {
         set.mru = way_idx as u8;
         true
     }
+}
+
+/// Read once. The legacy paths are useful for CPU comparisons on busy frames.
+#[inline]
+fn fast_draw_bindings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_DRAW_FAST_BINDINGS"))
 }
 
 fn promoted_stage_cache_enabled() -> bool {
@@ -3950,6 +3962,9 @@ struct Had {
     kind: u8,
     /// Number of valid words in `inline` (`u8::MAX` means `overflow` is active).
     inline_len: u8,
+    /// Signature generation at this bind point. Fits in the padding
+    /// before the GPU address, including for inline constant blocks.
+    generation: u32,
     /// A view's address or a table's handle.
     value: u64,
     /// Inline block of constants (covers all normal `<= 32` dword root constant
@@ -3961,7 +3976,7 @@ struct Had {
 
 impl Default for Had {
     fn default() -> Self {
-        Self { kind: 0, inline_len: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
+        Self { kind: 0, inline_len: 0, generation: 0, value: 0, inline: [0; HAD_INLINE_WORDS], overflow: Vec::new() }
     }
 }
 
@@ -4009,13 +4024,29 @@ impl Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    generation: [u32; 2],
 }
 
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        self.invalidate(compute, fast_draw_bindings());
+    }
+
+    fn invalidate(&mut self, compute: bool, lazy: bool) {
+        // Avoid touching every inline constants block on a signature
+        // switch. Wrap must also invalidate entries last used at zero.
+        let i = usize::from(compute);
+        if lazy {
+            self.generation[i] = self.generation[i].wrapping_add(1);
+            if self.generation[i] != 0 {
+                return;
+            }
+        }
+        for h in &mut self.had[i] {
+            h.kind = 0;
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -4030,7 +4061,13 @@ impl Sent {
         if had.len() <= param as usize {
             had.resize_with(param as usize + 1, Had::default);
         }
-        &mut had[param as usize]
+        let h = &mut had[param as usize];
+        let generation = self.generation[usize::from(compute)];
+        if h.generation != generation {
+            h.kind = 0;
+            h.generation = generation;
+        }
+        h
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -5240,11 +5277,16 @@ impl State {
 
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
+        self.heap_index(handle).map(|(heap, _)| heap)
+    }
+
+    #[inline]
+    fn heap_index(&self, handle: u64) -> Option<(&'static crate::descriptor::Heap, u32)> {
         self.heaps
             .iter()
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
+            .find_map(|h| h.index(handle).map(|i| (h, i)))
     }
 
     /// Requests the bound pipeline once, before deciding which inputs a
@@ -5349,12 +5391,12 @@ impl State {
             // without is asked again by the next draw).
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
+            // Preserve the complete range (including zeroed holes) in
+            // IASetVertexBuffers, but resolve only the slots the PSO reads.
+            let count = (u32::BITS - slots.leading_zeros()) as usize;
+            for slot in vertex_slots(slots, fast_draw_bindings()) {
+                let view = &mut views[slot];
+                let v = self.vertex[slot];
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
@@ -7828,6 +7870,39 @@ impl State {
         index >= host.count()
     }
 
+    /// Cache only for this stage. A hit supplies the descriptor index as
+    /// well as its heap, avoiding a second handle-to-index division.
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline]
+    fn mirror_samplers(&self, used: &[UsedResource], compute: bool, check_table: bool) {
+        let mut cached: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+        let roots = self.roots_ref(compute);
+        let fast = fast_draw_bindings();
+        for u in used {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let hit = cached.and_then(|(heap, host)| heap.index(handle).map(|i| (heap, host, i)));
+            let (heap, host, resolved) = if let Some((heap, host, index)) = hit {
+                (heap, host, Some(index))
+            } else {
+                let key = if check_table { table } else { handle };
+                let Some((heap, index)) = self.heap_index(key) else { continue };
+                if check_table && !heap.samplers() {
+                    continue;
+                }
+                let Some(host) = heap.host() else { continue };
+                if std::ptr::from_ref(heap) as usize == self.heaps[1] {
+                    cached = Some((heap, host));
+                }
+                (heap, host, (key == handle).then_some(index))
+            };
+            let Some(index) = resolved.filter(|_| fast).or_else(|| heap.index(handle)) else { continue };
+            if index < host.count() {
+                host.mirror_sampler_fast(index, handle);
+            }
+        }
+    }
+
     /// For a stage that reads no table through lists: the host slots of
     /// the entries `used` names in sampler tables, made from the title's
     /// records. (The translator reads every view descriptor of a table
@@ -7836,29 +7911,7 @@ impl State {
     fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
-            for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(handle) else { continue };
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
-                }
-            }
+            self.mirror_samplers(used, compute, false);
             let _ = list;
             return;
         }
@@ -7878,35 +7931,7 @@ impl State {
         };
         #[cfg(not(feature = "diagnostics"))]
         {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
-            for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(table) else { continue };
-                        if !h.samplers() {
-                            continue;
-                        }
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                if !heap.samplers() {
-                    continue;
-                }
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
-                }
-            }
+            self.mirror_samplers(used, compute, true);
             let _ = list;
             return;
         }
@@ -12001,6 +12026,22 @@ impl CastUse {
     }
 }
 
+/// Visit occupied slots in ascending D3D input order.
+#[inline]
+fn vertex_slots(slots: u32, sparse: bool) -> impl Iterator<Item = usize> {
+    let mut remaining = if sparse { slots } else { u32::MAX };
+    std::iter::from_fn(move || {
+        while remaining != 0 {
+            let slot = remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            if sparse || slots & (1 << slot) != 0 {
+                return Some(slot as usize);
+            }
+        }
+        None
+    })
+}
+
 /// Fixed-function state, straight onto the host list.
 fn viewports_eq(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
     a.len() == b.len()
@@ -13760,6 +13801,46 @@ mod lasts_tests {
 #[cfg(test)]
 mod promoted_stage_cache_tests {
     use super::*;
+
+    #[test]
+    fn root_invalidation_preserves_bind_point_isolation_and_constant_storage() {
+        for lazy in [false, true] {
+            let mut sent = Sent::default();
+            for param in [0, 4, 63] {
+                let h = sent.at(false, param);
+                h.kind = Arg::Constants as u8;
+                h.set_words(&[7; HAD_INLINE_WORDS + 1]);
+                let c = sent.at(true, param);
+                c.kind = Arg::Table as u8;
+                c.value = 0x1234;
+            }
+            let storage = sent.at(false, 4).overflow.as_ptr();
+            sent.invalidate(false, lazy);
+            for param in [0, 4, 63] {
+                assert_eq!(sent.at(false, param).kind, 0);
+                assert_eq!(sent.at(true, param).kind, Arg::Table as u8);
+                assert_eq!(sent.at(true, param).value, 0x1234);
+            }
+            assert_eq!(sent.at(false, 4).overflow.as_ptr(), storage);
+            sent.forget(true, 4);
+            assert_eq!(sent.at(true, 4).kind, 0);
+            assert_eq!(sent.at(true, 63).kind, Arg::Table as u8);
+            sent.generation[1] = u32::MAX;
+            sent.invalidate(true, lazy);
+            assert_eq!(sent.at(true, 63).kind, 0);
+        }
+    }
+
+    #[test]
+    fn sparse_vertex_slots_keep_order_holes_and_high_bit() {
+        for mask in [0, 1, 0x8000_0000, 0x8000_0005, 0xaaaa_5555, u32::MAX] {
+            let expected: Vec<_> = (0..32).filter(|i| mask & (1 << i) != 0).collect();
+            for sparse in [false, true] {
+                assert!(vertex_slots(mask, sparse).eq(expected.iter().copied()));
+            }
+            assert_eq!((32 - mask.leading_zeros()) as usize, expected.last().map_or(0, |n| n + 1));
+        }
+    }
 
     fn make_epoch() -> PromotedStageEpoch {
         PromotedStageEpoch {
