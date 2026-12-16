@@ -467,10 +467,314 @@ fn check_game_files(game_dir: &Path) -> Check {
     }
 }
 
-/// Summary of files inside `shader-replace/` compared against VODKA's own shipped list.
+include!("../../../crates/larp-gpu/src/retired_shaders.rs");
+
+fn release_shaders() -> &'static [&'static str] {
+    static RELEASE: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
+    RELEASE.get_or_init(|| {
+        SHIPPED_SHADERS
+            .iter()
+            .copied()
+            .filter(|name| {
+                name.rsplit_once('.')
+                    .is_some_and(|(stem, _)| !RETIRED.contains(&stem))
+            })
+            .collect()
+    })
+}
+
+/// Common filename grammar. Only the updater accepts future sidecar types.
+pub(crate) fn shader_extension(name: &str) -> Option<&str> {
+    let mut parts = name.split('.');
+    let hash = parts.next()?;
+    if hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(parts.next()?, "compute" | "pixel" | "vertex" | "mesh")
+    {
+        return None;
+    }
+    let ext = parts.next()?;
+    parts.next().is_none().then_some(ext)
+}
+
+/// Match the shader filenames packaged by scripts/build-release.ps1.
+pub(crate) fn release_shader_name(name: &str) -> bool {
+    matches!(
+        shader_extension(name),
+        Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs")
+    )
+}
+
+// #2623. Hash sorted (relative name, NUL, binary SHA-256) records from
+// TEQUILA's release pack. The flat release and the build with the guarded
+// NVIDIA variant have distinct manifests. Refresh both pins when shipping
+// changed replacements. A mismatch disables automatic repairs.
+const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
+const PACK_SHA256: &str = "066d392387da48f0d2174bd504563bc7320a403db9da968a02c2ee3e95726352";
+const PACK_OD_SHA256: &str = "96ae9d3bb973345c9f81d09a0efa88e1f7fe1f2a860a07b03b48e2e0ead6eb1d";
+
+macro_rules! bundled_sidecars {
+    ($($name:literal),+ $(,)?) => {
+        &[$(($name, include_bytes!(concat!("../../../shaders/replace/", $name)))),+]
+    };
+}
+
+const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
+    "002e93a6cc2aa355.compute.interface",
+    "002e93a6cc2aa355.compute.views",
+    "02737aba304c298a.compute.views",
+    "07c93bfb77fecebb.compute.interface",
+    "07c93bfb77fecebb.compute.views",
+    "0873f80dd84a3c5c.compute.views",
+    "08e50a381bf0a55d.compute.views",
+    "0e64f14fae060d04.compute.interface",
+    "0e64f14fae060d04.compute.views",
+    "0f9382de73901605.compute.views",
+    "0fa0a1fcb90a8d21.compute.views",
+    "1250dc0656b3c091.compute.views",
+    "17829ac71aab4e8d.compute.views",
+    "221925bf9ed4e06e.compute.views",
+    "22f3f0f74693bff9.compute.views",
+    "2dc364df5d3278b8.compute.cbvs",
+    "2dc364df5d3278b8.compute.srvs",
+    "2dc364df5d3278b8.compute.tsrvs",
+    "2dc364df5d3278b8.compute.tuavs",
+    "306e8053bb5c7b83.compute.views",
+    "32ed072b9f845048.compute.views",
+    "34fb51b8a0312e82.compute.cbvs",
+    "34fb51b8a0312e82.compute.srvs",
+    "34fb51b8a0312e82.compute.tsrvs",
+    "34fb51b8a0312e82.compute.tuavs",
+    "3592426e3e9142d8.compute.views",
+    "36f04a4ed0ad1d9b.compute.views",
+    "381ef16494cc782d.compute.views",
+    "3adb6fc86da11a5b.compute.views",
+    "3d121c93c7f9a057.compute.views",
+    "41d9434155880e8a.compute.views",
+    "43ce3255529b200a.compute.views",
+    "47c46db387f30d7e.compute.views",
+    "4e816e1ef600ddcf.compute.views",
+    "51ada146938b49a2.compute.views",
+    "534b3645dd344ab2.compute.views",
+    "559d9f0184e15fe3.compute.views",
+    "5f13c9550dc4ab39.compute.views",
+    "645f920002a6a43f.compute.views",
+    "693d1d787d4a22eb.compute.views",
+    "6d7fe7745ab9c6d8.compute.views",
+    "7ec122fc9eedf367.compute.views",
+    "813783478ebb80e6.compute.views",
+    "881646f629ed5b13.compute.views",
+    "8e5d070d8d4793ea.compute.views",
+    "940c2635dc1312f4.compute.cbvs",
+    "940c2635dc1312f4.compute.srvs",
+    "940c2635dc1312f4.compute.tsrvs",
+    "940c2635dc1312f4.compute.tuavs",
+    "96ccb14ef981fd85.compute.interface",
+    "96ccb14ef981fd85.compute.views",
+    "9701445db7a7e2f9.compute.views",
+    "9ac4b1d124bf5473.compute.views",
+    "9ad3577822ed8af2.compute.views",
+    "a1b20bc47e3c9597.compute.views",
+    "a41f0b553a07e79d.compute.views",
+    "a74a0746279f960d.compute.views",
+    "a96bb7e19625fc8d.compute.views",
+    "aeb93e0888250bd3.compute.views",
+    "afeea48bbb9913ad.compute.views",
+    "b0f711280e298008.compute.views",
+    "b1e1f8b58b12a8bb.compute.views",
+    "b58eb3ca6ee46427.compute.views",
+    "be1e7049f0bd75d0.compute.views",
+    "be59cd593738e557.compute.views",
+    "c2d3fdeffa839418.compute.views",
+    "c44697c4f620d86e.compute.views",
+    "ca91c1392fd098a4.compute.views",
+    "caf96a3229145fa6.compute.views",
+    "d50c03da6d935d87.compute.views",
+    "d5f6125b52723fc9.compute.views",
+    "dbdbf36298727135.compute.interface",
+    "dbdbf36298727135.compute.views",
+    "e4a9f58e3acfcf7b.compute.interface",
+    "e8c962358d862e3f.compute.views",
+    "e9c39e7efe3c508d.compute.views",
+    "f0c91b4d2578f5bf.compute.cbvs",
+    "f0c91b4d2578f5bf.compute.srvs",
+    "f0c91b4d2578f5bf.compute.tsrvs",
+    "f0c91b4d2578f5bf.compute.tuavs",
+    "f22a76fcb967ee59.compute.views",
+    "f607780aa8e502d0.compute.views",
+    "f656e96a62bb116b.compute.views",
+    "f76abe011ea678b3.compute.views",
+    "fb515ca95d694c18.compute.views",
+    "ffd9788ba9fec033.compute.views",
+);
+
+fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return None; // Includes directory junctions.
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
+
+fn shader_fingerprint_with<'a>(
+    dir: &Path,
+    names: &[&str],
+    supplied: impl Fn(&str) -> Option<&'a [u8]>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{ErrorKind, Read};
+
+    let mut pack = Sha256::new();
+    for &name in names {
+        let path = dir.join(name);
+        let mut digest = Sha256::new();
+        match fs::File::open(&path) {
+            Ok(mut file) => {
+                let len = file.metadata()?.len();
+                anyhow::ensure!(
+                    (1..=16 * 1024 * 1024).contains(&len),
+                    "Invalid size for {name}"
+                );
+                let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
+                anyhow::ensure!(read == len, "Incomplete read of {name}");
+            }
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && fs::symlink_metadata(&path)
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                    && let Some(bytes) = supplied(name) =>
+            {
+                anyhow::ensure!(
+                    (1..=16 * 1024 * 1024).contains(&bytes.len()),
+                    "Invalid size for {name}"
+                );
+                digest.update(bytes);
+            }
+            Err(error) => return Err(error).with_context(|| format!("Missing {name}")),
+        }
+        pack.update(name.as_bytes());
+        pack.update([0]);
+        pack.update(digest.finalize());
+    }
+    Ok(format!("{:x}", pack.finalize()))
+}
+
+/// The declarations an earlier updater could have skipped that are missing
+/// next to their shader, as plain files in a plain folder.
+fn missing_sidecars(dir: &Path) -> Vec<(&'static str, &'static [u8])> {
+    use std::io::ErrorKind;
+
+    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    SIDECARS
+        .iter()
+        .copied()
+        .filter(|&(name, _)| {
+            let dest = dir.join(name);
+            release_shaders().binary_search(&name).is_ok()
+                && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                && unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
+        })
+        .collect()
+}
+
+/// The digest covers required members only. Refuse extra files (including
+/// retired shaders and foreign pack markers) and linked files or folders
+/// before supplying any missing declarations.
+fn only_bundled_members(dir: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let path = entry.path();
+        let Some(meta) = unlinked_metadata(&path) else {
+            return false;
+        };
+        if meta.is_dir() && entry.file_name() == "nvidia-od" {
+            let Ok(mut variants) = fs::read_dir(path) else {
+                return false;
+            };
+            return variants.all(|file| {
+                file.is_ok_and(|file| {
+                    file.path() == dir.join(SHADOW_OD)
+                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
+                })
+            });
+        }
+        meta.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| release_shaders().binary_search(&name).is_ok())
+    })
+}
+
+fn repair_bundled_sidecars_checked(
+    dir: &Path,
+    paired: impl FnOnce() -> bool,
+    expected: &str,
+) -> Result<usize> {
+    use std::io::Write;
+
+    let missing = missing_sidecars(dir);
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    anyhow::ensure!(
+        paired(),
+        "Missing declarations were not restored. Select tequila.exe from this launcher's release."
+    );
+    anyhow::ensure!(
+        only_bundled_members(dir),
+        "Linked or unexpected shader pack entry."
+    );
+    let mut names = release_shaders().to_vec();
+    if dir.join(SHADOW_OD).try_exists()? {
+        names.push(SHADOW_OD);
+        names.sort_unstable();
+    }
+    let supplied = |name: &str| {
+        missing
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, bytes)| bytes)
+    };
+    anyhow::ensure!(
+        shader_fingerprint_with(dir, &names, supplied)? == expected,
+        "Missing declarations were not restored because the pack differs from this release."
+    );
+    for (name, bytes) in &missing {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(bytes)?;
+        file.persist_noclobber(dir.join(name))?;
+    }
+    Ok(missing.len())
+}
+
+pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usize> {
+    let paired = || {
+        crate::updater::installed_build_id(&config.paths.larp_exe).as_deref()
+            == Some(env!("TEQUILA_BUILD_ID"))
+    };
+    let pin = if dir.join(SHADOW_OD).exists() {
+        PACK_OD_SHA256
+    } else {
+        PACK_SHA256
+    };
+    repair_bundled_sidecars_checked(dir, paired, pin)
+}
+
+/// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
     pub vodka_files: usize,
+    missing: std::collections::BTreeSet<&'static str>,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -489,7 +793,7 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
 }
 
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into VODKA's `shader-replace/`).
+/// mixed into TEQUILA's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -506,6 +810,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         audit.vodka_files = files.len();
         return audit;
     }
+    audit.missing.extend(release_shaders());
     for path in files {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -513,7 +818,8 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
             audit.vodka_files += 1;
-        } else {
+            audit.missing.remove(name);
+        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
             }
@@ -536,6 +842,14 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             Status::Bad,
             "Missing shader-replace folder next to tequila.exe. Extract the full tequila-win64.zip archive (including shader-replace) into one folder.",
         );
+    };
+    // An explicit override can be a deliberately partial custom pack.
+    let bundled =
+        config.paths.shader_replace.as_os_str().is_empty() && dir == root.join("shader-replace");
+    let repair_error = if bundled {
+        repair_bundled_sidecars(config, &dir).err()
+    } else {
+        None
     };
     let audit = audit_shader_replace(&dir);
     if !audit.foreign_files.is_empty() {
@@ -568,6 +882,22 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             Status::Bad,
             "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.",
         );
+    }
+    if bundled && !audit.is_source_tree && !audit.missing.is_empty() {
+        let missing = audit.missing.len();
+        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        let mut detail = format!(
+            "Incomplete TEQUILA shader pack ({missing} missing). Restore shader-replace from the matching release. Missing files: {names}."
+        );
+        if let Some(error) = repair_error {
+            detail.push_str(&format!(" {error}"));
+        }
+        if let Some((name, _)) = SIDECARS.iter().find(|(name, _)| {
+            dir.join(name).is_file() && !dir.join(name).with_extension("dxil").is_file()
+        }) {
+            detail.push_str(&format!(" Orphaned sidecar {name}."));
+        }
+        return Check::new("shaders", title, Status::Warn, detail);
     }
     Check::new(
         "shaders",
@@ -937,6 +1267,68 @@ mod tests {
         assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
         let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
+    }
+
+    #[test]
+    fn bundled_sidecars_require_a_matching_pack_and_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        let mut names = release_shaders().to_vec();
+        assert!(!names.contains(&"6697dff15287e544.compute.dxil"));
+        assert_eq!(
+            names
+                .iter()
+                .copied()
+                .filter(|n| !n.ends_with(".dxil"))
+                .collect::<Vec<_>>(),
+            SIDECARS.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+        );
+        names.push(SHADOW_OD);
+        names.sort_unstable();
+        for name in &names {
+            let bytes = SIDECARS
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(&b"fixture"[..], |(_, b)| *b);
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let expected = shader_fingerprint_with(&dir, &names, |_| None).unwrap();
+        let cfg = Config::default();
+        for ext in ["cbvs", "srvs", "tsrvs", "tuavs", "views", "interface"] {
+            let &(name, bytes) = SIDECARS
+                .iter()
+                .find(|(n, _)| n.ends_with(&format!(".{ext}")))
+                .unwrap();
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            let check = check_shader_replace(&cfg, root.path());
+            assert_eq!(check.status, Status::Warn);
+            assert!(
+                check.fix.is_none()
+                    && check.detail.contains(name)
+                    && check.detail.contains("1 missing")
+            );
+            assert!(!path.exists());
+            assert!(repair_bundled_sidecars_checked(&dir, || true, "wrong").is_err());
+            assert!(!path.exists());
+            assert_eq!(
+                repair_bundled_sidecars_checked(&dir, || true, &expected).unwrap(),
+                1
+            );
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(check_shader_replace(&cfg, root.path()).status, Status::Ok);
+        fs::remove_file(dir.join(SIDECARS[0].0)).unwrap();
+        fs::write(dir.join("notes.txt"), b"user file").unwrap();
+        assert!(repair_bundled_sidecars_checked(&dir, || true, &expected).is_err());
+        assert!(audit_shader_replace(&dir).foreign_files.is_empty());
+        let mut custom = cfg;
+        custom.paths.shader_replace = dir;
+        assert_eq!(
+            check_shader_replace(&custom, &root.path().join("elsewhere")).status,
+            Status::Ok
+        );
     }
 
     #[test]

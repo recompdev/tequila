@@ -30,6 +30,7 @@ import {
   sprintModeOptions,
   upscalingTabFields,
   type LaunchFieldMeta,
+  type LaunchOptions,
   type SegmentedOption,
 } from './controls'
 import {
@@ -51,11 +52,10 @@ import type {
   AutoCenterMode,
   Bindings,
   BindingsPayload,
-  Bootstrap,
-  Config,
+  Bootstrap as BaseBootstrap,
+  Config as BaseConfig,
   Definition,
   Hardware,
-  LaunchOptions,
   LiveTelemetry,
   LogFilter,
   LogLine,
@@ -80,13 +80,17 @@ import type {
   UpdateProgress,
   Values,
   VodkaImportOptions,
-  VodkaImportReport,
+  VodkaImportReport as BaseImportReport,
   VodkaProfilePreview,
 } from './types'
 import './theme.css'
 import './style.css'
 import './shell.css'
 import './tequila-ui.css'
+
+type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
+type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
+type VodkaImportReport = Omit<BaseImportReport, 'config'> & { config: Config }
 
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Play', label: 'Play', icon: icons.play },
@@ -341,6 +345,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: 'Only when Upscaler is enabled.' }
+  }
+  if (key === 'neural_rendering_scale' && settingValue('neural_rendering') !== 'on') {
+    return { disabled: true, offHint: 'Turn on Neural Rendering to change its resolution.' }
+  }
+  if (key === 'frame_warp_reach' && settingValue('frame_warp') !== 'on') {
+    return { disabled: true, offHint: 'Turn on Frame Warp to adjust its reach.' }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
@@ -715,10 +725,10 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       return 'Synced with settings.ini and the launcher config. Changes save automatically and apply the next time the game starts.'
     case 'Runtimes': {
-      const verified = packages.filter(p => p.status === 'Verified').length
+      const verified = standardRuntimes().filter(p => p.status === 'Verified').length
       return runtimesChecked
-        ? `${verified} / ${packages.length} verified · SHA-256`
-        : 'Signed runtimes & MFG-Unlocker'
+        ? `${verified} / ${standardRuntimes().length} verified · SHA-256`
+        : 'Standard and optional runtimes'
     }
     case 'Mods':
       return 'Add, order and switch off the mods loaded with the game.'
@@ -785,7 +795,7 @@ function updateChrome(): void {
 
   const runtimesBadge = el('nav-badge-runtimes')
   if (runtimesBadge) {
-    const missing = packages.filter(p => p.status !== 'Verified').length
+    const missing = standardRuntimes().filter(p => p.status !== 'Verified').length
     if (!runtimesChecked || packages.length === 0 || missing === 0) {
       runtimesBadge.hidden = true
     } else {
@@ -1295,8 +1305,8 @@ function renderFactsBarInner(): string {
   const vram = hardware?.vramBytes != null ? formatBytes(hardware.vramBytes) : ''
   const gpuLine = vram ? `${gpuShort} · ${vram}` : gpuShort
   const gameName = config.paths.gameDir ? baseName(config.paths.gameDir) : 'Not set'
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
-  const totalCount = packages.length || 9
+  const verifiedCount = standardRuntimes().filter(p => p.status === 'Verified').length
+  const totalCount = standardRuntimes().length || 10
   const rtOk = runtimesChecked && verifiedCount === totalCount
   const rtLabel = !runtimesChecked
     ? 'Checking runtimes…'
@@ -1534,6 +1544,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
+  } else if (field.control === 'bias') {
+    controlHtml = `
+      <input id="${id}" class="input" data-option="mipBias" list="bias-modes" spellcheck="false"
+        value="${esc(val)}" placeholder="stable" aria-label="Mip bias mode or numeric offset">
+      <datalist id="bias-modes">${field.choices?.map(([v]) => `<option value="${esc(v)}"></option>`).join('')}</datalist>`
   } else if (field.control === 'toggle') {
     controlHtml = `
       ${extraAction}
@@ -1682,7 +1697,12 @@ function renderDlssRuntimeCallouts(): string {
   const fg = settingValue('frame_generation')
   const fgActive = fg !== 'default' && fg !== 'off'
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const nr = settingValue('neural_rendering') === 'on'
+  const gpu = hardware?.gpu ?? ''
   const features = [
+    { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
+    { enabled: nr && /RTX\s*50\d\d/i.test(gpu), id: 'dlss-nr', label: 'signed DLSS 5 Neural Rendering' },
+    { enabled: nr && /RTX\s*[234]0\d\d/i.test(gpu), id: 'dlss-nr-compat', label: 'unsigned openNR for DLSS 5' },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator' },
@@ -2488,10 +2508,15 @@ function renderRuntimeBadgeHtml(status: string): string {
   return `<span class="dot hollow"></span><span>Missing</span>`
 }
 
+// Both NR variants are explicit installs. A missing optional package is normal.
+function standardRuntimes(): Package[] {
+  return packages.filter(pkg => pkg.id !== 'dlss-nr' && pkg.id !== 'dlss-nr-compat')
+}
+
 function renderRuntimes(): string {
   const root = larpRootDir()
-  const missingCount = packages.filter(p => p.status === 'Missing').length
-  const verifiedCount = packages.filter(p => p.status === 'Verified').length
+  const missingCount = standardRuntimes().filter(p => p.status === 'Missing').length
+  const verifiedCount = standardRuntimes().filter(p => p.status === 'Verified').length
   const canInstallAll = missingCount > 0 && !!config.paths.larpExe
 
   const listHtml = packages.length
@@ -2559,10 +2584,10 @@ function renderRuntimes(): string {
       <section class="runtimes-header-bar">
         <div class="runtimes-summary">
           <div class="runtimes-summary-top">
-            <span class="card-title">Verified Runtimes &amp; MFG-Unlocker</span>
+            <span class="card-title">Standard Runtimes &amp; MFG-Unlocker</span>
             <span class="readiness-pill">
-              <span class="dot ${verifiedCount === packages.length && packages.length > 0 ? 'ok' : 'warn'}"></span>
-              <span>${verifiedCount}/${packages.length || 8} Verified</span>
+              <span class="dot ${verifiedCount === standardRuntimes().length && packages.length > 0 ? 'ok' : 'warn'}"></span>
+              <span>${verifiedCount}/${standardRuntimes().length || 10} Verified</span>
             </span>
           </div>
           <div class="runtimes-dir">
@@ -2578,7 +2603,7 @@ function renderRuntimes(): string {
             ${icons.folder}<span>Open Folder</span>
           </button>
           <button type="button" class="btn primary" data-runtime="all" data-unavailable="${!canInstallAll}">
-            ${icons.download}<span>${missingCount > 0 ? `Install All Missing (${missingCount})` : 'All Runtimes Verified'}</span>
+            ${icons.download}<span>${missingCount > 0 ? `Install Standard Runtimes (${missingCount})` : 'No Missing Standard Runtimes'}</span>
           </button>
         </div>
       </section>
@@ -3448,7 +3473,14 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   if (!target.reportValidity()) return
   const field = launchFields.find(f => f.key === key)
   let value: string | boolean | number | null = target.value
-  if (target instanceof HTMLInputElement) {
+  if (key === 'mipBias') {
+    value = target.value.trim() || 'stable'
+    if (!field?.choices?.some(([mode]) => mode === value) &&
+        (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value) || !Number.isFinite(Math.fround(Number(value))))) {
+      setNotice('Choose stable, auto-soft, auto, off or a finite numeric offset.', true)
+      return
+    }
+  } else if (target instanceof HTMLInputElement) {
     if (target.type === 'checkbox') value = target.checked
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
