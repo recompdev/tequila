@@ -306,21 +306,23 @@ fn give(wanted: u8) {
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
-        // Streamline's options take no frame limit: a change of it alone
-        // is nothing to give.
-        if given_before != wanted {
-            // Off is given to Streamline once, and then nothing: no sleep and
-            // no markers (DLSS-G, which needs them, asks for on).
-            let given = crate::streamline::reflex_mode(u32::from(wanted));
+        // Off is given to Streamline once, and then nothing: no sleep and
+        // no markers (DLSS-G, which needs them, asks for on). When on, also
+        // push live frame-rate cap changes (`limit`) to Streamline Reflex.
+        if given_before != wanted || on {
+            let given = crate::streamline::reflex_mode_with_limit(u32::from(wanted), limit);
             if !given {
                 tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
-            } else if on {
-                tracing::info!(
-                    mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                    "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
-                );
-            } else {
-                tracing::info!("Reflex: off through Streamline; no sleep and no markers");
+            } else if given_before != wanted {
+                if on {
+                    tracing::info!(
+                        mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                        limit_us = limit,
+                        "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+                    );
+                } else {
+                    tracing::info!("Reflex: off through Streamline; no sleep and no markers");
+                }
             }
             ACTIVE.store(active_after(wanted, given), Relaxed);
         }

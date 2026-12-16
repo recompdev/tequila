@@ -290,6 +290,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XMEM_LAZY_COMMIT",
     "LARP_ALLOCATOR_RETIRE",
     "LARP_SPARE_IDLE_TRIM",
+    "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP",
+    "LARP_IA_DEDUP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1083,6 +1085,7 @@ mod tests {
             "LARP_DEFER_POOL_RESET", "LARP_PLACED_RECLAIM",
             "LARP_SMALL_CARD_HEADROOM", "LARP_REFLEX_FRAME_LIMIT",
             "LARP_XMEM_LAZY_COMMIT", "LARP_ALLOCATOR_RETIRE", "LARP_SPARE_IDLE_TRIM",
+            "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP", "LARP_IA_DEDUP",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
