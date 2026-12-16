@@ -2197,7 +2197,7 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     if made_for_views(this) {
         // The host Arc now excludes reclamation. An idle recording thread
         // need not keep its last large texture alive until its next lookup.
-        texture_at_cache::handed_off(this);
+        handed_off(this);
     }
     Some(made)
 }
@@ -3385,41 +3385,116 @@ pub(crate) fn placed_unmapped(at: u64, len: u64) {
 /// before the scan came to it was never let go: its host copy stayed for
 /// the run (300 MB to 2.5 GB over a 15 to 60 minute drive).
 ///
-/// Entries in use at the unmap stay and are looked at again
-/// ([`PLACED_UNMAPPED_LATER`]). An address with no entries left stays in
-/// the table, empty, until the scan comes to it (its scan entry is queued
-/// once per address in the table).
+/// Every entry goes (W5A), in use or not. Entries in use at the unmap used
+/// to stay in the table until a sweep found them idle, and the warm pool
+/// handing the block out again at once meant a new texture of the same
+/// description there found the old one (its host copy, its old bytes) for
+/// a frame or more: the texture flashed what the block held before. Those
+/// in use hold what they need themselves: a staged view or a recorded list
+/// holds the host copy, a thread the entry. One only the table holds is
+/// retired as before; one a thread still holds drops with its last holder,
+/// and is kept from lookups meanwhile ([`evicted_held`]). An address with
+/// no entries left stays in the table, empty, until the scan comes to it
+/// (its scan entry is queued once per address in the table).
 pub(crate) fn placed_unmapped_take(at: u64, len: u64) -> PlacedEvicted {
     let mut out = PlacedEvicted::default();
     if len == 0 || !unmap_evict() {
         return out;
     }
     let end = at.saturating_add(len);
-    let mut later = Vec::new();
+    let mut held = Vec::new();
     {
         let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         for address in map.within(at, end) {
             let Some(entries) = map.get_mut(&address) else { continue };
-            let removed = remove_unused(entries, unmapped_unused);
-            if !removed.is_empty() {
-                out.changed.push(address);
-                out.removed.extend(removed);
-            }
             if entries.is_empty() {
-                // Give the hash table's room back.
-                *entries = Descriptions::default();
-            } else {
-                later.extend(entries.iter().map(|(key, entry)| (address, *key, Arc::downgrade(entry))));
+                continue;
             }
+            // Give the hash table's room back.
+            let (removed, still_held) = take_all(std::mem::take(entries));
+            out.changed.push(address);
+            out.removed.extend(removed);
+            held.extend(still_held);
         }
     }
-    if !later.is_empty() {
-        let frame = crate::frame::current();
-        let mut queue = PLACED_UNMAPPED_LATER.lock().unwrap_or_else(|e| e.into_inner());
-        let room = UNMAPPED_LATER_MOST.saturating_sub(queue.len());
-        queue.extend(later.into_iter().take(room).map(|(a, k, w)| (a, k, w, frame)));
-    }
+    note_evicted_held(held);
     out
+}
+
+/// Every entry of `entries`: (those only the table held, to retire; those
+/// a thread still holds, as weak references).
+fn take_all<T>(entries: FastMap<[u32; 14], Arc<T>>) -> (Vec<T>, Vec<std::sync::Weak<T>>) {
+    let mut removed = Vec::new();
+    let mut held = Vec::new();
+    for (_, entry) in entries {
+        // Atomically excludes weak upgrades (`texture_at_cache`): one that
+        // fails here is held, and a lookup that finds it later is refused.
+        match Arc::try_unwrap(entry) {
+            Ok(value) => removed.push(value),
+            Err(entry) => held.push(Arc::downgrade(&entry)),
+        }
+    }
+    (removed, held)
+}
+
+/// Placed textures [`placed_unmapped_take`] took out of the table while a
+/// thread still held them (a pin of `texture_at_cache`, a making under
+/// way). A thread's lookup cache keeps a weak answer of each, which
+/// upgrades while it lives: a block handed out again with the same
+/// description would find the old texture there. [`texture_at`] refuses an
+/// answer of theirs and goes to the table. Pruned as they drop.
+static EVICTED_HELD: Mutex<Vec<std::sync::Weak<Placed>>> = Mutex::new(Vec::new());
+/// Whether [`EVICTED_HELD`] has any, read without its lock at each lookup.
+static EVICTED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_evicted_held(held: Vec<std::sync::Weak<Placed>>) {
+    if held.is_empty() {
+        return;
+    }
+    let mut all = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.strong_count() > 0);
+    all.extend(held);
+    EVICTED_ANY.store(true, Ordering::Release);
+}
+
+/// Whether `this` is the texture of an entry [`placed_unmapped_take`] took
+/// out while it was held, and which still lives.
+fn evicted_held(this: This) -> bool {
+    if !EVICTED_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    // An upgrade may be the last reference by the time it drops: dropped
+    // after the lock (a drop releases the resource object).
+    let mut alive = Vec::new();
+    let found = {
+        let mut all = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        if all.is_empty() {
+            EVICTED_ANY.store(false, Ordering::Release);
+        }
+        alive.extend(all.iter().filter_map(std::sync::Weak::upgrade));
+        alive.iter().any(|p| p.get() == Some(this))
+    };
+    drop(alive);
+    found
+}
+
+thread_local! {
+    /// [`texture_at`]'s answer from the table when the lookup cache gave an
+    /// evicted one ([`evicted_held`]): held across the raw-pointer handoff,
+    /// as `texture_at_cache` pins its own answers.
+    static FRESH_PIN: std::cell::RefCell<Option<Arc<Placed>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The caller holds `this`'s host copy: neither pin need keep it.
+fn handed_off(this: This) {
+    texture_at_cache::handed_off(this);
+    let _ = FRESH_PIN.try_with(|pin| {
+        let mut pin = pin.borrow_mut();
+        if pin.as_ref().and_then(|entry| entry.get()) == Some(this) {
+            *pin = None;
+        }
+    });
 }
 
 /// [`PLACED_UNMAPPED_LATER`]'s entries whose memory is still unmapped and
@@ -3624,7 +3699,16 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    texture_at_cache::lookup(address, &key, texture_at_table)
+    let this = texture_at_cache::lookup(address, &key, texture_at_table)?;
+    if !evicted_held(this) {
+        return Some(this);
+    }
+    // A cached answer of a texture taken out at an unmap (W5A): the table's.
+    texture_at_cache::handed_off(this);
+    let fresh = texture_at_table(address, &key)?;
+    let this = fresh.get()?;
+    FRESH_PIN.try_with(|pin| pin.replace(Some(fresh))).ok()?;
+    Some(this)
 }
 
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<Arc<Placed>> {
@@ -3734,9 +3818,10 @@ fn unmapped_placed_textures_go_before_their_address_is_handed_out_again() {
 
 /// Entries never made (or whose making is not done) went round the scan
 /// for good; at the unmap they go. Only the range is looked at, and an
-/// entry a thread holds waits for the next sweep.
+/// entry a thread holds goes from the table too (W5A), living on with its
+/// holder.
 #[test]
-fn unmapped_range_takes_unmade_entries_and_retries_held_ones() {
+fn unmapped_range_takes_unmade_entries_and_held_ones() {
     // Addresses nothing maps: no texture is made for them.
     let base = 0x7ff0_dead_0000_u64;
     let desc = |n: u32| [3, 0, 0, 0, n, 0, n, 0x10001, 28, 1, 0, 0, 0, 0];
@@ -3749,20 +3834,19 @@ fn unmapped_range_takes_unmade_entries_and_retries_held_ones() {
         map.or_default(base + 0x1000).insert(desc(64), held.clone());
     }
     let evicted = placed_unmapped_take(base + 0x1000, 0x1000);
+    // The unused one to retire; the held one only out of the table.
     assert_eq!((evicted.changed.clone(), evicted.removed.len()), (vec![base + 0x1000], 1));
+    assert_eq!(Arc::strong_count(&held), 1);
     drop(evicted);
     assert_eq!(placed_keys_at(base), Some(vec![desc(4)]));
-    assert_eq!(placed_keys_at(base + 0x1000), Some(vec![desc(64)]));
+    assert_eq!(placed_keys_at(base + 0x1000), Some(Vec::new()));
     assert_eq!(placed_keys_at(base + 0x2000), Some(vec![desc(6)]));
-    // Still held at the sweep: kept, and looked at again.
+    // Nothing waits for a sweep.
+    assert!(!PLACED_UNMAPPED_LATER.lock().unwrap().iter().any(|e| e.0 == base + 0x1000));
     sweep_placed_unmapped(crate::frame::current());
-    assert_eq!(placed_keys_at(base + 0x1000), Some(vec![desc(64)]));
     let weak = Arc::downgrade(&held);
     drop(held);
-    sweep_placed_unmapped(crate::frame::current());
-    assert_eq!(placed_keys_at(base + 0x1000), Some(Vec::new()));
     assert!(weak.upgrade().is_none());
-    assert!(!PLACED_UNMAPPED_LATER.lock().unwrap().iter().any(|e| e.0 == base + 0x1000));
     // Nothing for an empty range; the rest go with theirs.
     assert!(placed_unmapped_take(base, 0).is_empty());
     placed_unmapped(base, 0x3000);
@@ -3771,6 +3855,39 @@ fn unmapped_range_takes_unmade_entries_and_retries_held_ones() {
         forget_placed(at);
     }
     assert!(PLACED_TEXTURES.read().unwrap().within(base, base + 0x3000).is_empty());
+}
+
+/// W5A: every entry goes at the unmap; one a thread holds is not retired
+/// but refused to lookups while it lives, and forgotten once it drops.
+#[test]
+fn unmap_takes_held_entries_and_refuses_their_cached_answers() {
+    let mut map: FastMap<[u32; 14], Arc<u32>> = FastMap::default();
+    let pinned = Arc::new(7);
+    map.insert([1; 14], Arc::new(5));
+    map.insert([2; 14], pinned.clone());
+    let (removed, held) = take_all(map);
+    assert_eq!(removed, [5]);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].upgrade().as_deref(), Some(&7));
+    drop(pinned);
+    assert!(held[0].upgrade().is_none());
+
+    // A held entry with a made object (a stand-in pointer: never released,
+    // the object is only compared).
+    let fake = 0x7ff0_beef_0000_usize as This;
+    assert!(!evicted_held(fake));
+    let entry = Arc::new(Placed::default());
+    entry.object.set(fake as usize).unwrap();
+    note_evicted_held(vec![Arc::downgrade(&entry)]);
+    assert!(evicted_held(fake));
+    assert!(!evicted_held(0x7ff0_beef_1000_usize as This));
+    // Forgotten as it drops (with nothing to release).
+    let mut entry = Arc::into_inner(entry).unwrap();
+    entry.object.take();
+    assert!(entry.get().is_none());
+    drop(entry);
+    assert!(!evicted_held(fake));
+    assert!(EVICTED_HELD.lock().unwrap().iter().all(|w| w.strong_count() > 0));
 }
 
 #[test]
