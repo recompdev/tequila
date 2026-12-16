@@ -932,6 +932,7 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
+    trim_idle_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -3781,12 +3782,58 @@ const CARD_CONST_FULL: u64 = 1 << 20;
 /// the pool lock instead of hoarded.
 const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
 
+/// W4E: a spare pool no list took from for longer than this is trimmed to
+/// its idle floor ([`trim_idle_spares`], from [`sweep`]).
+const SPARE_IDLE_MS: u64 = 10_000;
+/// Scratch spare bytes kept through an idle stretch (of [`SPARE_MOST`]).
+const SPARE_IDLE_KEEP: u64 = 16 << 20;
+/// `card_constants` spare bytes kept through an idle stretch (of
+/// [`CARD_CONST_SPARE_MOST`]).
+const CARD_CONST_IDLE_KEEP: u64 = 8 << 20;
+
+/// `LARP_SPARE_IDLE_TRIM=0` (or `off`, `false`, `no`) keeps idle `Pool::Bind`
+/// spares at their caps, as before W4E. Default on.
+fn spare_idle_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| spare_idle_trim_asked(std::env::var("LARP_SPARE_IDLE_TRIM").ok().as_deref()))
+}
+
+fn spare_idle_trim_asked(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Pops spares, oldest first and large ones before small, until `bytes` is
+/// at most `keep`. What it pops is returned so the caller frees it outside
+/// the pool lock.
+fn trim_stacks<T>(
+    first: &mut Vec<T>,
+    full: &mut Vec<T>,
+    bytes: &mut u64,
+    (first_size, full_size): (u64, u64),
+    keep: u64,
+) -> Vec<(T, u64)> {
+    let mut out = Vec::new();
+    for (stack, size) in [(full, full_size), (first, first_size)] {
+        let n = bytes.saturating_sub(keep).div_ceil(size).min(stack.len() as u64) as usize;
+        *bytes -= n as u64 * size;
+        out.extend(stack.drain(..n).map(|t| (t, size)));
+    }
+    out
+}
+
+/// Whether a pool last taken from at `used_ms` has idled past [`SPARE_IDLE_MS`].
+fn spare_idle(used_ms: u64, now: u64) -> bool {
+    now.saturating_sub(used_ms) > SPARE_IDLE_MS
+}
+
 /// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
 /// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
 struct CardConstPool<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    /// [`now_ms`] at the last take ([`trim_idle_spares`]).
+    used_ms: u64,
 }
 
 impl<T> CardConstPool<T> {
@@ -3795,7 +3842,16 @@ impl<T> CardConstPool<T> {
             first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
             full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
             bytes: 0,
+            used_ms: 0,
         }
+    }
+
+    /// W4E: past [`SPARE_IDLE_MS`] without a take, trims to `keep` bytes.
+    fn trim_idle(&mut self, now: u64, keep: u64) -> Vec<(T, u64)> {
+        if self.bytes <= keep || !spare_idle(self.used_ms, now) {
+            return Vec::new();
+        }
+        trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (CARD_CONST_FIRST, CARD_CONST_FULL), keep)
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
@@ -3834,11 +3890,12 @@ static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool<ID3D12Resource>
     std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
 
 fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
-    if let Some(slab) = CARD_CONST_SPARE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take(size)
-    {
+    let taken = {
+        let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.used_ms = now_ms();
+        spare.take(size)
+    };
+    if let Some(slab) = taken {
         return Some(slab);
     }
     let buffer = host.uav_buffer(Pool::Bind, size)?;
@@ -3959,6 +4016,8 @@ struct Spare<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    /// [`now_ms`] at the last take ([`trim_idle_spares`]).
+    used_ms: u64,
 }
 
 impl<T> Spare<T> {
@@ -3969,7 +4028,16 @@ impl<T> Spare<T> {
             first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
             bytes: 0,
+            used_ms: 0,
         }
+    }
+
+    /// W4E: past [`SPARE_IDLE_MS`] without a take, trims to `keep` bytes.
+    fn trim_idle(&mut self, now: u64, keep: u64) -> Vec<(T, u64)> {
+        if self.bytes <= keep || !spare_idle(self.used_ms, now) {
+            return Vec::new();
+        }
+        trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (SCRATCH_FIRST, SCRATCH_CHUNK), keep)
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
@@ -4008,8 +4076,12 @@ static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let taken = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.used_ms = now_ms();
+        spare.take(size)
+    };
+    if let Some(chunk) = taken {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
@@ -4041,6 +4113,41 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
+}
+
+/// W4E: once a second ([`sweep`]), trims `Pool::Bind` spares no list took
+/// from for [`SPARE_IDLE_MS`]: scratch chunks to [`SPARE_IDLE_KEEP`] and
+/// `card_constants` slabs to [`CARD_CONST_IDLE_KEEP`] (up to 72 MiB of the
+/// 96 MiB the caps allow). `LARP_SPARE_IDLE_TRIM=0` turns it off.
+fn trim_idle_spares() {
+    if !spare_idle_trim() {
+        return;
+    }
+    let now = now_ms();
+    let chunks = trim_idle_chunks_in(&SPARE, &ALIVE, now);
+    let slabs = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, CARD_CONST_IDLE_KEEP);
+    if !chunks.is_empty() || !slabs.is_empty() {
+        tracing::debug!(
+            scratch_mib = chunks.iter().map(|c| c.1).sum::<u64>() >> 20,
+            card_constants_mib = slabs.iter().map(|c| c.1).sum::<u64>() >> 20,
+            "host: idle Pool::Bind spares trimmed"
+        );
+    }
+    // Both drop here, outside the pool locks.
+}
+
+/// Trims `pool`'s idle chunks and takes them out of `alive`'s counts (as
+/// [`give_chunks_to`] counts them in). The caller drops what is returned.
+fn trim_idle_chunks_in<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], now: u64) -> Vec<(T, u64)> {
+    let trimmed = pool.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, SPARE_IDLE_KEEP);
+    if !trimmed.is_empty() {
+        let (count, bytes) = (trimmed.len() as u64, trimmed.iter().map(|c| c.1).sum::<u64>());
+        alive[1].fetch_sub(count, Ordering::Relaxed);
+        alive[2].fetch_sub(bytes, Ordering::Relaxed);
+        alive[3].fetch_sub(count, Ordering::Relaxed);
+        alive[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    trimmed
 }
 
 fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
@@ -4152,6 +4259,74 @@ mod scratch_pool_tests {
         assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 2));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full + 2));
         assert_eq!(spare.take(SCRATCH_FIRST), Some(full));
+    }
+
+    #[test]
+    fn idle_spares_trim_to_their_floor_only_after_ten_seconds_unused() {
+        let pool = Mutex::new(Spare::new());
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        let mut chunks: Vec<_> = (0..full).map(|n| (n, SCRATCH_CHUNK)).collect();
+        alive[1].store(full, Ordering::Relaxed);
+        alive[2].store(SPARE_MOST, Ordering::Relaxed);
+        give_chunks_to(&mut chunks, &pool, &alive);
+        pool.lock().unwrap().used_ms = 1_000;
+        // Used within the last ten seconds: nothing goes.
+        assert!(trim_idle_chunks_in(&pool, &alive, 1_000 + SPARE_IDLE_MS).is_empty());
+        assert_eq!(pool.lock().unwrap().bytes, SPARE_MOST);
+        // Idle: down to the floor, the oldest chunks first.
+        let trimmed = trim_idle_chunks_in(&pool, &alive, 1_001 + SPARE_IDLE_MS);
+        let gone = (SPARE_MOST - SPARE_IDLE_KEEP) / SCRATCH_CHUNK;
+        assert_eq!(trimmed.iter().map(|c| c.0).collect::<Vec<_>>(), (0..gone).collect::<Vec<_>>());
+        let kept = full - gone;
+        for (i, expected) in [(1, kept), (2, SPARE_IDLE_KEEP), (3, kept), (4, SPARE_IDLE_KEEP)] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), expected);
+        }
+        let mut spare = pool.lock().unwrap();
+        assert_eq!(spare.bytes, SPARE_IDLE_KEEP);
+        // At the floor, a later sweep leaves it alone; the newest chunk is still on top.
+        assert!(spare.trim_idle(u64::MAX, SPARE_IDLE_KEEP).is_empty());
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(full - 1));
+    }
+
+    #[test]
+    fn idle_trim_takes_large_spares_before_small_ones() {
+        let mut pool = Spare::new();
+        let small = (8 << 20) / SCRATCH_FIRST;
+        let mut chunks: Vec<_> = (0..small).map(|n| (n, SCRATCH_FIRST)).collect();
+        chunks.extend((100..104).map(|n| (n, SCRATCH_CHUNK)));
+        pool.give(&mut chunks);
+        assert_eq!(pool.bytes, 24 << 20);
+        let trimmed = pool.trim_idle(SPARE_IDLE_MS + 1, SPARE_IDLE_KEEP);
+        assert_eq!(trimmed, [(100, SCRATCH_CHUNK), (101, SCRATCH_CHUNK)]);
+        assert_eq!(pool.bytes, SPARE_IDLE_KEEP);
+        // A floor below the large spares takes the rest of them, then small ones, oldest first.
+        let trimmed = pool.trim_idle(SPARE_IDLE_MS + 1, 4 << 20);
+        let small_gone = (4 << 20) / SCRATCH_FIRST;
+        assert_eq!(trimmed.len() as u64, 2 + small_gone);
+        assert_eq!(trimmed[..2], [(102, SCRATCH_CHUNK), (103, SCRATCH_CHUNK)]);
+        assert_eq!(trimmed[2], (0, SCRATCH_FIRST));
+        assert_eq!(pool.bytes, 4 << 20);
+        assert!(pool.full.is_empty());
+        assert_eq!(pool.take(SCRATCH_FIRST), Some(small - 1));
+    }
+
+    #[test]
+    fn card_constant_spares_trim_to_eight_mib_when_idle() {
+        let mut pool = CardConstPool::new();
+        let mut slabs: Vec<_> = (0..CARD_CONST_SPARE_MOST / CARD_CONST_FULL).map(|n| (n, CARD_CONST_FULL)).collect();
+        pool.give(&mut slabs);
+        assert_eq!(pool.bytes, CARD_CONST_SPARE_MOST);
+        pool.used_ms = 50;
+        assert!(pool.trim_idle(50 + SPARE_IDLE_MS, CARD_CONST_IDLE_KEEP).is_empty());
+        let trimmed = pool.trim_idle(51 + SPARE_IDLE_MS, CARD_CONST_IDLE_KEEP);
+        assert_eq!(trimmed.len() as u64, (CARD_CONST_SPARE_MOST - CARD_CONST_IDLE_KEEP) / CARD_CONST_FULL);
+        assert_eq!(pool.bytes, CARD_CONST_IDLE_KEEP);
+        assert!(spare_idle_trim_asked(None));
+        assert!(spare_idle_trim_asked(Some("1")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!spare_idle_trim_asked(Some(off)), "{off:?}");
+        }
     }
 
     #[test]
