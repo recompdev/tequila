@@ -3340,9 +3340,9 @@ fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return false;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -3356,12 +3356,12 @@ fn record_plane_pass(
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
+        return false;
     };
     let slice_count = u32::from(of.DepthOrArraySize);
     let mip_count = u32::from(of.MipLevels);
     if slice_count == 0 || mip_count == 0 {
-        return;
+        return false;
     }
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
     // SAFETY: an open list and live pass objects (alive for the process).
@@ -3441,6 +3441,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    true
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -5662,6 +5663,10 @@ impl FlightTouch {
 #[derive(Default)]
 struct PreludeNotes {
     moves: Vec<usize>,
+    /// Of `moves`, those the other host queue cannot reach in the layouts
+    /// they were moved from (`crate::barriers::copyback_scope`,
+    /// `LARP_ASYNC_SCHED_OPT`): [`TexUse::unreached`].
+    unreached: Vec<usize>,
     read: Vec<usize>,
 }
 
@@ -5675,6 +5680,8 @@ struct TexUse {
     /// the copy of a texture read back (`crate::copyback::behind`): the
     /// one layout change that is not the title's.
     bracket: bool,
+    /// Only suppress speculative heap readers. Named uses still meet.
+    unreached: bool,
 }
 
 /// Keep the first range for a host copy in the map itself. Only a gap
@@ -5781,7 +5788,7 @@ impl Touch {
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             if list.has_dirty(DIRTY_NAMED) {
                 for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false, unreached: false }).write |= n.write;
                 }
             }
             {
@@ -5820,7 +5827,9 @@ impl Touch {
         }
         // The layer's own: a texture taken to a copy layout and back.
         for &key in &noted.moves {
-            t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).bracket = true;
+            let u = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false, unreached: false });
+            u.bracket = true;
+            u.unreached = noted.unreached.contains(&key);
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
@@ -5977,7 +5986,10 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
 /// texture is behind every flight before it on its queue, and [`meet`]
 /// puts the submission behind it.
 fn untold(t: &Touch, newest: &Touch) -> u32 {
-    t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
+    t.textures
+        .iter()
+        .filter(|(k, u)| u.bracket && !u.unreached && !u.write && !newest.textures.contains_key(*k))
+        .count() as u32
 }
 
 /// The other way round from [`untold`]: the textures flight `f` of the
@@ -5997,7 +6009,10 @@ fn untold(t: &Touch, newest: &Touch) -> u32 {
 /// whatever the title's waits. A texture `t` names is [`meet`]'s.
 fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
     let into = floor > f.from;
-    f.textures.iter().filter(|(k, u)| u.bracket && (into || !u.write) && !t.textures.contains_key(*k)).count() as u32
+    f.textures
+        .iter()
+        .filter(|(k, u)| u.bracket && !u.unreached && (into || !u.write) && !t.textures.contains_key(*k))
+        .count() as u32
 }
 
 /// [`Host::graphics_lists`] and [`Host::compute_lists`]: submission `t` to
@@ -6983,6 +6998,8 @@ fn plan_card_order(
     PLANNED.set(plan);
 }
 
+type FillWaits = FastMap<usize, smallvec::SmallVec<[(usize, usize); 2]>>;
+
 /// After the submission's write-watch asking: takes off the plan
 /// ([`plan_card_order`]) each step whose source copy the title wrote under
 /// the flights' declared writes since the copy took it
@@ -6991,7 +7008,7 @@ fn plan_card_order(
 /// the card would copy those. A fill so taken off is done on the CPU once
 /// its flights have landed (`Planned::Wait`); whether a copy or a refresh
 /// was taken off (the submission may then be blocked).
-fn recheck_plan() -> bool {
+fn recheck_plan(waits: &mut FillWaits) -> bool {
     // Whether the source piece `[a, a + n)` of `w` still holds bytes the
     // title changed after the copy took them (`kind`: 0 a copy, 1 a
     // refresh, 2 a fill; counted in `RECHECK`).
@@ -7005,25 +7022,28 @@ fn recheck_plan() -> bool {
     PLANNED.with(|p| {
         let mut p = p.borrow_mut();
         let before = p.len();
-        let mut waits = Vec::new();
-        p.retain(|at, planned| match planned {
+        let mut converted = 0;
+        // Collect per-list waits in the same pass. A stale fill keeps
+        // its step key, so it does not require a new blocking snapshot.
+        p.retain(|_, planned| match planned {
             Planned::Copy(source, _, src, len, _) => !stale(source, *src, *len, 0),
-            &mut Planned::Fill(ref shadow, _, _, _, list, from, to) => {
-                if stale(shadow, from, to - from, 2) {
-                    // On the CPU after all, once its flights have landed.
-                    waits.push((*at, Planned::Wait(list, from, to)));
-                    return false;
+            Planned::Fill(shadow, _, _, _, list, from, to) => {
+                if stale(shadow, *from, *to - *from, 2) {
+                    waits.entry(*list).or_default().push((*from, *to));
+                    *planned = Planned::Wait(*list, *from, *to);
+                    converted += 1;
                 }
                 true
             }
-            // Each piece looked at (and counted), not only up to the first
-            // stale one.
+            // Count every stale piece, even after the first.
             Planned::Refresh(pieces) => !pieces.iter().fold(false, |any, (w, a, b)| stale(w, *a, b - a, 1) || any),
-            Planned::Wait(..) => true,
+            Planned::Wait(list, from, to) => {
+                waits.entry(*list).or_default().push((*from, *to));
+                true
+            }
         });
-        let dropped = before - p.len();
+        let dropped = before - p.len() + converted;
         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
-        p.extend(waits);
         before > p.len()
     })
 }
@@ -8083,6 +8103,18 @@ fn early_sends_signal() -> bool {
 fn split_sends(enabled: bool, uploads: usize, lists: usize, ends: &[usize]) -> bool {
     // A leading empty group already signals immediately after the prepended uploads.
     enabled && uploads != 0 && ends.first().copied().unwrap_or(lists) != 0
+}
+
+/// A result-area settle makes room for card compares. An empty or
+/// CPU-only write set cannot consume any flags, even under pressure.
+fn needs_compare_space<T>(writes: &[T], low: impl FnOnce() -> bool, carded: impl FnMut(&T) -> bool) -> bool {
+    !writes.is_empty() && low() && writes.iter().any(carded)
+}
+
+/// A mip wave is a contiguous slice of the resolved operations. On a
+/// conflict the current operation belongs to the next wave.
+fn mip_wave<'a, T>(ops: &'a [T], start: &mut usize, end: usize) -> &'a [T] {
+    &ops[std::mem::replace(start, end)..end]
 }
 
 /// Uploads can be followed by Shows for the same texture. Check the
@@ -9312,12 +9344,12 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
                 let mut wave_state: Vec<Option<D3D12_RESOURCE_STATES>> = vec![None; seen.len()];
-                let mut wave_touched: Vec<usize> = Vec::new();
-                let mut wave_ops: Vec<ResolvedOp> = Vec::new();
+                let mut wave_touched = Vec::with_capacity(seen.len());
+                let mut wave_start = 0;
                 let flush_wave = |seen: &mut [Seen],
                                   wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                   wave_touched: &mut Vec<usize>,
-                                  wave_ops: &mut Vec<ResolvedOp>,
+                                  wave_ops: &[ResolvedOp],
                                   barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
                     if wave_ops.is_empty() {
                         return;
@@ -9387,26 +9419,26 @@ impl Host {
                             }
                         }
                     });
-                    wave_ops.clear();
                 };
-                for rop in resolved {
+                for (at, &rop) in resolved.iter().enumerate() {
                     match rop {
                         ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                let wave = mip_wave(&resolved, &mut wave_start, at);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                             }
                             if wave_state[into].is_none() {
                                 wave_state[into] = Some(D3D12_RESOURCE_STATE_COPY_DEST);
                                 wave_touched.push(into);
                             }
-                            wave_ops.push(rop);
                         }
-                        ResolvedOp::Copy { op_idx, from, into } => {
+                        ResolvedOp::Copy { from, into, .. } => {
                             let conflict = from == into
                                 || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                 || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                             if conflict {
-                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                                let wave = mip_wave(&resolved, &mut wave_start, at);
+                                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                             }
                             if from != into {
                                 if wave_state[from].is_none() {
@@ -9418,11 +9450,11 @@ impl Host {
                                     wave_touched.push(into);
                                 }
                             }
-                            wave_ops.push(ResolvedOp::Copy { op_idx, from, into });
                         }
                     }
                 }
-                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, &mut wave_ops, &mut barriers);
+                let wave = &resolved[wave_start..];
+                flush_wave(&mut seen, &mut wave_state, &mut wave_touched, wave, &mut barriers);
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
                     move_to(&mut seen, i, rest, &mut barriers);
@@ -11749,9 +11781,7 @@ impl Host {
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
-        if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
-        }
+        lists.reserve(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
         let mut firsts = (!late && timing()).then(|| Vec::with_capacity(runs.len()));
@@ -11784,6 +11814,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
+        let mut fill_waits = FillWaits::default();
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
@@ -11820,7 +11851,7 @@ impl Host {
             // submission now, the wait it would have had before its steps
             // (only for the flights that write what it reads), and the
             // asking again (the landing wrote title memory).
-            let recheck = late && recheck_plan();
+            let recheck = late && recheck_plan(&mut fill_waits);
             if recheck {
                 copies.snapshot(&line());
             }
@@ -11860,25 +11891,12 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
-        let fill_waits = PLANNED.with(|p| {
-            let planned = p.borrow();
-            if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
-                return None;
-            }
-            let mut waits = FastMap::<usize, Vec<_>>::default();
-            for plan in planned.values() {
-                if let &Planned::Wait(list, a, b) = plan {
-                    waits.entry(list).or_default().push((a, b));
-                }
-            }
-            Some(waits)
-        });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            if let Some(waits) = fill_waits.as_ref().and_then(|w| w.get(&i)) {
+            if let Some(waits) = fill_waits.get(&i) {
                 let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
                 if met(&line()) {
                     if let Some(prelude) = &mut prelude_sends {
@@ -11978,7 +11996,9 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            noted.unreached = crate::barriers::copyback_scope(queue == crate::queues::COMPUTE, || {
+                crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            });
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -12002,7 +12022,11 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late;
-        if flown && self.card_results_low() {
+        // All list steps have run. Only card-backed declared writes
+        // reserve compare flags. Uploads and reads can proceed even if
+        // earlier flights have filled the result area.
+        let back = declared_writes(runs, &copies.writes);
+        if flown && needs_compare_space(&back, || self.card_results_low(), |(s, _)| s.carded()) {
             if let Some(prelude) = &mut prelude_sends {
                 self.flush_prelude_sends(prelude);
             }
@@ -12093,7 +12117,6 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
         let card = self.card_before(&back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -13513,13 +13536,7 @@ impl HostList {
                 return true;
             }
         }
-        let sync = TwinSync::for_copy(
-            depth.texture.as_raw() as usize,
-            twin.colour.texture.as_raw() as usize,
-            sub,
-            depth.shape(),
-            twin.plane.is_some(),
-        );
+        let sync = TwinSync::for_twin(depth, twin, sub);
         let mut known = sync;
         let mut requested = sub;
         if let Some(next) = sync
@@ -13531,6 +13548,9 @@ impl HostList {
                 && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.covers(next) {
+                if twin.plane.is_some() {
+                    TWIN_OPT_PROVED[1].fetch_add(1, Ordering::Relaxed);
+                }
                 return false;
             }
             if allow_strip
@@ -13559,7 +13579,8 @@ impl HostList {
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if copied
+        // Stencil alone cannot prove a pair with a separate depth plane.
+        if copied && twin.plane.is_none()
             && let Some(entry) = known
         {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
@@ -13567,7 +13588,7 @@ impl HostList {
             tracker.record(entry);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
-        true
+        copied
     }
 
     /// Behind a barrier of the title's that takes the subresources `sub`
@@ -13589,33 +13610,37 @@ impl HostList {
     /// of depth texture `depth` out of UNORDERED_ACCESS: the texture is
     /// given what the shaders wrote to its twin. A depth plane's twin is
     /// drawn into the plane by a pass ([`record_plane_pass`]), outside the
-    /// title's occlusion queries, the whole texture taken to
+    /// title's occlusion queries, the affected range taken to
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// Returns true only when the caller must start its next whole
+    /// barrier from DEPTH_STENCIL_WRITE.
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
+        keep_written: bool,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
-            return;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
-        let Some(range) = plane_range(sub, depth.shape()) else { return };
-        if range[4] != 0 { return; }
+        let Some(plane) = &twin.plane else { return false };
+        let Some(range) = plane_range(sub, depth.shape()) else { return false };
+        if range[4] != 0 { return false; }
         if self.compute {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!("depth twin plane pass skipped on a compute command list (said once)");
             });
-            return;
+            return false;
         }
+        let mut drawn = false;
         crate::query::outside(self, || {
             let [mut write, mut back] = crate::barriers::depth_written(depth);
             if sub != crate::barriers::WHOLE {
@@ -13624,11 +13649,28 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+            drawn = record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if !plane_pass_stays_written(keep_written, drawn, sub) {
+                crate::barriers::record_textures(&self.list, &[back]);
+            }
         });
         self.pass_state.store(true, Ordering::Relaxed);
+        // A whole pass follows a whole stencil copy. A partial pass, a
+        // skipped draw or a stencil-only copy cannot establish this proof.
+        if drawn && sub == crate::barriers::WHOLE
+            && let Some(entry) = TwinSync::for_twin(depth, twin, sub)
+        {
+            self.mark_dirty(DIRTY_SYNCED_TWIN);
+            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).record(entry);
+            self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
+            TWIN_OPT_PROVED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        let left_written = plane_pass_stays_written(keep_written, drawn, sub);
+        if left_written {
+            TWIN_FAST_FOLDED.fetch_add(1, Ordering::Relaxed);
+        }
+        left_written
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -16427,10 +16469,15 @@ impl Meter {
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
+                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
+                 pairs with a plane pass proved behind the pass (LARP_TWIN_OPT), so far: {}, their copies left out: {}; \
+                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
+                TWIN_OPT_PROVED[0].load(Ordering::Relaxed),
+                TWIN_OPT_PROVED[1].load(Ordering::Relaxed),
+                TWIN_FAST_FOLDED.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -17934,20 +17981,31 @@ fn scoped_inputs<T: Copy>(inputs: impl Iterator<Item = T>, key: impl Fn(T) -> us
 /// Adapted from @frizzynero's Whiskey v0.1.2. The inputs are borrowed
 /// from the submission, which holds the buffers or twins through execution.
 pub(crate) fn order_uav_inputs<'a>(list: &ID3D12GraphicsCommandList, inputs: impl Iterator<Item = &'a ID3D12Resource>) {
-    if crate::barriers::scoped_barriers()
-        && let Some(unique) = scoped_inputs(inputs, |resource| resource.as_raw() as usize)
+    if crate::barriers::scoped_barriers() {
+        order_scoped_uavs(list, inputs);
+    } else {
+        global_uav_wait(list);
+    }
+}
+
+pub(crate) fn order_scoped_uavs<'a>(list: &ID3D12GraphicsCommandList, inputs: impl Iterator<Item = &'a ID3D12Resource>) {
+    if let Some(unique) = scoped_inputs(inputs, |resource| resource.as_raw() as usize)
     {
         let barriers: smallvec::SmallVec<[_; 8]> = unique.into_iter().map(uav_barrier_for).collect();
         // SAFETY: open list, borrowed resources live through this call.
         unsafe { list.ResourceBarrier(&barriers) };
     } else {
-        // SAFETY: open list, NULL orders all UAVs.
-        unsafe {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
-        }
+        global_uav_wait(list);
+    }
+}
+
+fn global_uav_wait(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: open list, NULL orders all UAVs.
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }]);
     }
 }
 
@@ -18700,11 +18758,34 @@ fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
 struct TwinSync {
     depth: usize,
     colour: usize,
+    // A separately drawn depth twin is a third possible write target.
+    plane: usize,
     mips: [u32; 2],
     slices: [u32; 2],
 }
 
 impl TwinSync {
+    fn for_twin(
+        depth: &crate::resource::HostTexture,
+        twin: &crate::resource::Twin,
+        sub: [u32; 6],
+    ) -> Option<Self> {
+        let mut entry = Self::for_copy(
+            depth.texture.as_raw() as usize,
+            twin.colour.texture.as_raw() as usize,
+            sub,
+            depth.shape(),
+            twin.plane.is_some() && !twin_opt(),
+        )?;
+        if let Some(plane) = &twin.plane {
+            if sub != crate::barriers::WHOLE {
+                return None;
+            }
+            entry.plane = plane.texture.as_raw() as usize;
+        }
+        Some(entry)
+    }
+
     fn for_copy(depth: usize, colour: usize, sub: [u32; 6], shape: [u32; 3], has_plane_pass: bool) -> Option<Self> {
         // Where there is also a depth plane pass, equality of the copied
         // stencil plane says nothing about the depth plane.
@@ -18732,12 +18813,13 @@ impl TwinSync {
             }
             ([first_mip, end_mip], [first_slice, end_slice])
         };
-        Some(Self { depth, colour, mips, slices })
+        Some(Self { depth, colour, plane: 0, mips, slices })
     }
 
     fn covers(self, next: Self) -> bool {
         self.depth == next.depth
             && self.colour == next.colour
+            && self.plane == next.plane
             && self.mips[0] <= next.mips[0]
             && next.mips[1] <= self.mips[1]
             && self.slices[0] <= next.slices[0]
@@ -18748,7 +18830,7 @@ impl TwinSync {
     // Grow that proof only by a single adjacent or overlapping strip.
     // A hole, an L shape or two uncovered ends requires the original copy.
     fn extend(self, next: Self) -> Option<(Self, [u32; 6])> {
-        if self.depth != next.depth || self.colour != next.colour {
+        if self.depth != next.depth || self.colour != next.colour || self.plane != 0 || next.plane != 0 {
             return None;
         }
         let mut union = self;
@@ -18784,6 +18866,36 @@ fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
         !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
     })
+}
+
+/// `LARP_TWIN_OPT` (default on; `=0` off): a depth texture with a stencil
+/// plane and its twins are proved equal behind the pass that draws the
+/// depth plane's twin into the plane ([`HostList::twin_out`]), so
+/// the pair's next copies either way in the same list, with nothing that
+/// may write recorded between, are left out. Off, such a pair is never
+/// proved: each of its copies and passes is recorded.
+fn twin_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_TWIN_OPT"))
+}
+
+/// `LARP_TWIN_OPT`, since the start: proofs recorded behind a depth plane
+/// pass, and the copies (with their passes) of such pairs they left out.
+static TWIN_OPT_PROVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `LARP_TWIN_FAST` (`crate::barriers::twin_fast`), since the start: depth
+/// plane passes that ended in DEPTH_STENCIL_WRITE, the title's barrier of
+/// the texture starting there, with no layout change to COMMON between.
+static TWIN_FAST_FOLDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether [`HostList::twin_out`] leaves the depth texture in
+/// DEPTH_STENCIL_WRITE behind its plane pass: only where the caller asked
+/// (its next barrier of the texture can start there), the pass drew (with
+/// no pipeline nothing was drawn, and the pass's barriers are taken back as
+/// before), and the pass covered the whole texture. Partial passes must restore
+/// their own ranges.
+fn plane_pass_stays_written(keep_written: bool, drawn: bool, sub: [u32; 6]) -> bool {
+    keep_written && drawn && sub == crate::barriers::WHOLE
 }
 
 /// `LARP_TWIN_VERSIONING` (default on): multi-pair depth/twin sync tracking
@@ -18852,7 +18964,7 @@ impl TwinSyncTracker {
     }
 
     fn invalidate_resource(&mut self, raw: usize) {
-        self.entries.retain(|e| e.depth != raw && e.colour != raw);
+        self.entries.retain(|e| e.depth != raw && e.colour != raw && e.plane != raw);
     }
 }
 
@@ -19113,6 +19225,58 @@ mod group_plan_tests {
         let one = |sub| TwinSync::for_copy(1, 2, sub, [1, 1, 1], false);
         assert_eq!(one(whole), one([0; 6]));
         assert_eq!(one(whole), one([0, 1, 0, 1, 0, 1]));
+    }
+
+    #[test]
+    fn a_plane_pass_stays_in_depth_write_only_when_asked_drawn_and_whole() {
+        use crate::barriers::WHOLE;
+        assert!(plane_pass_stays_written(true, true, WHOLE));
+        // Not asked (`LARP_TWIN_FAST=0`, or no barrier of the call to end into).
+        assert!(!plane_pass_stays_written(false, true, WHOLE));
+        // Nothing drawn (no pipeline): the pass's barriers are taken back.
+        assert!(!plane_pass_stays_written(true, false, WHOLE));
+        assert!(!plane_pass_stays_written(false, false, WHOLE));
+        // A range of the texture.
+        assert!(!plane_pass_stays_written(true, true, [0, 1, 0, 1, 0, 1]));
+        assert!(!plane_pass_stays_written(true, true, [0; 6]));
+    }
+
+    #[test]
+    fn a_plane_pass_proof_is_whole_and_only_covers_whole_copies_of_its_pair() {
+        // A depth texture with a stencil plane may have ranged copies,
+        // but only a whole copy followed by a whole pass proves the pair.
+        let whole = crate::barriers::WHOLE;
+        for shape in [[1, 1, 2], [4, 1, 2], [1, 6, 2], [3, 2, 2]] {
+            // Off (`has_plane_pass`): never proved, as before.
+            assert!(TwinSync::for_copy(1, 2, whole, shape, true).is_none());
+            // On: the proof `twin_out` records and the lookup of the
+            // pair's next whole copy, either way, are the same entry.
+            let proof = TwinSync::for_copy(1, 2, whole, shape, false).unwrap();
+            assert!(proof.covers(TwinSync::for_copy(1, 2, whole, shape, false).unwrap()));
+            // Not the twin of another depth texture, nor another twin.
+            assert!(!proof.covers(TwinSync::for_copy(3, 2, whole, shape, false).unwrap()));
+            assert!(!proof.covers(TwinSync::for_copy(1, 3, whole, shape, false).unwrap()));
+            // Never `is_whole` (two planes): the copy keeps its own range.
+            assert!(!proof.is_whole(shape));
+            // A range of a two-plane texture has no proof (and no strip).
+            assert!(TwinSync::for_copy(1, 2, [0, 1, 0, 1, 0, 1], shape, false).is_none());
+            assert!(TwinSync::for_copy(1, 2, [0, 0, 0, 0, 0, 0], shape, false).is_none());
+        }
+        // Kept beside other pairs' proofs (`LARP_TWIN_VERSIONING`), and gone
+        // with its pair.
+        let shape = [1, 1, 2];
+        let mut tracker = TwinSyncTracker::default();
+        let plane = TwinSync::for_copy(1, 2, whole, shape, false).unwrap();
+        let other = TwinSync::for_copy(5, 6, whole, [1, 1, 1], false).unwrap();
+        tracker.record(other);
+        tracker.record(plane);
+        assert!(tracker.covers(plane) && tracker.covers(other));
+        let drawn = TwinSync { plane: 3, ..plane };
+        tracker.record(drawn);
+        assert!(!tracker.covers(plane));
+        assert!(tracker.covers(drawn));
+        tracker.invalidate_resource(3);
+        assert!(!tracker.covers(drawn) && tracker.covers(other));
     }
 
     #[test]
@@ -19420,6 +19584,32 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn compare_pressure_only_settles_submissions_that_can_consume_flags() {
+        assert!(!needs_compare_space::<bool>(&[], || panic!("no writes"), |v| *v));
+        assert!(!needs_compare_space(&[true], || false, |_| panic!("room available")));
+        assert!(!needs_compare_space(&[false, false], || true, |v| *v));
+        assert!(needs_compare_space(&[false, true], || true, |v| *v));
+    }
+
+    #[test]
+    fn plan_recheck_groups_waits_by_list_and_keeps_disjoint_ranges() {
+        let saved = PLANNED.take();
+        PLANNED.with_borrow_mut(|p| {
+            p.insert(1, Planned::Wait(2, 10, 20));
+            p.insert(2, Planned::Wait(2, 30, 40));
+            p.insert(3, Planned::Wait(4, 1, 2));
+            p.insert(4, Planned::Refresh(Vec::new()));
+        });
+        let mut waits = FillWaits::default();
+        assert!(!recheck_plan(&mut waits));
+        assert_eq!(PLANNED.replace(saved).len(), 4);
+        waits.get_mut(&2).unwrap().sort_unstable();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(&waits[&2][..], &[(10, 20), (30, 40)]);
+        assert_eq!(&waits[&4][..], &[(1, 2)]);
+    }
+
+    #[test]
     fn repeated_list_waits_before_its_first_cpu_fill() {
         let steps = [Step::Fill(80, 12, 8, StepFrom::FillTable)];
         let mut copies = SubmitCopies::default();
@@ -19574,8 +19764,8 @@ mod lazy_touch_and_submit_tests {
         b.writes.insert(2, TouchRanges::One((30, 50)));
         a.reads.insert(2, TouchRanges::Many(vec![(0, 20), (49, 70)]));
         a.held.insert(2);
-        a.textures.insert(3, TexUse { write: false, bracket: false });
-        b.textures.insert(3, TexUse { write: true, bracket: false });
+        a.textures.insert(3, TexUse { write: false, bracket: false, unreached: false });
+        b.textures.insert(3, TexUse { write: true, bracket: false, unreached: false });
         for shared in [meet(&a, &b), meet(&b, &a)] {
             assert!(shared.order && shared.ranges && shared.held && shared.textures);
         }
@@ -19674,7 +19864,7 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn flight_touch_pending_materializes_lazily_and_caches() {
         let touch = FlightTouch::Pending {
-            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44] },
+            noted: PreludeNotes { moves: vec![11, 22], unreached: vec![22], read: vec![33, 44] },
             from: 42,
             built: std::sync::OnceLock::new(),
         };
@@ -19691,12 +19881,56 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(first.from, 42);
         assert!(first.textures.get(&11).is_some_and(|u| u.bracket && !u.write));
         assert!(first.textures.get(&22).is_some_and(|u| u.bracket && !u.write));
+        assert!(first.textures.get(&11).is_some_and(|u| !u.unreached));
+        assert!(first.textures.get(&22).is_some_and(|u| u.unreached));
         assert!(first.fills.contains(&33));
         assert!(first.fills.contains(&44));
 
         let second = touch.get_or_build(|_, _| panic!("builder must not run twice"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(std::ptr::eq(first, second));
+    }
+
+    fn bracketed_touch(keys: &[(usize, bool, bool)], from: u64) -> Touch {
+        let mut t = Touch { from, ..Touch::default() };
+        for &(key, write, unreached) in keys {
+            t.textures.insert(key, TexUse { write, bracket: true, unreached });
+        }
+        t
+    }
+
+    #[test]
+    fn untold_leaves_out_moves_the_other_queue_cannot_reach() {
+        let newest = Touch::default();
+        // A texture moved and not written asks the wait; one the other
+        // queue cannot reach in its layouts does not.
+        assert_eq!(untold(&bracketed_touch(&[(1, false, false)], 0), &newest), 1);
+        assert_eq!(untold(&bracketed_touch(&[(1, false, true)], 0), &newest), 0);
+        assert_eq!(untold(&bracketed_touch(&[(1, false, false), (2, false, true)], 0), &newest), 1);
+        // Written: the title's fences order it, as before.
+        assert_eq!(untold(&bracketed_touch(&[(1, true, false)], 0), &newest), 0);
+        // Named by the newest flight: meet orders it, as before.
+        let named = bracketed_touch(&[(1, false, false)], 0);
+        assert_eq!(untold(&bracketed_touch(&[(1, false, false)], 0), &named), 0);
+    }
+
+    #[test]
+    fn bracketed_leaves_out_moves_the_other_queue_cannot_reach() {
+        let t = Touch::default();
+        let f = bracketed_touch(&[(1, false, false), (2, true, false), (3, false, true), (4, true, true)], 10);
+        // Behind none of f's marks: what f does not write (1); not 3.
+        assert_eq!(bracketed(&t, &f, 0), 1);
+        // Behind a mark inside f: what f writes too (1, 2); never 3 or 4.
+        assert_eq!(bracketed(&t, &f, 11), 2);
+    }
+
+    #[test]
+    fn meet_still_orders_a_named_move_the_other_queue_cannot_reach() {
+        let moved = bracketed_touch(&[(1, false, true)], 0);
+        let mut reader = Touch::default();
+        reader.textures.insert(1, TexUse { write: false, bracket: false, unreached: false });
+        assert!(meet(&moved, &reader).order);
+        assert!(meet(&reader, &moved).order);
     }
 
     #[test]
@@ -19959,7 +20193,17 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod mip_texture_tests {
-    use super::{FastMap, MIP_SCAN, mip_texture_slot};
+    use super::{FastMap, MIP_SCAN, mip_texture_slot, mip_wave};
+
+    #[test]
+    fn mip_waves_leave_the_conflict_for_the_next_slice() {
+        let ops = [10, 20, 30, 40, 50];
+        let mut start = 0;
+        assert!(mip_wave(&ops, &mut start, 0).is_empty());
+        assert_eq!(mip_wave(&ops, &mut start, 2), &[10, 20]);
+        assert_eq!(mip_wave(&ops, &mut start, 3), &[30]);
+        assert_eq!(&ops[start..], &[40, 50]);
+    }
 
     #[test]
     fn mip_slots_survive_failed_resolutions_and_index_growth() {

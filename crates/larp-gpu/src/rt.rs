@@ -345,6 +345,11 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
 /// samples of the committed hits (`larp_shader::emit::sites::SAMPLES_AT`).
 const COUNT_DWORDS: u32 = larp_shader::emit::sites::SAMPLES_AT + larp_shader::emit::sites::SAMPLES;
 
+// The instance pass increments exactly one of two reserved dwords per
+// non-null miss. Keep zero-mask instances distinct from potential losses.
+const MISS_AT: usize = larp_shader::emit::sites::RT_COUNTS as usize;
+const _: () = assert!(MISS_AT + 2 <= larp_shader::emit::sites::SAMPLES_AT as usize);
+
 /// The counts buffer has [`POSITION_COUNTS`] dwords from here: what a
 /// replacement that reads positions counts (`shaders/replace/README.md`, "Ray tracing"): per
 /// block b (0 to 3) at 3b lanes at the block's position test, lanes with positions, normals of
@@ -718,6 +723,8 @@ const C_ENDED_UNLEASED: usize = 36;
 const C_REHYDRATE_OVER: usize = 37;
 #[cfg(feature = "diagnostics")]
 const C_NAMED_ENDED: usize = 38;
+#[cfg(feature = "diagnostics")]
+static FOREIGN_MISSES: AtomicU64 = AtomicU64::new(0);
 const C_SLABS_MADE: usize = 39;
 const C_SLABS_RELEASED: usize = 40;
 /// The title's structure memory ([`block`], [`freed`]): blocks made as host buffers,
@@ -798,6 +805,166 @@ static PAIRED_COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn build_activity() -> (u64, u64) {
     (REDIRECTED_BUILDS.load(Ordering::Relaxed), PAIRED_COPIES.load(Ordering::Relaxed))
+}
+
+/// `LARP_RT_BATCH_OPT` (default on; `=0` disables): the host device's prebuild sizes are
+/// kept by the exact inputs D3D12 lets a driver look at ([`prebuild_key`]), so the title's
+/// prebuild of a structure ([`prebuild`]) and the build of it ([`size_job`]), and every
+/// rebuild of the same shape after, ask the driver once. The answer is the driver's own for
+/// those inputs: no size, flag or geometry changes.
+fn batch_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_RT_BATCH_OPT"))
+}
+
+/// Evict one old key per miss at capacity. Clearing thousands of keys
+/// under the recording lock would produce another spike during streaming.
+const PREBUILD_KEPT_MOST: usize = 8192;
+
+#[derive(Default)]
+struct PrebuildKept {
+    sizes: HashMap<Arc<[u32]>, [u64; 3]>,
+    order: std::collections::VecDeque<Arc<[u32]>>,
+}
+
+impl PrebuildKept {
+    fn insert(&mut self, key: &[u32], sizes: [u64; 3]) {
+        // Another recorder may have answered the same query meanwhile.
+        if self.sizes.contains_key(key) {
+            return;
+        }
+        if self.order.len() == PREBUILD_KEPT_MOST {
+            let oldest = self.order.pop_front().unwrap();
+            self.sizes.remove(&oldest);
+        }
+        let key = Arc::<[u32]>::from(key);
+        self.order.push_back(key.clone());
+        self.sizes.insert(key, sizes);
+    }
+}
+
+static PREBUILD_KEPT: std::sync::LazyLock<Mutex<PrebuildKept>> = std::sync::LazyLock::new(Mutex::default);
+/// Prebuilds answered from [`PREBUILD_KEPT`], and those asked of the driver.
+static PREBUILD_HITS: AtomicU64 = AtomicU64::new(0);
+static PREBUILD_ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Into `key`, everything of `inputs` a driver's prebuild may read (D3D12: the CPU fields of
+/// the inputs and of each geometry description, and whether each GPU address is null, never
+/// what an address points at nor its value): the type, flags, layout and count, and per
+/// geometry its type, flags, formats, counts, stride and which addresses are present. False
+/// (nothing kept) for an array-of-pointers layout or an unknown geometry type.
+///
+/// # Safety
+/// For a bottom level with `NumDescs > 0`, `pGeometryDescs` points to that many descriptions.
+unsafe fn prebuild_key(inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, key: &mut Vec<u32>) -> bool {
+    key.clear();
+    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
+        return false;
+    }
+    let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    key.extend_from_slice(&[inputs.Type.0 as u32, inputs.Flags.0 as u32, inputs.NumDescs]);
+    if top {
+        // SAFETY: a top level's union member.
+        key.push(u32::from(unsafe { inputs.Anonymous.InstanceDescs } != 0));
+        return true;
+    }
+    if inputs.NumDescs == 0 {
+        return true;
+    }
+    // SAFETY: the caller's.
+    let geometries = unsafe { std::slice::from_raw_parts(inputs.Anonymous.pGeometryDescs, inputs.NumDescs as usize) };
+    key.reserve(geometries.len() * 10);
+    for d in geometries {
+        key.extend_from_slice(&[d.Type.0 as u32, d.Flags.0 as u32]);
+        if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            // SAFETY: `d.Type` says triangles.
+            let t = unsafe { d.Anonymous.Triangles };
+            let stride = t.VertexBuffer.StrideInBytes;
+            let present = u32::from(t.Transform3x4 != 0)
+                | u32::from(t.IndexBuffer != 0) << 1
+                | u32::from(t.VertexBuffer.StartAddress != 0) << 2;
+            key.extend_from_slice(&[
+                t.IndexFormat.0 as u32,
+                t.VertexFormat.0 as u32,
+                t.IndexCount,
+                t.VertexCount,
+                stride as u32,
+                (stride >> 32) as u32,
+                present,
+            ]);
+        } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+            // SAFETY: `d.Type` says boxes.
+            let a = unsafe { d.Anonymous.AABBs };
+            let stride = a.AABBs.StrideInBytes;
+            key.extend_from_slice(&[
+                a.AABBCount as u32,
+                (a.AABBCount >> 32) as u32,
+                stride as u32,
+                (stride >> 32) as u32,
+                u32::from(a.AABBs.StartAddress != 0),
+            ]);
+        } else {
+            key.clear();
+            return false;
+        }
+    }
+    true
+}
+
+thread_local! {
+    /// The key [`prebuild_info`] looks up with, kept for the thread's next.
+    static PREBUILD_KEY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The host device's prebuild of `inputs` ([`batch_opt`]: kept by [`prebuild_key`]).
+///
+/// # Safety
+/// As `GetRaytracingAccelerationStructurePrebuildInfo`: descriptions that live through the
+/// call, as `inputs` names them.
+unsafe fn prebuild_info(
+    device: &ID3D12Device5,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let ask = || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: the caller's.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        info
+    };
+    if !batch_opt() {
+        return ask();
+    }
+    PREBUILD_KEY.with_borrow_mut(|key| {
+        // SAFETY: the caller's.
+        if !unsafe { prebuild_key(inputs, key) } {
+            return ask();
+        }
+        let kept = PREBUILD_KEPT.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&key[..]).copied();
+        if let Some([result, scratch, update]) = kept {
+            PREBUILD_HITS.fetch_add(1, Ordering::Relaxed);
+            return D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+                ResultDataMaxSizeInBytes: result,
+                ScratchDataSizeInBytes: scratch,
+                UpdateScratchDataSizeInBytes: update,
+            };
+        }
+        // (asked with no lock held: the driver's call may take a while)
+        let info = ask();
+        PREBUILD_ASKED.fetch_add(1, Ordering::Relaxed);
+        PREBUILD_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, [
+            info.ResultDataMaxSizeInBytes,
+            info.ScratchDataSizeInBytes,
+            info.UpdateScratchDataSizeInBytes,
+        ]);
+        info
+    })
+}
+
+/// Prebuilds answered from those kept, and those asked of the driver ([`prebuild_info`]),
+/// since the last call (the diagnostics report's).
+#[cfg(feature = "diagnostics")]
+fn prebuild_counts() -> (u64, u64) {
+    (PREBUILD_HITS.swap(0, Ordering::Relaxed), PREBUILD_ASKED.swap(0, Ordering::Relaxed))
 }
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
@@ -1914,6 +2081,10 @@ struct Live {
     list: Option<u64>,
     table: Vec<u64>,
     offsets: Vec<u32>,
+    // An unsubmitted BLAS in another recording may still be cancelled.
+    // Diagnose these omissions against the snapshot, never a later MAP.
+    #[cfg(feature = "diagnostics")]
+    foreign_pending: Vec<u64>,
     entries: u32,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
@@ -2000,6 +2171,8 @@ fn live(list: u64) -> Arc<Live> {
         return live;
     }
     let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let mut foreign_pending = Vec::new();
     let (at, scoped, table, offsets, buffers, ranges, leases, spans) = {
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
@@ -2026,7 +2199,13 @@ fn live(list: u64) -> Arc<Live> {
                     let submitted = versions.submitted.as_ref().and_then(|g| bottom(g));
                     scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
                 }
-                let Some(s) = versions.for_list(list).filter(|g| !g.top) else { continue };
+                let Some(s) = versions.for_list(list).filter(|g| !g.top) else {
+                    #[cfg(feature = "diagnostics")]
+                    if versions.pending.iter().any(|g| g.list != list && !g.top) {
+                        foreign_pending.push(a);
+                    }
+                    continue;
+                };
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
@@ -2052,6 +2231,8 @@ fn live(list: u64) -> Arc<Live> {
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
     let live = Arc::new(Live {
         list: scoped.then_some(list),
+        #[cfg(feature = "diagnostics")]
+        foreign_pending,
         table,
         offsets,
         entries,
@@ -3849,24 +4030,30 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
-    let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+    thread_local! {
+        static SIZED: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    // Recording fills in GPU addresses but preserves the presence of each
-    // transform. Only presence, never the stand-in address, enters the hash.
-    job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    SIZED.with_borrow_mut(|geometries| {
+        let stand_in = ready.empty_gpu;
+        geometries.clear();
+        geometries.extend_from_slice(&job.geometries);
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+        // Recording fills in GPU addresses but preserves the presence of each
+        // transform. Only presence, never the stand-in address, enters the hash.
+        job.geom_sig = geom_signature(job.top, job.count, geometries);
+        let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        job.info = unsafe { prebuild_info(&ready.device, &inputs) };
+    });
 }
 
 thread_local! {
@@ -4330,9 +4517,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = unsafe { prebuild_info(&ready.device, &inputs) };
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5143,7 +5329,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let job = &mut jobs[k];
         if job.top {
             if let Some((_, t)) = tables.iter().find(|(i, _)| *i == k) {
-                count_instances(&job.described, &t.live.table, &t.live.offsets);
+                count_instances(&job.described, &t.live);
             }
             let described = Arc::new(std::mem::take(&mut job.described));
             with(&TOPS, |m| {
@@ -5198,18 +5384,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         return finish_preparation();
     }
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
-    let scratch = if scratch_len != 0 {
+    let private_scratch = if scratch_len != 0 {
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // Dropping the unattached recording cancels exactly these builds.
             return finish_preparation();
         };
         Some(scratch)
-    } else if descs.len() > 1 && parallel_builds() && !ordered_disjoint(&build_memory) {
+    } else {
+        None
+    };
+    let parallel = if private_scratch.is_none() && descs.len() > 1 && parallel_builds() && !ordered_disjoint(&build_memory) {
         let builds = descs.iter().zip(&mut build_memory).map(|((desc, k, _), memory)| {
             (jobs[*k].top, desc.DestAccelerationStructureData, memory)
         });
         parallel_scratch(builds, |bytes| {
-            buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
+            pooled_scratch(&SCRATCH_POOL, bytes, |size| {
+                buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
+            })
         })
     } else {
         None
@@ -5274,7 +5465,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let scratch = private_scratch.as_ref().or(parallel.as_deref());
+    let base = scratch.map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
@@ -5323,7 +5515,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     memory.need,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(&build_barriers(&build_resources, scratch, title_scratch));
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
@@ -5341,8 +5533,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = private_scratch {
+        l.keep(&scratch);
+    }
+    if let Some(lease) = parallel {
+        // The recording, including any replays, owns the exclusive use
+        // through the last submission. Never recycle by frame number.
+        l.hold(Box::new(lease));
     }
     drop(jobs);
     passes
@@ -5416,6 +5613,49 @@ fn ordered_disjoint(memory: &[BuildMemory]) -> bool {
 }
 
 const PARALLEL_SCRATCH_LIMIT: u64 = 16 << 20;
+
+/// Only the pool and the recording may hold these Arcs. A resource
+/// becomes eligible again after HostList releases the recording. The
+/// final UAV barrier above orders all scratch writes. No device calls
+/// or resource releases happen while holding the pool mutex.
+type ScratchPool<T> = Mutex<Vec<(u64, Arc<T>)>>;
+static SCRATCH_POOL: ScratchPool<ID3D12Resource> = Mutex::new(Vec::new());
+const SCRATCH_SLOTS: usize = 8;
+const SCRATCH_POOL_BYTES: u64 = 32 << 20;
+
+fn pooled_scratch<T>(pool: &ScratchPool<T>, bytes: u64, make: impl FnOnce(u64) -> Option<T>) -> Option<Arc<T>> {
+    if !(1..=PARALLEL_SCRATCH_LIMIT).contains(&bytes) {
+        return None;
+    }
+    {
+        let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
+        // Sorted by size. get_mut proves no recording owns this slot.
+        for (size, resource) in slots.iter_mut() {
+            if *size >= bytes && Arc::get_mut(resource).is_some() {
+                return Some(resource.clone());
+            }
+        }
+    }
+    let size = bytes.max(64 << 10).next_power_of_two();
+    let resource = Arc::new(make(size)?);
+    // Keep a pool warmed on small batches useful when larger spawns
+    // arrive. Drop displaced resources only after unlocking the pool.
+    let mut displaced = smallvec::SmallVec::<[Arc<T>; SCRATCH_SLOTS]>::new();
+    let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let mut total = slots.iter().map(|s| s.0).sum::<u64>() + size;
+    while slots.len() >= SCRATCH_SLOTS || total > SCRATCH_POOL_BYTES {
+        let Some(i) = slots.iter_mut().position(|(n, r)| *n < size && Arc::get_mut(r).is_some()) else { break };
+        let (n, old) = slots.remove(i);
+        total -= n;
+        displaced.push(old);
+    }
+    if slots.len() < SCRATCH_SLOTS && total <= SCRATCH_POOL_BYTES {
+        let at = slots.partition_point(|s| s.0 < size);
+        slots.insert(at, (size, resource.clone()));
+    }
+    // A saturated pool never waits on a flight. Overflow is list-local.
+    Some(resource)
+}
 
 fn parallel_scratch<'a, T>(
     builds: impl Iterator<Item = (bool, u64, &'a mut BuildMemory)>,
@@ -5503,6 +5743,111 @@ impl BuildBatch {
 }
 
 #[cfg(test)]
+mod prebuild_key_tests {
+    use super::{host_inputs, prebuild_key};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn triangles(vb: u64, ib: u64, transform: u64, vertices: u32, indices: u32, stride: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices,
+                    VertexCount: vertices,
+                    IndexBuffer: ib,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vb, StrideInBytes: stride },
+                },
+            },
+        }
+    }
+
+    fn key_of(top: bool, flags: u32, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], instances: u64) -> Option<Vec<u32>> {
+        let inputs = host_inputs(top, flags, count, geometries, instances);
+        let mut key = vec![0xDEAD];
+        // SAFETY: `geometries` lives through the call.
+        unsafe { prebuild_key(&inputs, &mut key) }.then_some(key)
+    }
+
+    #[test]
+    fn prebuild_cache_deduplicates_concurrent_misses_and_evicts_one_answer() {
+        let mut cache = super::PrebuildKept::default();
+        let cap = super::PREBUILD_KEPT_MOST as u32;
+        for n in 0..=cap {
+            cache.insert(&[n], [n as u64, 2, 3]);
+            cache.insert(&[n], [n as u64, 2, 3]);
+        }
+        assert_eq!(cache.order.len(), cap as usize);
+        assert_eq!(cache.sizes.len(), cap as usize);
+        assert!(!cache.sizes.contains_key(&[0][..]));
+        assert_eq!(cache.sizes[&[1][..]], [1, 2, 3]);
+        assert_eq!(cache.sizes[&[cap][..]], [cap as u64, 2, 3]);
+    }
+
+    #[test]
+    fn same_shape_at_other_addresses_shares_a_key() {
+        let a = [triangles(0x1000, 0x2000, 0, 300, 900, 12), triangles(0x3000, 0x4000, 0x50, 30, 90, 16)];
+        let b = [triangles(0x9000, 0xA000, 0, 300, 900, 12), triangles(0xB000, 0xC000, 0x70, 30, 90, 16)];
+        let ka = key_of(false, 0, 2, &a, 0).unwrap();
+        assert_eq!(ka, key_of(false, 0, 2, &b, 0).unwrap());
+        // (the scratch key's earlier contents are not kept)
+        assert_ne!(ka[0], 0xDEAD);
+    }
+
+    #[test]
+    fn every_field_a_driver_may_read_changes_the_key() {
+        let base = [triangles(0x1000, 0x2000, 0, 300, 900, 12)];
+        let k = key_of(false, 0, 1, &base, 0).unwrap();
+        let variants = [
+            triangles(0x1000, 0x2000, 0, 301, 900, 12),
+            triangles(0x1000, 0x2000, 0, 300, 903, 12),
+            triangles(0x1000, 0x2000, 0, 300, 900, 16),
+            triangles(0x1000, 0x2000, 0x40, 300, 900, 12),
+            triangles(0x1000, 0, 0, 300, 900, 12),
+            triangles(0, 0x2000, 0, 300, 900, 12),
+        ];
+        for v in variants {
+            assert_ne!(k, key_of(false, 0, 1, &[v], 0).unwrap());
+        }
+        let mut other_format = base;
+        other_format[0].Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+        assert_ne!(k, key_of(false, 0, 1, &other_format, 0).unwrap());
+        let mut other_flags = base;
+        other_flags[0].Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+        assert_ne!(k, key_of(false, 0, 1, &other_flags, 0).unwrap());
+        // Build flags (update allowed) and the geometry count.
+        assert_ne!(k, key_of(false, 0x1, 1, &base, 0).unwrap());
+        let two = [base[0], base[0]];
+        assert_ne!(k, key_of(false, 0, 2, &two, 0).unwrap());
+    }
+
+    #[test]
+    fn top_levels_key_on_count_flags_and_instances_present() {
+        let k = key_of(true, 0, 64, &[], 0x1000).unwrap();
+        assert_eq!(k, key_of(true, 0, 64, &[], 0x8000).unwrap());
+        assert_ne!(k, key_of(true, 0, 65, &[], 0x1000).unwrap());
+        assert_ne!(k, key_of(true, 0, 64, &[], 0).unwrap());
+        assert_ne!(k, key_of(true, 0x1, 64, &[], 0x1000).unwrap());
+        // A bottom level of the same count is another key.
+        assert_ne!(k, key_of(false, 0, 0, &[], 0).unwrap());
+    }
+
+    #[test]
+    fn pointer_layouts_are_not_kept() {
+        let mut inputs = host_inputs(true, 0, 4, &[], 0x1000);
+        inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
+        let mut key = vec![1, 2, 3];
+        // SAFETY: a top level reads no description.
+        assert!(!unsafe { prebuild_key(&inputs, &mut key) });
+        assert!(key.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod uav_barrier_tests {
     use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
@@ -5546,6 +5891,45 @@ mod build_batch_tests {
 
     fn build(need: u64) -> BuildMemory {
         BuildMemory { scratch: TitleAddress(0x8000), need, size: 256 }
+    }
+
+    #[test]
+    fn scratch_reuses_the_smallest_idle_slot_only_after_the_recording_drops() {
+        let pool = super::ScratchPool::default();
+        let a = super::pooled_scratch(&pool, 1, |_| Some(1)).unwrap();
+        let b = super::pooled_scratch(&pool, 128 << 10, |_| Some(2)).unwrap();
+        assert!(super::pooled_scratch(&pool, 1, |_| None).is_none());
+        let replay = a.clone();
+        drop(a);
+        drop(b);
+        let c = super::pooled_scratch(&pool, 1, |_| panic!("idle slot")).unwrap();
+        assert_eq!(*c, 2);
+        drop(c);
+        drop(replay);
+        assert_eq!(*super::pooled_scratch(&pool, 1, |_| panic!("idle slot")).unwrap(), 1);
+        assert!(super::pooled_scratch(&pool, 256 << 10, |_| None).is_none());
+    }
+
+    #[test]
+    fn scratch_pool_caps_residency_and_does_not_wait_for_busy_slots() {
+        for size in [1, PARALLEL_SCRATCH_LIMIT] {
+            let pool = super::ScratchPool::default();
+            let busy: Vec<_> = (0..16).map(|i| super::pooled_scratch(&pool, size, |_| Some(i)).unwrap()).collect();
+            assert_eq!(*busy[15], 15);
+            let slots = pool.lock().unwrap();
+            assert_eq!(slots.len(), if size == 1 { super::SCRATCH_SLOTS } else { 2 });
+            assert!(slots.iter().map(|s| s.0).sum::<u64>() <= super::SCRATCH_POOL_BYTES);
+        }
+    }
+
+    #[test]
+    fn larger_spawn_can_replace_an_idle_small_slot() {
+        let pool = super::ScratchPool::default();
+        let busy: Vec<_> = (0..super::SCRATCH_SLOTS).map(|_| super::pooled_scratch(&pool, 1, Some).unwrap()).collect();
+        drop(busy);
+        drop(super::pooled_scratch(&pool, 131072, Some).unwrap());
+        let large = super::pooled_scratch(&pool, 131072, |_| panic!("should now fit")).unwrap();
+        assert_eq!(*large, 131072);
     }
 
     #[test]
@@ -6025,7 +6409,8 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
 /// and those that name no host structure at an address whose structure ended with its memory
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
-fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
+fn count_instances(described: &[[u32; 16]], live: &Live) {
+    let (table, offsets) = (&live.table, &live.offsets);
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
@@ -6056,6 +6441,8 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     POS[X_WITH].fetch_add(with, Ordering::Relaxed);
     POS[X_WITHOUT].fetch_add(without, Ordering::Relaxed);
     if !unnamed.is_empty() {
+        let pending = unnamed.iter().filter(|a| live.foreign_pending.binary_search(a).is_ok()).count();
+        FOREIGN_MISSES.fetch_add(pending as u64, Ordering::Relaxed);
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
@@ -6434,10 +6821,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = found_gpu;
             copy = copies.Load(4u * lo);
         } else {
+            uint missOffset = (d3.x >> 24u) == 0u ? 4u : 0u;
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            misses.InterlockedAdd(missOffset, 1u, was);
         }
     }
     outb.Store4(64u * i, d0);
@@ -7268,12 +7656,13 @@ fn positions_report(frames: f64, delta: &[u32]) {
 }
 
 /// Release builds: one line per report interval saying whether ray tracing saw the scene the
-/// raster passes drew (BuildWatch audit, item B). Instances that name no host structure miss
-/// geometry in every ray-traced pass; refused builds and builds without memory or a list leave
+/// raster passes drew (BuildWatch audit, item B). Unresolved instances with a nonzero input
+/// mask can lose geometry. Refused builds and builds without memory or a list leave
 /// structures out. Diagnostics builds report the same counters in full ([`report`]).
 #[cfg(not(feature = "diagnostics"))]
 pub(crate) fn completeness(frames: f64) {
-    static LAST_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    use std::sync::atomic::AtomicU32;
+    static LAST_MISSES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let Some(ready) = made() else { return };
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let refused: u64 = (0..Refusal::ALL.len()).map(|i| c[C_REFUSED + i]).sum();
@@ -7285,17 +7674,22 @@ pub(crate) fn completeness(frames: f64) {
         .collect();
     // SAFETY: the counts buffer's persistent mapping (COUNTS_DWORDS dwords); shaders add to it
     // while it is read, so a count may be one behind.
-    let now = unsafe { *(ready.counts_data as *const u32).add(larp_shader::emit::sites::RT_COUNTS as usize) };
-    let misses = now.wrapping_sub(LAST_MISSES.swap(now, Ordering::Relaxed));
+    let [active, masked] = std::array::from_fn(|i| {
+        let now = unsafe { (ready.counts_data as *const u32).add(MISS_AT + i).read_volatile() };
+        now.wrapping_sub(LAST_MISSES[i].swap(now, Ordering::Relaxed))
+    });
+    let misses = active.wrapping_add(masked);
     let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + u64::from(misses);
     let per = |n: u64| n as f64 / frames.max(1.0);
     let line = format!(
         "ray tracing completeness per frame: builds {:.1}, top-level builds {:.1}; instances naming no host \
-         structure {:.2}; builds refused {:.2} ({}); \
+         structure {:.2} (nonzero mask {:.2}, already masked {:.2}); builds refused {:.2} ({}); \
          without memory {:.2}, without a list {:.2}; updates without a structure {:.2}",
         per(c[C_BUILDS]),
         per(c[C_TOPS]),
         per(u64::from(misses)),
+        per(u64::from(active)),
+        per(u64::from(masked)),
         per(refused),
         if reasons.is_empty() { "none".to_owned() } else { reasons.join(", ") },
         per(c[C_NO_MEMORY]),
@@ -7357,7 +7751,14 @@ pub(crate) fn report(frames: f64) {
     }
     let delta: Vec<u32> = now.iter().zip(last.iter()).map(|(n, l)| n.wrapping_sub(*l)).collect();
     *last = now;
-    let misses = delta[larp_shader::emit::sites::RT_COUNTS as usize];
+    let misses = delta[MISS_AT].wrapping_add(delta[MISS_AT + 1]);
+    tracing::debug!(
+        "  host ray tracing: instance misses per frame by input mask: nonzero {:.2}, already masked {:.2}; \
+         CPU samples missing a BLAS pending on another list {:.2}",
+        f64::from(delta[MISS_AT]) / frames.max(1.0),
+        f64::from(delta[MISS_AT + 1]) / frames.max(1.0),
+        FOREIGN_MISSES.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0),
+    );
     let leaves: Vec<u64> = LEAVES[0].iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
@@ -7443,6 +7844,14 @@ pub(crate) fn report(frames: f64) {
             per(C_TRANSFORMS) * 48.0 / 1024.0,
         );
     }
+    let (prebuild_hits, prebuild_asked) = prebuild_counts();
+    tracing::debug!(
+        "  host ray tracing, prebuild sizes per frame (LARP_RT_BATCH_OPT {}): {:.2} answered from those kept, {:.2} \
+         asked of the driver",
+        if batch_opt() { "on" } else { "off" },
+        prebuild_hits as f64 / frames,
+        prebuild_asked as f64 / frames,
+    );
     let [host_slots, empty_slots, retired, run, unready, dispatches, none_shown] = heap_counts();
     tracing::debug!(
         "  host ray tracing: structures in view-heap slots (since the start): slots showing a host top level \
@@ -7690,9 +8099,9 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
-        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        use super::{D3DCompile, DECODE, ID3DBlob, INSTANCES, PCSTR, POSITIONS, s};
 
-        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES)] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: static source string and entry/target literals live for the call.
