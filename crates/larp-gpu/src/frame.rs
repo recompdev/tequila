@@ -95,6 +95,22 @@ fn sleep_then_spin(deadline: Instant, adaptive_us: Option<&AtomicU64>) -> Durati
     }
 }
 
+/// Rebase a clock's phase on a missed tick (`LARP_FLIP_REBASE`, default on;
+/// `=0` keeps the boot-time grid). With the grid fixed, a frame that ends
+/// past its tick returns at once but the next deadline is still the grid's
+/// next point, however soon: a 45 ms spike at a 60 FPS cap shows as
+/// 16.7 -> 45 -> 5 -> 16.7 ms, a second jolt after the first. Rebased, the
+/// clock's origin moves to the late flip, so the next one comes a whole
+/// interval after it: one step back to the cap and no short frame. Below the
+/// cap every flip misses and returns at once either way (no latency added).
+/// Only blocking waits rebase; a poll (time-out shorter than an interval)
+/// and a time-out never move the clock.
+fn flip_rebase() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| default_on(std::env::var("LARP_FLIP_REBASE").ok().as_deref()));
+    *ON
+}
+
 #[derive(Clone, Copy)]
 struct Clock {
     start: Instant,
@@ -102,6 +118,8 @@ struct Clock {
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
     earliest: Option<Instant>,
+    /// Move `start` to a missed tick's deadline ([`flip_rebase`]).
+    rebase: bool,
 }
 
 struct FrameWait {
@@ -135,8 +153,14 @@ impl Clock {
             deadline = deadline.max(self.earliest.unwrap_or(now).min(timeout));
             self.earliest = Some(deadline + self.interval - self.interval / 4);
         }
+        let tick = tick - u64::from(missed);
+        if missed && self.rebase && limit >= self.interval {
+            // The next tick is a whole interval after this late one.
+            self.start = deadline;
+            self.first = tick;
+        }
         FrameWait {
-            tick: tick - u64::from(missed),
+            tick,
             deadline,
             timed_out: false,
             smooth,
@@ -209,8 +233,9 @@ impl FrameClock {
     fn restart(&mut self, interval: Duration) {
         // A new interval starts from now, after the last tick handed out.
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-        let clock = Clock { start: Instant::now(), interval, first, earliest: None };
+        let clock = Clock { start: Instant::now(), interval, first, earliest: None, rebase: flip_rebase() };
         self.timer = Some([clock; LAST.len()]);
+        crate::reflex::frame_limit(interval);
     }
 
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
@@ -315,11 +340,13 @@ pub(crate) extern "system" fn wait(
         let mut clocks = clock();
         let now = Instant::now();
         let clocks = clocks.timer.get_or_insert_with(|| {
+            crate::reflex::frame_limit(SIXTIETH);
             [Clock {
                 start: now,
                 interval: SIXTIETH,
                 first: 0,
                 earliest: None,
+                rebase: flip_rebase(),
             }; LAST.len()]
         });
         let event = &mut clocks[index];
@@ -365,11 +392,18 @@ pub(crate) extern "system" fn wait(
         crate::cardmem::pressure_tick(frame);
         mip_limits::frame();
         crate::stall::start();
-        crate::reflex::submit_begin();
+        // The frame is taken here; its submission is marked as beginning
+        // after the flip's wait below, so the pacer's sleep is not counted
+        // as the title's submission.
+        crate::reflex::frame_origin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
         }
+    } else if !origin && hr == S_OK {
+        // The blocking wait before the present (the flip) has slept: the
+        // frame's submission begins now, as Reflex is to count it.
+        crate::reflex::submit_begin();
     }
     #[cfg(feature = "diagnostics")]
     tracing::trace!(
@@ -437,13 +471,127 @@ mod tests {
             interval: Duration::from_millis(10),
             first: 40,
             earliest: None,
+            rebase: false,
+        }
+    }
+
+    fn rebasing_clock() -> Clock {
+        Clock { rebase: true, ..test_clock() }
+    }
+
+    /// Flips for frames of `work` each, a flip waiting out its deadline:
+    /// the times between consecutive flips.
+    fn flip_gaps(mut clock: Clock, work: &[Duration], smooth: bool) -> Vec<Duration> {
+        let mut now = clock.start;
+        let mut last = clock.first;
+        let mut flips = vec![now];
+        for &w in work {
+            now += w;
+            let wait = clock.plan(now, last, Duration::from_millis(100), smooth);
+            assert!(!wait.timed_out);
+            assert!(wait.tick > last, "a tick repeats");
+            assert!(wait.deadline >= now);
+            now = wait.deadline;
+            last = wait.tick;
+            flips.push(now);
+        }
+        flips.windows(2).map(|f| f[1] - f[0]).collect()
+    }
+
+    #[test]
+    fn flip_rebase_switch_is_default_on() {
+        assert!(default_on(None));
+        assert!(!default_on(Some("0")));
+        assert!(!default_on(Some("off")));
+    }
+
+    #[test]
+    fn a_spike_at_the_cap_recovers_in_one_step_with_no_short_frame() {
+        let us = Duration::from_micros;
+        let interval = SIXTIETH;
+        // At a 60 FPS cap with 10 ms frames, one of 45 ms, then 10 ms again.
+        let mut work = vec![us(10_000); 4];
+        work.push(us(45_000));
+        work.extend([us(10_000); 6]);
+        for smooth in [false, true] {
+            let gaps = flip_gaps(Clock { interval, ..rebasing_clock() }, &work, smooth);
+            for (i, &gap) in gaps.iter().enumerate() {
+                if i == 4 {
+                    // The spike itself: as long as it took from the flip
+                    // before, and no longer.
+                    assert_eq!(gap, us(45_000), "smooth={smooth}");
+                } else {
+                    assert_eq!(gap, interval, "smooth={smooth} flip {i}: {gaps:?}");
+                }
+            }
+            // The boot-time grid shows the second jolt the rebase removes.
+            let grid = flip_gaps(Clock { interval, ..test_clock() }, &work, smooth);
+            assert!(grid.iter().any(|&g| g < interval - us(1000)), "smooth={smooth}: {grid:?}");
         }
     }
 
     #[test]
-    fn repeated_oversleep_at_90_fps_recovers_on_the_next_absolute_tick() {
+    fn a_rebased_clock_hands_out_rising_ticks_and_full_intervals_after_misses() {
+        let ms = Duration::from_millis;
+        let mut clock = rebasing_clock();
+        let start = clock.start;
+        let missed = clock.plan(start + ms(39), 41, ms(50), false);
+        assert!(!missed.timed_out);
+        assert_eq!((missed.tick, missed.deadline), (43, start + ms(39)));
+        assert_eq!((clock.start, clock.first), (start + ms(39), 43));
+        let next = clock.plan(start + ms(40), missed.tick, ms(50), false);
+        assert_eq!((next.tick, next.deadline), (44, start + ms(49)));
+        // A second miss rebases again; ticks keep rising past the old grid's.
+        let late = clock.plan(start + ms(75), next.tick, ms(50), false);
+        assert_eq!((late.tick, late.deadline), (46, start + ms(75)));
+        let after = clock.plan(start + ms(76), late.tick, ms(50), false);
+        assert_eq!((after.tick, after.deadline), (47, start + ms(85)));
+    }
+
+    #[test]
+    fn returning_from_below_the_cap_takes_one_full_interval() {
+        // GPU-bound at 35-40 FPS under a 60 FPS cap, then light again.
         let us = Duration::from_micros;
-        let mut clock = test_clock();
+        for smooth in [false, true] {
+            let work = [25_000, 28_000, 26_000, 9_000, 9_000, 9_000].map(us);
+            let gaps = flip_gaps(Clock { interval: SIXTIETH, ..rebasing_clock() }, &work, smooth);
+            // Below the cap: as the frames came, nothing added.
+            assert_eq!(gaps[..3], work[..3], "smooth={smooth}");
+            // Back at the cap: whole intervals at once.
+            assert!(gaps[3..].iter().all(|&g| g == SIXTIETH), "smooth={smooth}: {gaps:?}");
+        }
+    }
+
+    #[test]
+    fn rebase_never_moves_the_clock_for_a_poll_a_time_out_or_an_on_time_tick() {
+        let ms = Duration::from_millis;
+        let mut clock = rebasing_clock();
+        let start = clock.start;
+        // On time: no miss.
+        let on_time = clock.plan(start + ms(7), 40, ms(50), false);
+        assert_eq!((on_time.tick, on_time.deadline), (41, start + ms(10)));
+        assert_eq!((clock.start, clock.first), (start, 40));
+        // A poll that finds a missed tick returns it at once and keeps the grid.
+        let poll = clock.plan(start + ms(27), 41, ms(3), false);
+        assert!(!poll.timed_out);
+        assert_eq!((poll.tick, poll.deadline), (42, start + ms(27)));
+        assert_eq!((clock.start, clock.first), (start, 40));
+        // A time-out.
+        let out = clock.plan(start + ms(31), 43, ms(2), false);
+        assert!(out.timed_out);
+        assert_eq!((clock.start, clock.first), (start, 40));
+    }
+
+    #[test]
+    fn repeated_oversleep_at_90_fps_recovers_on_the_next_absolute_tick() {
+        for rebase in [false, true] {
+            repeated_oversleep_at_90_fps(rebase);
+        }
+    }
+
+    fn repeated_oversleep_at_90_fps(rebase: bool) {
+        let us = Duration::from_micros;
+        let mut clock = Clock { rebase, ..test_clock() };
         clock.interval = us(11_111);
         let mut now = clock.start;
         let mut margin = SPIN_MARGIN;
@@ -503,8 +651,8 @@ mod tests {
         // missed its tick, so neither mode waits and both hand out the same
         // spacing as the frames themselves.
         let us = Duration::from_micros;
-        for smooth in [false, true] {
-            let mut clock = test_clock();
+        for (smooth, rebase) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut clock = Clock { rebase, ..test_clock() };
             clock.interval = SIXTIETH;
             let mut now = clock.start;
             let mut last = clock.first;
@@ -520,10 +668,10 @@ mod tests {
 
     #[test]
     fn absolute_deadlines_do_not_drift_or_repeat_a_tick() {
-        let mut clock = test_clock();
-        let start = clock.start;
-        let limit = Duration::from_millis(50);
-        for smooth in [false, true] {
+        for (smooth, rebase) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut clock = Clock { rebase, ..test_clock() };
+            let start = clock.start;
+            let limit = Duration::from_millis(50);
             let first = clock.plan(start + Duration::from_millis(7), 40, limit, smooth);
             assert_eq!(first.smooth, smooth);
             assert_eq!(first.tick, 41);
@@ -531,6 +679,7 @@ mod tests {
             let next = clock.plan(first.deadline - Duration::from_micros(1), 41, limit, smooth);
             assert_eq!(next.tick, 42);
             assert_eq!(next.deadline, start + Duration::from_millis(20));
+            assert_eq!((clock.start, clock.first), (start, 40));
         }
     }
 
@@ -601,7 +750,13 @@ mod tests {
 
     #[test]
     fn short_polls_keep_their_timeout_and_never_rebase_the_clock() {
-        let mut clock = test_clock();
+        for rebase in [false, true] {
+            short_polls_keep_their_timeout(rebase);
+        }
+    }
+
+    fn short_polls_keep_their_timeout(rebase: bool) {
+        let mut clock = Clock { rebase, ..test_clock() };
         let start = clock.start;
         let now = start + Duration::from_millis(27);
         for limit in [Duration::ZERO, Duration::from_millis(2)] {

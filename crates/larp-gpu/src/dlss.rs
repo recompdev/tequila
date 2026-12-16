@@ -172,11 +172,13 @@ pub fn native_available() -> bool {
 const NATIVE: f32 = 0.98;
 const QUALITY: f32 = 2.0 / 3.0;
 
-/// The host upscaler's Auto choice, shared with the F10 value label.
+/// The host upscaler's Auto choice, shared with the F10 value label:
+/// Quality (2/3) on both profiles. Series X once took Performance (0.5:
+/// 540p rendered for a 1080p display, visibly soft); an explicit
+/// `upscaler_scale` still picks any other.
 pub const fn default_scale(console: Console) -> f32 {
     match console {
-        Console::SeriesS => QUALITY,
-        Console::SeriesX => 0.5,
+        Console::SeriesS | Console::SeriesX => QUALITY,
     }
 }
 
@@ -2413,11 +2415,11 @@ mod tests {
                     TAKEN.store(selection, Relaxed);
                     f32::from_bits(selection as u32)
                 };
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(take(), QUALITY);
                 let (w, h, expected) = if series_s {
                     (1920, 1080, (1280, 720))
                 } else {
-                    (3840, 2160, (1920, 1088))
+                    (3840, 2160, (2560, 1440))
                 };
                 assert_eq!(render_size(w, h), expected);
                 for explicit in [0.77, 2.0 / 3.0, 0.58, 1.0 / 3.0, 0.5] {
@@ -2431,8 +2433,19 @@ mod tests {
                     assert_eq!(take(), 1.0);
                 }
                 ask_scale(None);
-                assert_eq!(take(), if series_s { QUALITY } else { 0.5 });
+                assert_eq!(take(), QUALITY);
                 assert_eq!(render_size(w, h), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn both_profiles_default_to_quality_not_performance() {
+        for console in [Console::SeriesS, Console::SeriesX] {
+            assert_eq!(super::default_scale(console), QUALITY);
+            for backend in [DLSS, FSR, XESS] {
+                let selection = super::request_for(console, backend, super::DEFAULT, Some((1920, 1080)));
+                assert_eq!(f32::from_bits(selection as u32), QUALITY, "{console:?} {backend}");
             }
         }
     }

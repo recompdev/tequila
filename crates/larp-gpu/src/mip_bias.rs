@@ -1,6 +1,10 @@
-//! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
-//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
-//! empty: the title's own bias, the descriptor untouched.
+//! `LARP_MIP_BIAS`: a texture LOD bias added to the samplers the title makes
+//! (`CreateSampler` and `CreateSamplerX`). Unset or empty: `stable` (below),
+//! which is exactly 0 at native resolution (1.0x, DLAA, the title's own
+//! TAAU), so a native picture's samplers are untouched, and sharpens
+//! textures the upscalers would otherwise leave at the render size's mips.
+//! `off` (or any value that is not a mode or a number): the title's own
+//! bias, the descriptor untouched.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -77,10 +81,23 @@ pub(crate) fn parse(value: &str) -> Mode {
     }
 }
 
+/// The mode when `LARP_MIP_BIAS` is unset or empty: Tequila's own
+/// `log2(render/display)` that never stacks on a title bias, 0 at native.
+pub(crate) const DEFAULT: Mode = Mode::Stable;
+
+/// The mode a `LARP_MIP_BIAS` value configures: [`DEFAULT`] when unset or
+/// empty, else what it names ([`parse`]; `off` and anything unreadable: off).
+pub(crate) fn configured(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        None | Some("") => DEFAULT,
+        Some(v) => parse(v),
+    }
+}
+
 /// The mode configured by `LARP_MIP_BIAS` at startup.
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
+    *MODE.get_or_init(|| configured(std::env::var(SWITCH).ok().as_deref()))
 }
 
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
@@ -220,10 +237,13 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(crate::sampler::console(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with the switch's offset on its bias. Off:
+/// `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
-    let mode = mode();
+    adjust_with(mode(), desc)
+}
+
+fn adjust_with(mode: Mode, desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
@@ -378,20 +398,57 @@ mod tests {
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
     }
 
-    /// Off (the default) hands the description back as it came.
     #[test]
-    fn unset_leaves_the_descriptor_alone() {
-        if mode() != Mode::Off {
-            return; // the environment sets it
+    fn unset_or_empty_is_stable_and_off_opts_out() {
+        assert_eq!(configured(None), Mode::Stable);
+        assert_eq!(configured(Some("")), Mode::Stable);
+        assert_eq!(configured(Some("  ")), Mode::Stable);
+        for off in ["off", "OFF", " false ", "no", "none"] {
+            assert_eq!(configured(Some(off)), Mode::Off, "{off}");
         }
+        assert_eq!(configured(Some("auto")), Mode::Auto);
+        assert_eq!(configured(Some("-1")), Mode::Offset(-1.0));
+    }
+
+    /// The default is nothing at native: DLAA, 1.0x and the title's own
+    /// upscaling (no ratio) keep every bias, and only upscaling sharpens.
+    #[test]
+    fn the_default_changes_nothing_at_native_resolution() {
+        for own in [-1.0, -0.5, 0.0, 0.25, 2.0] {
+            for ratio in [None, Some(1.0), Some(1.5)] {
+                assert_eq!(offset(DEFAULT, ratio, own), 0.0, "{own} {ratio:?}");
+            }
+        }
+        let native = desc(|w| w[11] = 0.0f32.to_bits());
+        let (out, verdict) = apply(native, offset(DEFAULT, Some(1.0), native.MipLODBias));
+        assert_eq!(verdict, Verdict::Same);
+        assert_eq!(format!("{out:?}"), format!("{native:?}"));
+        // DLSS Quality at 1080p (720p render) and Performance at 4K.
+        assert!((offset(DEFAULT, Some(2.0 / 3.0), 0.0) - (-0.585)).abs() < 1e-3);
+        assert_eq!(offset(DEFAULT, Some(0.5), 0.0), -1.0);
+        // Never stacked on a title's own negative bias.
+        assert_eq!(offset(DEFAULT, Some(0.5), -0.5), 0.0);
+    }
+
+    /// Off (`LARP_MIP_BIAS=off`) hands the description back as it came.
+    #[test]
+    fn off_leaves_the_descriptor_alone() {
         for d in [
             desc(|w| w[11] = (-0.75f32).to_bits()),
             desc(|w| w[16] = 4),
             desc(|w| w[3] = 0),
+            desc(|_| ()),
         ] {
-            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
+            assert_eq!(format!("{:?}", adjust_with(Mode::Off, d)), format!("{d:?}"));
         }
-        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
+    }
+
+    /// The configured mode as the environment has it: the default unless set.
+    #[test]
+    fn the_configured_mode_defaults_to_stable() {
+        if std::env::var_os(SWITCH).is_none() {
+            assert_eq!(mode(), Mode::Stable);
+        }
     }
 
     #[test]
