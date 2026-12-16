@@ -24,20 +24,29 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
-/// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
-/// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
+/// A call below this weight (steps and 64 KiB units of bytes) is not split
+/// (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`). Defaults to [`DEFAULT_MIN_WEIGHT`]
+/// on every CPU (W4E; before, 512 on <=16T and 256 above). [`cut_bounds_with`]
+/// keeps the lower threshold from sending slivers on their own.
 fn min_weight() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| {
-                let logical = crate::host::effective_frame_threads();
-                if logical <= 16 { 512 } else { 256 }
-            })
-    })
+    *MIN.get_or_init(|| parse_min_weight(std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT").ok().as_deref()))
+}
+
+/// Open-world Series X 4K A/B (W3): 128 cut `prep_other` hitches by 87-89%
+/// against 256/512, with no extra `thin_wait`.
+const DEFAULT_MIN_WEIGHT: u64 = 128;
+
+fn parse_min_weight(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MIN_WEIGHT)
+}
+
+/// The least weight a group may have to be sent on its own: a quarter of
+/// the call threshold, or an eighth of the call, whichever is more. A sliver
+/// sent alone costs its own submission (and its own wait for translation,
+/// `thin_wait`) while barely moving any work ahead.
+fn group_floor(threshold: u64, total: u64) -> u64 {
+    (threshold / 4).max(total >> 3)
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -466,6 +475,8 @@ fn cut_bounds_with(
     let mut prefix = Prefix::default();
     let mut covered = 0;
     let mut tries = 0;
+    let floor = group_floor(threshold, total);
+    let mut cut_at = 0u64;
     for j in 1..n {
         weight += sums[j - 1].weight;
         if remaining == 0 {
@@ -474,11 +485,21 @@ fn cut_bounds_with(
         if weight < total >> remaining {
             continue;
         }
+        // W4E: no sliver goes alone. A cut here would leave a tail under the
+        // floor, as would every later one: send the rest with this group.
+        if total - weight < floor {
+            break;
+        }
+        // The group since the last cut is a sliver: grow it first.
+        if weight - cut_at < floor {
+            continue;
+        }
         prefix.take(&sums[covered..j]);
         covered = j;
         match rest_reason(&prefix, &sums[j..]) {
             None => {
                 bounds.push(j);
+                cut_at = weight;
                 while remaining != 0 && weight >= total >> remaining {
                     remaining -= 1;
                 }
@@ -1023,6 +1044,29 @@ mod tests {
         lists[0].weight += 1;
         assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 3]);
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
+    }
+
+    #[test]
+    fn min_weight_defaults_to_128_and_keeps_explicit_values() {
+        assert_eq!(parse_min_weight(None), 128);
+        assert_eq!(parse_min_weight(Some("")), 128);
+        assert_eq!(parse_min_weight(Some("junk")), 128);
+        assert_eq!(parse_min_weight(Some(" 512 ")), 512);
+        assert_eq!(parse_min_weight(Some("256")), 256);
+        assert_eq!(parse_min_weight(Some("0")), 0);
+    }
+
+    #[test]
+    fn slivers_are_never_sent_as_their_own_group() {
+        let sums = |w: &[u64]| w.iter().map(|&weight| Summary { weight, ..Summary::default() }).collect::<Vec<_>>();
+        // A heavy list followed by a sliver: the cut would leave a 2-weight tail alone.
+        assert_eq!(cut_bounds_with(&sums(&[10, 200, 2]), 3, 128, || unreachable!()), Cuts::Fallback);
+        // A sliver between two halves joins the last group.
+        assert_eq!(cut_bounds_with(&sums(&[100, 2, 100]), 3, 128, || false), Cuts::Split(vec![0, 1, 3]));
+        // Balanced calls at the new 128 default still split three ways.
+        assert_eq!(cut_bounds_with(&sums(&[32, 32, 64]), 3, 128, || false), Cuts::Split(vec![0, 1, 2, 3]));
+        assert_eq!(group_floor(128, 128), 32);
+        assert_eq!(group_floor(128, 1024), 128);
     }
 
     #[test]

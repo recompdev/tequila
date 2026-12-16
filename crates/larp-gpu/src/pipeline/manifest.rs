@@ -285,6 +285,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PLACED_RECLAIM",
     "LARP_SMALL_CARD_HEADROOM",
     "LARP_REFLEX_FRAME_LIMIT",
+    // Wave 4: host memory commit, allocator retirement and idle trimming of
+    // `Pool::Bind` spares change memory residency only.
+    "LARP_XMEM_LAZY_COMMIT",
+    "LARP_ALLOCATOR_RETIRE",
+    "LARP_SPARE_IDLE_TRIM",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1077,6 +1082,7 @@ mod tests {
             "LARP_UPLOAD_OVERLAP", "LARP_BUFFER_COPY_UNGATED",
             "LARP_DEFER_POOL_RESET", "LARP_PLACED_RECLAIM",
             "LARP_SMALL_CARD_HEADROOM", "LARP_REFLEX_FRAME_LIMIT",
+            "LARP_XMEM_LAZY_COMMIT", "LARP_ALLOCATOR_RETIRE", "LARP_SPARE_IDLE_TRIM",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1091,6 +1097,7 @@ mod tests {
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
+            "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");

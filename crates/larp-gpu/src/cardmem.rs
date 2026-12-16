@@ -715,24 +715,22 @@ fn placement_room() -> u64 {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`). On by default on every
+/// card (W4E): with the Wave 3 `poolheap` delta protection for
+/// `R11G11B10_FLOAT` the shared copies render clean, and a 12 to 16 GB card
+/// saves about 2.5 GiB. Before W4E only cards under [`SHARE_UNDER`] shared.
+/// `LARP_ALIAS_SHARE=0` (or `off`, `false`, `no`) keeps a host copy of its
+/// own for each resource, whatever the card. Read once, for the run: a pool
+/// laid out is not taken apart.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| share_asked(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()));
+    *ON
+}
+
+/// [`share_pool`]'s reading of `LARP_ALIAS_SHARE`: on unless explicitly off.
+fn share_asked(v: Option<&str>) -> bool {
+    !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -746,8 +744,9 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
+/// The budget under which a card counts as tight ([`tight_budget`], and
+/// before W4E the only cards whose alias pool host copies shared memory,
+/// [`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
@@ -947,6 +946,17 @@ mod tests {
         for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
+        }
+    }
+
+    #[test]
+    fn alias_sharing_defaults_on_with_an_explicit_opt_out() {
+        assert!(share_asked(None));
+        assert!(share_asked(Some("1")));
+        assert!(share_asked(Some("")));
+        assert!(share_asked(Some("on")));
+        for off in ["0", "off", "OFF", " false ", "no"] {
+            assert!(!share_asked(Some(off)), "{off:?}");
         }
     }
 

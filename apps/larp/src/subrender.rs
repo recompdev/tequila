@@ -328,8 +328,11 @@ mod tests {
         assert_eq!(asked_with(8, None, Some("1"), None, None), None);
         assert_eq!(asked_with(8, None, Some("true"), None, None), None);
         assert_eq!(asked_with(8, None, Some("1"), Some("1"), None), Some(8));
-        assert_eq!(asked_with(8, None, None, None, None), Some(8));
+        // Unset workers behaves as `auto`: async compute defaults on, so 5 workers.
+        assert_eq!(asked_with(8, None, None, None, None), None);
         assert_eq!(asked_with(8, None, Some("0"), None, None), Some(8));
+        assert_eq!(asked_with(8, None, Some("off"), None, None), Some(8));
+        assert_eq!(asked_with(8, None, None, Some("1"), None), Some(8));
         // Explicit worker counts always take precedence.
         assert_eq!(asked_with(8, Some("5"), Some("0"), None, None), None);
         assert_eq!(asked_with(8, Some("6"), Some("1"), None, None), Some(6));
@@ -353,6 +356,8 @@ mod tests {
         assert_eq!(asked_with(8, Some("auto"), Some("1"), None, Some(false)), Some(8));
         assert_eq!(asked_with(8, Some("auto"), None, None, Some(true)), None);
         assert_eq!(asked_with(8, None, Some("1"), None, Some(false)), Some(8));
+        assert_eq!(asked_with(8, None, None, None, Some(false)), Some(8));
+        assert_eq!(asked_with(8, None, None, None, Some(true)), None);
         assert_eq!(asked_with(8, Some("6"), None, None, Some(false)), Some(6));
     }
 
@@ -5260,11 +5265,15 @@ fn asked_with(
     one_queue_env: Option<&str>,
     title_async: Option<bool>,
 ) -> Option<usize> {
+    // W4E default: unset behaves as `auto`. Hardware async compute is on by default
+    // (`larp_gpu::queues::async_compute`), so keep the title's 5 workers and its async
+    // queue unless async compute is off (`LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`, or
+    // the title's own setting), in which case take every worker.
     let Some(raw) = workers else {
-        if env_truthy(async_compute_env) && !env_truthy(one_queue_env) && title_async != Some(false) {
+        if async_compute_active(async_compute_env, one_queue_env, title_async) {
             tracing::info!(
-                "recording threads: LARP_ASYNC_COMPUTE explicitly requested with LARP_SUBRENDER_WORKERS unset; \
-                 keeping {BUILT} workers so hardware async compute stays active (1 render + 5*2 = 11 <= 12 context slots)"
+                "recording threads: LARP_SUBRENDER_WORKERS unset (auto); keeping {BUILT} workers so hardware \
+                 async compute stays active (1 render + 5*2 = 11 <= 12 context slots)"
             );
             return None;
         }
@@ -5303,8 +5312,8 @@ fn asked_with(
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8` or `auto`), else `most`
-/// (or `5` when `LARP_ASYNC_COMPUTE=1` is explicitly set).
+/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8` or `auto`; unset is `auto`):
+/// `5` while async compute is active (the default), else `most`.
 fn asked(most: usize) -> Option<usize> {
     let workers = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
