@@ -62,14 +62,14 @@ struct Scratch<T> {
 // the requesting CPU worker, which already has the complete source data.
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
-const SCRATCH_IDLE_MS: u64 = 10_000;
+const SCRATCH_IDLE_MS: u64 = 2_000;
 /// With this much card memory left under the budget the pool grows to
 /// [`SCRATCH_ARENAS_AMPLE`] (`LARP_GPU_DETILE_SCRATCH_AMPLE`, default on).
 /// Four arenas (64 MiB) were all in flight across the frames a burst of
 /// streamed levels spans (and the mip uploads a drain holds back keep
 /// theirs a drain or two longer, `crate::mips::take`): every level past
 /// them was detiled on the CPU on the storage worker instead. Idle arenas
-/// past the warm one still go after [`SCRATCH_IDLE_MS`] (`trim_idle`).
+/// past the two warm ones go after [`SCRATCH_IDLE_MS`] (`trim_idle`).
 const AMPLE_HEADROOM: u64 = 4 << 30;
 const SCRATCH_ARENAS_AMPLE: usize = 8;
 
@@ -226,13 +226,17 @@ fn output_buffer_with<T: Clone>(
     None
 }
 
+fn warm_arenas(limit: usize, over_budget: bool) -> usize {
+    if over_budget { 0 } else if limit == SCRATCH_ARENAS_AMPLE { 2 } else { 1 }
+}
+
 /// Releases idle scratch arenas beyond the warm reserve (or all idle arenas
 /// when VRAM is over budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
     let over_budget = figures.is_some_and(|f| f.over_budget());
     let limit = current_arena_limit();
-    let keep = if over_budget { 0 } else { 1 };
+    let keep = warm_arenas(limit, over_budget);
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
     drop(dropped);
 }
@@ -814,6 +818,31 @@ mod tests {
         let dropped = trim_idle_in(&pool, 2_000 + SCRATCH_IDLE_MS, 1, 0, SCRATCH_IDLE_MS);
         assert_eq!(dropped.len(), 1);
         assert!(pool.lock().unwrap().arenas.is_empty());
+    }
+
+    #[test]
+    fn ample_bursts_shrink_to_two_warm_arenas_without_reclaiming_busy_ones() {
+        let pool = Mutex::new(ScratchPool::new());
+        let limit = SCRATCH_ARENAS_AMPLE;
+        let keep = warm_arenas(limit, false);
+        assert_eq!(keep, 2);
+        assert_eq!(warm_arenas(limit, true), 0);
+        assert_eq!(warm_arenas(SCRATCH_ARENAS_MAX, false), 1);
+        let burst = |frame| {
+            (0..limit).map(|_| output_buffer_in(&pool, SCRATCH_BYTES, frame, limit, Some).unwrap()).collect::<Vec<_>>()
+        };
+        let mut held = burst(1);
+        let busy = held.pop().unwrap();
+        drop(held);
+        let trim = |now| trim_idle_in(&pool, now, limit, keep, SCRATCH_IDLE_MS).len();
+        assert_eq!(trim(100), 0);
+        assert_eq!(trim(2_099), 0);
+        assert_eq!(trim(2_100), 5);
+        drop(busy);
+        assert_eq!(trim(2_101), 0);
+        assert_eq!(trim(4_101), 1);
+        assert_eq!(pool.lock().unwrap().arenas.len(), 2);
+        assert_eq!(burst(2).len(), 8);
     }
 
     #[test]

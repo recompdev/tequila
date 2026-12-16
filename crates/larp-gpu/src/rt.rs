@@ -96,7 +96,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -220,7 +220,6 @@ fn off() -> bool {
 
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
 const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
-static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
@@ -1757,10 +1756,87 @@ mod generation_tests {
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
 static MAP: std::sync::RwLock<Option<Structures>> = std::sync::RwLock::new(None);
 
-/// The last answer of each post-build slot of the title's staging buffer (its
-/// address): the layer buffer holding the compacted size and where in its mapping. The title
-/// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
-static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMap::new());
+/// A staging address owns its last answer until the readback copy takes
+/// it, another build replaces it, or the title gives back the address.
+enum PostAnswer {
+    Off,
+    Mapped(Arc<PostBuild>, usize),
+}
+
+struct PostSlots<T>(Mutex<BTreeMap<u64, T>>);
+
+impl<T> PostSlots<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+
+    fn insert(&self, at: u64, answer: T) {
+        let old = self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(at, answer);
+        drop(old);
+    }
+
+    fn take(&self, at: u64, len: u64) -> Option<T> {
+        if len != 8 {
+            return None;
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&at)
+    }
+
+    fn release(&self, at: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        // Detach only addresses in this allocation. Never drop the last
+        // mapped resource reference under the slots lock.
+        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<_> = slots.range(at..=at.saturating_add(len - 1)).map(|(&k, _)| k).collect();
+        let removed: Vec<_> = keys.into_iter().filter_map(|k| slots.remove(&k)).collect();
+        drop(slots);
+        drop(removed);
+    }
+}
+
+static SLOTS: PostSlots<PostAnswer> = PostSlots::new();
+
+#[cfg(test)]
+mod post_slot_tests {
+    use super::{Arc, PostSlots};
+
+    #[test]
+    fn readback_transfers_the_mapping_once_and_reuse_replaces_it() {
+        let slots = PostSlots::new();
+        let post = Arc::new(1);
+        slots.insert(8, post.clone());
+        assert!(slots.take(8, 4).is_none());
+        let copy = slots.take(8, 8).unwrap();
+        assert!(slots.take(8, 8).is_none());
+        assert_eq!(Arc::strong_count(&post), 2);
+        slots.insert(8, post.clone());
+        slots.insert(8, Arc::new(2));
+        assert_eq!(Arc::strong_count(&post), 2);
+        drop(copy);
+        assert_eq!(Arc::strong_count(&post), 1);
+        assert_eq!(*slots.take(8, 8).unwrap(), 2);
+    }
+
+    #[test]
+    fn freeing_staging_memory_detaches_only_covered_unread_slots() {
+        let slots = PostSlots::new();
+        let post = Arc::new(1);
+        for at in [8, 16, 24, 32, u64::MAX] {
+            slots.insert(at, post.clone());
+        }
+        slots.release(8, 0);
+        slots.release(16, 16);
+        assert_eq!(Arc::strong_count(&post), 4);
+        assert!(slots.take(16, 8).is_none());
+        assert!(slots.take(24, 8).is_none());
+        assert!(slots.take(8, 8).is_some());
+        assert!(slots.take(32, 8).is_some());
+        slots.release(u64::MAX - 7, 16);
+        assert_eq!(Arc::strong_count(&post), 1);
+    }
+}
 
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
@@ -1769,19 +1845,14 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 /// place of the copy (the slot's bytes in title memory are not the answer when the copy is
 /// recorded).
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
-    if len != 8 {
-        return false;
+    match SLOTS.take(from as u64, len) {
+        None => return false,
+        Some(PostAnswer::Off) => l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8),
+        Some(PostAnswer::Mapped(post, at)) => {
+            l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
+            l.hold(Box::new(post));
+        }
     }
-    if off() && OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
-        l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
-        C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
-        return false;
-    };
-    l.defer_write(to as *mut u8, crate::queue::Written::Mapped(at), 8);
-    l.hold(Box::new(post));
     C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -2410,14 +2481,19 @@ fn ended(_at: u64, gone: Option<Displaced>) {
 /// locks are taken in MAP -> HEAP_SLOTS order. Retirement and resource drops
 /// happen outside both locks. Neither is held when acquiring the pager's locks.
 pub(crate) fn released(at: usize, len: usize) {
-    if made().is_none() || len == 0 {
+    if len == 0 {
         return;
     }
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    SLOTS.release(at as u64, len as u64);
+    if made().is_none() {
+        return;
+    }
+    let from = at as u64;
+    let last = from.saturating_add(len as u64 - 1);
     let ended_here: Vec<(u64, Displaced)> = {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
-        let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
+        let names: Vec<u64> = m.range(from..=last).map(|(&a, _)| a).collect();
         names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
     };
     for (name, s) in ended_here {
@@ -2712,18 +2788,18 @@ struct Block {
     arena: bool,
 }
 
-/// The blocks alive by card address, and the addresses of blocks the title's own function made
+/// The blocks alive by card address, and addresses and sizes of blocks the title's own function made
 /// where no buffer could be made (title memory: no structure is built there, and their free is
 /// the title's).
 struct Blocks {
     by_gpu: BTreeMap<u64, Block>,
-    title: BTreeSet<u64>,
+    title: BTreeMap<u64, u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Blocks {}
 
-static BLOCKS: Mutex<Blocks> = Mutex::new(Blocks { by_gpu: BTreeMap::new(), title: BTreeSet::new() });
+static BLOCKS: Mutex<Blocks> = Mutex::new(Blocks { by_gpu: BTreeMap::new(), title: BTreeMap::new() });
 
 fn blocks() -> std::sync::MutexGuard<'static, Blocks> {
     BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2801,7 +2877,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
         });
         let at = title(size);
         if at != 0 {
-            blocks().title.insert(at);
+            blocks().title.insert(at, size);
         }
         return at;
     };
@@ -2832,11 +2908,16 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
-    if at == 0 || made().is_none() {
+    if at == 0 {
+        return true;
+    }
+    if made().is_none() {
+        SLOTS.release(at, 1);
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::in_arena(at) && let len @ 1.. = crate::bvh::handed_out(at) {
+        SLOTS.release(at, len);
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -2844,10 +2925,11 @@ pub(crate) fn freed(at: u64) -> bool {
     let (block, title) = {
         let mut b = blocks();
         match b.by_gpu.remove(&at) {
-            Some(block) => (Some(block), false),
+            Some(block) => (Some(block), None),
             None => (None, b.title.remove(&at)),
         }
     };
+    SLOTS.release(at, block.as_ref().map(|b| b.len).or(title).unwrap_or(1));
     if let Some(block) = block {
         let ended_here: Vec<(u64, Displaced)> = {
             let mut m = map();
@@ -2865,7 +2947,7 @@ pub(crate) fn freed(at: u64) -> bool {
         crate::host::retire((block.resource, block.sparse));
         return false;
     }
-    if !title {
+    if title.is_none() {
         C[C_FREED_NEITHER].fetch_add(1, Ordering::Relaxed);
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3657,7 +3739,7 @@ fn answer_off(list: usize, count: u64, descs: u64) {
             }
             crate::bufobj::destination(dest as usize, 8);
             l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
-            OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
+            SLOTS.insert(dest, PostAnswer::Off);
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -6169,8 +6251,7 @@ fn give_sizes(
             if crate::regions::owned(dest as usize, 8) {
                 let from = post.data as usize + 8 * slot.index as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
-                let old = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
-                drop(old);
+                SLOTS.insert(dest, PostAnswer::Mapped(post.clone(), from));
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())

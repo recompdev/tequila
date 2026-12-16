@@ -308,25 +308,14 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 
 /// Whether the pools' heaps hold enough free space for their textures to be
 /// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
-/// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
-/// worth and a quarter of the heaps, the free space is stranded in heaps
-/// that hold a few textures each. With the card past its target
-/// (`card_over`), the quarter is not waited for: the streaming pressure
-/// thins textures then.
+/// heaps, `taken` of them in pieces. Wait for two blocks of slack and
+/// at least a sixth of the pool free. Past the card's target (`card_over`),
+/// two blocks suffice even in a mostly full pool.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
-    let tight = card_over && crate::cardmem::small_card_headroom() && crate::cardmem::tight_budget();
-    enough_slack(heaps, taken, block, card_over, tight)
-}
-
-fn enough_slack(heaps: u64, taken: u64, block: u64, card_over: bool, tight: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    let blocks = if tight && card_over { 2 } else { COMPACT_SLACK_BLOCKS };
-    block != 0 && free >= block * blocks && (card_over || free >= heaps.div_ceil(4))
+    block != 0 && free / 2 >= block && (card_over || free >= heaps.div_ceil(6))
 }
-
-/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
-const COMPACT_SLACK_BLOCKS: u64 = 3;
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
@@ -404,7 +393,7 @@ mod tests {
         assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
         assert!(super::compaction_wanted(37 * B, 16 * B, B, false));
-        // Three heaps free of forty: under a quarter.
+        // Three heaps free of forty: under a sixth.
         assert!(!super::compaction_wanted(40 * B, 37 * B, B, false));
         // No heaps, or an allocator not made.
         assert!(!super::compaction_wanted(0, 0, B, false));
@@ -415,12 +404,12 @@ mod tests {
     #[test]
     fn past_the_cards_target_the_slack_alone_decides() {
         const B: u64 = 32 << 20;
-        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
-        let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
+        // Just under one sixth of the pool is free.
+        let (heaps, taken) = (31 * B, 26 * B);
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
         // The allocator's own slack is never moved for.
-        assert!(!super::enough_slack(40 * B, 38 * B, B, true, false));
+        assert!(!super::compaction_wanted(40 * B, 38 * B + 1, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
@@ -502,12 +491,19 @@ mod tests {
     }
 
     #[test]
-    fn tight_budget_compacts_two_blocks_only_under_pressure() {
-        let b = BLOCK_COMPACT;
-        assert!(enough_slack(40 * b, 38 * b, b, true, true));
-        assert!(!enough_slack(40 * b, 38 * b, b, true, false));
-        assert!(!enough_slack(4 * b, 2 * b, b, false, true));
-        assert!(!enough_slack(40 * b, 39 * b, b, true, true));
+    fn two_blocks_and_one_sixth_are_both_required_before_pressure() {
+        for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
+            assert!(!compaction_wanted(8 * b, 6 * b + 1, b, false));
+            assert!(compaction_wanted(8 * b, 6 * b, b, false));
+            assert!(compaction_wanted(12 * b, 10 * b, b, false));
+            assert!(!compaction_wanted(12 * b + 1, 10 * b + 1, b, false));
+            assert!(compaction_wanted(40 * b, 38 * b, b, true));
+            assert!(!compaction_wanted(40 * b, 39 * b, b, true));
+        }
+        let pool = 3 << 30;
+        assert!(compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false));
+        assert!(!compaction_wanted(pool, pool - (512 << 20) + 1, BLOCK_STREAMING, false));
+        assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true));
     }
 
     #[test]
@@ -533,8 +529,8 @@ mod tests {
 
     #[test]
     fn launch_block_allows_compaction_after_a_budget_drop() {
-        // #871: the budget fell to 9864 MiB with 10195 MiB in use. The
-        // original 128 MiB blocks left 375 MiB just below the slack gate.
+        // #871: the budget fell to 9864 MiB with 10195 MiB in use.
+        // 375 MiB free now clears the slack gate even for 128 MiB blocks.
         let launch = crate::cardmem::Figures {
             budget: 11175 << 20,
             system: 11175 << 20,
@@ -543,7 +539,7 @@ mod tests {
         let block = select_block_size(None, Some(launch), 0);
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
     }
 
     #[test]

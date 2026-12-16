@@ -477,6 +477,8 @@ const POOL_MIN_SHIFT: u32 = 12;
 const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
+const POOL_WARM_BYTES: usize = 16 << 20;
+const POOL_IDLE_MS: u64 = 10_000;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
 /// the largest.
@@ -490,15 +492,18 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
     bytes: usize,
+    // First idle sweep since the last take or return. No clock read per request.
+    idle_since: Option<u64>,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0, idle_since: None }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        self.idle_since = None;
         let at = self.free.get_mut(class)?.pop()?;
         self.bytes -= cap;
         Some(at)
@@ -507,6 +512,7 @@ impl Pool {
     /// Keeps the block at `at` of `class` for a later buffer; false (the
     /// caller frees it) when the pool holds [`POOL_BYTES`] already.
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        self.idle_since = None;
         if self.bytes + cap > POOL_BYTES {
             return false;
         }
@@ -514,6 +520,42 @@ impl Pool {
         free.push(at);
         self.bytes += cap;
         true
+    }
+
+    // Detach large classes first. Only blocks returned by their last owner
+    // are in the free lists. Keep smaller blocks ready for the next burst.
+    fn trim_idle(&mut self, now: u64) -> Vec<(usize, Vec<usize>)> {
+        let mut removed = Vec::new();
+        if self.bytes <= POOL_WARM_BYTES || now.saturating_sub(*self.idle_since.get_or_insert(now)) < POOL_IDLE_MS {
+            return removed;
+        }
+        for (class, free) in self.free.iter_mut().enumerate().rev() {
+            if self.bytes <= POOL_WARM_BYTES {
+                break;
+            }
+            if free.is_empty() {
+                continue;
+            }
+            let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
+            let count = (self.bytes - POOL_WARM_BYTES).div_ceil(cap).min(free.len());
+            let blocks = if count == free.len() { std::mem::take(free) } else { free.split_off(free.len() - count) };
+            self.bytes -= count * cap;
+            removed.push((cap, blocks));
+        }
+        removed
+    }
+}
+
+/// Called on the heap release worker. Deallocate outside the pool lock.
+pub(crate) fn trim_idle_read_pool() {
+    let removed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(crate::host::now_ms());
+    for (cap, blocks) in removed {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
+        for at in blocks {
+            // SAFETY: for_read allocated this class with this layout. Detaching
+            // the returned block under the lock transfers sole ownership here.
+            unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        }
     }
 }
 
@@ -2978,7 +3020,7 @@ impl Stored {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| (target / 48).clamp(128 << 20, 256 << 20))
 }
 
 #[derive(Clone, Copy)]
@@ -3087,8 +3129,16 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    SUBMITTING.set(true);
     maintenance::submit(crate::frame::current());
+    SUBMITTING.set(false);
     trace::tick();
+}
+
+// Even if the placement worker cannot start, its preventive scan must
+// never take allocator locks in maintenance::submit's inline fallback.
+thread_local! {
+    static SUBMITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 mod maintenance;
@@ -3154,10 +3204,10 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, submit places textures under pressure, outside the handles
-// lock. LARP_COMPACT_TEXTURES=worker tests background placement under the
-// same pressure policy. Both publish on submit. 0 disables compaction,
-// and always forces fragmentation checks even without pressure.
+// By default, the worker checks fragmentation above 65% of budget and
+// places textures outside the handles lock. LARP_COMPACT_TEXTURES=sync
+// waits for placement pressure. Both publish on submit. 0 disables
+// compaction, and always forces checks even without pressure.
 
 /// The most bytes and textures moved at one look under VRAM pressure.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
@@ -3258,15 +3308,29 @@ fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, ove
     destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
 }
 
+// Start preventive work earlier only on the worker. Preserve tighter
+// thresholds for small budgets, upscalers and explicit synchronous mode.
+fn scan_threshold(mode: CompactionMode, budget: u64, placement: u64) -> u64 {
+    if mode == CompactionMode::Worker {
+        placement.min((u128::from(budget) * 65 / 100) as u64)
+    } else {
+        placement
+    }
+}
+
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 fn sparse_heaps() -> Option<SparseHeaps> {
-    let always = match current_compaction_mode() {
+    let mode = current_compaction_mode();
+    let always = match mode {
         CompactionMode::Off => return None,
+        CompactionMode::Worker if SUBMITTING.get() => return None,
         CompactionMode::UnderPressure | CompactionMode::Worker => false,
         CompactionMode::Always => true,
     };
-    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let figures = crate::cardmem::figures().map(|f| {
+        (f, scan_threshold(mode, f.budget, crate::cardmem::compaction_threshold(f)))
+    });
     let card_over = compaction_pressure(figures, always)?;
     let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
@@ -5073,10 +5137,26 @@ mod kept_limit_tests {
         use super::movable_pools;
         const B: u64 = 32 << 20;
         assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
-        assert!(!movable_pools(8 * B, 6 * B, B, B, true));
+        assert!(!movable_pools(8 * B, 7 * B, B, B, true));
+        assert!(movable_pools(8 * B, 6 * B, B, B, true));
         assert!(!movable_pools(40 * B, 37 * B, B, B, false));
         assert!(movable_pools(40 * B, 37 * B, B, B, true));
         assert!(movable_pools(8 * B, 4 * B, B, B, false));
+    }
+
+    #[test]
+    fn worker_checks_fragmentation_past_65_percent_without_loosening_sync_or_pressure() {
+        use super::scan_threshold;
+        let f = card(16 * GIB, 0).unwrap();
+        let placement = compaction_threshold_for(f, false);
+        let threshold = scan_threshold(CompactionMode::Worker, f.budget, placement);
+        assert_eq!(threshold, f.budget * 65 / 100);
+        assert_eq!(scan_threshold(CompactionMode::UnderPressure, f.budget, placement), placement);
+        assert_eq!(scan_threshold(CompactionMode::Worker, f.budget, 0), 0);
+        let scan = |used| compaction_pressure(Some((Figures { used, ..f }, threshold)), false);
+        assert_eq!(scan(threshold), None);
+        assert_eq!(scan(threshold + 1), Some(false));
+        assert_eq!(scan(f.target() + 1), Some(true));
     }
 
     #[test]
@@ -5107,9 +5187,9 @@ mod kept_limit_tests {
         let default = KeptCap::parse(None, None);
         let high = card(24 * GIB, 8 * GIB);
         assert_eq!(default.limit(card(2 * GIB, 0), 0, 0), 128 << 20);
-        assert_eq!(default.limit(card(8 * GIB, 0), 0, 0), (7936 << 20) / 24);
-        assert_eq!(default.limit(high, 0, 0), 512 << 20);
-        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), 512 << 20);
+        assert_eq!(default.limit(card(8 * GIB, 0), 0, 0), (7936 << 20) / 48);
+        assert_eq!(default.limit(high, 0, 0), 256 << 20);
+        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), 256 << 20);
         assert_eq!(KeptCap::parse(Some("0"), Some("4")).limit(high, 0, 0), 0);
         let manual = KeptCap::parse(Some(" 6144 "), Some("2"));
         assert_eq!(manual.limit(high, 0, 0), 6 * GIB);
@@ -5127,7 +5207,7 @@ mod kept_limit_tests {
         let small = card(6 * GIB, 0);
         let base = KeptCap::Default.limit(small, 0, 0);
         assert_eq!(auto.limit(small, 0, 2 * GIB), base);
-        assert_eq!(auto.limit(card(24 * GIB, 22 * GIB), 0, 4 * GIB), 512 << 20);
+        assert_eq!(auto.limit(card(24 * GIB, 22 * GIB), 0, 4 * GIB), 256 << 20);
         assert_eq!(auto.limit(card(0, 0), GIB, 4 * GIB), 0);
         assert_eq!(auto.limit(None, GIB, 4 * GIB), 0);
         assert_eq!(KeptCap::Manual(GIB).limit(None, GIB, GIB), 0);
@@ -5157,7 +5237,7 @@ mod kept_limit_tests {
         assert_eq!(auto.limit(drift, 0, limit), limit);
         assert!(auto.limit(card(24 * GIB, 16 * GIB + limit), limit, limit) >= limit);
         assert_eq!(auto.limit(card(24 * GIB, 23 * GIB), GIB, limit), GIB);
-        assert_eq!(auto.limit(card(24 * GIB, 25 * GIB), 0, limit), 512 << 20);
+        assert_eq!(auto.limit(card(24 * GIB, 25 * GIB), 0, limit), 256 << 20);
     }
 }
 
@@ -5194,6 +5274,35 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn idle_sweep_releases_largest_classes_first_and_restarts_on_activity() {
+        let mut pool = Pool::new();
+        let (small, cap) = class_of(8 << 20).unwrap();
+        for at in 1..=4 {
+            assert!(pool.give(small, cap, at));
+        }
+        let (large, big) = class_of(64 << 20).unwrap();
+        assert!(pool.give(large, big, 5));
+        assert!(pool.trim_idle(100).is_empty());
+        assert!(pool.trim_idle(10_099).is_empty());
+        assert_eq!(pool.take(small, cap), Some(4));
+        assert!(pool.trim_idle(10_100).is_empty());
+        assert!(pool.give(small, cap, 4));
+        assert!(pool.trim_idle(20_100).is_empty());
+        assert!(pool.trim_idle(30_099).is_empty());
+        assert_eq!(pool.trim_idle(30_100), [(big, vec![5]), (cap, vec![3, 4])]);
+        assert_eq!(pool.bytes, 16 << 20);
+        assert!(pool.trim_idle(u64::MAX).is_empty());
+        assert_eq!(pool.take(large, big), None);
+        assert_eq!(pool.take(small, cap), Some(2));
+        assert_eq!(pool.take(small, cap), Some(1));
+        assert_eq!(pool.bytes, 0);
+        assert!(pool.give(large, big, 6));
+        assert!(pool.trim_idle(40_000).is_empty());
+        assert_eq!(pool.trim_idle(50_000), [(big, vec![6])]);
+        assert_eq!(pool.bytes, 0);
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds
