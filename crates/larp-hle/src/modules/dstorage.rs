@@ -296,6 +296,98 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // immediately, even when the worker stays parked indefinitely.
 thread_local! {
     static READER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 1)) };
+    /// The worker's current read is a texture mip (or a High/Realtime lane):
+    /// it reads through the slot's normal-priority handle.
+    static READ_FOREGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Background streaming I/O priority, after larp-more-better (GPL-3.0-or-later)
+// `LARP_DSTORAGE_LOW_IO_PRIO` / `LARP_DSTORAGE_MIP_NORMAL_PRIO`. Each worker
+// slot keeps two reopened handles per file: bulk reads go through one hinted
+// `IoPriorityHintLow`, texture mip reads through one left at normal priority,
+// so high-speed driving's mips are not starved by bulk background reads and no
+// read pays a `SetFileInformationByHandle` of its own. The title's original
+// handle keeps its default priority for serial reads.
+
+/// `FILE_IO_PRIORITY_HINT_INFO` at an eight-byte-aligned address.
+#[repr(C, align(8))]
+struct AlignedHint(windows_sys::Win32::Storage::FileSystem::FILE_IO_PRIORITY_HINT_INFO);
+
+static LOW_IO_PRIO_ACCEPTED: AtomicUsize = AtomicUsize::new(0);
+static LOW_IO_PRIO_REJECTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Wine maps I/O priority hints to nothing useful and some versions reject
+/// them; keep its handles as they are.
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// A default-on switch: unset or anything but `0` / `off` is on.
+fn enabled(value: Option<&str>) -> bool {
+    value.map(str::trim).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+fn default_on(flag: &OnceLock<bool>, name: &str) -> bool {
+    *flag.get_or_init(|| enabled(std::env::var(name).ok().as_deref()))
+}
+
+fn low_io_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !on_wine() && default_on(&ON, "LARP_DSTORAGE_LOW_IO_PRIO")
+}
+
+fn mip_normal_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    default_on(&ON, "LARP_DSTORAGE_MIP_NORMAL_PRIO")
+}
+
+/// Whether a read goes at normal I/O priority: texture mips (into a mip
+/// handle's transient buffer) and High/Realtime lanes.
+fn read_is_foreground(mip_normal: bool, class: usize, into: Option<&Destination>) -> bool {
+    mip_normal && (class >= 2 || matches!(into, Some(Destination::Buffer(_))))
+}
+
+/// Index of a worker's handle in a file's slots: two per worker (bulk, then
+/// mip) when low background priority is on, else one.
+fn reader_index(slot: usize, split: bool, foreground: bool) -> usize {
+    if split { slot * 2 + usize::from(foreground) } else { slot }
+}
+
+/// Hints a reopened bulk reader `IoPriorityHintLow`; a refusal leaves it at
+/// normal priority (counted, said once).
+fn hint_low_io_priority(reader: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
+    };
+    let hint = AlignedHint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: the reader and the aligned input live through this synchronous call.
+    let accepted = unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        )
+    } != 0;
+    let count = if accepted { &LOW_IO_PRIO_ACCEPTED } else { &LOW_IO_PRIO_REJECTED };
+    count.fetch_add(1, Ordering::Relaxed);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            accepted,
+            error = (!accepted).then(|| std::io::Error::last_os_error().to_string()),
+            "dstorage: LARP_DSTORAGE_LOW_IO_PRIO first background reader"
+        );
+    });
 }
 
 struct File {
@@ -335,12 +427,24 @@ impl File {
 
     fn reader(&self) -> &std::fs::File {
         let (slot, count) = READER_SLOT.get();
+        let split = low_io_priority_enabled();
+        let foreground = READ_FOREGROUND.get();
         let slots = self
             .slots
-            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+            .get_or_init(|| (0..reader_index(count, split, false)).map(|_| OnceLock::new()).collect());
         slots
-            .get(slot)
-            .and_then(|reader| reader.get_or_init(|| self.reopen()).as_ref())
+            .get(reader_index(slot, split, foreground))
+            .and_then(|reader| {
+                reader
+                    .get_or_init(|| {
+                        let reader = self.reopen()?;
+                        if split && !foreground {
+                            hint_low_io_priority(&reader);
+                        }
+                        Some(reader)
+                    })
+                    .as_ref()
+            })
             .unwrap_or(&self.file)
     }
 
@@ -547,6 +651,8 @@ struct Job {
     lane: u64,
     seq: u64,
     burst: bool,
+    /// The lane's priority class (low, normal, high, real-time).
+    class: usize,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -840,6 +946,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     };
     let adaptive = auto && (burst || reader < 2);
     let allow_above_normal = crate::modules::placement::effective_frame_threads() > 16;
+    let mip_normal = mip_normal_priority_enabled();
     let ready = if burst { &scheduler.burst_work } else { &scheduler.work };
     let mut current = base;
     let _ = set_worker_priority(base, burst);
@@ -883,7 +990,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             current = priority;
         }
         stats::started(job.queued);
+        READ_FOREGROUND.set(read_is_foreground(mip_normal, job.class, job.into.as_ref()));
         let result = execute(&job.request, job.into.as_ref(), next.as_ref().map(|next| (&job.request, next)));
+        READ_FOREGROUND.set(false);
         // Keep the current priority until the next job or idle transition.
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -1039,6 +1148,7 @@ impl Lanes {
             lane: id,
             seq,
             burst,
+            class,
             request,
             into,
             staging,
@@ -1405,14 +1515,26 @@ impl std::ops::Deref for QueuedRequest {
 /// writes title memory in `[at, at + len)` by address: the streaming
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
+///
+/// `LARP_DSTORAGE_FAST_EMPTY_PROBE` (default on, `0` off): with no address
+/// read alive anywhere, answer from one atomic load, so recording threads
+/// never touch `scheduler.lock()` when nothing is in flight (after
+/// larp-more-better, GPL-3.0-or-later). A zero after the last removal also
+/// acquires the completed writes.
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    if ACTIVE_ADDR_DESTS.load(Ordering::Acquire) == 0 {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    if fast_empty_probe(default_on(&FAST, "LARP_DSTORAGE_FAST_EMPTY_PROBE"), &ACTIVE_ADDR_DESTS) {
         return false;
     }
     let Some(scheduler) = scheduler() else {
         return false;
     };
     in_flight(&scheduler.lock(), at, len)
+}
+
+/// Whether the lock-free probe already answers "nothing in flight".
+fn fast_empty_probe(enabled: bool, active: &AtomicUsize) -> bool {
+    enabled && active.load(Ordering::Acquire) == 0
 }
 
 fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
@@ -1594,13 +1716,24 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    static SKIP_EMPTY: OnceLock<bool> = OnceLock::new();
+    let skip_empty = default_on(&SKIP_EMPTY, "LARP_DSTORAGE_SKIP_EMPTY_WAKE");
     let mut lanes = scheduler.lock();
+    // Flush, scheduling clocks and depth sampling still run on empty batches.
     let pushed = lanes.submit(id);
     let helper = lanes.wake_helper(pushed);
     // Workers recheck the lane predicate under this lock. Release it first
     // so a woken worker can start a read without contending with Submit.
     drop(lanes);
-    scheduler.wake_reads(pushed, helper);
+    scheduler.wake_reads(submit_wakes(pushed, skip_empty), helper);
+}
+
+/// Reads to wake for on Submit. `LARP_DSTORAGE_SKIP_EMPTY_WAKE` (default on,
+/// after larp-more-better, GPL-3.0-or-later): a batch that pushed no read
+/// wakes nobody (credit returns and finishes have their own wakes); `0`
+/// wakes every primary worker on each Submit, as upstream did.
+fn submit_wakes(pushed: usize, skip_empty: bool) -> usize {
+    if pushed == 0 && !skip_empty { usize::MAX } else { pushed }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -3199,6 +3332,41 @@ mod queue_tests {
             assert_eq!(result.map(drop), Err(INVALID_DATA), "{case}");
             assert_eq!(out, [0xa5; 8], "{case}");
         }
+    }
+
+    #[test]
+    fn fast_empty_probe_answers_without_the_lock_only_when_empty() {
+        let active = AtomicUsize::new(0);
+        assert!(fast_empty_probe(true, &active));
+        assert!(!fast_empty_probe(false, &active));
+        active.store(1, Ordering::Release);
+        assert!(!fast_empty_probe(true, &active));
+        for (value, on) in [(None, true), (Some("1"), true), (Some(" 0 "), false), (Some("off"), false), (Some("OFF"), false)] {
+            assert_eq!(enabled(value), on, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn empty_submits_skip_wakes_unless_opted_out() {
+        assert_eq!(submit_wakes(0, true), 0);
+        assert_eq!(submit_wakes(0, false), usize::MAX);
+        assert_eq!(submit_wakes(1, true), 1);
+        assert_eq!(submit_wakes(3, false), 3);
+    }
+
+    #[test]
+    fn mip_reads_take_the_normal_priority_handle() {
+        assert!(!read_is_foreground(true, 1, None));
+        assert!(!read_is_foreground(true, 0, Some(&Destination::Title)));
+        assert!(read_is_foreground(true, 2, None));
+        assert!(read_is_foreground(true, 3, Some(&Destination::Title)));
+        assert!(!read_is_foreground(false, 3, None));
+        // Two handles per worker slot when split, bulk first.
+        assert_eq!(reader_index(0, true, false), 0);
+        assert_eq!(reader_index(0, true, true), 1);
+        assert_eq!(reader_index(3, true, true), 7);
+        assert_eq!(reader_index(3, false, true), 3);
+        assert_eq!(reader_index(4, true, false), 8);
     }
 
     #[test]

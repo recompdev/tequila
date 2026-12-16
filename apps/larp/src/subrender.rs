@@ -1540,23 +1540,44 @@ mod tests {
     }
 
     #[test]
-    fn read_light_a2_dil_matches_retail_conjunction_and_handles_null() {
+    fn lighting_dil_snapshot_matches_retail_conjunction_and_null_falls_back() {
         let null_slot: usize = 0;
         // SAFETY: `null_slot` is a valid stack `usize` holding null.
-        assert_eq!(unsafe { read_light_a2_dil(&null_slot) }, 0);
+        assert_eq!(unsafe { lighting_dil_snapshot(&null_slot) }, None);
 
-        let mut backing = vec![0u8; 0x260];
+        let mut backing = vec![0u64; 0x260 / 8];
         let slot: usize = backing.as_ptr() as usize;
-        // SAFETY: `backing` covers `+0x8` (u32) and `+0x248` (u64).
+        let bytes = backing.as_mut_ptr().cast::<u8>();
+        // SAFETY: `backing` is 8-aligned and covers `+0x8` (u32) and `+0x248` (u64).
         unsafe {
-            assert_eq!(read_light_a2_dil(&slot), 0);
-            *(backing.as_mut_ptr().add(0x248) as *mut u64) = 0x1234;
-            assert_eq!(read_light_a2_dil(&slot), 0);
-            *(backing.as_mut_ptr().add(0x008) as *mut u32) = 1;
-            assert_eq!(read_light_a2_dil(&slot), 1);
-            *(backing.as_mut_ptr().add(0x248) as *mut u64) = 0;
-            assert_eq!(read_light_a2_dil(&slot), 0);
+            assert_eq!(lighting_dil_snapshot(&slot), Some(false));
+            *(bytes.add(0x248) as *mut u64) = 0x1234;
+            assert_eq!(lighting_dil_snapshot(&slot), Some(false));
+            *(bytes.add(0x008) as *mut u32) = 1;
+            assert_eq!(lighting_dil_snapshot(&slot), Some(true));
+            *(bytes.add(0x248) as *mut u64) = 0;
+            assert_eq!(lighting_dil_snapshot(&slot), Some(false));
         }
+    }
+
+    #[test]
+    fn deferred_mirror_cbv_layout_and_blend() {
+        let flags = deferred_mirror_flags(0x1234_5678);
+        assert_eq!(size_of_val(&flags), 16);
+        assert_eq!(flags.0.as_ptr().align_offset(16), 0);
+        assert_eq!(flags.0, [0x1234_5678, 0, 0, 0]);
+
+        let weights = [0.125, 0.25, 0.5, 1.0, 2.0];
+        let mut taus = [4.0, 2.0].into_iter();
+        let blend = deferred_mirror_blend(weights, 1.0, || taus.next().unwrap(), f32::exp);
+        assert_eq!(taus.next(), None);
+        assert_eq!(size_of_val(&blend), 48);
+        assert_eq!(blend.0.as_ptr().align_offset(16), 0);
+        assert_eq!(&blend.0[..5], &weights);
+        assert_eq!(&blend.0[5..8], &[0.0; 3]);
+        assert_eq!(blend.0[8], (-0.25_f32).exp());
+        assert_eq!(blend.0[9], (-1.0_f32).exp());
+        assert_eq!(&blend.0[10..], &[0.0; 2]);
     }
 
     #[test]
@@ -3774,6 +3795,13 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
             return (false, false, false);
         };
 
+        // `#125`: snapshot A2's `dil` here on the Render thread, while the
+        // title's lighting state is live and before any part runs. A null
+        // lighting-state pointer drops this frame to 3-way.
+        let a2_dil = if want_4way { lighting_dil_snapshot((base + 0x08FD_C570) as *const usize) } else { None };
+        let want_4way = a2_dil.is_some();
+        let add_n = if want_4way { 3usize } else if want_3way { 2usize } else { 1usize };
+
         // The previous frame's parts must have finished before the static
         // phases and the sync state are reused; otherwise this frame runs unsplit.
         let mask = LIGHT_PART_A
@@ -3794,7 +3822,8 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         // Only this exact instance becomes Part A (`lpt_exec_task`).
         LIGHT_SRC_PHASE.store(src_phase, Ordering::Release);
 
-        if want_4way {
+        if let Some(dil) = a2_dil {
+            PART_A2_DIL.store(dil, Ordering::Release);
             PART_A2_PHASE.write(lighting_part_a2_entry as *const () as usize, src_this, src_arg, 1);
         }
         PART_B_PHASE.write(lighting_part_b_entry as *const () as usize, src_this, src_arg, 1);
@@ -3961,20 +3990,34 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
-/// Evaluates retail `1.0.2.1` (`0x15b4dd8..0x15b4e09`) Part A2 live boolean
-/// `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 0x8) != 0)`.
+/// Part A2's `dil` predicate, published by the Render thread per injected
+/// 4-way set (see `lighting_dil_snapshot`).
+static PART_A2_DIL: AtomicBool = AtomicBool::new(false);
+
+/// Evaluates retail `1.0.2.1` (`0x15b4dd8..0x15b4e09`) Part A2 boolean
+/// `dil = (*(u64*)(p + 0x248) != 0) && (*(u32*)(p + 0x8) != 0)` from the
+/// lighting-state pointer cell at `base + 0x08FD_C570`. Returns `None` when the
+/// pointer is null (lighting state not live), in which case 4-way must not be
+/// injected and the frame falls back to 3-way.
+///
+/// Taken on the Render thread before the 4-way fan-out (`#125`): A2 can run
+/// before A1 and concurrently with the title mutating this object, so it must
+/// not read it from the worker. Ported from larp-more-better
+/// (GPL-3.0-or-later) `lighting_dil_snapshot`.
 #[inline]
-unsafe fn read_light_a2_dil(ptr_slot: *const usize) -> usize {
+unsafe fn lighting_dil_snapshot(ptr_slot: *const usize) -> Option<bool> {
     // SAFETY: caller guarantees `ptr_slot` points to the readable `0x08fd_c570`
-    // pointer cell (or a test fixture with the same layout).
+    // pointer cell (or a test fixture with the same layout); the title
+    // initializes the object before it queues lighting and tears it down after
+    // the render phases drain. These are aligned retail fields.
     unsafe {
-        let p = ptr_slot.read();
+        let p = ptr_slot.read_volatile();
         if p == 0 {
-            return 0;
+            return None;
         }
-        let has_248 = *((p + 0x248) as *const u64) != 0;
-        let has_8 = *((p + 0x008) as *const u32) != 0;
-        usize::from(has_248 && has_8)
+        let shadow_state = ((p + 0x248) as *const u64).read_volatile();
+        let lights = ((p + 0x008) as *const u32).read_volatile();
+        Some(shadow_state != 0 && lights != 0)
     }
 }
 
@@ -4037,12 +4080,19 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             bind_cbv_1();
             bind_cbv_2();
             bind_gi_cbv();
+            // `#22`: Part C records the deferred mirror composite, whose CBVs
+            // were only bound on Part A's `gctx`; without them planar and
+            // interior mirrors resolve black under 3/4-way split lighting.
+            if role == 3 && gctx != 0 {
+                rebind_deferred_mirror_cbvs(base, gctx);
+            }
         }
         // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` computed in Part A1
         // (`0x15b4dd8..0x15b4e09`) three times before `0x15b59ed: mov rdi, rbx`.
         // Part B and Part C sit after `0x15b59ed` and expect `rdi == rbx` (`this_ptr`).
+        // A2's value is the Render thread's pre-fan-out snapshot (`#125`).
         let target_rdi = if role == 4 {
-            read_light_a2_dil((base + 0x08FD_C570) as *const usize)
+            usize::from(PART_A2_DIL.load(Ordering::Acquire))
         } else {
             this_ptr
         };
@@ -4178,14 +4228,97 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
 
 /// Replaces `0x15b6207: call 0x3298510` (`49b`). Part B waits for `PAST_46`
 /// before `0x25eed00` could touch ping-pong history `0x076b9000`.
+/// Part B then rebinds the deferred mirror UAV + CBVs on its own `gctx`
+/// (`#22`): `49b` leaves them bound only where Part A recorded them.
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+    let part_b = TLS_LIGHT_ROLE.with(Cell::get) == 2;
+    if part_b {
         light_wait_past_46();
     }
+    let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x0329_8510` is the byte-verified `49b` target.
-    let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0329_8510) };
-    f(a, b, c, d)
+    let f: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + 0x0329_8510) };
+    let result = f(a, b, c, d);
+    if part_b {
+        // SAFETY: Part B's subrender worker with live TLS and `gctx`.
+        unsafe { rebind_deferred_mirror_state(base) };
+    }
+    result
+}
+
+/// 16-byte aligned constant-buffer payload, as the title's CBV upload expects.
+#[repr(C, align(16))]
+struct DeferredMirrorConstants<T>(T);
+
+/// Mirror flags CBV (`id = *(u16*)(base + 0x0765_8A00)`): one `u32` padded to a float4.
+fn deferred_mirror_flags(value: u32) -> DeferredMirrorConstants<[u32; 4]> {
+    DeferredMirrorConstants([value, 0, 0, 0])
+}
+
+/// Mirror blend CBV (`id = *(u16*)(base + 0x0765_8A02)`): five weights, then
+/// the two temporal decay terms `exp(-dt / tau)` and `exp(dt / (tau * -0.5))`.
+/// `get_tau` is called twice, as retail does.
+fn deferred_mirror_blend(
+    [s0, s1, s2, s3, s6]: [f32; 5],
+    dt: f32,
+    mut get_tau: impl FnMut() -> f32,
+    expf: impl Fn(f32) -> f32,
+) -> DeferredMirrorConstants<[f32; 12]> {
+    let s4 = expf(-dt / get_tau());
+    let s5 = expf(dt / (get_tau() * -0.5));
+    DeferredMirrorConstants([s0, s1, s2, s3, s6, 0.0, 0.0, 0.0, s4, s5, 0.0, 0.0])
+}
+
+/// Rebinds the deferred mirror UAV (`0x0202_E7D0(gctx, 0)`) and both mirror
+/// CBVs onto the calling worker's `gctx` (Part B). Ported from
+/// larp-more-better (GPL-3.0-or-later) `rebind_deferred_mirror_state`.
+unsafe fn rebind_deferred_mirror_state(base: usize) {
+    // SAFETY: called on a subrender worker with live TLS; the UAV binder is a
+    // pure per-`gctx` binding at a byte-verified address.
+    unsafe {
+        let tls = read_tls_base();
+        let gctx = *((tls + 0x12A8) as *const usize);
+        if gctx == 0 {
+            return;
+        }
+        let bind_uav: extern "system" fn(usize, u8) = std::mem::transmute(base + 0x0202_E7D0);
+        bind_uav(gctx, 0);
+        rebind_deferred_mirror_cbvs(base, gctx);
+    }
+}
+
+/// Uploads + binds the deferred mirror flags (`0x0765_8A00` / `0x0765_8974`)
+/// and blend (`0x0765_8A02`) CBVs on `gctx`. Ported from larp-more-better
+/// (GPL-3.0-or-later) `rebind_deferred_mirror_cbvs`.
+unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize) {
+    // SAFETY: byte-verified retail CBV upload/notify helpers and globals; all
+    // writes go to the caller's own `gctx`.
+    unsafe {
+        let upload_cbv: extern "system" fn(usize, u32, *const u8, usize) -> usize = std::mem::transmute(base + 0x04E3_D460);
+        let notify_cbv: extern "system" fn(usize, u32, usize) = std::mem::transmute(base + 0x04DA_8E20);
+        let bind_cbv = |id: u16, data: *const u8, len: usize| {
+            let dst = upload_cbv(gctx, u32::from(id), data, len);
+            notify_cbv(gctx, u32::from(id), dst);
+            *((gctx + 0x70C0 + usize::from(id >> 2) * 2) as *mut u16) = 0;
+        };
+
+        let id0 = *((base + 0x0765_8A00) as *const u16);
+        if id0 != 0 {
+            let flags = deferred_mirror_flags(*((base + 0x0765_8974) as *const u32));
+            bind_cbv(id0, flags.0.as_ptr().cast(), size_of_val(&flags));
+        }
+
+        let id2 = *((base + 0x0765_8A02) as *const u16);
+        if id2 != 0 {
+            let get_weights: extern "system" fn() -> *const f32 = std::mem::transmute(base + 0x025E_85C0);
+            let get_tau: extern "system" fn() -> f32 = std::mem::transmute(base + 0x025E_6980);
+            let title_expf: extern "system" fn(f32) -> f32 = std::mem::transmute(base + 0x05F4_0780);
+            let weights = get_weights().cast::<[f32; 5]>();
+            let dt = *((base + 0x0A94_3794) as *const f32);
+            let blend = deferred_mirror_blend(*weights, dt, || get_tau(), |x| title_expf(x));
+            bind_cbv(id2, blend.0.as_ptr().cast(), size_of_val(&blend));
+        }
+    }
 }
 
 /// Replaces `0x15b644a: call 0x369a50` (`Marker 0x4e`). In 2-way mode, Part B
