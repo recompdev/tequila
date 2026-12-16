@@ -64,39 +64,39 @@ pub(super) fn submit(frame: u64) {
         }
         return;
     }
+    // Don't let a delayed placement worker or busy publication batch
+    // starve eviction. A contended trim leaves the frame for the worker.
+    let trimmed = over_budget() && try_trim(&MIPS, &LAST_TRIM, frame);
     if !publish_ready(&READY, &MIPS) {
         return;
     }
     if mode == CompactionMode::Worker {
         let worker = WORKER.get_or_init(|| {
-            let lowered = std::sync::Once::new();
+            let priority = std::cell::Cell::new(None);
+            let prepared = std::cell::Cell::new(None);
             Ahead::start("larp-mip-compaction", 1, move |()| {
-                lowered.call_once(|| {
-                    // SAFETY: lowers only this background compaction worker's
-                    // priority so relocation never preempts title or list threads.
-                    unsafe {
-                        use windows::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                        };
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                });
-                let frame = crate::frame::current();
-                if LAST_TRIM.load(Relaxed) == frame {
-                    return;
+                let pressure = over_budget();
+                if priority.get() != Some(pressure) && set_worker_priority(pressure) {
+                    priority.set(Some(pressure));
                 }
-                if KEPT_BYTES.load(Relaxed) != 0 {
-                    let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
-                        return;
-                    };
-                    if LAST_TRIM.swap(frame, Relaxed) == frame {
-                        return;
+                let frame = crate::frame::current();
+                if LAST_TRIM.load(Relaxed) != frame {
+                    if KEPT_BYTES.load(Relaxed) != 0 {
+                        let Some(mut guard) = Caller::Worker.acquire_write(&MIPS) else {
+                            return;
+                        };
+                        if LAST_TRIM.swap(frame, Relaxed) != frame
+                            && let Some(m) = guard.as_mut()
+                        {
+                            m.store.trim();
+                            sync_kept_bytes(m);
+                        }
+                    } else {
+                        LAST_TRIM.store(frame, Relaxed);
                     }
-                    if let Some(m) = guard.as_mut() {
-                        m.store.trim();
-                        sync_kept_bytes(m);
-                    }
-                } else if LAST_TRIM.swap(frame, Relaxed) == frame {
+                }
+                // A successful synchronous trim must not suppress placement.
+                if prepared.replace(Some(frame)) == Some(frame) {
                     return;
                 }
                 prepare(Caller::Worker);
@@ -109,12 +109,25 @@ pub(super) fn submit(frame: u64) {
             }
         }
     }
-    if try_trim(&MIPS, &LAST_TRIM, frame) {
+    if trimmed || LAST_TRIM.load(Relaxed) == frame || try_trim(&MIPS, &LAST_TRIM, frame) {
         prepare(Caller::Submission);
         if publish_ready(&READY, &MIPS) {
             LAST_REQUEST.store(frame, Relaxed);
         }
     }
+}
+
+fn over_budget() -> bool {
+    crate::cardmem::figures().is_some_and(|f| f.over_budget())
+}
+
+fn set_worker_priority(pressure: bool) -> bool {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if pressure { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: The pseudo-handle targets only this compaction worker.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) }.is_ok()
 }
 
 // Optimized replay builds filter debug messages. Avoid timing and logging

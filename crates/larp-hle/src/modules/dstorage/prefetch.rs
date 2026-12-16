@@ -288,7 +288,17 @@ impl Mapping {
         if let Some(v) = views.get(start) {
             return Some(v);
         }
-        let v = std::sync::Arc::new(view::View::map(section, start, view_len(size, start))?);
+        drop(views);
+        // MapViewOfFile3 can wait on unrelated address-space changes. Other
+        // readers can hit this file's cache while the kernel maps our span.
+        let mapped = view::View::map(section, start, view_len(size, start)).map(std::sync::Arc::new);
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(winner) = views.get(start) {
+            drop(views);
+            drop(mapped);
+            return Some(winner);
+        }
+        let v = mapped?;
         let evicted = views.keep(start, v.clone(), VIEWS_PER_FILE);
         drop(views);
         // (Unmapped here, outside the lock, unless a hint still holds one.)
@@ -341,6 +351,29 @@ mod tests {
         assert!(weak.upgrade().is_some(), "the file keeps its view between reads");
         drop(mapping);
         assert!(weak.upgrade().is_none(), "the file's close unmaps its views");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_misses_share_one_cached_mapping() {
+        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mapping = Mapping::default();
+        mapping.hint(&file, size, 0, 1);
+        let section = mapping.section.get().unwrap().as_ref().unwrap();
+        mapping.views.lock().unwrap().views.clear();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                start.wait();
+                mapping.view(section.as_raw_handle(), size, 0).unwrap()
+            })).collect();
+            let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let views = mapping.views.lock().unwrap();
+            assert_eq!(views.len(), 1);
+            assert!(results.iter().all(|v| std::sync::Arc::ptr_eq(v, &views.views[0].1)));
+        });
     }
 
     #[test]
