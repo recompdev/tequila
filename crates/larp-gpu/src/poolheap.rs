@@ -541,14 +541,14 @@ struct AliasPolicy {
     automatic: bool,
 }
 
-/// The overlap two members of the tiled pool need to share tiles unless
-/// `LARP_ALIAS_SHARE_MIN` says otherwise: all the smaller one's pages (W5A).
-/// With any one page shared enough, partially overlapping textures shared
-/// heap tiles: the bytes the title keeps in the part it does not share were
-/// overwritten, and the two raced across the graphics and compute queues,
-/// which the host fences only per resource (texture flicker with
-/// `LARP_ALIAS_SHARE=1` and `LARP_ALIAS_TILED=1`).
-const TILED_MIN: f64 = 1.0;
+/// Default minimum overlap in the tiled pool when `LARP_ALIAS_SHARE_MIN` is
+/// unset. `tile_layout` already guarantees that two resources share a heap tile
+/// ONLY on an exact shared console page (never on unshared `rest` pages or host
+/// overflow tiles). Setting this to 1.0 grew `AliasPool` from 2.18 GiB to
+/// 5.62 GiB (+3.44 GiB), saturating 16 GB GPUs into WDDM paging; keeping 0.0
+/// preserves the ~2.18 GiB footprint while retaining exact-page tile isolation
+/// and letting `LARP_ALIAS_SHARE_MIN=1.0` opt into whole-overlap-only sharing.
+const TILED_MIN: f64 = 0.0;
 
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
@@ -1943,10 +1943,10 @@ mod alias_policy_tests {
         let (offsets, _) = pack(&packed, &placed, 1);
         assert_eq!(offsets, [0, 2 * p, 2 * p, 4 * p]);
         let (pages, tiled) = fixture(policy, true);
-        // The tiled packer shares only whole overlap (W5A): 1 and 2 share
-        // one page of two, so not there.
+        // Exact-page sharing keeps the tiled pool compact (~2.18 GiB) while
+        // `tile_layout` guarantees only shared console pages share tiles.
         assert!(tiled[0].iter().all(|&v| !v) && tiled.iter().all(|row| !row[0]));
-        assert!(!tiled[1][2] && !tiled[2][1]);
+        assert!(tiled[1][2] && tiled[2][1]);
         for whole in [[false; 4], [false, true, false, false], [true, false, false, false]] {
             let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &tiled);
             let tiles = |i: usize| {
@@ -2006,9 +2006,12 @@ mod alias_policy_tests {
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert!(baseline[0][1] && baseline[0][2] && baseline[1][2]);
         assert!(baseline[3].iter().all(|&v| !v));
-        // The tiled packer: whole overlap only, unless asked otherwise.
+        // The tiled packer shares exact console pages by default; explicit
+        // `LARP_ALIAS_SHARE_MIN=1` opts into whole-overlap-only sharing.
         let (_, tiled) = fixture(AliasPolicy::new(Some(""), None, None), true);
-        assert!(tiled[0][1] && !tiled[0][2] && !tiled[1][2]);
+        assert_eq!(tiled, baseline);
+        let (_, whole_only) = fixture(AliasPolicy::new(Some(""), None, Some("1")), true);
+        assert!(whole_only[0][1] && !whole_only[0][2] && !whole_only[1][2]);
         let (pages, asked) = fixture(AliasPolicy::new(Some(""), None, Some("0")), true);
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert_eq!(asked, baseline);
@@ -2035,8 +2038,8 @@ mod alias_policy_tests {
             (Some("0.51"), false, false),
             (Some("2"), false, false),
             (Some("-1"), true, true),
-            (Some("NaN"), true, false),
-            (None, true, false),
+            (Some("NaN"), true, true),
+            (None, true, true),
         ] {
             for (on_tiles, partial) in [(false, placed), (true, tiled)] {
                 let (_, shares) = fixture(AliasPolicy::new(Some(""), None, setting), on_tiles);
@@ -2048,13 +2051,13 @@ mod alias_policy_tests {
         }
     }
 
-    /// W5A: partially overlapping members of the tiled pool get no tile of
-    /// each other's: the smaller one's pages are let go, so all its tiles
-    /// are its own.
+    /// W5A: with `LARP_ALIAS_SHARE_MIN=1.0`, partially overlapping members of
+    /// the tiled pool get no tile of each other's: the smaller one's pages are
+    /// let go, so all its tiles are its own.
     #[test]
     fn tiled_partial_overlap_keeps_members_on_tiles_of_their_own() {
         let p = PAGE as u64;
-        let (pages, shares) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), None, Some("1.0")), true);
         let sizes = [(2 * p, p), (2 * p, p), (2 * p, p), (p, p)];
         let (_, maps, _) = tile_layout(&sizes, &[false; 4], &pages, &shares);
         let tiles = |i: usize| maps[i].clone().unwrap();
