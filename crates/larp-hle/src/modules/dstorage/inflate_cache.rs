@@ -325,8 +325,55 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     })())
 }
 
-/// Failed plain file reads only. Use the original handle for the retry,
-/// independently of the decoded cache. Never extend a borrowed memory span.
+/// A second buffered read can see the same bad file-cache page as the
+/// first. Reopen the original file object for direct I/O on the retry only.
+/// If the volume rejects this alignment or cannot supply the full range,
+/// leave the caller's buffer untouched and use the existing buffered path.
+#[cold]
+fn read_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+    };
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const ALIGN: usize = 4096;
+    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    let skip = (offset % ALIGN as u64) as usize;
+    let start = offset - skip as u64;
+    let end = skip + out.len();
+    let span = end.next_multiple_of(ALIGN);
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+
+    // SAFETY: the request holds the original file open for the entire retry.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING)
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: ReOpenFile returned a new handle owned by this reader.
+    let reader = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut bytes = Vec::<u8>::new();
+    bytes.try_reserve_exact(span + ALIGN - 1).ok()?;
+    bytes.resize(span + ALIGN - 1, 0);
+    let pad = bytes.as_ptr().align_offset(ALIGN);
+    let aligned = bytes.get_mut(pad..pad.checked_add(span)?)?;
+    // At EOF the padding can be short. The requested bytes cannot.
+    if reader.seek_read(aligned, start).ok()? < end {
+        return None;
+    }
+    out.copy_from_slice(&aligned[skip..end]);
+    Some(())
+}
+
+/// Failed plain file reads only. Never extend a borrowed memory span.
 #[cold]
 pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     if request.options != ZLIB {
@@ -341,7 +388,13 @@ pub(super) fn recover(request: &Request, source: &[u8], out: &mut [u8]) -> Resul
         entry.id.as_ref().and_then(super::store::FileId::basename),
         request.offset,
         entry.length.or_else(|| entry.file.metadata().ok().map(|m| m.len())),
-        |buf, at| super::read_exact_at(&entry.file, buf, at),
+        |buf, at| {
+            if read_uncached(&entry.file, buf, at).is_some() {
+                Ok(())
+            } else {
+                super::read_exact_at(&entry.file, buf, at)
+            }
+        },
     )
 }
 
@@ -587,8 +640,8 @@ pub(super) mod tests {
             refs: std::sync::atomic::AtomicU32::new(1),
             state: File::new(handle, id),
         };
-        // Feed the pooled reader a different record. Recovery always uses
-        // the original handle, so no file needs to change while open.
+        // Feed the pooled reader a different record. Recovery reads the
+        // original file, so no file needs to change while open.
         let alternate = path.with_extension("first");
         if let Some(bytes) = first_read {
             assert_eq!(bytes.len(), source.len());
@@ -613,6 +666,47 @@ pub(super) mod tests {
         }
         std::fs::remove_file(path).unwrap();
         out
+    }
+
+    #[test]
+    fn failed_direct_read_does_not_publish_a_partial_record() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let eof = file.metadata().unwrap().len();
+        for offset in [eof - 1, u64::MAX] {
+            let mut buf = [0xa5; 16];
+            assert_eq!(read_uncached(&file, &mut buf, offset), None);
+            assert_eq!(buf, [0xa5; 16]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows volume supporting unbuffered reads"]
+    fn unaligned_direct_retry_recovers_only_the_verified_record() {
+        let record = compressed(262144);
+        let mut bad = record.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        let mut out = vec![0; 262144];
+        assert!(super::super::inflate_zlib(&bad, &mut out).is_err());
+        out.fill(0xa5);
+
+        // Cross a sector boundary and end exactly at EOF.
+        let path = std::env::temp_dir().join(format!("larp-direct-{}.rpf", std::process::id()));
+        let mut bytes = vec![0x42; 4093];
+        bytes.extend_from_slice(&record);
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let n = retry_archive(
+            &bad,
+            &mut out,
+            Some("test.rpf"),
+            4093,
+            Some(bytes.len() as u64),
+            |buf, at| read_uncached(&file, buf, at).ok_or((0, INVALID_DATA)),
+        );
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(n, Ok(262144));
+        assert!(out.iter().all(|&byte| byte == 0x33));
     }
 
     #[test]
