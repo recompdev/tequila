@@ -158,11 +158,13 @@ pub(super) enum CoresMode {
 }
 
 /// Bound fast processors from which `auto` keeps the translators on them:
-/// eight P-cores with two threads each (i9/i7 12th-14th gen, Core Ultra 9).
-/// A 6P+8E host (12 P-threads) keeps them free: its six P-cores are the
-/// title's, and binding the translators there oversubscribes them, as on a
-/// 6C/12T CPU (see `threads`).
-pub(super) const AUTO_FAST_THREADS: usize = 16;
+/// at least 24 P-threads (12+ P-cores with HT). On 8P+8E (16 P-threads, e.g.
+/// i9-12900K) and 6P+8E (12 P-threads), subrender + wide + audio + submit
+/// already fill the P-core pool; pinning `larp-list-*` there hurts steady
+/// pacing (p95 Δ 2.14 -> 8.74 ms), whereas leaving translators free on all
+/// cores paired with [`TakeoverMode::Auto`] avoids both P-core oversubscription
+/// and slow E-core tail spikes.
+pub(super) const AUTO_FAST_THREADS: usize = 24;
 
 impl CoresMode {
     pub(super) fn parse(asked: Option<&str>) -> Self {
@@ -352,14 +354,16 @@ mod tests {
             assert_eq!(CoresMode::parse(Some(asked)), CoresMode::All);
         }
         let auto = CoresMode::Auto;
-        // i9-12900K / 13900K / 14900K: 16 bound P-threads.
-        assert!(auto.fast(true, Some(16)));
+        // 12P+ (24+ bound P-threads): enough headroom to pin translators to P-cores.
         assert!(auto.fast(true, Some(AUTO_FAST_THREADS)));
-        // 6P+8E (12 P-threads) and smaller: left free (no oversubscription).
+        assert!(auto.fast(true, Some(32)));
+        // 8P+8E (16 P-threads) and 6P+8E (12 P-threads): left free; TakeoverMode::Auto
+        // rescues any slow E-core list on demand without oversubscribing P-cores.
+        assert!(!auto.fast(true, Some(16)));
         assert!(!auto.fast(true, Some(12)));
         assert!(!auto.fast(true, Some(8)));
         // Not hybrid (e.g. one L3 domain of a symmetric dual-CCD part) or not bound.
-        assert!(!auto.fast(false, Some(16)));
+        assert!(!auto.fast(false, Some(24)));
         assert!(!auto.fast(true, None));
         assert!(CoresMode::Fast.fast(false, None));
         assert!(!CoresMode::All.fast(true, Some(32)));
