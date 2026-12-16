@@ -1213,6 +1213,26 @@ pub(crate) struct Recording {
     /// (`LARP_THIN_TAKEOVER`): its thread of ours gives it up at the next
     /// chunk ([`Inner::yielded`]) when [`cores::TakeoverMode::give`] says so.
     takeover: AtomicBool,
+    /// A thread of ours translates it on one of a hybrid host's slower
+    /// cores, or gave it up to a submitter ([`Inner::yielded`]) and nobody
+    /// has taken it yet: the submitter asks for it before one on a fast core
+    /// ([`takeover_target`]).
+    running_slow: AtomicBool,
+}
+
+/// Clears [`Recording::running_slow`] when a run of it ends, unless the run
+/// gave it up to a submitter (`keep`).
+struct SlowMark<'a> {
+    flag: &'a AtomicBool,
+    keep: bool,
+}
+
+impl Drop for SlowMark<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.flag.store(false, Release);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1333,6 +1353,7 @@ impl Recording {
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
             takeover: AtomicBool::new(false),
+            running_slow: AtomicBool::new(false),
         }
     }
 
@@ -1465,6 +1486,12 @@ impl Recording {
             WORKER_SLOTS[s].boost_if_epoch(ep, true, false);
         }
 
+        // A thread of ours marks where it runs (a submitter that asks for a
+        // list prefers one on a slower core); an inline caller is where the
+        // submitter is, so marks none.
+        self.running_slow.store(worker && on_slow_core(), Release);
+        let mut slow_mark = SlowMark { flag: &self.running_slow, keep: false };
+
         let by_size = largest_first();
         let mut completed = 0usize;
         let mut prev: Option<(Vec<u64>, bool)> = None;
@@ -1510,6 +1537,13 @@ impl Recording {
                         (next_chunk?, false, false)
                     } else {
                         completed += 1;
+                        // The OS may have moved this thread between chunks.
+                        if worker {
+                            let slow = on_slow_core();
+                            if slow != self.running_slow.load(Relaxed) {
+                                self.running_slow.store(slow, Release);
+                            }
+                        }
                         // When a burst starts mid-recording, return excess
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
@@ -1551,6 +1585,10 @@ impl Recording {
                             && takeover_mode().give(on_slow_core())
                         {
                             inner.yielded = true;
+                            // Given up and not taken yet: the submitter looks
+                            // for it first.
+                            self.running_slow.store(true, Release);
+                            slow_mark.keep = true;
                             if let Some(t) = inner.trace_mut() {
                                 t.queued = Some(std::time::Instant::now());
                                 t.handoffs += 1;
@@ -1712,6 +1750,38 @@ fn takeover_mode() -> cores::TakeoverMode {
 /// waiting submitter: fewer finish sooner where they are than the wake and
 /// cache warm-up of a switch costs.
 const TAKEOVER_MIN_CHUNKS: usize = 3;
+
+/// Whether a submitter asks for a list a thread of ours translates on a
+/// slower core before the first of the batch (`LARP_THIN_TAKEOVER_SLOW`, on
+/// unless `0`, `off`, `false` or `no`).
+fn takeover_slow_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_THIN_TAKEOVER_SLOW")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// The recording a submitter asks for among `pending` (in batch order, the
+/// first the largest). The one `asked` for last while it is still on a
+/// slower core or given up (moving away from it would strand it unasked);
+/// else the first on a slower core or given up
+/// ([`Recording::running_slow`]): its tail is the batch's slowest, and on a
+/// fast core it is not worth the switch; else `asked` while not done (no
+/// churn); else the first.
+fn takeover_target<'a>(pending: &'a [Arc<Recording>], asked: Option<&'a Arc<Recording>>) -> &'a Arc<Recording> {
+    let asked = asked.filter(|a| !a.done());
+    if let Some(a) = asked
+        && a.running_slow.load(Acquire)
+    {
+        return a;
+    }
+    pending
+        .iter()
+        .find(|r| r.running_slow.load(Acquire))
+        .or(asked)
+        .unwrap_or(&pending[0])
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2043,6 +2113,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
         let take_over = ask_takeover();
+        // The recording asked for last (`takeover` set on it).
+        let mut asked: Option<Arc<Recording>> = None;
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -2080,10 +2152,31 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             // ours translates it on a slower core, ask for it, and translate
             // the rest here once that thread gives it up at its next chunk
             // (`LARP_THIN_TAKEOVER`). Only this one is asked for, so the others
-            // keep running in parallel on their threads.
-            let target = pending[0].clone();
-            if take_over && !target.takeover.load(Relaxed) {
-                target.takeover.store(true, Release);
+            // keep running in parallel on their threads. One translated on a
+            // slower core (or already given up) is asked for before the first
+            // when that runs on a fast core ([`takeover_target`],
+            // `LARP_THIN_TAKEOVER_SLOW=0` keeps the first).
+            let target = if take_over && takeover_slow_first() {
+                takeover_target(&pending, asked.as_ref()).clone()
+            } else {
+                pending[0].clone()
+            };
+            if take_over {
+                // Asked for one before: no longer, unless it was given up
+                // meanwhile (its thread looks under its lock), then it is
+                // taken here.
+                if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
+                    old.takeover.store(false, Release);
+                    if !old.done() && held(&old.inner).take_yielded() {
+                        takeovers += 1;
+                        run_inline(old);
+                        continue;
+                    }
+                }
+                if !target.takeover.load(Relaxed) {
+                    target.takeover.store(true, Release);
+                }
+                asked = Some(target.clone());
             }
             let mut inner = held(&target.inner);
             if inner.take_yielded() {
@@ -3704,6 +3797,54 @@ mod scheduler_tests {
         assert!(!held(&rec.inner).yielded);
         assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
         reclaim(&rec, back);
+    }
+
+    #[test]
+    fn a_thread_marks_a_list_slow_while_it_runs_or_after_giving_it_up() {
+        let _slow = SlowCore::set(true);
+        // Translated to the end where it is: no mark left.
+        let (rec, back) = owned_recording(4);
+        assert!(rec.run(true).is_none());
+        assert!(rec.done() && !rec.running_slow.load(Acquire));
+        reclaim(&rec, back);
+
+        // Given up: marked until someone takes it.
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
+        rec.takeover.store(true, Release);
+        assert!(rec.run(true).is_none());
+        assert!(!rec.done() && rec.running_slow.load(Acquire));
+        rec.wait(true);
+        assert!(rec.done() && !rec.running_slow.load(Acquire));
+        reclaim(&rec, back);
+
+        // An inline caller marks nothing, wherever it runs.
+        let (rec, back) = owned_recording(4);
+        assert!(rec.run(false).is_none());
+        assert!(rec.done() && !rec.running_slow.load(Acquire));
+        reclaim(&rec, back);
+    }
+
+    #[test]
+    fn a_submitter_asks_for_a_list_on_a_slow_core_before_the_first() {
+        let [a, b, c] = [job(true), job(true), job(true)];
+        let pending = vec![a.clone(), b.clone(), c.clone()];
+        let is = |got: &Arc<Recording>, want: &Arc<Recording>| Arc::ptr_eq(got, want);
+        // None on a slower core: the first, as before.
+        assert!(is(takeover_target(&pending, None), &a));
+        // One on a slower core (or given up): that one.
+        c.running_slow.store(true, Release);
+        assert!(is(takeover_target(&pending, None), &c));
+        assert!(is(takeover_target(&pending, Some(&a)), &c));
+        // Two: the one asked for stays asked for; else the first of them.
+        b.running_slow.store(true, Release);
+        assert!(is(takeover_target(&pending, Some(&c)), &c));
+        assert!(is(takeover_target(&pending, None), &b));
+        // None any more: the one asked for while not done, else the first.
+        b.running_slow.store(false, Release);
+        c.running_slow.store(false, Release);
+        assert!(is(takeover_target(&pending, Some(&c)), &c));
+        c.done.store(true, Release);
+        assert!(is(takeover_target(&pending, Some(&c)), &a));
     }
 
     #[test]

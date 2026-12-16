@@ -343,13 +343,19 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
     WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `wait_written`'s busy budget before it falls back to 1 ms sleeps.
+const WAIT_SPINS: u32 = 256;
+const WAIT_YIELDS: u32 = 16;
+
 /// Waits until the writes in place of `epoch` (decided before its cut) have
 /// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
 /// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held.
+/// not held. The spin and yield budgets stay short (a write in place is a
+/// small memcpy) so a submit cut does not burn a P-core while a preempted
+/// writer waits to get back on a core.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
-    for _ in 0..2_000 {
+    for _ in 0..WAIT_SPINS {
         if writing.load(Acquire) == 0 {
             return;
         }
@@ -357,7 +363,7 @@ pub(super) fn wait_written(epoch: u64) {
     }
     let mut yields = 0u32;
     while writing.load(Acquire) != 0 {
-        if yields < 256 {
+        if yields < WAIT_YIELDS {
             yields += 1;
             std::thread::yield_now();
         } else {

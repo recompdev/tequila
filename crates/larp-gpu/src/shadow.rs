@@ -1520,6 +1520,23 @@ fn wide_worker_count() -> usize {
     *COUNT.get_or_init(|| (crate::host::effective_frame_threads() / 4).clamp(2, 6))
 }
 
+/// Frame threads at most at which the wide workers are left to the OS
+/// instead of bound with the frame threads ([`pin_wide_workers`]).
+const WIDE_PIN_OVER: usize = 16;
+
+/// Whether the wide workers are bound to the frame threads' cores: only on a
+/// machine with more than [`WIDE_PIN_OVER`] of them. On fewer (8P+8E, 8C/16T)
+/// they would take the cores `subrender` and `Host::submit` run on, so the
+/// OS places them anywhere, E-cores too. `LARP_WIDE_PIN` (`1`/`0`, `on`/
+/// `off`, ...) says it for the run.
+fn pin_wide_workers(frame_threads: usize, asked: Option<&str>) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        _ => frame_threads > WIDE_PIN_OVER,
+    }
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1529,9 +1546,15 @@ fn workers() -> &'static Workers {
     });
     STARTED.call_once(|| {
         let n = wide_worker_count();
+        let pin = pin_wide_workers(
+            crate::host::effective_frame_threads(),
+            std::env::var("LARP_WIDE_PIN").ok().as_deref(),
+        );
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
+                if pin {
+                    crate::host::frame_thread();
+                }
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let batch = {
@@ -1726,9 +1749,13 @@ fn locked<T>(m: &Mutex<T>, slot: usize) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
+/// Bursts under this many bytes stay one group: one thread copies them
+/// faster than waking the wide pool would.
+const COPY_FANOUT_MIN: usize = 512 << 10;
+
 /// Split medium bursts across the same worker count as the wide pool.
 fn copy_target(total: usize, workers: usize) -> usize {
-    if total < 128 << 10 { WIDE_JOB } else { (total / workers).clamp(64 << 10, WIDE_JOB) }
+    if total < COPY_FANOUT_MIN { WIDE_JOB } else { (total / workers).clamp(64 << 10, WIDE_JOB) }
 }
 
 fn copy_groups(copies: Vec<(usize, usize, usize)>) -> Vec<Vec<(usize, usize, usize)>> {
@@ -7095,11 +7122,16 @@ mod wide_pool_tests {
     #[test]
     fn copy_groups_split_medium_bursts_without_holes_or_overlaps() {
         use super::{WIDE_JOB, copy_groups, copy_target};
-        assert_eq!(copy_target(2 * PAGE - 1, 4), WIDE_JOB);
-        assert_eq!(copy_target(2 * PAGE, 6), PAGE);
+        // Small bursts stay on one thread.
+        assert_eq!(copy_target(2 * PAGE, 6), WIDE_JOB);
+        assert_eq!(copy_target(8 * PAGE - 1, 4), WIDE_JOB);
+        assert_eq!(copy_target(8 * PAGE, 8), PAGE);
+        assert_eq!(copy_target(8 * PAGE, 6), 8 * PAGE / 6);
         assert_eq!(copy_target(12 * PAGE, 4), 3 * PAGE);
         assert_eq!(copy_target(10 * WIDE_JOB, 6), WIDE_JOB);
-        let groups = copy_groups(vec![(1, 21, 35), (0, 0, 0), (80, 100, 4 * PAGE - 35)]);
+        let small = copy_groups(vec![(1, 21, 35), (80, 100, 4 * PAGE - 35)]);
+        assert_eq!(small.len(), 1, "a burst under 512 KiB is one group");
+        let groups = copy_groups(vec![(1, 21, 35), (0, 0, 0), (80, 100, 16 * PAGE - 35)]);
         if crate::optimization("LARP_SHADOW_DYNAMIC_COPY") {
             assert!(groups.len() >= 2);
         }
@@ -7110,7 +7142,25 @@ mod wide_pool_tests {
             assert!(n > 0);
             total += n;
         }
-        assert_eq!(total, 4 * PAGE);
+        assert_eq!(total, 16 * PAGE);
+    }
+
+    #[test]
+    fn wide_workers_stay_off_the_frame_cores_on_small_machines() {
+        // 8P+8E (24 threads with HT on the P-cores bound to 16 frame
+        // threads) and 8C/16T: the OS spreads the wide workers.
+        for threads in [4, 8, 12, 16] {
+            assert!(!super::pin_wide_workers(threads, None), "{threads}");
+        }
+        for threads in [17, 24, 32] {
+            assert!(super::pin_wide_workers(threads, None), "{threads}");
+        }
+        // `LARP_WIDE_PIN` says it for the run.
+        assert!(super::pin_wide_workers(8, Some("1")));
+        assert!(!super::pin_wide_workers(32, Some("0")));
+        assert!(!super::pin_wide_workers(32, Some(" off ")));
+        assert!(super::pin_wide_workers(32, Some("lots")));
+        assert!(!super::pin_wide_workers(8, Some("lots")));
     }
 
     #[test]
