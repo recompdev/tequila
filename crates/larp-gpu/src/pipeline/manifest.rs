@@ -275,6 +275,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
+    // Wave 3: swap-chain buffering and the flip queue's rebasing change
+    // presentation only, never a pipeline description.
+    "LARP_SWAP_BUFFERS",
+    "LARP_FLIP_REBASE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -710,6 +714,11 @@ struct Parts {
     samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path and bytes.
     modules: [Vec<u8>; 2],
+    /// The host adapter's vendor and device and its user-mode driver's
+    /// version (`super::blobs::driver`): a driver update leaves both D3D12
+    /// modules as they were, but the driver refuses every blob made by the
+    /// one before (`D3D12_ERROR_DRIVER_VERSION_MISMATCH`). Zeros if unknown.
+    driver: [u8; 16],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
@@ -733,6 +742,7 @@ impl Parts {
         for module in &self.modules {
             part(module);
         }
+        part(&self.driver);
         part(&(self.env.len() as u64).to_le_bytes());
         for (key, value) in &self.env {
             part(key);
@@ -766,6 +776,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
+        driver: super::blobs::driver().identity(),
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
@@ -917,6 +928,7 @@ mod tests {
             replacements: [3; 32],
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
+            driver: super::super::blobs::Driver { vendor: 0x10de, device: 0x2684, umd: 0x0020_0010_000f_1234 }.identity(),
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
     }
@@ -931,7 +943,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 20] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -945,6 +957,10 @@ mod tests {
             ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
+            ("driver updated", |p| p.driver[8] ^= 1),
+            ("another device", |p| p.driver[4] ^= 1),
+            ("another vendor", |p| p.driver[0] ^= 1),
+            ("driver unknown", |p| p.driver = [0; 16]),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
@@ -1051,6 +1067,7 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_SWAP_BUFFERS", "LARP_FLIP_REBASE",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1064,6 +1081,7 @@ mod tests {
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
+            "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");

@@ -90,7 +90,96 @@ const DEVICES: usize = 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// The poll thread's period: 250 Hz, on a high-resolution timer
+/// ([`Ticker`]) so it never rounds up to the system timer's 15.6 ms.
+const POLL: Duration = Duration::from_millis(4);
+/// How long a new PlayStation HID press waits for a remapper's translation
+/// on a host slot ([`HidPresses`], [`HostOverlap`]) once one was seen.
+const OVERLAP_WINDOW: Duration = Duration::from_millis(16);
+/// [`OVERLAP_WINDOW`] in polls.
+const OVERLAP_POLLS: usize = (OVERLAP_WINDOW.as_millis() / POLL.as_millis()) as usize;
+const _: () = assert!(OVERLAP_POLLS >= 2 && OVERLAP_POLLS <= u8::MAX as usize);
+/// A host slot's stick or trigger nearer its rest than this is at rest when
+/// pads are joined ([`merged`]): an idle wheel's or keyboard joystick's drift.
+const REST: f32 = 0.05;
+
+/// Sleeps a period at a time on a high-resolution waitable timer
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803 and later),
+/// which keeps a 1-4 ms period whatever the system timer's resolution
+/// (SDL is asked not to raise it, `sdl::HINTS`). Without one, sleeps.
+pub(super) struct Ticker {
+    #[cfg(windows)]
+    timer: Option<windows_sys::Win32::Foundation::HANDLE>,
+}
+
+// SAFETY: the timer handle is owned by this value alone and only waited on
+// by the thread that holds it.
+unsafe impl Send for Ticker {}
+
+impl Ticker {
+    pub(super) fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+            };
+            // SAFETY: no attributes, no name; the handle is closed on drop.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            Self { timer: (!handle.is_null()).then_some(handle) }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    /// Whether the high-resolution timer is there (else [`Ticker::wait`] sleeps).
+    #[cfg(test)]
+    fn high_resolution(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.timer.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Waits `period`.
+    pub(super) fn wait(&self, period: Duration) {
+        #[cfg(windows)]
+        if let Some(timer) = self.timer {
+            use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+            // Relative, in 100 ns units: negative.
+            let due = -i64::try_from(period.as_nanos() / 100).unwrap_or(i64::MAX).max(1);
+            // SAFETY: our own timer, no completion routine; waited on here.
+            let set = unsafe { SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) };
+            // SAFETY: as above.
+            if set != 0 && unsafe { WaitForSingleObject(timer, INFINITE) } == 0 {
+                return;
+            }
+        }
+        std::thread::sleep(period);
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(timer) = self.timer.take() {
+            // SAFETY: our own handle, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(timer) };
+        }
+    }
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -347,10 +436,34 @@ fn fallback(keys: &[KeyState]) -> PadState {
 /// its furthest press, each stick the one pushed furthest. It is how the
 /// title itself joins the devices of one player, so a second pad in the
 /// player's hands, or lying on the desk, acts as it would there.
+///
+/// With more than one pad, each one's sticks and triggers within [`REST`]
+/// of rest count as at rest: a drifting idle wheel or keyboard joystick
+/// cannot take a centred stick or a released trigger over from the pad in
+/// use. A lone pad is passed as it is.
 fn merged(pads: &[Option<PadState>]) -> PadState {
     let reach = |x: f32, y: f32| x * x + y * y;
+    let several = pads.iter().flatten().nth(1).is_some();
+    let rested = |pad: &PadState| {
+        if !several {
+            return *pad;
+        }
+        let trigger = |v: f32| if v.abs() < REST { 0.0 } else { v };
+        let stick = |x: f32, y: f32| if reach(x, y) < REST * REST { (0.0, 0.0) } else { (x, y) };
+        let (left_x, left_y) = stick(pad.left_x, pad.left_y);
+        let (right_x, right_y) = stick(pad.right_x, pad.right_y);
+        PadState {
+            left_trigger: trigger(pad.left_trigger),
+            right_trigger: trigger(pad.right_trigger),
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+            ..*pad
+        }
+    };
     let mut all = PadState::default();
-    for pad in pads.iter().flatten() {
+    for pad in pads.iter().flatten().map(rested) {
         all.buttons |= pad.buttons;
         all.left_trigger = all.left_trigger.max(pad.left_trigger);
         all.right_trigger = all.right_trigger.max(pad.right_trigger);
@@ -749,6 +862,11 @@ struct HostOverlap {
     previous: Option<PadState>,
     rest: [f32; 2],
     recent: u8,
+    /// This slot pressed something within [`OVERLAP_WINDOW`] of a HID press
+    /// (a remapper's translation: DS4Windows, Steam Input): from then until
+    /// the slot empties, new HID presses wait for it ([`HidPresses`]). An idle
+    /// pad, wheel or keyboard joystick in a slot never arms it.
+    armed: bool,
 }
 
 impl HostOverlap {
@@ -764,7 +882,7 @@ impl HostOverlap {
             || previous.is_some_and(|old| {
                 trigger(old.left_trigger, pad.left_trigger) || trigger(old.right_trigger, pad.right_trigger)
             });
-        self.recent = if pressed { 2 } else { self.recent.saturating_sub(1) };
+        self.recent = if pressed { OVERLAP_POLLS as u8 } else { self.recent.saturating_sub(1) };
         pressed
     }
 
@@ -775,14 +893,17 @@ impl HostOverlap {
     }
 }
 
-/// Wait two polls (normally 16 ms) for a host translation of a new
-/// button or trigger press. A rejected edge cannot reappear until release.
-/// Accepted holds track the live value. Sticks never enter this filter.
+/// Wait [`OVERLAP_POLLS`] polls ([`OVERLAP_WINDOW`]) for a host translation
+/// of a new button or trigger press, while a host slot is armed
+/// ([`HostOverlap::armed`]); with none, presses pass at once. A rejected
+/// edge cannot reappear until release. Accepted holds track the live value.
+/// Sticks never enter this filter.
 #[derive(Default)]
 struct HidPresses {
     down: u32,
     held: u32,
-    pending: [u32; 2],
+    /// Presses waiting, oldest first: the first is decided this poll.
+    pending: [u32; OVERLAP_POLLS],
     tap: u32,
     peaks: [f32; 2],
     output: [f32; 2],
@@ -793,8 +914,12 @@ impl HidPresses {
     const L2: u32 = 1 << 14;
     const R2: u32 = 1 << 15;
 
+    fn pending_any(&self) -> u32 {
+        self.pending.iter().fold(0, |all, bits| all | bits)
+    }
+
     fn host_owns_trigger(&self) -> bool {
-        let accepted_or_pending = self.held | self.pending[0] | self.pending[1];
+        let accepted_or_pending = self.held | self.pending_any();
         self.down & (Self::L2 | Self::R2) & !accepted_or_pending != 0
     }
 
@@ -814,25 +939,25 @@ impl HidPresses {
                     activated |= bit;
                 }
             }
-            activated &= previous & (self.held | self.pending[0] | self.pending[1]);
+            activated &= previous & (self.held | self.pending_any());
             self.held &= !activated;
-            self.pending[0] &= !activated;
-            self.pending[1] &= !activated;
+            self.pending.iter_mut().for_each(|bits| *bits &= !activated);
         }
         if overlap {
-            self.pending = [0; 2];
+            self.pending = [0; OVERLAP_POLLS];
         }
-        let [mut ready, waiting] = self.pending;
-        self.pending = [waiting, if overlap { 0 } else { rising | activated }];
+        let mut ready = self.pending[0];
+        let waiting = self.pending[1..].iter().fold(0, |all, bits| all | bits);
+        self.pending.rotate_left(1);
+        self.pending[OVERLAP_POLLS - 1] = if overlap { 0 } else { rising | activated };
         self.held = (self.held | (ready & previous)) & down;
         if !host {
-            // Flush on disconnect, except where a second press needs
-            // an intervening up poll after a released tap.
+            // Flush without an armed host (none, or it went), except where a
+            // second press needs an intervening up poll after a released tap.
             let flush = !(self.tap | (ready & rising));
             self.held |= down & flush;
             ready |= waiting & flush;
-            self.pending[0] &= !flush;
-            self.pending[1] &= !flush;
+            self.pending.iter_mut().for_each(|bits| *bits &= !flush);
         }
         self.tap = ready & !self.held;
         pad.buttons = (self.held | self.tap) & !(Self::L2 | Self::R2);
@@ -847,7 +972,7 @@ impl HidPresses {
             } else if self.held & bit == 0 {
                 *level = if self.tap & bit != 0 {
                     last
-                } else if previous & down & (self.pending[0] | self.pending[1]) & bit != 0 {
+                } else if previous & down & self.pending_any() & bit != 0 {
                     // Do not insert a false release while checking a slow squeeze.
                     self.output[i]
                 } else {
@@ -866,6 +991,20 @@ struct AutoHid {
     slots: [HostOverlap; PADS],
     /// Last active host for rumble, or None for the reporting HID pad.
     host: Option<usize>,
+    /// The HID pad's raw state at the last poll, for its press edges.
+    hid_previous: Option<PadState>,
+    /// Polls left in the [`OVERLAP_WINDOW`] since the HID pad's last press.
+    hid_recent: u8,
+}
+
+/// Whether `now` presses something `previous` did not: a button, or a
+/// trigger past a quarter (where [`HidPresses`] starts a slow squeeze's check).
+fn hid_press(previous: Option<PadState>, now: &PadState) -> bool {
+    let old = previous.unwrap_or_default();
+    let past = |old: f32, new: f32| old <= 0.25 && new > 0.25;
+    now.buttons & !old.buttons != 0
+        || past(old.left_trigger, now.left_trigger)
+        || past(old.right_trigger, now.right_trigger)
 }
 
 impl AutoHid {
@@ -909,10 +1048,17 @@ impl AutoHid {
         if changed {
             self.id = id;
             self.presses = HidPresses::default();
+            self.hid_previous = None;
         }
+        // The HID pad's own press edge, and whether one is within the window.
+        let hid_pressed = report.as_ref().is_some_and(|r| hid_press(self.hid_previous, &r.1));
+        self.hid_previous = report.as_ref().map(|r| r.1);
+        let hid_recent = hid_pressed || self.hid_recent != 0;
+        self.hid_recent = if hid_pressed { OVERLAP_POLLS as u8 } else { self.hid_recent.saturating_sub(1) };
         let mut overlap = false;
         let mut pressed = None;
         let mut moved = None;
+        let mut armed = false;
         for (index, (slot, pad)) in self.slots.iter_mut().zip(pads).enumerate() {
             let Some(pad) = *pad else {
                 *slot = HostOverlap::default();
@@ -924,17 +1070,33 @@ impl AutoHid {
             if pad.pressed() && !slot.previous.is_some_and(|old| old.pressed()) {
                 moved = Some(index);
             }
-            overlap |= slot.recent != 0;
+            let was_recent = slot.recent != 0;
+            overlap |= was_recent;
             // Discovery and recovery can miss the host edge entirely.
             // Only disqualify controls already down on that first report.
-            if slot.sample(pad) || (changed && id.is_some() && slot.held(pad)) {
+            // Sampled first: the first reading sets the resting levels `held` reads.
+            let sampled = slot.sample(pad);
+            let discovered = changed && id.is_some() && slot.held(pad);
+            let host_pressed = sampled || discovered;
+            if host_pressed {
                 overlap = true;
                 pressed = Some(index);
             }
+            // A host press within the window of a HID press, either first,
+            // is a remapper's translation of it: from now on this slot's
+            // presses are waited for. Presence alone (an idle pad, a wheel, a
+            // keyboard's joystick) never delays the HID pad.
+            if (host_pressed && (hid_recent || discovered)) || (hid_pressed && was_recent) {
+                if !slot.armed {
+                    tracing::debug!(slot = index, "PlayStation input: host slot translates HID presses, new presses wait {} ms for it", OVERLAP_WINDOW.as_millis());
+                }
+                slot.armed = true;
+            }
+            armed |= slot.armed;
         }
         self.host = pressed.or(moved).or(self.host);
         if let Some((_, hid)) = report {
-            self.presses.sample(hid, pads.iter().any(Option::is_some), overlap);
+            self.presses.sample(hid, armed, overlap);
             if pressed.is_none()
                 && !self.presses.host_owns_trigger()
                 && (hid.buttons != 0 || (!overlap && hid.pressed()))
@@ -1071,16 +1233,159 @@ mod auto_hid_tests {
         PadState { buttons, ..Default::default() }
     }
 
+    /// Polls per step of these tests: each step is half the overlap window
+    /// (8 ms), as long as a poll was when they were written.
+    const STEP: usize = OVERLAP_POLLS / 2;
+
+    /// An [`AutoHid`] whose host slots translate HID presses (a remapper's
+    /// virtual pad): every slot with a pad is armed ([`HostOverlap::armed`]).
+    fn armed() -> AutoHid {
+        let mut auto = AutoHid::default();
+        auto.slots.iter_mut().for_each(|slot| slot.armed = true);
+        auto
+    }
+
+    /// [`AutoHid::sample`] for one step: what the step's first poll gives,
+    /// the step's other polls seeing the same state.
+    fn sample_step(
+        auto: &mut AutoHid,
+        pads: &[Option<PadState>; PADS],
+        read: impl Fn(&mut Vec<(u64, PadState)>),
+    ) -> Vec<(u64, PadState)> {
+        let first = auto.sample(Mode::Auto, pads, &[false; PADS], &read);
+        for _ in 1..STEP {
+            auto.sample(Mode::Auto, pads, &[false; PADS], &read);
+        }
+        first
+    }
+
     fn poll(auto: &mut AutoHid, host: Option<PadState>, hid: Option<(u64, PadState)>) -> Option<PadState> {
         let mut pads = [None; PADS];
         pads[PADS - 1] = host;
-        let reports = auto.sample(Mode::Auto, &pads, &[false; PADS], |out| out.extend(hid));
+        let reports = sample_step(auto, &pads, |out| out.extend(hid));
         reports.first().map(|&(_, state)| state)
+    }
+
+    /// One 4 ms poll, without the stepping of [`poll`].
+    fn poll_once(auto: &mut AutoHid, host: Option<PadState>, hid: PadState) -> PadState {
+        let mut pads = [None; PADS];
+        pads[PADS - 1] = host;
+        auto.sample(Mode::Auto, &pads, &[false; PADS], |out| out.push((1, hid)))[0].1
+    }
+
+    #[test]
+    fn an_idle_host_never_delays_hid_buttons_or_triggers() {
+        // An idle Xbox pad, a wheel resting with its pedal down, a keyboard's
+        // analog joystick: none has translated a HID press.
+        let idle = [
+            pad(0),
+            PadState { left_trigger: 1.0, left_x: 0.4, ..pad(0) },
+            PadState { right_x: 0.03, right_y: -0.02, ..pad(0) },
+        ];
+        for host in idle {
+            let mut auto = AutoHid::default();
+            for _ in 0..3 {
+                assert_eq!(poll_once(&mut auto, Some(host), pad(0)), pad(0));
+            }
+            // A press is there on the poll it is read, and so is its release.
+            assert_eq!(poll_once(&mut auto, Some(host), pad(A)), pad(A));
+            assert_eq!(poll_once(&mut auto, Some(host), pad(0)), pad(0));
+            // A slow squeeze is live through the quarter mark: no re-check,
+            // no frozen or dropped level.
+            for rt in [0.05, 0.15, 0.24, 0.26, 0.4, 0.7, 1.0, 0.6, 0.2, 0.0] {
+                let hid = PadState { right_trigger: rt, ..pad(0) };
+                assert_eq!(poll_once(&mut auto, Some(host), hid).right_trigger, rt, "{host:?}");
+            }
+            assert!(auto.slots.iter().all(|slot| !slot.armed));
+        }
+    }
+
+    #[test]
+    fn a_host_press_beside_a_hid_press_arms_the_slot_until_it_empties() {
+        for lag in 0..OVERLAP_POLLS {
+            let mut auto = AutoHid::default();
+            poll_once(&mut auto, Some(pad(0)), pad(0));
+            // The HID press, then the remapper's translation `lag` polls later.
+            assert_eq!(poll_once(&mut auto, Some(pad(0)), pad(A)), pad(A), "the first press is not held back");
+            for _ in 0..lag {
+                poll_once(&mut auto, Some(pad(0)), pad(A));
+            }
+            poll_once(&mut auto, Some(pad(B)), pad(A));
+            assert!(auto.slots[PADS - 1].armed, "lag {lag}");
+            for _ in 0..OVERLAP_POLLS + 2 {
+                poll_once(&mut auto, Some(pad(0)), pad(0));
+            }
+            // Now armed: the next HID press waits the window for a translation.
+            for _ in 0..OVERLAP_POLLS {
+                assert_eq!(poll_once(&mut auto, Some(pad(0)), pad(X)).buttons, 0, "lag {lag}");
+            }
+            assert_eq!(poll_once(&mut auto, Some(pad(0)), pad(X)).buttons, X);
+            // The virtual pad goes (the remapper closed): presses pass again.
+            poll_once(&mut auto, None, pad(0));
+            assert_eq!(poll_once(&mut auto, Some(pad(0)), pad(Y)).buttons, Y);
+        }
+    }
+
+    #[test]
+    fn host_and_hid_presses_far_apart_do_not_arm() {
+        let mut auto = AutoHid::default();
+        poll_once(&mut auto, Some(pad(0)), pad(A));
+        for _ in 0..OVERLAP_POLLS + 1 {
+            poll_once(&mut auto, Some(pad(0)), pad(0));
+        }
+        // Someone presses the other pad long after: no remap.
+        poll_once(&mut auto, Some(pad(B)), pad(0));
+        poll_once(&mut auto, Some(pad(0)), pad(0));
+        assert!(!auto.slots[PADS - 1].armed);
+        for _ in 0..OVERLAP_POLLS + 1 {
+            poll_once(&mut auto, Some(pad(0)), pad(0));
+        }
+        assert_eq!(poll_once(&mut auto, Some(pad(0)), pad(A)).buttons, A);
+    }
+
+    #[test]
+    fn the_poll_ticker_keeps_a_4_ms_period() {
+        let ticker = Ticker::new();
+        assert!(ticker.high_resolution() || !cfg!(windows), "Windows 10 1803+ has high-resolution timers");
+        let mut waits: Vec<Duration> = (0..25)
+            .map(|_| {
+                let began = Instant::now();
+                ticker.wait(POLL);
+                began.elapsed()
+            })
+            .collect();
+        assert!(waits.iter().all(|&w| w >= POLL - Duration::from_micros(500)), "{waits:?}");
+        waits.sort_unstable();
+        // Rounded to the system timer a wait would be 15.6 ms.
+        assert!(waits[waits.len() / 2] < Duration::from_millis(12), "{waits:?}");
+    }
+
+    #[test]
+    fn a_drifting_idle_pad_cannot_take_over_a_centred_one() {
+        let centred = PadState { left_x: 0.01, ..pad(0) };
+        let drift = PadState { left_x: -0.04, left_y: 0.02, right_y: 0.045, left_trigger: 0.03, ..pad(0) };
+        assert_eq!(merged(&[Some(drift), Some(centred)]), pad(0));
+        assert_eq!(merged(&[Some(centred), None, Some(drift)]), pad(0));
+        // A real push, on either pad, still wins; buttons always join.
+        let pushed = PadState { right_x: 0.3, right_trigger: 0.06, ..pad(A) };
+        assert_eq!(merged(&[Some(drift), Some(pushed)]), PadState { right_x: 0.3, right_trigger: 0.06, ..pad(A) });
+        let stronger_drift = PadState { left_x: 0.2, ..pad(0) };
+        assert_eq!(merged(&[Some(stronger_drift), Some(centred)]).left_x, 0.2);
+        // A lone pad is passed as it is, its smallest movements too.
+        assert_eq!(merged(&[None, Some(drift)]), drift);
+        assert_eq!(merged(&[Some(centred)]), centred);
+    }
+
+    #[test]
+    fn the_overlap_window_is_sixteen_ms_of_polls() {
+        assert_eq!(OVERLAP_POLLS as u128 * POLL.as_millis(), OVERLAP_WINDOW.as_millis());
+        assert_eq!((POLL, OVERLAP_WINDOW), (Duration::from_millis(4), Duration::from_millis(16)));
+        assert!(STEP >= 1);
     }
 
     #[test]
     fn late_host_translation_cancels_a_released_tap() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let mut seen = Vec::new();
         for (host, hid) in [(0, A), (0, 0), (B, 0), (0, 0)] {
             let routed = poll(&mut auto, Some(pad(host)), Some((1, pad(hid))));
@@ -1092,7 +1397,7 @@ mod auto_hid_tests {
     #[test]
     fn host_press_before_the_first_report_still_counts() {
         for gap in 0..=1 {
-            let mut auto = AutoHid::default();
+            let mut auto = armed();
             poll(&mut auto, Some(pad(B)), None);
             for _ in 0..gap {
                 poll(&mut auto, Some(pad(0)), None);
@@ -1106,7 +1411,7 @@ mod auto_hid_tests {
 
     #[test]
     fn host_trigger_press_can_be_a_remap() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         for (rt, hid) in [(0.0, 0), (0.0, A), (1.0, A), (1.0, A), (0.0, A), (0.0, 0)] {
             let host = PadState { right_trigger: rt, ..pad(0) };
             let routed = poll(&mut auto, Some(host), Some((1, pad(hid))));
@@ -1117,7 +1422,7 @@ mod auto_hid_tests {
     #[test]
     fn remapped_trigger_stays_with_host_until_physical_release() {
         for skew in -2..=2 {
-            let mut auto = AutoHid::default();
+            let mut auto = armed();
             let mut pads = [None; PADS];
             let mut targets = Vec::new();
             let mut reports = Vec::new();
@@ -1126,15 +1431,20 @@ mod auto_hid_tests {
                 pads[2] = Some(pad(host));
                 let rt = if (3..10).contains(&tick) { 0.8 } else { 0.0 };
                 let hid = PadState { right_trigger: rt, ..pad(0) };
-                auto.sample_into(Mode::Auto, &pads, &[false; PADS], &mut reports, |out| {
-                    out.push((1, hid));
-                });
-                assert_eq!(reports.len(), 1);
-                let input = joined_input(Mode::Auto, &pads, Some(reports[0].1));
-                assert_eq!(input, pad(host), "skew {skew}, tick {tick}");
-                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
-                if host == B {
-                    assert_eq!(targets, [MotorTarget::Host(2)], "skew {skew}, tick {tick}");
+                for poll in 0..STEP {
+                    auto.sample_into(Mode::Auto, &pads, &[false; PADS], &mut reports, |out| {
+                        out.push((1, hid));
+                    });
+                    if poll != 0 {
+                        continue;
+                    }
+                    assert_eq!(reports.len(), 1);
+                    let input = joined_input(Mode::Auto, &pads, Some(reports[0].1));
+                    assert_eq!(input, pad(host), "skew {skew}, tick {tick}");
+                    auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                    if host == B {
+                        assert_eq!(targets, [MotorTarget::Host(2)], "skew {skew}, tick {tick}");
+                    }
                 }
             }
         }
@@ -1142,7 +1452,7 @@ mod auto_hid_tests {
 
     #[test]
     fn held_remap_keeps_rumble_past_the_overlap_window() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let stick = PadState { right_x: 0.7, ..pad(0) };
         let hid = PadState { right_trigger: 1.0, ..stick };
         for tick in 0..6 {
@@ -1156,7 +1466,7 @@ mod auto_hid_tests {
     #[test]
     fn gradual_squeeze_yields_to_a_remap_near_the_activity_threshold() {
         for delay in 0..=2 {
-            let mut auto = AutoHid::default();
+            let mut auto = armed();
             for (tick, rt) in [0.05, 0.15, 0.30, 0.60, 0.90, 1.0, 0.50, 0.0].into_iter().enumerate() {
                 let host = if (2 + delay..6).contains(&tick) { B } else { 0 };
                 let hid = PadState { right_trigger: rt, ..pad(0) };
@@ -1173,7 +1483,7 @@ mod auto_hid_tests {
     fn accepted_trigger_keeps_a_peak_even_before_full_release() {
         for lead in 0..=5 {
             for fall in [0.0, 0.05, 0.3, 0.75] {
-                let mut auto = AutoHid::default();
+                let mut auto = armed();
                 let host = Some(pad(0));
                 let mut sample = |rt| {
                     let hid = PadState { right_trigger: rt, ..pad(0) };
@@ -1190,7 +1500,7 @@ mod auto_hid_tests {
 
     #[test]
     fn rapid_trigger_taps_keep_the_release_between_distinct_peaks() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let seen = [0.9, 0.0, 0.4, 0.35, 0.0].map(|rt| {
             let hid = PadState { right_trigger: rt, ..pad(0) };
             poll(&mut auto, Some(pad(0)), Some((1, hid))).unwrap().right_trigger
@@ -1200,7 +1510,7 @@ mod auto_hid_tests {
 
     #[test]
     fn independent_squeeze_rearms_once_and_tracks_the_live_hold() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let seen = [0.1, 0.2, 0.2, 0.4, 0.6, 0.8, 0.1, 0.9, 0.0].map(|rt| {
             let hid = PadState { right_trigger: rt, ..pad(0) };
             poll(&mut auto, Some(pad(0)), Some((1, hid))).unwrap().right_trigger
@@ -1210,7 +1520,7 @@ mod auto_hid_tests {
 
     #[test]
     fn quick_trigger_release_replays_peak_without_carrying_it_into_the_next_tap() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let seen = [1.0, 0.05, 0.0, 0.3, 0.0, 0.0].map(|lt| {
             let hid = PadState { left_trigger: lt, ..pad(0) };
             poll(&mut auto, Some(pad(0)), Some((1, hid))).unwrap().left_trigger
@@ -1220,7 +1530,7 @@ mod auto_hid_tests {
 
     #[test]
     fn independent_triggers_keep_live_levels_and_short_taps() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let wheel = Some(PadState { left_trigger: 1.0, ..pad(0) });
         for (lt, rt, expected_lt, expected_rt) in [
             (0.1, 0.6, 0.0, 0.0),
@@ -1240,7 +1550,7 @@ mod auto_hid_tests {
     #[test]
     fn already_held_host_owns_first_report_after_discovery_or_silence() {
         for recovering in [true, false] {
-            let mut auto = AutoHid::default();
+            let mut auto = armed();
             if recovering {
                 poll(&mut auto, Some(pad(0)), Some((1, pad(0))));
             }
@@ -1260,7 +1570,7 @@ mod auto_hid_tests {
 
     #[test]
     fn known_host_trigger_hold_only_blocks_controls_down_at_discovery() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let host = Some(PadState { right_trigger: 0.8, ..pad(0) });
         poll(&mut auto, Some(pad(0)), None);
         for _ in 0..3 {
@@ -1274,18 +1584,25 @@ mod auto_hid_tests {
 
     #[test]
     fn unplugging_host_between_two_taps_keeps_the_release() {
-        let mut auto = AutoHid::default();
-        let seen = [(true, A), (true, 0), (false, A), (false, 0), (false, 0), (false, 0)]
-            .map(|(connected, hid)| {
-                poll(&mut auto, connected.then(|| pad(0)), Some((1, pad(hid)))).unwrap().buttons
-            });
-        assert_eq!(seen, [0, 0, A, 0, A, 0]);
+        // Poll by poll: the first tap is replayed once the host goes, then the
+        // second press only after an up poll of its own, never joined to it.
+        let mut auto = armed();
+        let steps = [(true, A), (true, 0), (false, A), (false, 0), (false, 0)];
+        let seen: Vec<u32> = steps
+            .into_iter()
+            .flat_map(|step| [step; STEP])
+            .map(|(connected, hid)| poll_once(&mut auto, connected.then(|| pad(0)), pad(hid)).buttons)
+            .collect();
+        let presses = seen.windows(2).filter(|w| w[0] == 0 && w[1] == A).count();
+        assert_eq!(presses, 2, "{seen:?}");
+        assert!(seen[..2 * STEP].iter().all(|&b| b == 0), "held back while armed: {seen:?}");
+        assert_eq!(*seen.last().unwrap(), 0);
     }
 
     #[test]
     fn auto_keeps_the_stronger_stick_pair() {
         let center = 1.0 / 255.0;
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         for (lx, buttons) in [(0.6, A), (0.2, 0)] {
             let host = PadState { left_x: lx, ..pad(0) };
             let hid = PadState { left_x: center, left_y: -center, ..pad(buttons) };
@@ -1299,7 +1616,7 @@ mod auto_hid_tests {
 
     #[test]
     fn unplugging_host_flushes_a_short_tap_once() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let seen = [(Some(pad(0)), A), (None, 0), (None, 0), (None, 0)].map(|(host, hid)| {
             poll(&mut auto, host, Some((1, pad(hid)))).unwrap_or_default().buttons
         });
@@ -1324,8 +1641,8 @@ mod auto_hid_tests {
     }
 
     #[test]
-    fn idle_host_allows_hid_taps_and_axes() {
-        let mut auto = AutoHid::default();
+    fn an_armed_idle_host_delays_hid_taps_but_not_axes() {
+        let mut auto = armed();
         let idle = Some(pad(0));
         let moved = PadState { left_x: 0.8, ..pad(A) };
         let first = poll(&mut auto, idle, Some((1, moved))).unwrap();
@@ -1334,7 +1651,7 @@ mod auto_hid_tests {
         assert_eq!(poll(&mut auto, idle, Some((1, pad(0)))), Some(pad(A)));
         assert_eq!(poll(&mut auto, idle, Some((1, pad(0)))), idle);
         let wheel = Some(PadState { left_trigger: 1.0, left_x: 0.4, ..pad(0) });
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         for _ in 0..2 {
             assert_eq!(poll(&mut auto, wheel, Some((1, pad(A)))), idle);
         }
@@ -1345,7 +1662,7 @@ mod auto_hid_tests {
 
     #[test]
     fn two_quick_presses_stay_separate_beside_a_held_host_button() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let host = Some(pad(B));
         for _ in 0..3 {
             poll(&mut auto, host, Some((1, pad(0))));
@@ -1364,7 +1681,7 @@ mod auto_hid_tests {
             ([B, 0, 0, 0, 0], [0, A, 0, 0, 0]),
             ([0, B, 0, 0, 0], [A, 0, 0, 0, 0]),
         ] {
-            let mut auto = AutoHid::default();
+            let mut auto = armed();
             for (host, hid) in host.into_iter().zip(hid) {
                 let routed = poll(&mut auto, Some(pad(host)), Some((1, pad(hid))));
                 assert_eq!(routed.unwrap_or_default().buttons, 0);
@@ -1377,7 +1694,7 @@ mod auto_hid_tests {
 
     #[test]
     fn unrelated_overlap_rearms_without_disconnect_or_releasing_other_buttons() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let idle = Some(pad(0));
         assert_eq!(poll(&mut auto, Some(pad(B)), Some((1, pad(A)))), idle);
         for _ in 0..2 {
@@ -1396,7 +1713,7 @@ mod auto_hid_tests {
 
     #[test]
     fn a_later_host_press_does_not_interrupt_an_accepted_hold() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         for host in [0, 0, 0, B, B, 0] {
             let hid = poll(&mut auto, Some(pad(host)), Some((1, pad(A))));
             if host == B {
@@ -1408,7 +1725,7 @@ mod auto_hid_tests {
 
     #[test]
     fn reconnect_silence_and_slot_reuse_discard_stale_buttons() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let idle = Some(pad(0));
         poll(&mut auto, idle, Some((1, pad(A))));
         for _ in 0..3 {
@@ -1427,13 +1744,13 @@ mod auto_hid_tests {
 
     #[test]
     fn host_keeps_rumble_at_rest_until_independent_hid_activity() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let mut pads = [None; PADS];
         pads[0] = Some(pad(0));
         pads[2] = Some(pad(B));
         use MotorTarget::{Hid, Host};
         let mut sample = |pads: &[_; PADS], state| {
-            let reports = auto.sample(Mode::Auto, pads, &[false; PADS], |out| out.extend([(1, state), (2, pad(0))]));
+            let reports = sample_step(&mut auto, pads, |out| out.extend([(1, state), (2, pad(0))]));
             let mut targets = Vec::new();
             auto.motor_targets(Mode::Auto, pads, &reports, &mut targets);
             targets
@@ -1452,7 +1769,7 @@ mod auto_hid_tests {
 
     #[test]
     fn explicit_modes_and_sdl_do_not_replay_auto_buttons() {
-        let mut auto = AutoHid::default();
+        let mut auto = armed();
         let pads = [Some(pad(0)); PADS];
         for mode in [Mode::Native, Mode::Both, Mode::Off, Mode::Auto] {
             poll(&mut auto, Some(pad(0)), Some((1, pad(A))));
@@ -1473,7 +1790,7 @@ mod auto_hid_tests {
     #[test]
     fn native_takeover_stops_host_motors_once_and_respects_mute_on_fallback() {
         use MotorTarget::{Hid, Host};
-        let auto = AutoHid::default();
+        let auto = armed();
         let mut targets = Vec::new();
         let hosts = [Host(0), Host(1), Host(2), Host(3)];
         let pads = [Some(pad(0)); PADS];
@@ -1790,8 +2107,9 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            let ticker = Ticker::new();
             loop {
-                std::thread::sleep(POLL);
+                ticker.wait(POLL);
                 hub.poll(&mut auto, &mut reports);
             }
         });
@@ -1799,8 +2117,9 @@ impl Hub {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
             let mut previous = Vec::new();
+            let ticker = Ticker::new();
             loop {
-                std::thread::sleep(POLL);
+                ticker.wait(POLL);
                 hub.rumble(&mut last, &mut previous);
             }
         });

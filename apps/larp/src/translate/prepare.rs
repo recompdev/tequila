@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -12,6 +12,7 @@ use larp_hle::modules::d3d12x;
 use larp_shader::HwStage;
 use larp_shader::emit::{self, host};
 
+use super::discovery::{self, Found};
 use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -361,44 +362,71 @@ fn scan(
 fn scan_with_interval(
     paths: &[PathBuf],
     report_interval: Duration,
+    submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
+    report: impl FnMut(usize, usize),
+) -> Result<(usize, Duration)> {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let files = super::input_files(paths)
+        .map(walkdir::DirEntry::into_path)
+        .filter(|path| !discovery::never_holds_shaders(path));
+    scan_files(files, discovery::readers(logical), report_interval, submit, report)
+}
+
+/// The scan over `files` with `readers` reading distinct files at once.
+/// Containers are submitted in the order one reader would find them, each
+/// distinct one once: the readers hash, this thread dedups in order.
+fn scan_files(
+    files: impl Iterator<Item = PathBuf>,
+    readers: usize,
+    report_interval: Duration,
     mut submit: impl FnMut(Vec<u8>, blake3::Hash, &mut dyn FnMut()) -> Result<()>,
     mut report: impl FnMut(usize, usize),
 ) -> Result<(usize, Duration)> {
-    let mut hashing = Duration::ZERO;
-    let mut seen = HashSet::new();
+    let seen = RwLock::new(HashSet::new());
+    let known = |hash: &blake3::Hash| seen.read().unwrap_or_else(|e| e.into_inner()).contains(hash);
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths).enumerate() {
-        let files = i + 1;
+    let mut failure = None;
+    let hashing = discovery::read_ordered(files, readers, &known, |index, path, found| {
+        let files = index + 1;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
                 report(files, unique);
                 last = Instant::now();
             }
         };
-        // Keep skipping unreadable files. A stopped worker queue, however,
-        // must interrupt this file and propagate its original error.
-        let mut submitted = Ok(());
-        let read = super::discovery::visit(entry.path(), |bytes| {
-            let before = Instant::now();
-            let hash = blake3::hash(&bytes);
-            let fresh = seen.insert(hash);
-            hashing += before.elapsed();
-            let unique = seen.len();
-            if fresh {
-                let mut on_wait = || tick(unique);
-                submitted = submit(bytes.into_owned(), hash, &mut on_wait);
-                if submitted.is_err() {
+        match found {
+            Found::Container(bytes, hash) => {
+                let (fresh, unique) = {
+                    let mut seen = seen.write().unwrap_or_else(|e| e.into_inner());
+                    (seen.insert(hash), seen.len())
+                };
+                if fresh {
+                    // A stopped worker queue must interrupt this file and
+                    // propagate its original error.
+                    let mut on_wait = || tick(unique);
+                    if let Err(error) = submit(bytes, hash, &mut on_wait) {
+                        failure = Some(error);
+                        return false;
+                    }
+                }
+                tick(unique);
+            }
+            // Keep skipping unreadable files; running out of memory stops.
+            Found::End(read) => {
+                if let Err(error) = check_read(path, read) {
+                    failure = Some(error);
                     return false;
                 }
+                tick(seen.read().unwrap_or_else(|e| e.into_inner()).len());
             }
-            tick(unique);
-            true
-        });
-        submitted?;
-        check_read(entry.path(), read)?;
-        tick(seen.len());
+        }
+        true
+    })?;
+    if let Some(error) = failure {
+        return Err(error);
     }
-    Ok((seen.len(), hashing))
+    let unique = seen.into_inner().unwrap_or_else(|e| e.into_inner()).len();
+    Ok((unique, hashing))
 }
 
 /// Resolve the same profile as run.rs without mounting the title, creating
@@ -414,6 +442,17 @@ fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
     let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
     title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
     title.settings_file()
+}
+
+/// How many workers may run now. Fast translates on the CPU alone and
+/// never calls the driver's compiler, whose memory the compile budget
+/// guards: it keeps every thread.
+fn worker_budget(
+    pipelines: bool,
+    threads: usize,
+    compile_budget: impl FnOnce(usize) -> (usize, Option<MemoryLimit>),
+) -> (usize, Option<MemoryLimit>) {
+    if pipelines { compile_budget(threads) } else { (threads, None) }
 }
 
 fn preparation_device<H>(
@@ -436,6 +475,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
     larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
+    // The pipeline folder gameplay keeps its blobs and the drawn pipelines'
+    // history in (`d3d12x::use_shader_cache` names the same one beside the
+    // shaders): Balanced reads that history (`drawn_shaders_to_prepare`), and
+    // pipeline checks keep their blobs there. Made first, so a first
+    // preparation finds it.
+    larp_gpu::pipeline::use_pipeline_cache(cfg.cache_subdir("pipelines")?);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -464,7 +509,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
     let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
-    let slots = || larp_gpu::pipeline::compile_budget(threads);
+    let slots = || worker_budget(pipelines, threads, larp_gpu::pipeline::compile_budget);
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
     // A failed stub pair does not identify a failing gameplay pipeline.
@@ -1054,6 +1099,69 @@ mod tests {
     fn empty_scan_ends_immediately() {
         let (count, _) = scan(&[], |_, _, _| unreachable!(), |_, _| unreachable!()).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn fast_keeps_every_thread_and_pipeline_modes_follow_the_compile_budget() {
+        let throttled = |max: usize| (max / 4, Some(MemoryLimit::Commit));
+        assert_eq!(worker_budget(false, 24, |_| -> (usize, Option<MemoryLimit>) { unreachable!() }), (24, None));
+        assert_eq!(worker_budget(true, 24, throttled), (6, Some(MemoryLimit::Commit)));
+        assert_eq!(worker_budget(true, 8, |max| (max, None)), (8, None));
+    }
+
+    #[test]
+    fn media_files_are_passed_over_and_archives_without_extension_are_read() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-skip-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        for (name, id) in [("movie.bik", 1), ("tex.dds", 2), ("notes.TXT", 3), ("x64a.rpf", 4), ("archive", 5), ("game.exe", 6)] {
+            std::fs::write(root.join(name), dxbc_fixture(id))?;
+        }
+        let mut ids = Vec::new();
+        let (n, _) = scan(
+            std::slice::from_ref(&root),
+            |bytes, _, _| {
+                ids.push(bytes[4]);
+                Ok(())
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root)?;
+        ids.sort_unstable();
+        assert_eq!((n, ids), (3, vec![4, 5, 6]));
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_scan_submits_what_a_single_reader_does_in_the_same_order() -> std::io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("vodka-par-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let paths: Vec<PathBuf> = (0..24u8)
+            .map(|i| {
+                let path = root.join(format!("{i:02}.rpf"));
+                let data: Vec<u8> = (0..(i % 5) + 1).flat_map(|j| dxbc_fixture((i * 7 + j * 3) % 31)).collect();
+                std::fs::write(&path, data).map(|()| path)
+            })
+            .collect::<std::io::Result<_>>()?;
+        let run = |readers| {
+            let mut submitted = Vec::new();
+            let (n, _) = scan_files(paths.iter().cloned(), readers, Duration::ZERO, |bytes, hash, _| {
+                assert_eq!(hash, blake3::hash(&bytes));
+                submitted.push(bytes[4]);
+                Ok(())
+            }, |_, _| {})
+            .unwrap();
+            assert_eq!(n, submitted.len());
+            submitted
+        };
+        let single = run(1);
+        assert_eq!(single.iter().collect::<HashSet<_>>().len(), single.len(), "each distinct container once");
+        for readers in [2, 4] {
+            assert_eq!(run(readers), single, "{readers} readers");
+        }
+        std::fs::remove_dir_all(root)
     }
 
     #[test]

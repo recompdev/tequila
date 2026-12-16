@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -16,11 +18,19 @@ impl CacheKey {
 
     /// The same key for callers that consume their conversion in memory.
     pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
+        Self::for_version_parts(id, version, &[input])
+    }
+
+    /// [`CacheKey::for_version`] of the concatenation of `parts`, streamed
+    /// into the hash: the same key without copying a large input together.
+    pub fn for_version_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(id.as_bytes());
         h.update(&[0]);
         h.update(&version.to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -34,10 +44,18 @@ impl CacheKey {
     }
 }
 
+/// The two-hex-digit buckets an entry's path starts with.
+const BUCKETS: usize = 256;
+
 /// Content-addressed store under the user's cache directory.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    /// Per bucket (`path_for`'s first two hex digits): its folder was made or
+    /// found by this process, so a store skips `create_dir_all`. A cold
+    /// preparation stores tens of thousands of entries into 256 folders; on
+    /// NTFS each `create_dir_all` is a metadata round trip of its own.
+    made: Arc<[AtomicBool; BUCKETS]>,
 }
 
 impl Cache {
@@ -46,7 +64,25 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        Ok(Cache { root, made: Arc::new([const { AtomicBool::new(false) }; BUCKETS]) })
+    }
+
+    /// The bucket of `key`: its digest's first byte, the folder `path_for`
+    /// names with two hex digits.
+    fn bucket(key: &CacheKey) -> usize {
+        usize::from(key.as_bytes()[0])
+    }
+
+    /// Makes `dir`, the folder of `key`'s bucket, unless this process
+    /// already made or found it.
+    fn ensure_bucket(&self, key: &CacheKey, dir: &Path) -> std::io::Result<()> {
+        let made = &self.made[Self::bucket(key)];
+        if made.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        made.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -79,13 +115,20 @@ impl Cache {
         let path = self.path_for(key);
         let _zone = larp_tracy::zone!("cache: write");
         let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
+        self.ensure_bucket(key, dir)?;
         // Write-then-rename so readers never see partial output.
         let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let create = || std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp);
+        let mut file = match create() {
+            // The bucket was removed behind our back (the user cleared the
+            // cache while we ran): make it again, once.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.made[Self::bucket(key)].store(false, Ordering::Release);
+                self.ensure_bucket(key, dir)?;
+                create()?
+            }
+            other => other?,
+        };
         let written = file.write_all(output);
         drop(file);
         if let Err(error) = written.and_then(|()| std::fs::rename(&tmp, &path)) {
@@ -329,6 +372,75 @@ mod tests {
             }
         });
         assert_eq!(files(&scratch.0).len(), 1);
+    }
+
+    #[test]
+    fn streamed_parts_give_the_key_of_their_concatenation() {
+        let parts: [&[u8]; 4] = [b"build", &[1], b"", b"container"];
+        assert_eq!(
+            CacheKey::for_version_parts("shader.dxil", 2, &parts),
+            CacheKey::for_version("shader.dxil", 2, &parts.concat())
+        );
+        assert_eq!(
+            CacheKey::for_version_parts("a", 1, &[]),
+            CacheKey::for_version("a", 1, b"")
+        );
+        // Moving bytes between parts does not change the key (it is the
+        // concatenation's), changing the bytes does.
+        assert_eq!(
+            CacheKey::for_version_parts("a", 1, &[b"ab", b"c"]),
+            CacheKey::for_version_parts("a", 1, &[b"a", b"bc"])
+        );
+        assert_ne!(
+            CacheKey::for_version_parts("a", 1, &[b"ab", b"c"]),
+            CacheKey::for_version_parts("a", 1, &[b"ab", b"d"])
+        );
+    }
+
+    #[test]
+    fn a_bucket_is_made_once_and_again_after_it_was_removed() {
+        let scratch = Scratch::new("buckets");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let key = CacheKey::for_version("reverse", 1, b"one");
+        let bucket = Cache::bucket(&key);
+        assert!(!cache.made[bucket].load(Ordering::Relaxed));
+        cache.store(&key, b"eno").unwrap();
+        assert!(cache.made[bucket].load(Ordering::Relaxed));
+        // A clone shares what was made.
+        assert!(cache.clone().made[bucket].load(Ordering::Relaxed));
+        // Another key of the same bucket needs no folder made.
+        let sibling = (0u32..)
+            .map(|n| CacheKey::for_version("reverse", 1, &n.to_le_bytes()))
+            .find(|k| Cache::bucket(k) == bucket && *k != key)
+            .unwrap();
+        cache.store(&sibling, b"two").unwrap();
+        // The cache is cleared while it runs: the next store makes the bucket again.
+        std::fs::remove_dir_all(cache.path_for(&key).parent().unwrap()).unwrap();
+        cache.store(&key, b"eno").unwrap();
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), b"eno");
+        assert_eq!(files(&scratch.0).len(), 1);
+    }
+
+    #[test]
+    fn many_stores_share_their_buckets() {
+        let scratch = Scratch::new("many");
+        let cache = Cache::open(&scratch.0).unwrap();
+        let keys: Vec<_> = (0u32..2048).map(|n| CacheKey::for_version("n", 1, &n.to_le_bytes())).collect();
+        std::thread::scope(|scope| {
+            for chunk in keys.chunks(256) {
+                let cache = &cache;
+                scope.spawn(move || {
+                    for key in chunk {
+                        cache.store(key, key.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        for key in &keys {
+            assert_eq!(std::fs::read(cache.path_for(key)).unwrap(), key.as_bytes());
+        }
+        assert_eq!(files(&scratch.0).len(), keys.len());
+        assert!(cache.made.iter().all(|made| made.load(Ordering::Relaxed)));
     }
 
     #[test]
