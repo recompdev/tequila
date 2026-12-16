@@ -1717,9 +1717,9 @@ mod tests {
         assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
         assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
         for (profile, label) in [
-            (Console::SeriesX, "default (performance)"),
+            (Console::SeriesX, "default (quality)"),
             (Console::SeriesS, "default (quality)"),
-            (Console::SeriesX, "default (performance)"),
+            (Console::SeriesX, "default (quality)"),
         ] {
             console::set(profile);
             assert_eq!(s.opts[i].text(None), label);
