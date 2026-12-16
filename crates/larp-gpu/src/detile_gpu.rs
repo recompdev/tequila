@@ -63,26 +63,51 @@ struct Scratch<T> {
 const SCRATCH_ARENAS_MAX: usize = 4;
 const SCRATCH_ARENAS_TIGHT: usize = 3;
 const SCRATCH_IDLE_MS: u64 = 10_000;
+/// With this much card memory left under the budget the pool grows to
+/// [`SCRATCH_ARENAS_AMPLE`] (`LARP_GPU_DETILE_SCRATCH_AMPLE`, default on).
+/// Four arenas (64 MiB) were all in flight across the frames a burst of
+/// streamed levels spans (and the mip uploads a drain holds back keep
+/// theirs a drain or two longer, `crate::mips::take`): every level past
+/// them was detiled on the CPU on the storage worker instead. Idle arenas
+/// past the warm one still go after [`SCRATCH_IDLE_MS`] (`trim_idle`).
+const AMPLE_HEADROOM: u64 = 4 << 30;
+const SCRATCH_ARENAS_AMPLE: usize = 8;
 
 struct ScratchPool<T> {
     arenas: Vec<Arc<Scratch<T>>>,
-    creating: bool,
+    /// Arenas being made outside the lock.
+    creating: usize,
 }
 
 impl<T> ScratchPool<T> {
     const fn new() -> Self {
         Self {
             arenas: Vec::new(),
-            creating: false,
+            creating: 0,
         }
     }
 }
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
+/// Whether the pool grows with ample card memory, and workers short of
+/// room make arenas side by side up to the limit, rather than detile on the
+/// CPU while one is made (`LARP_GPU_DETILE_SCRATCH_AMPLE`; `0`/`off`: at
+/// most [`SCRATCH_ARENAS_MAX`], one made at a time, as before).
+fn ample_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_GPU_DETILE_SCRATCH_AMPLE", "GPU detile scratch grows with ample card memory")
+}
+
+#[cfg(test)]
 fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
+    arena_limit_with(tight, figures, false)
+}
+
+fn arena_limit_with(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>, ample: bool) -> usize {
     match figures {
         Some((f, _)) if f.over_budget() => 1,
+        Some((f, _)) if ample && f.budget != 0 && f.budget - f.used >= AMPLE_HEADROOM => SCRATCH_ARENAS_AMPLE,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
@@ -100,27 +125,41 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 fn current_arena_limit() -> usize {
     let tight = crate::cardmem::tight_budget();
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    arena_limit_for(tight, figures)
+    arena_limit_with(tight, figures, ample_on())
 }
 
 fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(
+    output_buffer_with(
         &SCRATCH,
         bytes,
         crate::frame::current(),
         current_arena_limit(),
+        if ample_on() { usize::MAX } else { 1 },
         make,
     )
 }
 
+#[cfg(test)]
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
     frame: u64,
     limit: usize,
+    make: impl FnOnce(u64) -> Option<T>,
+) -> Option<(T, u64, Arc<Scratch<T>>)> {
+    output_buffer_with(scratch, bytes, frame, limit, 1, make)
+}
+
+/// `makers`: the most arenas made side by side ([`ample_on`]).
+fn output_buffer_with<T: Clone>(
+    scratch: &Mutex<ScratchPool<T>>,
+    bytes: u64,
+    frame: u64,
+    limit: usize,
+    makers: usize,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
@@ -152,12 +191,12 @@ fn output_buffer_in<T: Clone>(
         }
     }
     // 3. Grow up to the current VRAM-aware burst limit without holding the lock.
-    if !pool.creating && pool.arenas.len() < limit {
-        pool.creating = true;
+    if pool.creating < makers && pool.arenas.len() + pool.creating < limit {
+        pool.creating += 1;
         drop(pool);
         let buffer = make(SCRATCH_BYTES);
         let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-        pool.creating = false;
+        pool.creating -= 1;
         let arena = Arc::new(Scratch {
             buffer: buffer?,
             used: AtomicU64::new(len),
@@ -785,6 +824,50 @@ mod tests {
             None
         }).is_none());
         assert!(output_buffer_in(&pool, 512, 1, 2, Some).is_some());
+    }
+
+    #[test]
+    fn workers_short_of_room_make_arenas_side_by_side_up_to_the_limit() {
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        // While one worker makes an arena, another makes the next instead of
+        // falling back to the CPU; the limit counts arenas being made.
+        let outer = output_buffer_with(&pool, 512, 1, 2, usize::MAX, |size| {
+            let inner = output_buffer_with(&pool, 512, 1, 2, usize::MAX, Some).expect("made beside the first");
+            assert!(output_buffer_with(&pool, SCRATCH_BYTES, 1, 2, usize::MAX, |_| panic!("over the limit")).is_none());
+            drop(inner);
+            Some(size)
+        })
+        .unwrap();
+        assert_eq!(pool.lock().unwrap().arenas.len(), 2);
+        assert_eq!(pool.lock().unwrap().creating, 0);
+        drop(outer);
+        // A failed making gives its place back.
+        let pool = Mutex::new(ScratchPool::<u64>::new());
+        assert!(output_buffer_with(&pool, 512, 1, 1, usize::MAX, |_| None).is_none());
+        assert_eq!(pool.lock().unwrap().creating, 0);
+        assert!(output_buffer_with(&pool, 512, 1, 1, usize::MAX, Some).is_some());
+    }
+
+    #[test]
+    fn ample_card_memory_lifts_the_arena_limit() {
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let card = |budget, used| Figures { budget, system: budget, used };
+        let limit = |tight, f: Figures, ample| arena_limit_with(tight, Some((f, crate::cardmem::compaction_threshold_for(f, false))), ample);
+        // A 16 GB card with 6 GiB free.
+        assert_eq!(limit(false, card(15 * GIB, 9 * GIB), true), SCRATCH_ARENAS_AMPLE);
+        assert_eq!(limit(false, card(15 * GIB, 9 * GIB), false), SCRATCH_ARENAS_MAX);
+        // An 8 GB card with 4 GiB free is ample too, whatever its tightness.
+        assert_eq!(limit(true, card(7 * GIB, 3 * GIB), true), SCRATCH_ARENAS_AMPLE);
+        // Less than 4 GiB free: the pressure steps as before.
+        let f = card(15 * GIB, 12 * GIB);
+        assert_eq!(limit(false, f, true), limit(false, f, false));
+        assert_eq!(limit(false, card(15 * GIB, 15 * GIB - 1), true), 2);
+        // Over the budget: one arena, ample or not.
+        assert_eq!(limit(false, card(15 * GIB, 16 * GIB), true), 1);
+        // No budget figure: no headroom to speak of.
+        assert_eq!(limit(false, card(0, 0), true), SCRATCH_ARENAS_MAX);
+        assert_eq!(arena_limit_with(false, None, true), SCRATCH_ARENAS_MAX);
     }
 
     fn layout(
