@@ -306,15 +306,22 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
-/// Whether the pools' heaps hold enough free space for their textures to be
-/// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
-/// heaps, `taken` of them in pieces. Wait for two blocks of slack and
-/// at least a sixth of the pool free. Past the card's target (`card_over`),
-/// two blocks suffice even in a mostly full pool.
-/// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+/// Use the current sample for texture policy. `cardmem::tight_budget` caches
+/// the first sample and excludes the exact 10 GiB boundary.
+pub(crate) fn tight_texture_budget(budget: u64) -> bool {
+    budget != 0 && budget <= 10 << 30
+}
+
+const COMPACT_SLACK_BLOCKS: u64 = 3;
+
+/// Wait for three blocks of slack and a quarter of the pool free. Past
+/// the card target the block count alone decides, and tight cards can
+/// reclaim space with two blocks. (LarpCity PR #5691.)
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64) -> bool {
+    let tight = tight_texture_budget(budget);
     let free = heaps.saturating_sub(taken);
-    block != 0 && free / 2 >= block && (card_over || free >= heaps.div_ceil(6))
+    let blocks = if tight && card_over { 2 } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free / blocks >= block && (card_over || free >= heaps.div_ceil(4))
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -389,28 +396,28 @@ mod tests {
     fn compaction_waits_for_stranded_space() {
         const B: u64 = 32 << 20;
         // Full heaps, or one heap's worth free: nothing to gain.
-        assert!(!super::compaction_wanted(20 * B, 20 * B, B, false));
-        assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
+        assert!(!super::compaction_wanted(20 * B, 20 * B, B, false, 16 << 30));
+        assert!(!super::compaction_wanted(20 * B, 19 * B, B, false, 16 << 30));
         // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
-        assert!(super::compaction_wanted(37 * B, 16 * B, B, false));
-        // Three heaps free of forty: under a sixth.
-        assert!(!super::compaction_wanted(40 * B, 37 * B, B, false));
+        assert!(super::compaction_wanted(37 * B, 16 * B, B, false, 6 << 30));
+        // Three heaps free of forty: under a quarter.
+        assert!(!super::compaction_wanted(40 * B, 37 * B, B, false, 16 << 30));
         // No heaps, or an allocator not made.
-        assert!(!super::compaction_wanted(0, 0, B, false));
-        assert!(!super::compaction_wanted(10 * B, 0, 0, false));
+        assert!(!super::compaction_wanted(0, 0, B, false, 16 << 30));
+        assert!(!super::compaction_wanted(10 * B, 0, 0, false, 16 << 30));
     }
 
     // LarpCity PR #5691: heap compaction.
     #[test]
     fn past_the_cards_target_the_slack_alone_decides() {
         const B: u64 = 32 << 20;
-        // Just under one sixth of the pool is free.
+        // Less than a quarter of the pool is free.
         let (heaps, taken) = (31 * B, 26 * B);
-        assert!(!super::compaction_wanted(heaps, taken, B, false));
-        assert!(super::compaction_wanted(heaps, taken, B, true));
+        assert!(!super::compaction_wanted(heaps, taken, B, false, 16 << 30));
+        assert!(super::compaction_wanted(heaps, taken, B, true, 16 << 30));
         // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B + 1, B, true));
-        assert!(!super::compaction_wanted(10 * B, 0, 0, true));
+        assert!(!super::compaction_wanted(40 * B, 38 * B + 1, B, true, 16 << 30));
+        assert!(!super::compaction_wanted(10 * B, 0, 0, true, 16 << 30));
     }
 
     unsafe extern "C" {
@@ -491,19 +498,21 @@ mod tests {
     }
 
     #[test]
-    fn two_blocks_and_one_sixth_are_both_required_before_pressure() {
+    fn only_tight_cards_over_target_can_compact_with_two_blocks() {
         for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
-            assert!(!compaction_wanted(8 * b, 6 * b + 1, b, false));
-            assert!(compaction_wanted(8 * b, 6 * b, b, false));
-            assert!(compaction_wanted(12 * b, 10 * b, b, false));
-            assert!(!compaction_wanted(12 * b + 1, 10 * b + 1, b, false));
-            assert!(compaction_wanted(40 * b, 38 * b, b, true));
-            assert!(!compaction_wanted(40 * b, 39 * b, b, true));
+            for (budget, tight) in [(8 << 30, true), (10 << 30, true), (16 << 30, false)] {
+                assert!(!compaction_wanted(8 * b, 6 * b, b, false, budget));
+                assert!(compaction_wanted(12 * b, 9 * b, b, false, budget));
+                assert!(!compaction_wanted(12 * b + 1, 9 * b + 1, b, false, budget));
+                assert!(compaction_wanted(40 * b, 37 * b, b, true, budget));
+                assert_eq!(compaction_wanted(40 * b, 38 * b, b, true, budget), tight);
+                assert!(!compaction_wanted(40 * b, 38 * b + 1, b, true, budget));
+            }
         }
         let pool = 3 << 30;
-        assert!(compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false));
-        assert!(!compaction_wanted(pool, pool - (512 << 20) + 1, BLOCK_STREAMING, false));
-        assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true));
+        assert!(!compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false, 16 << 30));
+        assert!(compaction_wanted(pool, pool - (768 << 20), BLOCK_STREAMING, false, 16 << 30));
+        assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true, 16 << 30));
     }
 
     #[test]
@@ -530,7 +539,7 @@ mod tests {
     #[test]
     fn launch_block_allows_compaction_after_a_budget_drop() {
         // #871: the budget fell to 9864 MiB with 10195 MiB in use.
-        // 375 MiB free now clears the slack gate even for 128 MiB blocks.
+        // 375 MiB clears the two-block gate even for 128 MiB launch blocks.
         let launch = crate::cardmem::Figures {
             budget: 11175 << 20,
             system: 11175 << 20,
@@ -538,8 +547,9 @@ mod tests {
         };
         let block = select_block_size(None, Some(launch), 0);
         assert_eq!(block, BLOCK);
-        assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
-        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true, 9864 << 20));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 9864 << 20));
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, launch.budget));
     }
 
     #[test]

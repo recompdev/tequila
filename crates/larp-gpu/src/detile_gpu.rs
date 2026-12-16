@@ -313,13 +313,16 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     }
 }
 
-/// Whether GPU detiling is on: `LARP_GPU_DETILE=0` (or `off`) is the
-/// kill-switch and keeps every mip on the CPU detile path. Read once; the
-/// switch is runtime-only and never enters a shader-cache key (the shader
-/// here is an internal FXC `cs_5_1` helper, not a title pipeline).
+/// CPU detiling is the default. Opt into the compute path and its scratch
+/// arenas with `LARP_GPU_DETILE=1` (or `on`, `true`, `yes`). Read once.
+/// The internal FXC helper has no effect on title shader-cache keys.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+    *ON.get_or_init(|| gpu_detile_requested(std::env::var("LARP_GPU_DETILE").ok().as_deref()))
+}
+
+fn gpu_detile_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn make_scratch(size: u64) -> Option<ID3D12Resource> {
@@ -618,6 +621,17 @@ pub(crate) fn supports(layout: &Layout, mip: u32) -> bool {
 mod tests {
     use super::*;
     use larp_formats::texture::Desc;
+
+    #[test]
+    fn gpu_detile_requires_an_explicit_opt_in() {
+        assert!(!gpu_detile_requested(None));
+        for v in ["", "0", "off", "false", "no", "unknown"] {
+            assert!(!gpu_detile_requested(Some(v)));
+        }
+        for v in ["1", " ON ", "true", "Yes"] {
+            assert!(gpu_detile_requested(Some(v)));
+        }
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Op {

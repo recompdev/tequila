@@ -41,13 +41,9 @@ fn parse_min_weight(asked: Option<&str>) -> u64 {
     asked.and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MIN_WEIGHT)
 }
 
-/// The least weight a group may have to be sent on its own: a quarter of
-/// the call threshold, or an eighth of the call, whichever is more. A sliver
-/// sent alone costs its own submission (and its own wait for translation,
-/// `thin_wait`) while barely moving any work ahead.
-fn group_floor(threshold: u64, total: u64) -> u64 {
-    (threshold / 4).max(total >> 3)
-}
+/// Avoid a submission for a handful of steps while allowing early cuts
+/// even when the rest of the call is much heavier.
+const MIN_SLIVER_WEIGHT: u64 = 8;
 
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
@@ -475,7 +471,6 @@ fn cut_bounds_with(
     let mut prefix = Prefix::default();
     let mut covered = 0;
     let mut tries = 0;
-    let floor = group_floor(threshold, total);
     let mut cut_at = 0u64;
     for j in 1..n {
         weight += sums[j - 1].weight;
@@ -485,13 +480,12 @@ fn cut_bounds_with(
         if weight < total >> remaining {
             continue;
         }
-        // W4E: no sliver goes alone. A cut here would leave a tail under the
-        // floor, as would every later one: send the rest with this group.
-        if total - weight < floor {
+        // A later cut would leave an even smaller tail.
+        if total - weight < MIN_SLIVER_WEIGHT {
             break;
         }
         // The group since the last cut is a sliver: grow it first.
-        if weight - cut_at < floor {
+        if weight - cut_at < MIN_SLIVER_WEIGHT {
             continue;
         }
         prefix.take(&sums[covered..j]);
@@ -1065,8 +1059,13 @@ mod tests {
         assert_eq!(cut_bounds_with(&sums(&[100, 2, 100]), 3, 128, || false), Cuts::Split(vec![0, 1, 3]));
         // Balanced calls at the new 128 default still split three ways.
         assert_eq!(cut_bounds_with(&sums(&[32, 32, 64]), 3, 128, || false), Cuts::Split(vec![0, 1, 2, 3]));
-        assert_eq!(group_floor(128, 128), 32);
-        assert_eq!(group_floor(128, 1024), 128);
+        // Neither the call threshold nor its total raises the eight-unit minimum.
+        for threshold in [128, 1024] {
+            assert_eq!(cut_bounds_with(&sums(&[1017, 7]), 3, threshold, || unreachable!()), Cuts::Fallback);
+            assert_eq!(cut_bounds_with(&sums(&[1016, 8]), 3, threshold, || false), Cuts::Split(vec![0, 1, 2]));
+            assert_eq!(cut_bounds_with(&sums(&[504, 8, 512]), 3, threshold, || false), Cuts::Split(vec![0, 1, 2, 3]));
+            assert_eq!(cut_bounds_with(&sums(&[505, 7, 512]), 3, threshold, || false), Cuts::Split(vec![0, 1, 3]));
+        }
     }
 
     #[test]

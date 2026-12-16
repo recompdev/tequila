@@ -236,7 +236,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -738,6 +738,8 @@ unsafe impl Send for Op {}
 struct PendingOps {
     ops: Vec<Op>,
     required: Vec<usize>,
+    /// Deferred ops in queue order, with the drains each has waited.
+    held: Vec<(Op, u32)>,
 }
 
 impl PendingOps {
@@ -756,19 +758,51 @@ impl PendingOps {
     }
 }
 
-static OPS: Mutex<PendingOps> = Mutex::new(PendingOps { ops: Vec::new(), required: Vec::new() });
+// Fast empty drain adapted from larp-more-better v0.6.1 (1ba3715,
+// GPL-3.0-or-later). Maintenance already runs separately in submission().
+struct OpQueue {
+    queued: Mutex<PendingOps>,
+    pending: AtomicBool,
+}
+
+impl OpQueue {
+    const fn new() -> Self {
+        Self {
+            queued: Mutex::new(PendingOps { ops: Vec::new(), required: Vec::new(), held: Vec::new() }),
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    fn publish(&self, publish: impl FnOnce(&mut PendingOps)) {
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        // Advertise before the registry can expose the handle. A drain
+        // that observes pending waits for the entire exchange.
+        self.pending.store(true, Release);
+        publish(&mut queued);
+    }
+
+    fn take(&self, fast: bool, budget: impl FnOnce() -> u64) -> Vec<Op> {
+        if fast && !self.pending.load(Acquire) {
+            return Vec::new();
+        }
+        let budget = budget();
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        let now = drain(&mut queued, budget);
+        // A paced upload still needs another drain even without new work.
+        self.pending.store(!queued.held.is_empty(), Release);
+        now
+    }
+}
+
+static OPS: OpQueue = OpQueue::new();
 
 fn queue(ops: impl IntoIterator<Item = Op>, upgrade: bool) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops, upgrade);
+    OPS.publish(|queued| queued.extend(ops, upgrade));
 }
 
 fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) -> bool {
     shown.is_some_and(|(old, _, texture)| first < *old && texture.ready() && texture.exposed())
 }
-
-/// Ops an earlier drain held back ([`take`]'s pacing), in queue order, with
-/// the drains each has waited. Locked only inside [`OPS`]'s lock.
-static HELD: Mutex<Vec<(Op, u32)>> = Mutex::new(Vec::new());
 
 /// What waits for the submission about to start, in order.
 ///
@@ -804,17 +838,20 @@ static HELD: Mutex<Vec<(Op, u32)>> = Mutex::new(Vec::new());
 /// one an exchange exposes after it is in the group of that exchange's
 /// op, which goes with the next drain, ahead of the lists that can read it.
 pub(crate) fn take() -> Vec<Op> {
-    let budget = pace_budget();
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    static FAST: OnceLock<bool> = OnceLock::new();
+    let fast = crate::perf_flags::env_bool(&FAST, "LARP_MIPS_FAST_EMPTY_DRAIN", "skip idle mip drains");
+    OPS.take(fast, pace_budget)
+}
+
+fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
     let fresh = std::mem::take(&mut queued.ops);
-    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_empty() && (budget == 0 || fresh.iter().map(upload_bytes).sum::<u64>() <= budget) {
+    if queued.held.is_empty() && (budget == 0 || fresh.iter().map(upload_bytes).sum::<u64>() <= budget) {
         queued.required.clear();
         return fresh;
     }
-    let prior = held.len();
+    let prior = queued.held.len();
     let ops: Vec<(Op, u32)> =
-        held.drain(..).map(|(op, waited)| (op, waited + 1)).chain(fresh.into_iter().map(|op| (op, 0))).collect();
+        queued.held.drain(..).map(|(op, waited)| (op, waited + 1)).chain(fresh.into_iter().map(|op| (op, 0))).collect();
     let tight = ops.iter().any(|(op, _)| matches!(op, Op::GpuUpload { .. })) && crate::cardmem::tight_budget();
     let mut paced: Vec<Paced> = ops.iter().map(|(op, waited)| Paced::of(op, *waited, tight)).collect();
     // Only optional upgrades can have survived an earlier drain.
@@ -828,11 +865,9 @@ pub(crate) fn take() -> Vec<Op> {
         } else {
             later_ops += 1;
             later_bytes += p.bytes;
-            held.push((op, waited));
+            queued.held.push((op, waited));
         }
     }
-    drop(held);
-    drop(queued);
     add(PACED_OPS, later_ops);
     add(PACED_BYTES, later_bytes);
     now
@@ -2719,9 +2754,10 @@ fn complete(
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops, optional_upgrade(r.shown.as_ref(), first));
+    OPS.publish(|queued| {
+        crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+        queued.extend(ops, optional_upgrade(r.shown.as_ref(), first));
+    });
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -3018,9 +3054,14 @@ impl Stored {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 48).clamp(128 << 20, 256 << 20))
+/// Preserve cache headroom on small cards without churning evictions on
+/// larger cards. Explicit launch limits take precedence in `KeptCap`.
+fn kept_limit(f: crate::cardmem::Figures) -> u64 {
+    if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
+        (f.target() / 48).clamp(128 << 20, 256 << 20)
+    } else {
+        512 << 20
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3058,10 +3099,10 @@ impl KeptCap {
         reserve: u64,
     ) -> u64 {
         let Some(f) = figures else { return 0 };
-        let base = kept_limit(f.target(), None);
+        let base = kept_limit(f);
         let max = match self {
-            Self::Default => return kept_limit(f.target(), None),
-            Self::Manual(bytes) => return kept_limit(f.target(), Some(bytes)),
+            Self::Default => return base,
+            Self::Manual(bytes) => return bytes,
             Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
             Self::Vram if f.budget == 0 => return 0,
@@ -3204,9 +3245,9 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// By default, the worker checks fragmentation above 65% of budget and
-// places textures outside the handles lock. LARP_COMPACT_TEXTURES=sync
-// waits for placement pressure. Both publish on submit. 0 disables
+// The worker checks fragmentation at placement pressure, or at 72%
+// on tight cards if earlier. LARP_COMPACT_TEXTURES=sync always waits
+// for placement pressure. Both publish on submit. 0 disables
 // compaction, and always forces checks even without pressure.
 
 /// The most bytes and textures moved at one look under VRAM pressure.
@@ -3304,15 +3345,15 @@ struct SparseHeaps {
     pressure: Pressure,
 }
 
-fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
-    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
+fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool, budget: u64) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over, budget)
 }
 
 // Start preventive work earlier only on the worker. Preserve tighter
 // thresholds for small budgets, upscalers and explicit synchronous mode.
 fn scan_threshold(mode: CompactionMode, budget: u64, placement: u64) -> u64 {
-    if mode == CompactionMode::Worker {
-        placement.min((u128::from(budget) * 65 / 100) as u64)
+    if mode == CompactionMode::Worker && crate::texheap::tight_texture_budget(budget) {
+        placement.min(budget * 72 / 100)
     } else {
         placement
     }
@@ -3341,7 +3382,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     // SAFETY: sparse returns at most COMPACT_HEAPS ids. The shim checks
     // its own capacity before copying one revision per returned id.
     let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
-    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
+    // Use the same budget sample for the scan and the slack gate.
+    let budget = figures.map_or(0, |(f, _)| f.budget);
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget) {
         return None;
     }
     let pressure = Pressure {
@@ -3642,9 +3685,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted);
             } else {
                 // The entry and the inline detile's ops publish together.
-                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]), false);
+                OPS.publish(|queued| {
+                    crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+                    queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]), false);
+                });
             }
         }
         handle
@@ -4685,6 +4729,49 @@ mod pace_tests {
     }
 
     #[test]
+    fn fast_empty_drain_skips_idle_work_but_observes_registry_publication() {
+        let queue = OpQueue::new();
+        assert!(queue.take(true, || unreachable!()).is_empty());
+        let checked = std::cell::Cell::new(false);
+        assert!(queue.take(false, || { checked.set(true); 0 }).is_empty());
+        assert!(checked.get());
+
+        std::thread::scope(|scope| {
+            let (published, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let producer = &queue;
+            scope.spawn(move || {
+                producer.publish(|queued| {
+                    published.send(()).unwrap();
+                    wait.recv().unwrap();
+                    queued.extend([Op::Shows { handle: 17, hosted: Hosted::for_compaction_test(0) }], false);
+                });
+            });
+            ready.recv().unwrap();
+            // Start the drain between publishing the handle and queuing its ops.
+            // Dropping the callback also releases the publisher if the drain skips.
+            let consumer = &queue;
+            let ops = queue.take(true, move || {
+                assert!(consumer.queued.try_lock().is_err());
+                resume.send(()).unwrap();
+                0
+            });
+            assert!(matches!(ops.as_slice(), [Op::Shows { handle: 17, .. }]));
+        });
+        assert!(queue.take(true, || unreachable!()).is_empty());
+    }
+
+    #[test]
+    fn fast_drain_sends_held_work_without_new_uploads() {
+        let queue = OpQueue::new();
+        queue.publish(|queued| {
+            queued.held.push((Op::Shows { handle: 7, hosted: Hosted::for_compaction_test(0) }, 1));
+        });
+        assert!(matches!(queue.take(true, || MB).as_slice(), [Op::Shows { handle: 7, .. }]));
+        assert!(queue.take(true, || unreachable!()).is_empty());
+    }
+
+    #[test]
     fn under_the_budget_or_off_everything_goes() {
         let ops = [upload(1, 10 * MB), shows(100, 1), upload(2, 10 * MB), shows(200, 2)];
         assert_eq!(pace(&ops, 24 * MB), vec![true; 4]);
@@ -4800,7 +4887,7 @@ mod pace_tests {
         assert!(!optional_upgrade(Some(&shown), 2));
         assert!(!optional_upgrade(Some(&shown), 3));
 
-        let mut pending = PendingOps { ops: vec![], required: vec![] };
+        let mut pending = PendingOps { ops: vec![], required: vec![], held: vec![] };
         let change = |handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(handle) };
         pending.extend([change(1)], optional_upgrade(Some(&shown), 1));
         pending.extend([change(2)], optional_upgrade(None, 0));
@@ -5136,27 +5223,34 @@ mod kept_limit_tests {
     fn compaction_needs_both_movable_slack_and_compatible_destinations() {
         use super::movable_pools;
         const B: u64 = 32 << 20;
-        assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
-        assert!(!movable_pools(8 * B, 7 * B, B, B, true));
-        assert!(movable_pools(8 * B, 6 * B, B, B, true));
-        assert!(!movable_pools(40 * B, 37 * B, B, B, false));
-        assert!(movable_pools(40 * B, 37 * B, B, B, true));
-        assert!(movable_pools(8 * B, 4 * B, B, B, false));
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true, 16 * GIB));
+        assert!(!movable_pools(8 * B, 7 * B, B, B, true, 16 * GIB));
+        assert!(movable_pools(8 * B, 6 * B, B, B, true, 8 * GIB));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true, 16 * GIB));
+        assert!(movable_pools(8 * B, 5 * B, B, B, true, 16 * GIB));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false, 16 * GIB));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true, 16 * GIB));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false, 16 * GIB));
     }
 
     #[test]
-    fn worker_checks_fragmentation_past_65_percent_without_loosening_sync_or_pressure() {
+    fn only_tight_budgets_get_preventive_worker_scans() {
         use super::scan_threshold;
-        let f = card(16 * GIB, 0).unwrap();
-        let placement = compaction_threshold_for(f, false);
-        let threshold = scan_threshold(CompactionMode::Worker, f.budget, placement);
-        assert_eq!(threshold, f.budget * 65 / 100);
-        assert_eq!(scan_threshold(CompactionMode::UnderPressure, f.budget, placement), placement);
-        assert_eq!(scan_threshold(CompactionMode::Worker, f.budget, 0), 0);
-        let scan = |used| compaction_pressure(Some((Figures { used, ..f }, threshold)), false);
-        assert_eq!(scan(threshold), None);
-        assert_eq!(scan(threshold + 1), Some(false));
-        assert_eq!(scan(f.target() + 1), Some(true));
+        for budget in [8 * GIB, 10 * GIB, 10 * GIB + 1, 12 * GIB, 16 * GIB, 24 * GIB] {
+            let f = card(budget, 0).unwrap();
+            let placement = compaction_threshold_for(f, false);
+            let threshold = scan_threshold(CompactionMode::Worker, budget, placement);
+            assert_eq!(threshold, if budget <= 10 * GIB { budget * 72 / 100 } else { placement });
+            assert_eq!(scan_threshold(CompactionMode::UnderPressure, budget, placement), placement);
+            assert_eq!(scan_threshold(CompactionMode::Worker, budget, 0), 0);
+            let scan = |used| compaction_pressure(Some((Figures { used, ..f }, threshold)), false);
+            assert_eq!(scan(threshold), None);
+            assert_eq!(scan(threshold + 1), Some(false));
+            assert_eq!(scan(f.target() + 1), Some(true));
+        }
+        let f = card(15280 << 20, 10172 << 20).unwrap();
+        let threshold = scan_threshold(CompactionMode::Worker, f.budget, compaction_threshold_for(f, false));
+        assert_eq!(compaction_pressure(Some((f, threshold)), false), None);
     }
 
     #[test]
@@ -5172,14 +5266,14 @@ mod kept_limit_tests {
             assert_eq!(scan(cap, upscaler), None);
             let over = scan(cap + 1, upscaler).unwrap();
             assert!(!over);
-            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
-            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over));
+            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
+            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over, budget));
         }
         assert_eq!(scan(compaction_threshold_for(f, true) + 1, false), None);
         assert_eq!(scan(f.target(), false), Some(false));
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
-        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over, budget));
     }
 
     #[test]
@@ -5188,8 +5282,11 @@ mod kept_limit_tests {
         let high = card(24 * GIB, 8 * GIB);
         assert_eq!(default.limit(card(2 * GIB, 0), 0, 0), 128 << 20);
         assert_eq!(default.limit(card(8 * GIB, 0), 0, 0), (7936 << 20) / 48);
-        assert_eq!(default.limit(high, 0, 0), 256 << 20);
-        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), 256 << 20);
+        assert_eq!(default.limit(card(10 * GIB, 0), 0, 0), (9920 << 20) / 48);
+        for budget in [10 * GIB + 1, 12 * GIB, 15280 << 20, 24 * GIB] {
+            assert_eq!(default.limit(card(budget, 0), 0, 0), 512 << 20);
+        }
+        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), 512 << 20);
         assert_eq!(KeptCap::parse(Some("0"), Some("4")).limit(high, 0, 0), 0);
         let manual = KeptCap::parse(Some(" 6144 "), Some("2"));
         assert_eq!(manual.limit(high, 0, 0), 6 * GIB);
@@ -5207,7 +5304,7 @@ mod kept_limit_tests {
         let small = card(6 * GIB, 0);
         let base = KeptCap::Default.limit(small, 0, 0);
         assert_eq!(auto.limit(small, 0, 2 * GIB), base);
-        assert_eq!(auto.limit(card(24 * GIB, 22 * GIB), 0, 4 * GIB), 256 << 20);
+        assert_eq!(auto.limit(card(24 * GIB, 22 * GIB), 0, 4 * GIB), 512 << 20);
         assert_eq!(auto.limit(card(0, 0), GIB, 4 * GIB), 0);
         assert_eq!(auto.limit(None, GIB, 4 * GIB), 0);
         assert_eq!(KeptCap::Manual(GIB).limit(None, GIB, GIB), 0);
@@ -5237,7 +5334,7 @@ mod kept_limit_tests {
         assert_eq!(auto.limit(drift, 0, limit), limit);
         assert!(auto.limit(card(24 * GIB, 16 * GIB + limit), limit, limit) >= limit);
         assert_eq!(auto.limit(card(24 * GIB, 23 * GIB), GIB, limit), GIB);
-        assert_eq!(auto.limit(card(24 * GIB, 25 * GIB), 0, limit), 256 << 20);
+        assert_eq!(auto.limit(card(24 * GIB, 25 * GIB), 0, limit), 512 << 20);
     }
 }
 

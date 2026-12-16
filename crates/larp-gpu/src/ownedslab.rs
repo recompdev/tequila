@@ -26,8 +26,10 @@
 //! when it destroys the buffer, after every holder let go of it; that
 //! release gives the range back to its heap's free list, where it is
 //! coalesced with its neighbours. A buffer that could not carry one keeps
-//! its range for good, as every range was kept before (`LARP_SLAB_REUSE=0`
-//! turns reuse off altogether). Before reuse, one surviving 64 KiB copy
+//! its range for good. `LARP_SLAB_REUSE=auto` (default) tracks both kinds
+//! but only zeroes and reuses card ranges under pressure. Use `on` to
+//! always reuse or `off` to disable tracking and reuse.
+//! Before reuse, one surviving 64 KiB copy
 //! kept a whole 16 MiB heap and every range of it ("Copies" at 760 to 841
 //! MB on long drives).
 //!
@@ -173,6 +175,8 @@ impl FreeList {
 /// What a placement may be given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
+    /// Only bytes never placed before, even if a previous batch finished.
+    Fresh,
     /// Zeroed bytes only: the card's heaps, which no CPU maps.
     Zeroed,
     /// Also a range given back and not zeroed (`dirty`): the caller zeroes
@@ -195,8 +199,20 @@ impl Free {
     /// A range of `bytes` (a multiple of [`ALIGN`]): its offset, and whether
     /// it holds a gone copy's bytes.
     fn take(&mut self, bytes: u64, want: Want) -> Option<(u64, bool)> {
-        if let Some(at) = self.clean.take(bytes, ALIGN) {
-            return Some((at, false));
+        if want != Want::Fresh {
+            if let Some(at) = self.clean.take(bytes, ALIGN) {
+                return Some((at, false));
+            }
+            // A smaller clean tail can extend into unused space. Only
+            // fold it into the cursor when we can consume all of it.
+            if let Some(&(at, len)) = self.clean.ranges.last()
+                && at + len == self.next
+                && let Some((start, end)) = fit(at, bytes)
+            {
+                self.clean.take_ending_at(self.next);
+                self.next = end;
+                return Some((start, false));
+            }
         }
         if let Some((at, end)) = fit(self.next, bytes) {
             self.next = end;
@@ -210,15 +226,10 @@ impl Free {
         None
     }
 
-    /// `[at, at + len)` was zeroed: placed again as a fresh range. A clean
-    /// range that reaches the bump cursor goes back under it.
+    /// Keep zeroed ranges separate from never-placed bytes when pressure falls.
     fn zeroed(&mut self, at: u64, len: u64) {
         self.zeroing = self.zeroing.saturating_sub(len);
-        if self.clean.give(at, len) {
-            while let Some(start) = self.clean.take_ending_at(self.next) {
-                self.next = start;
-            }
-        }
+        self.clean.give(at, len);
     }
 }
 
@@ -427,12 +438,48 @@ fn enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
 }
 
-/// Ranges of the slab heaps given back when their buffers are destroyed
-/// and placed again (`LARP_SLAB_REUSE`, default on). Off: a range is
-/// never placed twice.
-fn reuse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_SLAB_REUSE", "slab heap range reuse")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    Auto,
+    On,
+    Off,
+}
+
+impl Reuse {
+    fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Self::On,
+            "0" | "off" | "false" | "no" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    fn want(self, shared: bool, pressure: impl FnOnce() -> bool) -> Want {
+        match self {
+            Self::Off => Want::Fresh,
+            _ if shared => Want::Any,
+            Self::Auto if !pressure() => Want::Fresh,
+            _ => Want::Zeroed,
+        }
+    }
+}
+
+fn reuse() -> Reuse {
+    static MODE: std::sync::OnceLock<Reuse> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = Reuse::parse(std::env::var("LARP_SLAB_REUSE").ok().as_deref());
+        tracing::info!(?mode, "perf: slab heap range reuse (LARP_SLAB_REUSE)");
+        mode
+    })
+}
+
+fn card_pressure(f: crate::cardmem::Figures) -> bool {
+    crate::texheap::tight_texture_budget(f.budget)
+        || (f.budget != 0 && u128::from(f.used) * 4 >= u128::from(f.budget) * 3)
+}
+
+fn want(shared: bool) -> Want {
+    reuse().want(shared, || crate::cardmem::tight_budget() || crate::cardmem::figures().is_some_and(card_pressure))
 }
 
 /// A zeroed range for an owned copy, or None to commit on its own. The
@@ -441,11 +488,14 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    let reusing = reuse();
-    let collect = reusing && ZEROER_IDLE.load(Relaxed) && COUNTS.dirty.load(Relaxed) > 0;
-    let out = lock(&SLABS).place_with_gone(size, Want::Zeroed, collect, || make(false));
+    let want = want(false);
+    let idle = ZEROER_IDLE.load(Relaxed);
+    let collect = want == Want::Zeroed && idle && COUNTS.dirty.load(Relaxed) > 0;
+    let out = lock(&SLABS).place_with_gone(size, want, collect, || make(false));
     drop(out.gone);
-    if reusing {
+    // Retire a flight even if pressure fell. Only a new collection can
+    // start a batch, and finish() only polls the fence.
+    if collect || !idle {
         Zeroer::pump(out.dirty);
     }
     out.placed
@@ -487,7 +537,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, 
     }
     let (heap, offset, mut placed) = if shared {
         // The CPU maps these: a range given back is zeroed here.
-        place_wanting(&SHARED, size, true, Want::Any, || make(true))?
+        place_wanting(&SHARED, size, true, want(true), || make(true))?
     } else {
         place(size)?
     };
@@ -527,7 +577,9 @@ impl Placed<ID3D12Heap> {
     /// Without this the range is never placed again. `false` where it was
     /// not done (reuse off, done before, or the host refused the data).
     pub(crate) fn attach(&mut self, buffer: &ID3D12Resource) -> bool {
-        if !reuse() {
+        // Track returns in auto mode so a later rise in pressure can
+        // reclaim ranges from buffers created while memory was plentiful.
+        if reuse() == Reuse::Off {
             return false;
         }
         use windows::core::Interface;
@@ -877,6 +929,45 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn auto_reuses_shared_ranges_and_gates_card_ranges_at_three_quarters() {
+        for value in [None, Some(" auto "), Some("unknown")] {
+            let mode = Reuse::parse(value);
+            assert_eq!(mode.want(true, || unreachable!()), Want::Any);
+            let card = |budget, used| mode.want(false, || {
+                card_pressure(crate::cardmem::Figures { budget, used, system: budget })
+            });
+            assert_eq!(card(0, 0), Want::Fresh);
+            assert_eq!(card(8 << 30, 0), Want::Zeroed);
+            assert_eq!(card(10 << 30, 0), Want::Zeroed);
+            assert_eq!(card(15280 << 20, 10172 << 20), Want::Fresh);
+            assert_eq!(card(16 << 30, (12 << 30) - 1), Want::Fresh);
+            assert_eq!(card(16 << 30, 12 << 30), Want::Zeroed);
+            assert_eq!(card(16 << 30, 17 << 30), Want::Zeroed);
+        }
+        for v in ["1", " On ", "TRUE", "yes"] {
+            let mode = Reuse::parse(Some(v));
+            assert_eq!(mode.want(false, || unreachable!()), Want::Zeroed);
+            assert_eq!(mode.want(true, || unreachable!()), Want::Any);
+        }
+        for v in ["0", "OFF", " false ", "no"] {
+            let mode = Reuse::parse(Some(v));
+            assert_eq!(mode.want(false, || unreachable!()), Want::Fresh);
+            assert_eq!(mode.want(true, || unreachable!()), Want::Fresh);
+        }
+    }
+
+    #[test]
+    fn pressure_drop_skips_returned_ranges_until_reuse_resumes() {
+        let mut free = Free { next: HEAP - ALIGN, ..Free::default() };
+        free.zeroed(HEAP - 2 * ALIGN, ALIGN);
+        assert!(free.dirty.give(0, ALIGN));
+        assert_eq!(free.take(ALIGN, Want::Fresh), Some((HEAP - ALIGN, false)));
+        assert_eq!(free.take(ALIGN, Want::Fresh), None);
+        assert_eq!(free.take(ALIGN, Want::Zeroed), Some((HEAP - 2 * ALIGN, false)));
+        assert_eq!(free.take(ALIGN, Want::Any), Some((0, true)));
+    }
+
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
     }
@@ -1119,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn zeroed_placements_wait_for_the_zeroing_and_fold_back_into_the_cursor() {
+    fn zeroed_placements_wait_for_zeroing_and_can_extend_into_fresh_space() {
         let c = counts();
         let mut slabs = Slabs::<u32>::new(c);
         let mut made = 0;
@@ -1151,11 +1242,12 @@ mod tests {
         lock(&slab.free).zeroed(2 * ALIGN, 2 * ALIGN);
         let after = fill(&mut slabs, 2, ALIGN, Want::Zeroed, &mut made);
         assert_eq!(after.iter().map(|p| (p.1, p.2.dirty)).collect::<Vec<_>>(), [(2 * ALIGN, false), (3 * ALIGN, false)]);
-        // Clean bytes that reach the cursor go back under it.
-        let mut f = Free { next: 6 * ALIGN, ..Free::default() };
-        f.zeroing = 2 * ALIGN;
+        // A clean tail stays distinct until reuse is allowed.
+        let mut f = Free { next: 6 * ALIGN, zeroing: 2 * ALIGN, ..Free::default() };
         f.zeroed(4 * ALIGN, 2 * ALIGN);
-        assert_eq!((f.next, f.clean.bytes, f.zeroing), (4 * ALIGN, 0, 0));
+        assert_eq!((f.next, f.clean.bytes, f.zeroing), (6 * ALIGN, 2 * ALIGN, 0));
+        assert_eq!(f.take(3 * ALIGN, Want::Zeroed), Some((4 * ALIGN, false)));
+        assert_eq!((f.next, f.clean.bytes), (7 * ALIGN, 0));
         drop((all, placing, during, after));
     }
 
