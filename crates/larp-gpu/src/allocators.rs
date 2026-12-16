@@ -23,7 +23,7 @@
 //! list opened on it holds a [`Lease`] until its recording is done with:
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
-//! and every lease is back, the allocator is reset and kept for the next
+//! and every lease is back, the allocator is kept for the next
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
@@ -119,8 +119,38 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+/// Separate kinds need no shared lock. Only idle allocators enter here.
+/// With lazy reset, a burst of landings pays no driver costs until reuse.
+struct FreeList<T>(Mutex<Vec<T>>);
+
+impl<T> FreeList<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn put(&self, item: T, lazy: bool, reset: impl FnOnce(&T)) {
+        if !lazy {
+            reset(&item);
+        }
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+    }
+
+    fn take(&self, lazy: bool, reset: impl FnOnce(&T)) -> Option<T> {
+        let item = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+        if lazy {
+            reset(&item);
+        }
+        Some(item)
+    }
+}
+
+static FREE: [FreeList<Arc<Pooled>>; 3] = [const { FreeList::new() }; 3];
+
+/// Fixed for the lifetime of FREE, so each reuse crosses exactly one reset.
+fn lazy_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_ALLOCATOR_LAZY_RESET"))
+}
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
 const RETIRE_AFTER_WINE: u32 = 600;
@@ -171,7 +201,7 @@ fn retires(pooled: &Pooled) -> bool {
     claim_retirement(&RETIRED_AT, crate::queue::presented())
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// Pools an allocator no lease and no thread holds,
 /// or lets it go where it is due ([`retires`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
@@ -182,14 +212,17 @@ fn free(pooled: Arc<Pooled>) {
         COUNTS[RETIRED].fetch_add(1, Relaxed);
         return;
     }
+    FREE[pooled.kind].put(pooled, lazy_reset(), reset);
+}
+
+fn reset(pooled: &Arc<Pooled>) {
+    debug_assert!(!pooled.recording.load(Relaxed));
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -207,6 +240,32 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_once_outside_the_lock_and_only_on_demand_when_lazy() {
+        for lazy in [false, true] {
+            let pool = FreeList::new();
+            let mut reset = Vec::new();
+            let mut driver = |item: &usize| {
+                assert!(pool.0.try_lock().is_ok());
+                reset.push(*item);
+            };
+            for i in 0..50 {
+                pool.put(i, lazy, &mut driver);
+            }
+            assert_eq!(reset.len(), if lazy { 0 } else { 50 });
+            for i in (0..50).rev() {
+                let item = pool.take(lazy, |item| {
+                    assert!(pool.0.try_lock().is_ok());
+                    reset.push(*item);
+                });
+                assert_eq!(item, Some(i));
+                assert!(reset.contains(&i));
+            }
+            assert_eq!(reset.len(), 50);
+            assert_eq!(pool.take(lazy, |_| panic!("empty pool")), None);
+        }
+    }
 
     #[test]
     fn retirement_defaults_to_wine_and_respects_explicit_limits() {
@@ -247,7 +306,7 @@ mod tests {
 
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
-    /// more lists, and those with no lease out are reset.
+    /// more lists, and those with no lease out can be pooled.
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
@@ -327,7 +386,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE[kind].take(lazy_reset(), reset);
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -411,7 +470,7 @@ pub(crate) fn sent_untouched() {
 /// made).
 pub(crate) fn log(frames: f64) {
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    let free = FREE.iter().map(|f| f.0.lock().unwrap_or_else(|e| e.into_inner()).len()).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
         "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
@@ -421,7 +480,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         {} alive, {free} of them idle, {} released for their age since the start; host lists not sent as \
          they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
