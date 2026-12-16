@@ -65,7 +65,8 @@ pub enum ShaderError {
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
-/// ([`emit::rules_for`]).
+/// ([`emit::rules_for`]). The rounded point sampler list is also part of
+/// the translator identity to invalidate cached sampling decisions.
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -84,6 +85,7 @@ pub fn sources() -> &'static [&'static str] {
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
+        include_str!("emit/by_hash/rounded_point_samples.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/f16native.rs"),

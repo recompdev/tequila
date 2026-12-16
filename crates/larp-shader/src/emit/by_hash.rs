@@ -668,6 +668,12 @@ fn local_wave_body() -> bool {
     })
 }
 
+// Ported from larp-more-better (GPL-3.0-or-later), PR #4426 and issue #90.
+/// Immediate point samples that round coordinates on a 1/256 texel grid.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+/// Partition the froxel columns between adjacent 8x8 groups.
+const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -681,6 +687,8 @@ pub(super) struct Lowering {
     pub counted: bool,
     /// [`CHOSEN_SAMPLERS`].
     pub chosen_samplers: bool,
+    pub rounded_points: bool,
+    pub submerged_volume_columns: bool,
     /// [`OWN_BARRIERS`]: the dwords of LDS the program's own arrays take.
     pub own_barriers: Option<u32>,
     /// [`ORDERED_VIEWS`].
@@ -707,6 +715,8 @@ fn lowering_of(h: u64) -> Lowering {
         batch: BATCHED_LANE_READS.contains(&h),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
+        rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
@@ -765,6 +775,8 @@ thread_local! {
             batch: false,
             counted: false,
             chosen_samplers: false,
+            rounded_points: false,
+            submerged_volume_columns: false,
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
@@ -963,7 +975,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, local_wave_body, uint_buffer,
+            bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -985,6 +997,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         // Only when on, so that the digest of every program the list does not name stays
         // as it was.
+        if rounded_points {
+            f.u64(13);
+        }
+        if submerged_volume_columns {
+            f.u64(14);
+        }
         if bounded_scalar_reads {
             f.u64(9);
         }
@@ -1208,8 +1226,22 @@ mod loops_open_tests {
     }
 
     #[test]
+    fn rounded_point_samples_and_volume_columns_are_hash_specific() {
+        let atlas = 0x52a8_6f2c_41d1_882b;
+        assert!(lowering_of(atlas).rounded_points);
+        assert!(!lowering_of(atlas ^ 1).rounded_points);
+        assert!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns);
+        assert!(!lowering_of(SUBMERGED_VOLUME_COLUMNS ^ 1).submerged_volume_columns);
+        assert_eq!(rule_of(SUBMERGED_VOLUME_COLUMNS), Some(Rule::WaveWideMade));
+        assert_eq!(rule_of(0xe75ab410050ae3e0), Some(Rule::LanePairs));
+        for hash in [0xc9da71da40af2e28, 0xdf3cf10a274e26ca] {
+            assert_eq!(rule_of(hash), Some(Rule::WaveWideMade));
+        }
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1219,6 +1251,7 @@ mod loops_open_tests {
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
             ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),

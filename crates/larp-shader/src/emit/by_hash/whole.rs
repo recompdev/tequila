@@ -274,4 +274,26 @@
     // 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // larp-more-better (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
+    // allocation, visibility and rank calculations on 32-lane hosts.
+    (0x0c02_8454_b585_43f0, Rule::LanePairs),
+    (0x2809_db6c_31de_483d, Rule::LanePairs),
+    (0x2889_c213_28c6_9e58, Rule::LanePairs),
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
+    (0x5dc3_b259_8662_2949, Rule::LanePairs),
+    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
+    (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
+    (0xa64f_464c_720e_baed, Rule::LanePairs),
+    (0xa929_1095_52ce_1e84, Rule::LanePairs),
+    (0xbad0_1f53_f532_48e5, Rule::LanePairs),
+    // CSVegetationPtFxOBBGpuSpawn
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs),
+    (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // Submerged volume transmission with one console wave per 8x8 group
+    (0x926c_46ba_b3b8_6bd6, Rule::WaveWideMade),
+    // ptfx_CS_PreRenderSprite
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade),
+    // CS_Emit_Static_Cylinder
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade),
 ]

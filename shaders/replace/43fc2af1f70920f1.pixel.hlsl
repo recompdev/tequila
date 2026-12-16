@@ -27,9 +27,7 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint VIEW_TITLE_LIMIT = 606782u;
-static const uint HEAP_VIEW_SLOT   = 606783u;
-static const uint NULL_VIEW_SLOT   = 999999u;
+#include "view_heap_layout.hlsli"
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
@@ -43,7 +41,7 @@ ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
@@ -53,7 +51,7 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
@@ -92,7 +90,7 @@ PSOutput main(PSInput input)
     const uint tabC   = ud[2].z;
     const uint matOff = ud[3].z;
 
-    // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
+    // 1. Temporal Interleaved Gradient Noise + LOD dither test #1.
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
     uint frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
@@ -102,22 +100,21 @@ PSOutput main(PSInput input)
     float ign = frac(52.9829178f * frac(0.0671105608f * ignCoord.x + 0.00583714992f * ignCoord.y));
 
     float lodFade = f16tof32(input.tc0.y >> 16u);
-    if (ign > lodFade * lodFade)
-    {
-        discard;
-    }
+    // Keep helper lanes alive through all implicit LOD samples and normal derivatives.
+    bool killed = false;
+    killed = killed || ign > lodFade * lodFade;
 
     // 2. Material CBV (tabC + 0) + depth fade dither #2.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
     uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
 
-    // Sample LOD before potential depth-fade discard so derivatives remain valid across quads.
+    // Choose the alpha test using the albedo texture LOD.
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
     uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
 
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, TITLE_LIMIT)];
     SamplerState samp82 = SamplerDescriptorHeap[82];
     float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
     bool lodLeZero = (lod <= 0.0f);
@@ -126,15 +123,12 @@ PSOutput main(PSInput input)
     {
         float2 df = asfloat(frameBuf.Load2(raw_off(frameBase, 1512u)));
         float fade2 = saturate((input.pos.w - df.x) * df.y);
-        if (ign > fade2)
-        {
-            discard;
-        }
+        killed = killed || ign > fade2;
     }
 
     // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
-    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, TITLE_LIMIT)];
     SamplerState samp67 = SamplerDescriptorHeap[67];
 
     float4 albedo     = albedoTex.Sample(samp82, input.tc5);
@@ -154,18 +148,12 @@ PSOutput main(PSInput input)
     float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
     if (lodLeZero)
     {
-        if (ign > alpha * 2.0f)
-        {
-            discard;
-        }
+        killed = killed || ign > alpha * 2.0f;
     }
     else
     {
         float alphaRef = asfloat(alphaBuf.Load(raw_off(alphaBase, 12u)));
-        if (alpha < alphaRef)
-        {
-            discard;
-        }
+        killed = killed || alpha < alphaRef;
     }
 
     // 6. Decode octahedral vertex normal from tc0.z.
@@ -211,6 +199,8 @@ PSOutput main(PSInput input)
 
     float3 dnx = ddx_coarse(worldN);
     float3 dny = ddy_coarse(worldN);
+    if (killed) discard;
+
     float  varN = dot(dnx, dnx) + dot(dny, dny);
     float  aaScale = asfloat(frameBuf.Load(raw_off(frameBase, 1568u))) + 1.0f;
     float  roughAA = sqrt(min(0.18f, (varN * 0.15915494f) * aaScale));
