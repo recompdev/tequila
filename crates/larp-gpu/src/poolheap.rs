@@ -534,8 +534,21 @@ struct AliasPolicy {
     own: Vec<i32>,
     whole: Vec<i32>,
     min: f64,
+    /// `LARP_ALIAS_SHARE_MIN` was set (to a number): [`Self::min`] holds on
+    /// both packers. Unset, the tiled packer requires whole overlap
+    /// ([`TILED_MIN`]).
+    explicit_min: bool,
     automatic: bool,
 }
+
+/// The overlap two members of the tiled pool need to share tiles unless
+/// `LARP_ALIAS_SHARE_MIN` says otherwise: all the smaller one's pages (W5A).
+/// With any one page shared enough, partially overlapping textures shared
+/// heap tiles: the bytes the title keeps in the part it does not share were
+/// overwritten, and the two raced across the graphics and compute queues,
+/// which the host fences only per resource (texture flicker with
+/// `LARP_ALIAS_SHARE=1` and `LARP_ALIAS_TILED=1`).
+const TILED_MIN: f64 = 1.0;
 
 impl AliasPolicy {
     fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
@@ -543,15 +556,24 @@ impl AliasPolicy {
         let formats = |text: &str| {
             text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
         };
+        let asked = min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
         Self {
             // Explicitly empty disables just this rule, leaving the older safeguards intact.
             own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
             whole: whole.map_or_else(Vec::new, formats),
             // VODKA already gives each member its own memory on roomy cards.
             // Do not raise the global overlap threshold on tight budgets.
-            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            min: asked.unwrap_or(0.0).clamp(0.0, 1.0),
+            explicit_min: asked.is_some(),
             automatic: own.is_none(),
         }
+    }
+
+    /// The overlap a pair needs to share memory: [`Self::min`] on the placed
+    /// packer and wherever it was asked for, [`TILED_MIN`] at least on the
+    /// tiled one otherwise.
+    fn min_for(&self, tiled: bool) -> f64 {
+        if tiled && !self.explicit_min { self.min.max(TILED_MIN) } else { self.min }
     }
 
     fn current() -> &'static Self {
@@ -578,7 +600,8 @@ impl AliasPolicy {
         let n = pages.len();
         let mut shares = vec![vec![false; n]; n];
         let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
-        if self.min == 0.0 && self.whole.is_empty() {
+        let base_min = self.min_for(tiled);
+        if base_min == 0.0 && self.whole.is_empty() {
             // Usual path. Preserve the original page walk without
             // calculating fractions or looking up each member's pages.
             for there in by_page.values() {
@@ -615,7 +638,7 @@ impl AliasPolicy {
                 }
                 let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
                 let fraction = counts[j] as f64 / pages[smaller].len() as f64;
-                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                let min = if whole[i] || whole[j] { 1.0 } else { base_min };
                 if fraction >= min {
                     shares[i][j] = true;
                     shares[j][i] = true;
@@ -1054,9 +1077,19 @@ fn try_layout(
 /// order, so that one finds its own pages next to each other; a member in
 /// tiles maps its tiles to its pages in address order. Then the whole
 /// members, largest first, each at the lowest offset on its alignment
-/// where every tile takes it; then the tiles a member has past its pages
-/// (the host's copy larger than the title's), each at the first tile that
-/// takes it, new tiles past the end where none does.
+/// where every tile takes it; then each other page on a tile of its own,
+/// with the members over it; then the tiles a member has past its pages
+/// (the host's copy larger than the title's), each on a new tile of its own.
+///
+/// W5A: a page of the rest went on the first tile of the whole members'
+/// whose members all share *some* page with every member over it, and a
+/// tile past a member's pages on the first tile whose members share some
+/// page with it: a texture's tiles over pages it does not share (and the
+/// host's extra tiles, which stand for none) landed on the live tiles of
+/// another texture because the two shared one unrelated page. Now members
+/// share a heap tile only where the title has them share that very page
+/// (or a whole member's tile, which [`AliasPolicy`] allows only for whole
+/// overlap on this packer).
 fn tile_layout(
     sizes: &[(u64, u64)],
     whole: &[bool],
@@ -1116,42 +1149,27 @@ fn tile_layout(
         }
         offsets[i] = at as u64 * tile;
     }
-    // Every other page, in the order of their names, on the first tile
-    // whose members all share a page with every member over it (a whole
-    // one's past its own pages, mostly), else on a new tile.
+    // Every other page, in the order of their names, on a new tile of its
+    // own, with exactly the members over it.
     let mut rest: Vec<[usize; 2]> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
     rest.sort_unstable();
-    let whole_tiles = on.len();
     for page in rest {
-        let members = &over[&page];
-        // (Never a tile a member over it is on already: two of its own
-        // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
-        let at = at.unwrap_or_else(|| {
-            on.push(Vec::new());
-            on.len() - 1
-        });
-        index.insert(page, at as u32);
-        on[at].extend(members);
+        index.insert(page, on.len() as u32);
+        on.push(over[&page].clone());
     }
     // The tiles of members in tiles over their pages.
     let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
     for i in (0..n).filter(|&i| !whole[i]) {
         maps[i] = Some(pages_of[i].iter().take(tiles_of(i)).map(|p| index[p]).collect());
     }
-    let takes = |on: &[Vec<usize>], t: usize, i: usize| on.get(t).is_none_or(|there| fits(there, i));
-    for i in 0..n {
-        let Some(map) = maps[i].as_mut() else { continue };
-        let mut t = 0;
+    // The tiles past a member's pages stand for none of the title's: no
+    // other member may be on them.
+    for (i, map) in maps.iter_mut().enumerate() {
+        let Some(map) = map.as_mut() else { continue };
         while map.len() < tiles_of(i) {
-            if t == on.len() {
-                on.push(Vec::new());
-            }
-            if !on[t].contains(&i) && takes(&on, t, i) {
-                on[t].push(i);
-                map.push(t as u32);
-            }
-            t += 1;
+            let t = on.len();
+            on.push(vec![i]);
+            map.push(t as u32);
         }
     }
     (offsets, maps, on.len() as u64)
@@ -1688,6 +1706,43 @@ mod overlap_tests {
         assert_eq!(top, 6);
     }
 
+    /// W5A: two members that share one page and have more tiles than pages
+    /// (the host's copies larger) never put their other pages or their
+    /// extra tiles on each other's tiles: only the shared page's tile holds
+    /// both.
+    #[test]
+    fn overflow_and_unshared_pages_get_disjoint_tiles() {
+        let p = PAGE as u64;
+        let page = |n: usize| [7, n];
+        // 0 over pages 1, 2; 1 over pages 2, 3; each with two tiles past.
+        let sizes = [(4 * p, p), (4 * p, p), (p, p)];
+        let pages_of = vec![vec![page(1), page(2)], vec![page(2), page(3)], vec![page(9)]];
+        let mut shares = vec![vec![false; 3]; 3];
+        shares[0][1] = true;
+        shares[1][0] = true;
+        let (_, maps, top) = tile_layout(&sizes, &[false; 3], &pages_of, &shares);
+        let (a, b) = (maps[0].as_ref().unwrap(), maps[1].as_ref().unwrap());
+        assert_eq!((a.len(), b.len()), (4, 4));
+        // Page 2 is a's second and b's first tile: the one tile they share.
+        assert_eq!(a[1], b[0]);
+        let common: Vec<_> = a.iter().filter(|t| b.contains(t)).collect();
+        assert_eq!(common, [&a[1]]);
+        assert!(maps[2].as_ref().unwrap().iter().all(|t| !a.contains(t) && !b.contains(t)));
+        // Pages 1, 2, 3 and 9, then four tiles past the pages.
+        assert_eq!(top, 8);
+        // And with a whole member over page 1 laid out first, nothing else
+        // lands on its tile past its pages.
+        let sizes = [(2 * p, p), (2 * p, p)];
+        let pages_of = vec![vec![page(1)], vec![page(1), page(5)]];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let (offsets, maps, top) = tile_layout(&sizes, &[true, false], &pages_of, &shares);
+        assert_eq!(offsets[0], 0);
+        let b = maps[1].as_ref().unwrap();
+        assert_eq!(b[0], 0, "the shared page's tile");
+        assert!(!b.contains(&1), "the whole member's tile past its pages: {b:?}");
+        assert_eq!(top, 3);
+    }
+
     #[test]
     fn allowed_overlap_scales_common_console_bytes_to_host_size() {
         // 1 MiB shared out of a 4 MiB (host 4 MiB) and 2 MiB (host 3 MiB) member -> min(1 MiB, 1.5 MiB) = 1 MiB.
@@ -1747,13 +1802,14 @@ mod tiled_layout_tests {
         shares[0][1] = true;
         shares[1][0] = true;
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        // The whole one on its own pages; 1 over its page, then on 0's
-        // second tile (they share), then a new tile (not 2's).
+        // The whole one on its own pages; 1 over its page, then on new
+        // tiles of its own (never 0's second tile, over page 2, which 1
+        // does not share); 2 over its page on a tile of its own.
         assert_eq!(offsets[0], 0);
         assert!(maps[0].is_none());
-        assert_eq!(maps[1].as_deref(), Some(&[0, 1, 3][..]));
+        assert_eq!(maps[1].as_deref(), Some(&[0, 3, 4][..]));
         assert_eq!(maps[2].as_deref(), Some(&[2][..]));
-        assert_eq!(top, 4);
+        assert_eq!(top, 5);
         // Sound: no tile holds two members that do not share.
         let mut on = vec![Vec::new(); top as usize];
         for t in 0..2 {
@@ -1887,7 +1943,10 @@ mod alias_policy_tests {
         let (offsets, _) = pack(&packed, &placed, 1);
         assert_eq!(offsets, [0, 2 * p, 2 * p, 4 * p]);
         let (pages, tiled) = fixture(policy, true);
-        assert_eq!(tiled, placed);
+        // The tiled packer shares only whole overlap (W5A): 1 and 2 share
+        // one page of two, so not there.
+        assert!(tiled[0].iter().all(|&v| !v) && tiled.iter().all(|row| !row[0]));
+        assert!(!tiled[1][2] && !tiled[2][1]);
         for whole in [[false; 4], [false, true, false, false], [true, false, false, false]] {
             let (offsets, maps, _) = tile_layout(&sizes, &whole, &pages, &tiled);
             let tiles = |i: usize| {
@@ -1943,10 +2002,16 @@ mod alias_policy_tests {
 
     #[test]
     fn empty_own_restores_sharing_and_explicit_lists_override_the_default() {
-        let (pages, baseline) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        let (pages, baseline) = fixture(AliasPolicy::new(Some(""), None, None), false);
         assert!(pages.iter().all(|p| !p.is_empty()));
         assert!(baseline[0][1] && baseline[0][2] && baseline[1][2]);
         assert!(baseline[3].iter().all(|&v| !v));
+        // The tiled packer: whole overlap only, unless asked otherwise.
+        let (_, tiled) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        assert!(tiled[0][1] && !tiled[0][2] && !tiled[1][2]);
+        let (pages, asked) = fixture(AliasPolicy::new(Some(""), None, Some("0")), true);
+        assert!(pages.iter().all(|p| !p.is_empty()));
+        assert_eq!(asked, baseline);
         let policy = AliasPolicy::new(Some("10, 28  invalid"), Some("26"), None);
         assert_eq!(policy.own, [10, 28]);
         let (_, shares) = fixture(policy, true);
@@ -1957,15 +2022,50 @@ mod alias_policy_tests {
 
     #[test]
     fn whole_and_fraction_thresholds_use_the_original_guest_page_counts() {
-        let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), true);
+        let (_, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), None), false);
+        assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), Some("26"), Some("0")), true);
         assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
         assert!(pages[0].is_empty() || pages[2].is_empty());
-        for (setting, partial) in [("0.5", true), ("0.51", false), ("2", false), ("-1", true), ("NaN", true)] {
-            let (_, shares) = fixture(AliasPolicy::new(Some(""), None, Some(setting)), true);
-            assert!(shares[0][1]);
-            assert_eq!(shares[0][2], partial);
-            assert_eq!(shares[1][2], partial);
-            assert!(shares[3].iter().all(|&v| !v));
+        // (setting, partial overlap shares on the placed packer, on the
+        // tiled one): a number asked for holds on both; none (or no
+        // number) is 0 placed, whole overlap tiled.
+        for (setting, placed, tiled) in [
+            (Some("0.5"), true, true),
+            (Some("0.51"), false, false),
+            (Some("2"), false, false),
+            (Some("-1"), true, true),
+            (Some("NaN"), true, false),
+            (None, true, false),
+        ] {
+            for (on_tiles, partial) in [(false, placed), (true, tiled)] {
+                let (_, shares) = fixture(AliasPolicy::new(Some(""), None, setting), on_tiles);
+                assert!(shares[0][1]);
+                assert_eq!(shares[0][2], partial, "{setting:?} tiled {on_tiles}");
+                assert_eq!(shares[1][2], partial, "{setting:?} tiled {on_tiles}");
+                assert!(shares[3].iter().all(|&v| !v));
+            }
+        }
+    }
+
+    /// W5A: partially overlapping members of the tiled pool get no tile of
+    /// each other's: the smaller one's pages are let go, so all its tiles
+    /// are its own.
+    #[test]
+    fn tiled_partial_overlap_keeps_members_on_tiles_of_their_own() {
+        let p = PAGE as u64;
+        let (pages, shares) = fixture(AliasPolicy::new(Some(""), None, None), true);
+        let sizes = [(2 * p, p), (2 * p, p), (2 * p, p), (p, p)];
+        let (_, maps, _) = tile_layout(&sizes, &[false; 4], &pages, &shares);
+        let tiles = |i: usize| maps[i].clone().unwrap();
+        assert!(!shares[0][2] && !shares[1][2]);
+        for i in 0..4 {
+            assert_eq!(tiles(i).len() as u64, sizes[i].0 / p);
+            for j in 0..4 {
+                if i != j && !shares[i][j] {
+                    assert!(tiles(i).iter().all(|t| !tiles(j).contains(t)), "members {i} and {j} share a tile");
+                }
+            }
         }
     }
 

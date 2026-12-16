@@ -160,6 +160,74 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
+/// A barrier [`alias`] records on the placed view's host texture (`to`):
+/// (before, after) of its sync and access, the layout common on both sides,
+/// every subresource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC; 2],
+    access: [D3D12_BARRIER_ACCESS; 2],
+}
+
+/// Before the copy writes `to` (write after read): the draws that sampled
+/// it earlier, in this list or in one before it in the same batch of lists
+/// (a coalesced `ExecuteCommandLists` syncs nothing between its lists),
+/// finish their reads first.
+const ALIAS_BEFORE_COPY: AliasBarrier = AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY],
+    access: [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST],
+};
+
+/// After the copy writes `to` (read after write): the draws that sample it
+/// next wait for the copy, and see its bytes.
+const ALIAS_AFTER_COPY: AliasBarrier = AliasBarrier {
+    sync: [D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL_SHADING],
+    access: [D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE],
+};
+
+/// The barriers [`alias`] records on `to` around a copy: (before, after).
+/// W5A: neither was recorded, so a draw could sample `to` while the copy
+/// wrote it (and a copy overwrite it while an earlier draw still sampled
+/// it): format-aliased views flickered between old, new and torn texels.
+/// The write-after-read barrier is recorded at the list's first copy as
+/// well as at a copy again: the list may follow another in the same
+/// coalesced batch that sampled `to`, and it costs one barrier per alias
+/// copy, which are rare.
+const ALIAS_BARRIERS: [AliasBarrier; 2] = [ALIAS_BEFORE_COPY, ALIAS_AFTER_COPY];
+
+/// `barrier` on every subresource of `texture`, in the common layout.
+fn alias_texture_barrier(texture: &ID3D12Resource, barrier: AliasBarrier) -> D3D12_TEXTURE_BARRIER {
+    D3D12_TEXTURE_BARRIER {
+        SyncBefore: barrier.sync[0],
+        SyncAfter: barrier.sync[1],
+        AccessBefore: barrier.access[0],
+        AccessAfter: barrier.access[1],
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        // SAFETY: a borrowed pointer the barrier never releases (ManuallyDrop).
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+            IndexOrFirstMipLevel: u32::MAX,
+            ..Default::default()
+        },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    }
+}
+
+/// Records `barrier` on `texture` (enhanced barriers, `HostList::list7`).
+/// The list's coalesced barriers must have been flushed.
+fn record_alias_barrier(list: &HostList, texture: &ID3D12Resource, barrier: AliasBarrier) {
+    let one = alias_texture_barrier(texture, barrier);
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &one },
+    };
+    // SAFETY: an open list; the barrier outlives the call and borrows a
+    // texture the caller holds.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
 
@@ -296,16 +364,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    // Both paths read `from` and write `to`: the list's coalesced barriers
+    // (those that bring `from` to a readable layout among them) go first,
+    // then the write-after-read barrier on `to`; the read-after-write one
+    // follows the copy ([`ALIAS_BARRIERS`]).
+    list.flush_pending_barriers();
+    let [before_copy, after_copy] = ALIAS_BARRIERS;
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
-            list.flush_pending_barriers();
+            record_alias_barrier(list, to, before_copy);
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
+            record_alias_barrier(list, to, after_copy);
             return true;
         }
         AliasPlan::Through(through) => {
@@ -381,6 +456,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+    }
+    record_alias_barrier(list, to, before_copy);
+    // SAFETY: as above.
+    unsafe {
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
@@ -388,6 +467,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    record_alias_barrier(list, to, after_copy);
     list.keep(&through.buffer);
     true
 }
@@ -692,4 +772,60 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod w5a_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    /// W5A: the write-after-read barrier before an alias copy and the
+    /// read-after-write one after it mirror each other: shader reads to the
+    /// copy's write, and back.
+    #[test]
+    fn alias_copy_barriers_order_shader_reads_around_the_copy() {
+        let [before, after] = ALIAS_BARRIERS;
+        assert_eq!(before.sync, [D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY]);
+        assert_eq!(before.access, [D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST]);
+        assert_eq!(after.sync, [before.sync[1], before.sync[0]]);
+        assert_eq!(after.access, [before.access[1], before.access[0]]);
+    }
+
+    #[test]
+    fn alias_texture_barrier_covers_every_subresource_in_the_common_layout() {
+        let Some(host) = crate::host::host() else { return };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a texture the test owns.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                .unwrap();
+        }
+        let texture = texture.unwrap();
+        for barrier in ALIAS_BARRIERS {
+            let b = alias_texture_barrier(&texture, barrier);
+            assert_eq!([b.SyncBefore, b.SyncAfter], barrier.sync);
+            assert_eq!([b.AccessBefore, b.AccessAfter], barrier.access);
+            assert_eq!([b.LayoutBefore, b.LayoutAfter], [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+            assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX, "all subresources");
+            assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+            assert_eq!(b.pResource.as_ref().map(|r| r.as_raw()), Some(texture.as_raw()));
+            // The barrier borrows: no reference of its own to release.
+            drop(b);
+        }
+        // Still ours, once.
+        // SAFETY: a live texture.
+        assert_eq!(unsafe { texture.GetDesc() }.MipLevels, 3);
+    }
 }
