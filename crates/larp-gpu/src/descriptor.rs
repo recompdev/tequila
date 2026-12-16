@@ -832,16 +832,22 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
-/// A view of placed memory without its address: whether it is unordered
-/// access, the resource description, and the view's words but the two that
-/// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+/// Keep the 22-bit record format and the ring's sentinel. Permanent
+/// numbers have no generation and cannot be recycled while a copied
+/// record could still name them. Budget 52 MiB of pages and 4 MiB of
+/// index for the hundreds of thousands of distinct buffer sizes.
+const SHAPE_CAP: usize = 1 << 19;
+const _: () = assert!(SHAPE_CAP <= setnames::FRAMED_SHAPE as usize);
+
+/// A normalized placed description has ten view words, the address in
+/// words 10 and 11 and four zero words. Only the first ten belong here.
+type Shape = (bool, [u32; 14], [u32; 10]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
 /// is written once, under [`SHAPE_COUNT`]'s lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
-static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
-    [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
+static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPE_CAP / SHAPE_PAGE] =
+    [const { std::sync::OnceLock::new() }; SHAPE_CAP / SHAPE_PAGE];
 const SHAPE_PAGE: usize = 1 << 10;
 
 /// The shape numbered `n`.
@@ -857,8 +863,8 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 /// of buffers bound by address, hundreds of thousands in a session, and a
 /// thread's own list holds few of them: what it does not hold is found
 /// here, without the lock every recording thread would wait for.)
-static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
-    [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
+static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPE_CAP * 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHAPE_CAP * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
@@ -871,12 +877,10 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
-/// Bits of a [`SHAPE_INDEX`] entry that hold `index + 1` (up to [`SHAPES`],
-/// which is `1 << 22`, so `1..=SHAPES` fits in 23 bits). The top 9 bits store
-/// a hash tag so linear-probe collisions reject in 1 cycle without chasing
-/// [`SHAPE_PAGES`].
-const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
-const SHAPE_TAG_SHIFT: u32 = 23;
+/// Low bits hold index + 1 (zero means empty), the remaining bits a
+/// hash tag to reject collisions before chasing [`SHAPE_PAGES`].
+const SHAPE_TAG_SHIFT: u32 = SHAPE_CAP.ilog2() + 1;
+const SHAPE_INDEX_MASK: u32 = (1 << SHAPE_TAG_SHIFT) - 1;
 const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
 
 #[inline(always)]
@@ -887,10 +891,10 @@ fn shape_tag(h: u64) -> u32 {
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
-    const _: () = assert!((SHAPES * 2).is_power_of_two());
-    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
-    let mask = (SHAPES * 2) - 1;
-    let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    const _: () = assert!(SHAPE_CAP.is_power_of_two());
+    const _: () = assert!(SHAPE_CAP <= SHAPE_INDEX_MASK as usize);
+    let mask = SHAPE_INDEX.len() - 1;
+    let mut at = (h >> (64 - SHAPE_INDEX.len().trailing_zeros())) as usize;
     let tag = shape_tag(h);
     loop {
         let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
@@ -935,7 +939,7 @@ struct CachedShape {
 
 thread_local! {
     /// The numbers of the shapes the thread named last, 2-way set-associative
-    /// with full 64-bit hash tag check before comparing the 116-byte `Shape`:
+    /// with full 64-bit hash tag check before comparing the `Shape`:
     /// slashes conflict misses and avoids full tuple compares on mismatch.
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -1078,9 +1082,9 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
+    debug_assert_eq!(desc[12..], [0; 4]);
+    let mut rest = [0u32; 10];
+    rest.copy_from_slice(&desc[..10]);
     (
         (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -1104,9 +1108,8 @@ fn placed_of(i: u32, generation: u32) -> Option<View> {
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
     let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
-    desc[..10].copy_from_slice(&rest[..10]);
+    desc[..10].copy_from_slice(&rest);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-    desc[12..].copy_from_slice(&rest[10..]);
     Some(View::Placed(unordered, resource, desc))
 }
 
@@ -1128,12 +1131,11 @@ fn number_shape(shape: Shape, h: u64) -> Option<u32> {
         Ok(n) => return Some(n),
         Err(place) => place,
     };
-    let limit = if setnames::enabled() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
-    if *count >= limit {
-        return None;
-    }
     let at = *count;
-    let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
+    // At capacity the caller falls back to the generation-checked view
+    // table. Existing shapes remain reachable via the index above.
+    let page = SHAPE_PAGES.get(at / SHAPE_PAGE)?
+        .get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
     let _ = page[at % SHAPE_PAGE].set(shape);
     *count += 1;
     SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
@@ -1258,7 +1260,9 @@ fn words_for(mut view: View) -> [u32; 2] {
                     let hash = shape_hash(&shape);
                     if shape_indexed(&shape, hash).is_err()
                         && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
+                        // Keep transient buffers on the epoch-checked ring
+                        // once no new permanent numbers can be assigned.
+                        && (shape_at(SHAPE_CAP - 1).is_some() || !setnames::recurring(hash))
                         && let Some(name) = setnames::name(&view)
                     {
                         return placed_words(setnames::FRAMED_SHAPE, name);
@@ -1291,7 +1295,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let slot = size_of::<ViewSlot>() as u64;
-    let shape = size_of::<Shape>() as u64;
+    let shape = size_of::<std::sync::OnceLock<Shape>>() as u64;
     let (mut constants, mut placed) = (0, 0);
     for i in 0..views.len {
         match views.at(i) {
@@ -1307,7 +1311,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
             + views.index.len() as u64 * each * 3 / 2
             + shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
-            + (shapes as u64 * 4096).min(SHAPES as u64 * 8),
+            + (shapes as u64 * 4096).min(std::mem::size_of_val(&SHAPE_INDEX) as u64),
         constants,
         placed,
         shapes as u64,
@@ -2424,6 +2428,54 @@ mod view_backoff_tests {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn permanent_shape_storage_stops_before_the_ring_number() {
+        assert_eq!(SHAPE_PAGES.len() * SHAPE_PAGE, SHAPE_CAP);
+        assert!(SHAPE_PAGES.get(SHAPE_CAP / SHAPE_PAGE).is_none());
+        assert_eq!(shape_at(setnames::FRAMED_SHAPE as usize), None);
+        let pages = SHAPE_CAP * size_of::<std::sync::OnceLock<Shape>>();
+        assert!(pages + std::mem::size_of_val(&SHAPE_INDEX) <= 56 << 20);
+        let last = shape_tag(u64::MAX) | SHAPE_CAP as u32;
+        assert_eq!((last & SHAPE_INDEX_MASK) as usize, SHAPE_CAP);
+    }
+
+    #[test]
+    fn concurrent_texture_moves_reuse_one_shape_and_round_trip_each_address() {
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        resource[4] = 1024;
+        resource[6] = 512;
+        let mut desc = [0; 16];
+        desc[..8].copy_from_slice(&[28, 4, 5768, 0, 2, 5, 1, 0]);
+        let moved = |n: u32| {
+            let mut r = resource;
+            let mut d = desc;
+            r[1] = n;
+            r[13] = !n;
+            d[3] = n;
+            d[8..].fill(!n);
+            d[10] = n * 4096;
+            d[11] = n % 256;
+            let [i, generation] = words_for(View::Placed(false, r, d));
+            assert_eq!(generation >> KIND_SHIFT, PLACED);
+            let mut expected = desc;
+            expected[10..12].copy_from_slice(&d[10..12]);
+            assert_eq!(view_at(i, generation), Some(View::Placed(false, resource, expected)));
+            (payload(i, generation) >> PLACED_ADDRESS_BITS) as u32
+        };
+        let numbers = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=8).map(|n| scope.spawn(move || moved(n))).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        for n in 1..=1024 {
+            assert_eq!(moved(n), numbers[0]);
+        }
+        assert!(numbers.iter().all(|&n| n == numbers[0]));
+        desc[4] += 1; // A different first mip must still get its own shape.
+        let (other, _) = shape_of(false, &resource, &desc);
+        assert_ne!(shape_number(other).unwrap(), numbers[0]);
+    }
 
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {

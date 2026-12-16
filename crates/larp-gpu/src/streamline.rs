@@ -946,18 +946,41 @@ fn said(call: &'static str, result: i32) {
     }
 }
 
-/// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
-/// False if Streamline refused it.
+/// A mode-only caller can supply the explicit frame-rate override. Use
+/// the settings parser's range and the clock's nearest-microsecond rule.
+fn override_interval_us(fps: Option<&str>) -> u32 {
+    match fps.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(n @ 1..=1000) => (1_000_000 + n / 2) / n,
+        _ => 0,
+    }
+}
+
 pub(crate) fn reflex_mode(mode: u32) -> bool {
-    let Some(api) = api() else { return false };
-    let options = ReflexOptions {
+    let fps = std::env::var("LARP_FRAME_RATE").ok();
+    reflex_mode_with_limit(mode, override_interval_us(fps.as_deref()))
+}
+
+fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>) -> ReflexOptions {
+    let disabled = switch.is_some_and(|v| {
+        ["0", "off", "false", "no"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+    });
+    ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us: if mode == 0 || disabled { 0 } else { interval_us },
         use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
-    };
+    }
+}
+
+/// Send both fields together, including an interval-only change. The
+/// interval is per simulation frame regardless of how many frames DLSS-G
+/// generates. The caller serializes changes to the driver's mode.
+pub(crate) fn reflex_mode_with_limit(mode: u32, interval_us: u32) -> bool {
+    let Some(api) = api() else { return false };
+    let switch = std::env::var("LARP_REFLEX_FRAME_LIMIT").ok();
+    let options = reflex_options(mode, interval_us, switch.as_deref());
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
     said("slReflexSetOptions", result);
@@ -1241,6 +1264,33 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn reflex_frame_rate_override_matches_the_live_clock_rounding() {
+        use super::override_interval_us;
+        for (fps, us) in [(" 60 ", 16_667), ("40", 25_000), ("30", 33_333), ("1000", 1000)] {
+            assert_eq!(override_interval_us(Some(fps)), us);
+        }
+        for fps in [None, Some("0"), Some("1001"), Some("default")] {
+            assert_eq!(override_interval_us(fps), 0);
+        }
+    }
+
+    #[test]
+    fn reflex_interval_changes_preserve_mode_and_markers() {
+        use super::reflex_options;
+        for mode in [1, 2] {
+            for us in [16_667, 25_000, 0, 8_333] {
+                let options = reflex_options(mode, us, None);
+                assert_eq!((options.mode, options.frame_limit_us), (mode, us));
+                assert!(options.use_markers_to_optimize);
+            }
+            for switch in ["0", " Off ", "FALSE", "no"] {
+                assert_eq!(reflex_options(mode, 25_000, Some(switch)).frame_limit_us, 0);
+            }
+        }
+        assert_eq!(reflex_options(0, 25_000, Some("1")).frame_limit_us, 0);
+    }
 
     #[test]
     fn support_error_keeps_the_probe_result_and_only_its_remedy() {
