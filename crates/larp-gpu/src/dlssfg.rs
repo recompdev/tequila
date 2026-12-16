@@ -1167,6 +1167,7 @@ struct Presenting {
     sent: u64,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
+    stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -1209,6 +1210,7 @@ impl Presenting {
             sent: 0,
             lists: Vec::new(),
             pictures: None,
+            stretched: None,
             feature: None,
             refused: None,
             warp_field: None,
@@ -1874,7 +1876,15 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
     said
 }
 
-/// Streamline's frame generation off, its resources kept.
+// The side queue holds its own reference through its fence. Release the
+// cache's reference through the host once, even if teardown repeats.
+fn retire_stretched<T>(cache: &mut Option<(T, [u32; 2], i32)>, retire: impl FnOnce(T)) {
+    if let Some((picture, _, _)) = cache.take() {
+        retire(picture);
+    }
+}
+
+/// Streamline's frame generation off. A one-frame pause keeps the target.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
     SL_PRESENTS.store(0, Relaxed);
@@ -1883,6 +1893,7 @@ fn streamline_off() {
     RUNNING.store(0, Relaxed);
     if let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
+        retire_stretched(&mut side.stretched, crate::host::retire);
     }
     forget_inputs();
     *held(&SL_EARLIER) = None;
@@ -1893,9 +1904,7 @@ fn streamline_off() {
 /// stretched to the window: a render target of the window's size and
 /// format, in [`PICTURE_REST`] between uses, made again when either changes.
 fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
-    if let Some((t, w, f)) = made.as_ref()
+    if let Some((t, w, f)) = side.stretched.as_ref()
         && *w == window
         && *f == format.0
     {
@@ -1914,7 +1923,7 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     };
     let t = texture(&desc, PICTURE_REST)?;
     // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
+    if let Some((old, _, _)) = side.stretched.replace((t.clone(), window, format.0)) {
         side.retire(Box::new(old));
     }
     Some(t)
@@ -1968,6 +1977,10 @@ fn streamline_frame(
         );
     }
     if count == 0 {
+        // The last list may still have held a clone when we switched off.
+        if let Some(side) = held(&SL_SIDE).as_mut() && !side.retiring.is_empty() {
+            side.reap();
+        }
         return false;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -2382,6 +2395,7 @@ pub(crate) fn before_resize() {
     if let Some(p) = held(&SL_SIDE).as_mut() {
         p.wait();
         p.reap();
+        retire_stretched(&mut p.stretched, crate::host::retire);
         p.warp_field = None;
         p.field_refused = false;
         crate::framewarp::clear_field_refused();
@@ -2468,6 +2482,20 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn stretched_teardown_retires_once_and_preserves_in_flight_references() {
+        let in_flight = Arc::new(7);
+        let mut cache = Some((in_flight.clone(), [3840, 2160], 28));
+        let mut retired = Vec::new();
+        super::retire_stretched(&mut cache, |picture| retired.push(picture));
+        assert!(cache.is_none());
+        super::retire_stretched(&mut cache, |_| panic!("retired twice"));
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &in_flight));
+        drop(retired);
+        assert_eq!(Arc::strong_count(&in_flight), 1);
+    }
 
     #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {
