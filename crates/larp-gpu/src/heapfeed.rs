@@ -354,9 +354,29 @@ struct Heap {
     shadow: Arc<Shadow>,
 }
 
-/// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
+/// The legacy threshold and the largest snapshot supported by window replay.
 const SMALL_MAX: usize = 4096;
+const MID_MAX: usize = 16 << 10;
+const _: () = assert!(MID_MAX <= u16::MAX as usize && SMALL_MAX <= MID_MAX);
+
+/// The largest announcement taken by the small-write coalescer: [`MID_MAX`],
+/// or [`SMALL_MAX`] with `LARP_HEAPFEED_COALESCE=0`;
+/// `LARP_HEAPFEED_SMALL_MAX=<bytes>` sets it within those two.
+fn small_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if !crate::optimization("LARP_HEAPFEED_COALESCE") {
+            return SMALL_MAX;
+        }
+        small_max_from(std::env::var("LARP_HEAPFEED_SMALL_MAX").ok().as_deref())
+    })
+}
+
+/// [`small_max`] from `LARP_HEAPFEED_SMALL_MAX`'s value (switch on).
+fn small_max_from(var: Option<&str>) -> usize {
+    var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MID_MAX, |v| v.clamp(SMALL_MAX, MID_MAX))
+}
+
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
@@ -619,11 +639,11 @@ fn assemble_block_with<'a, W: SmallEntry>(
         return;
     }
     // Split windows share the whole address-sorted group. Only a small
-    // write starting within SMALL_MAX bytes of the window can reach it
+    // write starting within MID_MAX bytes of the window can reach it
     // from the left. Keep the full group for retries and queue sequencing.
     debug_assert!(group.is_sorted_by_key(|w| w.at()));
-    debug_assert!(group.iter().all(|w| w.len() as usize <= SMALL_MAX));
-    let floor = span_start.saturating_sub(SMALL_MAX as u64);
+    debug_assert!(group.iter().all(|w| w.len() as usize <= MID_MAX));
+    let floor = span_start.saturating_sub(MID_MAX as u64);
     let first = if group.first().is_some_and(|w| w.at() < floor) {
         group.partition_point(|w| w.at() < floor)
     } else {
@@ -1161,7 +1181,7 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        if coalesce_on() && byte_len <= small_max() {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
@@ -1314,7 +1334,7 @@ const SHARDS_MADE: usize = 8;
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,
-    /// Small announcements (`<= SMALL_MAX`) snapshotted into cached RAM under
+    /// Small announcements (`<= small_max()`) snapshotted into cached RAM under
     /// this shard's uncontended lock, then coalesced across all shards at
     /// `send()` time into a handful of large sequential `CopyBufferRegion`s.
     pending_small: Vec<ShardedSmallWrite>,
@@ -1826,6 +1846,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
     let (index, shard) = my_shard(shards);
     let writing = &SHARD_WRITING[index].0;
     let coalesce = coalesce_on();
+    let small_max = small_max();
     let mut made: Option<Made> = None;
     let mut pending: [Option<Pending>; 4] = [const { None }; 4];
     let mut i = 0;
@@ -1841,7 +1862,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 // cached-RAM scratch buffer under its uncontended lock — zero
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
-                if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
+                if coalesce && byte_len <= small_max && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
                     let scratch_off = append_taken(&mut s.scratch, a, byte_len);
                     let at = (a - start) as u64;
                     let seq = next_seq();
@@ -4528,6 +4549,74 @@ mod coalesce_tests {
                 assert_eq!(bytes.as_ptr(), scratches[1][start - 2..].as_ptr());
             }
         }
+    }
+
+    #[test]
+    fn mid_sized_threshold_defaults_on_and_clamps_to_the_small_and_mid_bounds() {
+        assert_eq!(small_max_from(None), MID_MAX);
+        assert_eq!(small_max_from(Some("garbage")), MID_MAX);
+        assert_eq!(small_max_from(Some(" 8192 ")), 8192);
+        assert_eq!(small_max_from(Some("1")), SMALL_MAX);
+        assert_eq!(small_max_from(Some("1000000")), MID_MAX);
+        // Every length the coalescer can be given fits a sharded write's `u16`.
+        assert!(u16::try_from(small_max_from(Some("65536"))).is_ok());
+    }
+
+    #[test]
+    fn mid_sized_writes_coalesce_and_replay_byte_exact_in_announcement_order() {
+        // Shard 0 holds an 8 KiB and a 12 KiB snapshot, shard 1 a small one
+        // that lands inside the first, announced last: it must win.
+        let heap_start = 0x3000_0000usize;
+        let big_a: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let big_b: Vec<u8> = (0..12288u32).map(|i| (i % 239) as u8 ^ 0x5A).collect();
+        let small = vec![0xEEu8; 64];
+        let mut shard0 = big_a.clone();
+        shard0.extend_from_slice(&big_b);
+        let scratches = vec![shard0, small.clone()];
+        let mut writes = vec![
+            ShardedSmallWrite { at: 0, seq: 1, scratch_off: 0, len: 8192, shard: 0 },
+            // 1 KiB gap outside `cards_own`: bridged from title memory.
+            ShardedSmallWrite { at: 8192 + 1024, seq: 2, scratch_off: 8192, len: 12288, shard: 0 },
+            ShardedSmallWrite { at: 4096, seq: 3, scratch_off: 0, len: 64, shard: 1 },
+        ];
+        let cards_own = vec![(heap_start + (1 << 20), heap_start + (2 << 20))];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, heap_start, &cards_own, COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1, "three mid and small writes make one copy");
+        let block = blocks[0];
+        assert_eq!((block.start, block.end), (0, 8192 + 1024 + 12288));
+        let mut buf = vec![0; (block.end - block.start) as usize];
+        let group = &mut writes[block.first..block.first + block.count];
+        let (seq, bytes) = GroupSequence::default().overlap_bytes(&block, group, &scratches, &mut buf, |at, dst| {
+            dst.iter_mut().enumerate().for_each(|(i, b)| *b = ((at as usize + i) % 7) as u8 | 0x80);
+        });
+        let bytes = bytes.unwrap_or(&buf);
+        assert_eq!(seq, 3);
+        let mut want = vec![0u8; bytes.len()];
+        want[..8192].copy_from_slice(&big_a);
+        for (i, b) in want[8192..9216].iter_mut().enumerate() {
+            *b = ((8192 + i) % 7) as u8 | 0x80;
+        }
+        want[9216..].copy_from_slice(&big_b);
+        want[4096..4160].copy_from_slice(&small);
+        assert_eq!(bytes, &want[..]);
+    }
+
+    #[test]
+    fn mid_sized_write_reaches_across_a_split_window_from_more_than_4k_back() {
+        let mut writes = [
+            SmallWrite { at: 0, len: MID_MAX as u32, scratch_off: 0 },
+            SmallWrite { at: 12000, len: 8, scratch_off: MID_MAX as u32 },
+        ];
+        let mut scratch = vec![0x37; MID_MAX + 8];
+        scratch[MID_MAX..].fill(0x52);
+        let mut out = Vec::new();
+        assemble_block(8192, MID_MAX as u64, &mut writes, &scratch, &mut out, |_, _| {
+            panic!("a snapshot covers every byte of this window")
+        });
+        let mut expected = vec![0x37; 8192];
+        expected[3808..3816].fill(0x52);
+        assert_eq!(out, expected);
     }
 
     #[test]
