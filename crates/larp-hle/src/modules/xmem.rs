@@ -510,96 +510,23 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
+/// Then its bytes, assigned offsets and whether it was created with SEC_RESERVE.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
-/// The count of pages the title asks for its alias pool, 0 when not known
-/// ([`alias_pool_pages`]).
-static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Pages of the alias pool committed for an access of title memory there.
-static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ALIAS_POOL_PAGES: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's alias pool is the allocation of `count` physical pages (the
-/// count the build's hooks gave the title in place of the console's). The
-/// pool's targets and buffers live on the card only and neither the title
-/// nor the layer reads or writes their bytes in title memory
-/// (`larp_gpu::regions`), so its pages are a reserved section whose
-/// views stay uncommitted: addresses for the title to place resources at,
-/// and no memory. An access there all the same commits its page, with a
-/// warning that counts them. Call before the title runs.
+/// Keep the alias pool reserved even in eager mode. Its mapped pages use
+/// the same commit barrier as every other view, including CPU aliases.
 pub fn alias_pool_pages(count: usize) {
-    ALIAS_POOL_PAGES.store(count, std::sync::atomic::Ordering::Relaxed);
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-    };
-    unsafe extern "system" fn touched(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
-        let r = unsafe { &*(*info).ExceptionRecord };
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let at = r.ExceptionInformation[1];
-        // Whether the page is the pool's is read from the host's own record
-        // of it, with no lock: the mapping table is held across a whole
-        // change of mapping, a wait for readers included, and a fault passed
-        // on while it is held is one no later handler serves: the process
-        // dies. A reserved page of a mapped view, outside a change of
-        // mapping, is a page of the pool:
-        // - only this module of the layer makes sections
-        //   (`XMemAllocatePhysicalPages`), so a mapped view of ours is a
-        //   view of physical pages (a reserved page of a mapped view made
-        //   by another library in the process is committed as well, and
-        //   warned of below as the pool's: the address it names tells);
-        // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
-        // - during a change, a fault inside it is waited out by
-        //   `larp_gpu::title_memory_remapping`'s handler, which is registered
-        //   after this one (at the first change; this one before the title
-        //   runs) and so is called first.
-        // The state test also keeps a committed page, whatever protection
-        // another part of the layer set on it, from being committed again
-        // read-write: its fault is not this handler's.
-        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
-        let page = at & !0xFFF;
-        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: queries the process's own address space into `info`.
-        let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-        if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        // SAFETY: a reserved page of a view of the pool's reserved section.
-        // The pool's pages are never marked in `Section`'s committed bits
-        // (`commit` returns at once for the pool), so none is left unset here
-        // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed"
-            );
-        }
-        EXCEPTION_CONTINUE_EXECUTION
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: a handler that reads the record it is given and commits
-    // memory of a view of ours.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(touched));
-    });
+    ALIAS_POOL_PAGES.store(count, Ordering::Relaxed);
 }
 
+fn lazy_commit(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"))
+}
+
+static LAZY_COMMIT: LazyLock<bool> =
+    LazyLock::new(|| lazy_commit(std::env::var("LARP_XMEM_LAZY_COMMIT").ok().as_deref()));
 
 /// Which places of a section (64 KiB each, in order) hold a page, a bit
 /// each, and where the search for a free one starts.
@@ -802,6 +729,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    allocate_physical(flags, count, pages, *LAZY_COMMIT)
+}
+
+fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, lazy: bool) -> BOOL {
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -810,12 +741,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // Windows charges SEC_COMMIT against the system limit immediately.
+    // Reserve the section and commit only the runs the title actually maps.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -829,10 +756,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             )
         }
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let reserve = lazy || n == ALIAS_POOL_PAGES.load(Ordering::Relaxed);
+    let mut handle = make(if reserve { SEC_RESERVE } else { SEC_COMMIT });
+    let whole = !reserve && !handle.is_null();
+    if !reserve && handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -855,7 +782,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), !whole));
     let mut physical = physical();
     physical.revision = physical.revision.wrapping_add(1);
     let first = physical.next_page;
@@ -874,7 +801,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
-/// Pages still mapped stay readable through their views until unmapped.
+/// Removing a page number relinquishes its reference. Each live view owns
+/// its own Slice, so free-before-unmap and unmap-before-free both release
+/// the section on the last reference. Windows cannot decommit individual
+/// SEC_RESERVE section pages. Keep the commitment bits and never recycle
+/// offsets (an alias may still read them) until the section closes.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
         return 0;
@@ -884,6 +815,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         physical.pages.remove(&unsafe { *pages.add(i) });
+    }
+    // A large pool can leave a table sized for hundreds of thousands
+    // of page numbers behind. Shrink geometrically on the way down.
+    let live = physical.pages.len();
+    if physical.pages.capacity() / 4 > live.max(1024) {
+        physical.pages.shrink_to(live * 2);
     }
     1
 }
@@ -1467,7 +1404,7 @@ fn map(
                 std::ptr::null_mut(),
                 0,
             );
-            if view.Value as usize == base {
+            if !view.Value.is_null() && view.Value as usize == base {
                 Ok(view)
             } else {
                 // Capture the host error before diagnostics or recovery calls.
@@ -1536,16 +1473,17 @@ fn map(
     })?;
     // A view now: no placeholder there.
     physical.placeholders.forget(base, len);
-    // Old pages keep their section commitment (or the pool's lazy policy).
+    // All paths (including scatter, split and neighbour recovery) pass
+    // here under the remapping guard. Publish only fully committed views.
+    if let Err(error) = commit(base, len, &slice) {
+        // SAFETY: the view just mapped, back to a placeholder.
+        if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+            physical.placeholders.one(base, len);
+        }
+        return Err(error);
+    }
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
-        if let Err(error) = commit(base, len, &slice) {
-            // SAFETY: the view just mapped, back to a placeholder.
-            if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
-                physical.placeholders.one(base, len);
-            }
-            return Err(error);
-        }
         // New contents, read-write: the GPU side's copies no longer guard it.
         larp_gpu::title_memory_remapped(from, to - from);
     }
@@ -1563,7 +1501,7 @@ fn map(
 fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 {
+    if !slice.section.4 {
         return Ok(());
     }
     let committed = &slice.section.1;
@@ -2187,6 +2125,92 @@ mod placeholder_tests {
         assert!(!handle.is_null());
         let committed = Box::new([AtomicU64::new(u64::MAX)]);
         Arc::new(Section(handle, committed, size, Mutex::default(), false))
+    }
+
+    #[test]
+    fn lazy_by_default_with_explicit_eager_opt_out() {
+        assert!(lazy_commit(None));
+        assert!(lazy_commit(Some("1")));
+        assert!(!lazy_commit(Some("0")));
+        assert!(!lazy_commit(Some(" Off ")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn eager_allocation_is_committed_whole_and_released_without_mapping() {
+        let mut pages = [0; 2];
+        let mut count = pages.len();
+        assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), false), 1);
+        let section = physical().pages[&pages[0]].section.clone();
+        assert!(!section.4);
+        assert_eq!(section.1[0].load(Ordering::Acquire), u64::MAX);
+        assert_eq!(XMemFreePhysicalPages(count, pages.as_ptr()), 1);
+        assert_eq!(Arc::strong_count(&section), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reserved_pages_commit_on_first_mapping_and_survive_aliases_and_partial_free() {
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let at = |i: usize| (base + i * PAGE) as *mut c_void;
+        let mut pages = [0; 70];
+        let mut count = pages.len();
+        assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), true), 1);
+        let section = physical().pages[&pages[0]].section.clone();
+        assert!(section.4);
+        let bits = || section.1[0].load(Ordering::Acquire);
+        assert_eq!(bits(), 0);
+        let check = |i| {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: query the mapping in our private reservation before dereferencing it.
+            unsafe {
+                assert_ne!(VirtualQueryEx(GetCurrentProcess(), at(i), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+            }
+            assert_eq!(info.State, MEM_COMMIT);
+            assert_eq!(info.Protect, PAGE_READWRITE);
+            assert!(info.RegionSize >= PAGE);
+        };
+        assert_eq!(XMemMapPhysicalPages(at(0), 3, pages.as_ptr()), at(0));
+        assert_eq!(bits(), 0b111);
+        for i in 0..3 {
+            check(i);
+        }
+        // SAFETY: committed views above, private to this test.
+        unsafe { at(1).cast::<u64>().write(0x1234) };
+        let aliases = [at(6), at(8)];
+        assert_eq!(XMemMapPhysicalPagesScatter(aliases.as_ptr(), 2, [pages[1], pages[3]].as_ptr()), 1);
+        assert_eq!(bits(), 0b1111);
+        assert_eq!(section.1[1].load(Ordering::Acquire), 0);
+        check(6);
+        check(8);
+        // SAFETY: aliases of the same committed section, accessed sequentially.
+        unsafe {
+            assert_eq!(at(6).cast::<u64>().read(), 0x1234);
+            at(6).cast::<u64>().write(0x5678);
+            assert_eq!(at(1).cast::<u64>().read(), 0x5678);
+        }
+        assert_eq!(XMemMapPhysicalPages(at(1), 1, std::ptr::null()), at(1));
+        check(0);
+        check(2);
+        assert_eq!(XMemMapPhysicalPages(at(1), 1, pages[1..].as_ptr()), at(1));
+        check(1);
+        // SAFETY: a rejoined committed view of the same page.
+        unsafe { assert_eq!(at(1).cast::<u64>().read(), 0x5678) };
+        assert_eq!(XMemMapPhysicalPages(at(0), 3, std::ptr::null()), at(0));
+        assert_eq!(XMemMapPhysicalPages(at(8), 1, std::ptr::null()), at(8));
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+        assert!(physical().placed(pages[1]).is_none());
+        check(6);
+        // SAFETY: free retired the page number but this alias still owns its view.
+        unsafe { assert_eq!(at(6).cast::<u64>().read(), 0x5678) };
+        let weak = Arc::downgrade(&section);
+        drop(section);
+        assert_eq!(XMemFreePhysicalPages(count - 4, pages[4..].as_ptr()), 1);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(XMemMapPhysicalPagesScatter(aliases.as_ptr(), 1, std::ptr::null()), 1);
+        assert!(weak.upgrade().is_none());
+        physical().placeholders.forget(base, PAGES * PAGE);
+        placeholders_there(base);
     }
 
     #[cfg(windows)]

@@ -2385,6 +2385,9 @@ struct Mine {
     heap_told: u64,
 }
 
+// The TLS Arc is the thread's lifetime guard. A registry-only Mine can be
+// reclaimed on the submitter, keeping driver calls from FrameSet retirement
+// out of Windows TLS destructors (which can run under the loader lock).
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -2892,8 +2895,29 @@ pub(crate) fn sweep() {
     if !sweep.visits_sets() {
         return;
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(frame, |slots| {
+        if let Some(heap) = heap() {
+            give_back(heap, slots);
+        }
+    });
+}
+
+fn sweep_mines(frame: u64, mut give: impl FnMut(Vec<u32>)) {
+    let (mines, exited) = {
+        let mut all = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        // An overlapping sweep may also hold a reference. In that case
+        // reclamation waits for the next sweep.
+        let exited: Vec<_> = all.extract_if(.., |mine| Arc::strong_count(mine) == 1).collect();
+        (all.clone(), exited)
+    };
+    for mine in exited {
+        // Only unused slots are immediately reusable. FrameSet::drop
+        // retires published views in list order, outside the registry lock.
+        let slots = std::mem::take(&mut mine.lock().unwrap_or_else(|e| e.into_inner()).slots);
+        if !slots.is_empty() {
+            give(slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + SET_IDLE_FRAMES {
@@ -3262,6 +3286,23 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_workers_return_unused_blocks_once_and_live_workers_keep_theirs() {
+        let live = MINE.with(Arc::downgrade);
+        let threads: Vec<_> = (0..8).map(|worker| std::thread::spawn(move || {
+            with_mine(|m| m.slots.extend(worker * BLOCK..(worker + 1) * BLOCK));
+            MINE.with(Arc::downgrade)
+        })).collect();
+        let exited: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let mut returned = Vec::new();
+        sweep_mines(0, |slots| returned.extend(slots));
+        returned.sort_unstable();
+        assert_eq!(returned, (0..8 * BLOCK).collect::<Vec<_>>());
+        assert!(exited.iter().all(|m| m.upgrade().is_none()));
+        assert!(live.upgrade().is_some());
+        sweep_mines(0, |_| panic!("a block was returned twice"));
+    }
 
     #[test]
     fn late_publication_starts_the_idle_window_after_construction() {
