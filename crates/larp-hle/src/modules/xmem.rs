@@ -663,6 +663,8 @@ struct Page {
 
 #[derive(Default)]
 struct Physical {
+    /// Invalidates mapping plans when a writer ran during the reader wait.
+    revision: u64,
     next_page: usize,
     pages: HashMap<usize, Page>,
     /// The title's reservations that take physical pages, by base: their
@@ -855,6 +857,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
     let mut physical = physical();
+    physical.revision = physical.revision.wrapping_add(1);
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
     for index in 0..n {
@@ -877,6 +880,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    physical.revision = physical.revision.wrapping_add(1);
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         physical.pages.remove(&unsafe { *pages.add(i) });
@@ -894,48 +898,105 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
-    let mut physical = physical();
-    // Pages already shown where the title maps them are left as they are.
-    // Each change of mapping takes whole views away and maps them again,
-    // and under Wine each of those holds the lock over the process's memory
-    // map across wineserver requests, which every write-watch asking and
-    // protection change of ours waits for. Pages that stay where they are
-    // show the same bytes: nothing is told to the GPU side either.
-    if !pages.is_null() && n > 0 {
-        // SAFETY: the title passes `n` page numbers.
-        let wanted = unsafe { std::slice::from_raw_parts(pages, n) };
-        if shown_already(&physical, base, wanted) {
-            larp_gpu::mapping_note(3, n as u64);
-            return address;
-        }
-    }
-    // Until the pages are mapped again: `unmap` takes whole views away and
-    // maps what stays of them again, and a mapped view is a reservation
-    // until it is committed. A read of title memory in place must not fall
-    // into that gap (`larp_gpu::title_memory_remapping`); reads of other
-    // bytes go on.
-    //
-    // The table is held across that wait, so a change that waits for a
-    // reader in place stops every other mapping call (and `mapped_pages`
-    // gives nothing) until the read ends. What that costs is the log's
-    // "ms of them waiting for reads in place" on the line of changes of
-    // title memory's mapping. No exception handler needs the table
-    // (`alias_pool_pages`), so a fault never waits on it. When
-    // that figure is no longer zero, the steps that lift it: under the table,
-    // compute the range and whether it is shown already; let the table go;
-    // wait for the readers holding nothing; take the table again and compute
-    // the range again; go on if it lies inside the range waited for, else
-    // wait again over the union of the two. The lock order is then the
-    // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
-    let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
-    let changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
-    if pages.is_null() {
+    if n == 0 {
         return address;
     }
-    // SAFETY: the title passes `n` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    let Some(len) = n.checked_mul(PAGE).filter(|&len| base.checked_add(len).is_some()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a non-null array contains n page numbers for the call.
+    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) });
+    let mapped = remap(
+        &PHYSICAL,
+        larp_gpu::title_memory_remapping,
+        |table| {
+            if pages.is_some_and(|p| shown_already(table, base, p)) {
+                larp_gpu::mapping_note(3, n as u64);
+                return None;
+            }
+            Some(Plan::new(table, base, len, pages.is_some(), 0))
+        },
+        |table, _| map_pages(table, base, len, pages),
+    );
+    if mapped { address } else { std::ptr::null_mut() }
+}
+
+struct Plan {
+    from: usize,
+    to: usize,
+    skipped: usize,
+}
+
+impl Plan {
+    fn new(table: &Physical, base: usize, len: usize, mapping: bool, skipped: usize) -> Self {
+        // unmap cuts whole views, and map_joined can lift either neighbour.
+        let (from, to) = reach(table, base, len);
+        let (from, to) = if mapping { joins(table, from, to) } else { (from, to) };
+        Self { from, to, skipped }
+    }
+}
+
+enum MapError {
+    UnknownPage,
+    Host(u32),
+}
+
+/// Never wait for readers with the table locked. After the wait, an
+/// unchanged revision proves both the shown-page checks and the bounds
+/// still hold. Otherwise plan again, including a possible new no-op.
+/// Release both locks before retrying over the union: overlapping GPU
+/// change spans exclude even another change on this thread.
+fn remap<G>(
+    table: &Mutex<Physical>,
+    mut wait: impl FnMut(usize, usize) -> G,
+    plan: impl Fn(&Physical) -> Option<Plan>,
+    apply: impl FnOnce(&mut Physical, usize) -> Result<(), MapError>,
+) -> bool {
+    let lock = || table.lock().unwrap_or_else(|e| e.into_inner());
+    let state = lock();
+    let Some(mut current) = plan(&state) else { return true };
+    let (mut from, mut to) = (current.from, current.to);
+    let mut revision = state.revision;
+    drop(state);
+    loop {
+        let changing = wait(from, to - from);
+        let mut state = lock();
+        if state.revision != revision {
+            let Some(next) = plan(&state) else { return true };
+            current = next;
+            if current.from < from || current.to > to {
+                from = from.min(current.from);
+                to = to.max(current.to);
+                revision = state.revision;
+                drop(state);
+                drop(changing);
+                continue;
+            }
+        }
+        // Even a failed host call can have changed some views.
+        state.revision = state.revision.wrapping_add(1);
+        let result = apply(&mut state, current.skipped);
+        drop(state);
+        drop(changing);
+        if let Err(MapError::Host(error)) = result {
+            // SAFETY: report the original failure after recovery and guard cleanup.
+            unsafe { SetLastError(error) };
+        }
+        return result.is_ok();
+    }
+}
+
+/// The caller has checked what is already shown and holds both the GPU
+/// span and the physical table for this entire run.
+fn map_pages(
+    physical: &mut Physical,
+    base: usize,
+    len: usize,
+    pages: Option<&[usize]>,
+) -> Result<(), MapError> {
+    unmap(physical, base, len);
+    let Some(pages) = pages else { return Ok(()) };
+    let n = pages.len();
     // Pages mapped for the first time take their places by their
     // addresses (`Physical::slice`).
     let wanted = physical.wanted(base);
@@ -946,7 +1007,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     while i < n {
         let Some(first) = physical.placed(pages[i]) else {
             tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
+            return Err(MapError::UnknownPage);
         };
         // One view per run of consecutive slices of one section.
         let run = 1 + pages[i + 1..]
@@ -966,42 +1027,23 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if let Err(error) = map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
-            drop(changing);
-            drop(physical);
-            // SAFETY: report the original mapping failure after all recovery and cleanup.
-            unsafe { SetLastError(error) };
-            return std::ptr::null_mut();
-        }
+        map_joined(physical, base + i * PAGE, run * PAGE, first).map_err(MapError::Host)?;
         i += run;
     }
-    address
+    Ok(())
 }
 
-#[cfg(feature = "diagnostics")]
-thread_local! {
-    /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
-    static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Diagnostics: an `XMemMapPhysicalPages` call of `n` pages, mapping them
-/// (`map`) or clearing them, counted by who called: the scattered mapping,
-/// or the title from where it returns to (taken from the stack; first frame
-/// skipped is this function, the second `XMemMapPhysicalPages`).
+/// Direct title call. Scatter reports its runs with an explicit origin.
 #[cfg(feature = "diagnostics")]
 #[inline(never)]
 fn count_change(n: usize, map: bool) {
-    let origin = if IN_SCATTER.get() {
-        larp_gpu::MappingOrigin::Scatter
-    } else {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame.
-        let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
-        larp_gpu::MappingOrigin::Title {
-            at: if found { frame as usize } else { 0 },
-            image: crate::runtime::main_image().unwrap_or(0),
-        }
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frame = std::ptr::null_mut();
+    // SAFETY: room for one frame.
+    let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
+    let origin = larp_gpu::MappingOrigin::Title {
+        at: if found { frame as usize } else { 0 },
+        image: crate::runtime::main_image().unwrap_or(0),
     };
     larp_gpu::mapping_change(origin, map, n as u64);
 }
@@ -1012,8 +1054,7 @@ fn count_change(n: usize, map: bool) {
 /// ([`Physical::slice`]: one place for each page, kept while the page
 /// lives). The views are what is mapped, so nothing more is kept for it.
 /// `false`, with nothing listed, while a mapping call holds the table: the
-/// askers hold locks of `larp_gpu`'s and do not wait for one (a mapping
-/// call waits for the title memory's readers under the table's lock).
+/// askers hold GPU locks and must not block behind a mapping operation.
 fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
     let physical = match PHYSICAL.try_lock() {
         Ok(physical) => physical,
@@ -1063,85 +1104,143 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
-    if addresses.is_null() {
+    if addresses.is_null() || n > isize::MAX as usize / size_of::<usize>() {
         return 0;
     }
-    // Addresses that follow one another and are all mapped or all cleared
-    // go to `XMemMapPhysicalPages` as one run: one view for the pages that
-    // also follow one another in their section, one call to take a run
-    // away. A view per page made tens of thousands of views, and under
-    // Wine every view mapped or taken away costs a walk of the server's
-    // list of them all, under the lock over the process's memory map (0.3
-    // to 0.4 ms each with the world loaded). Windows cannot cut
-    // a mapped view, so a later change of one page of a run takes its view
-    // away whole and maps the rest again; a title thread touching the rest
-    // in that moment faults, waits and goes on
-    // (`larp_gpu::title_memory_remapping`'s handler).
+    if n == 0 {
+        return 1;
+    }
+    // SAFETY: the title supplies n addresses and, unless null, n page
+    // numbers. These arrays are live for the duration of the call.
+    let scatter = unsafe {
+        Scatter {
+            addresses: std::slice::from_raw_parts(addresses, n),
+            pages: (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)),
+        }
+    };
     #[cfg(feature = "diagnostics")]
     {
-        // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (addresses, pages) = unsafe {
-            (std::slice::from_raw_parts(addresses, n), (!pages.is_null()).then(|| std::slice::from_raw_parts(pages, n)))
-        };
-        let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
-        let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
-            .count();
+        let runs = 1 + (1..n).filter(|&i| !scatter.follows(i)).count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
         larp_gpu::mapping_note(2, runs as u64);
     }
-    // The runs' calls below are counted as the scattered mapping's.
-    #[cfg(feature = "diagnostics")]
-    let _scattering = {
-        struct Scattering;
-        impl Drop for Scattering {
-            fn drop(&mut self) {
-                IN_SCATTER.set(false);
+    scatter.map(&PHYSICAL, larp_gpu::title_memory_remapping).into()
+}
+
+/// Bound the unrelated memory covered by a single scatter guard. Keep
+/// whole consecutive runs intact, even if one is larger than the window.
+const SCATTER_WINDOW: usize = 32 * MIB;
+
+struct Scatter<'a> {
+    addresses: &'a [*mut c_void],
+    pages: Option<&'a [usize]>,
+}
+
+impl Scatter<'_> {
+    fn at(&self, i: usize) -> usize {
+        self.addresses[i] as usize
+    }
+
+    fn clear(&self, i: usize) -> bool {
+        self.pages.is_none_or(|pages| pages[i] == 0)
+    }
+
+    fn follows(&self, i: usize) -> bool {
+        self.at(i - 1).checked_add(PAGE) == Some(self.at(i)) && self.clear(i - 1) == self.clear(i)
+    }
+
+    fn shown(&self, table: &Physical, i: usize) -> bool {
+        self.pages
+            .is_some_and(|pages| pages[i] != 0 && shown_already(table, self.at(i), &pages[i..=i]))
+    }
+
+    fn map<G>(&self, table: &Mutex<Physical>, mut wait: impl FnMut(usize, usize) -> G) -> bool {
+        let mut start = 0;
+        while start < self.addresses.len() {
+            let (mut low, mut high) = (self.at(start), self.at(start));
+            let mut end = start + 1;
+            while end < self.addresses.len() {
+                let at = self.at(end);
+                // A bad destination fails at its turn, after the valid prefix.
+                if at == 0 || at.checked_add(PAGE).is_none() {
+                    break;
+                }
+                let (left, right) = (low.min(at), high.max(at));
+                if right - left >= SCATTER_WINDOW && !self.follows(end) {
+                    break;
+                }
+                (low, high) = (left, right);
+                end += 1;
+            }
+            if low == 0 || high.checked_add(PAGE).is_none() {
+                return false;
+            }
+            let mapping = self.pages.is_some_and(|p| p[start..end].iter().any(|&page| page != 0));
+            let ok = remap(
+                table,
+                &mut wait,
+                |state| {
+                    // Stop on the first change. A fully shown batch never
+                    // waits for readers. The rest is checked as we apply it.
+                    let Some(first) = (start..end).find(|&i| !self.shown(state, i)) else {
+                        larp_gpu::mapping_note(3, (end - start) as u64);
+                        return None;
+                    };
+                    Some(Plan::new(state, low, high + PAGE - low, mapping, first - start))
+                },
+                |state, skipped| {
+                    if skipped != 0 {
+                        larp_gpu::mapping_note(3, skipped as u64);
+                    }
+                    self.apply(state, start + skipped, end)
+                },
+            );
+            if !ok {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
+    // The first page was proven unshown by the validated plan. Work in
+    // input order so a repeated address sees all preceding changes.
+    fn apply(&self, table: &mut Physical, first: usize, end: usize) -> Result<(), MapError> {
+        let mut i = first;
+        while i < end {
+            if i != first && self.shown(table, i) {
+                larp_gpu::mapping_note(3, 1);
+                i += 1;
+                continue;
+            }
+            let mut next = i + 1;
+            let mut skip_next = false;
+            while next < end && self.follows(next) {
+                if self.shown(table, next) {
+                    // This is the adjacent page outside the run. Joining
+                    // its view preserves what it shows, so consume it once.
+                    skip_next = true;
+                    break;
+                }
+                next += 1;
+            }
+            let pages = self.pages.filter(|p| p[i] != 0).map(|p| &p[i..next]);
+            #[cfg(feature = "diagnostics")]
+            larp_gpu::mapping_change(
+                larp_gpu::MappingOrigin::Scatter,
+                pages.is_some(),
+                (next - i) as u64,
+            );
+            map_pages(table, self.at(i), (next - i) * PAGE, pages)?;
+            i = next;
+            if skip_next {
+                larp_gpu::mapping_note(3, 1);
+                i += 1;
             }
         }
-        IN_SCATTER.set(true);
-        Scattering
-    };
-    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-    let address = |i: usize| unsafe { *addresses.add(i) };
-    // SAFETY: as above.
-    let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
-    // Pages shown already where the title maps them stay out of the runs
-    // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
-        let physical = physical();
-        (0..n)
-            .map(|i| {
-                // SAFETY: inside the title's `n` pages.
-                !clear(i) && shown_already(&physical, address(i) as usize, unsafe { std::slice::from_raw_parts(pages.add(i), 1) })
-            })
-            .collect()
-    };
-    let mut i = 0;
-    while i < n {
-        if shown[i] {
-            larp_gpu::mapping_note(3, 1);
-            i += 1;
-            continue;
-        }
-        let mut run = 1;
-        while i + run < n
-            && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
-            && clear(i + run) == clear(i)
-        {
-            run += 1;
-        }
-        // SAFETY: inside the title's `n` pages.
-        let page = if clear(i) { std::ptr::null() } else { unsafe { pages.add(i) } };
-        if XMemMapPhysicalPages(address(i), run, page).is_null() {
-            return 0;
-        }
-        i += run;
+        Ok(())
     }
-    1
 }
 
 /// The most a view grows to by joining its neighbours ([`map_joined`]). A
@@ -1814,6 +1913,71 @@ mod joined_mapping_tests {
         ))
     });
 
+    #[test]
+    fn remap_wait_releases_table_and_retries_union_after_a_larger_view_arrives() {
+        let table = Mutex::new(Physical::default());
+        let slice = Slice { section: SECTION.clone(), index: 0 };
+        table.lock().unwrap().views.insert(PAGE, (3 * PAGE, slice.clone()));
+        let mut waits = Vec::new();
+        let span = Mutex::new(());
+        assert!(remap(
+            &table,
+            |from, len| {
+                let guard = span.try_lock().expect("previous guard released before retry");
+                waits.push((from, len));
+                let mut state = table.try_lock().expect("table unlocked while waiting");
+                if waits.len() == 1 {
+                    state.views.clear();
+                    state.views.insert(3 * PAGE, (4 * PAGE, slice.clone()));
+                    state.views.insert(7 * PAGE, (PAGE, slice.clone()));
+                    state.revision += 1;
+                }
+                guard
+            },
+            |state| Some(Plan::new(state, 3 * PAGE, PAGE, true, 0)),
+            |state, _| {
+                assert!(span.try_lock().is_err());
+                assert_eq!(state.views.len(), 2);
+                Ok(())
+            },
+        ));
+        assert_eq!(waits, [(PAGE, 3 * PAGE), (PAGE, 7 * PAGE)]);
+    }
+
+    #[test]
+    fn scatter_rechecks_a_changed_plan_and_skips_newly_shown_pages() {
+        let table = Mutex::new(Physical::default());
+        let addresses = [PAGE as *mut c_void, (3 * PAGE) as *mut c_void];
+        let request = Scatter { addresses: &addresses, pages: Some(&[16, 32]) };
+        let mut waits = 0;
+        assert!(request.map(&table, |from, len| {
+            waits += 1;
+            assert_eq!((from, len), (PAGE, 3 * PAGE));
+            let mut state = table.try_lock().unwrap();
+            for (index, at) in addresses.iter().enumerate() {
+                let page = Page { section: SECTION.clone(), place: Some(index) };
+                state.pages.insert(16 * (index + 1), page);
+                let slice = Slice { section: SECTION.clone(), index };
+                state.views.insert(*at as usize, (PAGE, slice));
+            }
+            state.revision += 1;
+        }));
+        assert_eq!(waits, 1);
+        assert!(request.map(&table, |_, _| panic!("fully shown batch waited for readers")));
+    }
+
+    #[test]
+    fn scattered_clears_share_a_guard_but_distant_ranges_stay_independent() {
+        let table = Mutex::new(Physical::default());
+        let mut addresses: Vec<_> =
+            (1..=200).rev().map(|i| (i * 2 * PAGE) as *mut c_void).collect();
+        addresses.push((2 * SCATTER_WINDOW) as *mut c_void);
+        let request = Scatter { addresses: &addresses, pages: None };
+        let mut waits = Vec::new();
+        assert!(request.map(&table, |from, len| waits.push((from, len))));
+        assert_eq!(waits, [(2 * PAGE, 399 * PAGE), (2 * SCATTER_WINDOW, PAGE)]);
+    }
+
     // Three old pages, two requested pages and three old pages. Simulate
     // the views left by the first attempt, then record each repair in pages.
     fn simulate(
@@ -2006,28 +2170,69 @@ mod placeholder_tests {
     }
 
     #[cfg(windows)]
+    fn section(pages: usize) -> Arc<Section> {
+        use std::sync::atomic::AtomicU64;
+        let size = pages * PAGE;
+        // SAFETY: unnamed pagefile section, owned and closed by Section.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                0,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!handle.is_null());
+        let committed = Box::new([AtomicU64::new(u64::MAX)]);
+        Arc::new(Section(handle, committed, size, Mutex::default(), false))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_scatter_preserves_order_aliases_and_partial_failure() {
+        let (base, mut state) = placeholders_cut(&[], &[], None);
+        let section = section(4);
+        for i in 0..4 {
+            state.pages.insert((i + 1) * FRAMES, Page { section: section.clone(), place: Some(i) });
+        }
+        let table = Mutex::new(state);
+        let at = |i: usize| (base + i * PAGE) as *mut c_void;
+        let scatter = |addresses: &[*mut c_void], pages: &[usize]| {
+            Scatter { addresses, pages: Some(pages) }.map(&table, larp_gpu::title_memory_remapping)
+        };
+        let [a, b, c, d] = [1, 2, 3, 4].map(|i| i * FRAMES);
+        assert!(scatter(&[at(0), at(1), at(2), at(5)], &[a, b, c, b]));
+        // SAFETY: committed views of our private section, no concurrent accesses.
+        unsafe { at(1).cast::<u32>().write(0xabc) };
+        // The final request for b must not be skipped based on the initial view.
+        assert!(scatter(&[at(0), at(1), at(2), at(1)], &[a, d, 0, b]));
+        {
+            let state = table.lock().unwrap();
+            assert!(shown_already(&state, base, &[a, b]));
+            assert!(!shown_already(&state, base + 2 * PAGE, &[c]));
+        }
+        // SAFETY: both views of b remain mapped and committed.
+        unsafe {
+            assert_eq!(at(1).cast::<u32>().read(), 0xabc);
+            assert_eq!(at(5).cast::<u32>().read(), 0xabc);
+        }
+        assert!(!scatter(&[at(3), at(5), at(0)], &[d, 999, 0]));
+        let state = table.lock().unwrap();
+        assert!(shown_already(&state, base + 3 * PAGE, &[d]));
+        assert!(shown_already(&state, base, &[a]));
+        assert!(!shown_already(&state, base + 5 * PAGE, &[b]));
+        drop(state);
+        let _changing = larp_gpu::title_memory_remapping(base, PAGES * PAGE);
+        larp_gpu::title_memory_view_again(base, PAGES * PAGE);
+        placeholders_there(base);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn failed_join_restores_only_missing_neighbour_pages() {
-        use std::sync::atomic::AtomicU64;
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-
-        fn section(pages: usize) -> Arc<Section> {
-            let size = pages * PAGE;
-            // SAFETY: unnamed pagefile section, owned and closed by Section.
-            let handle = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE | SEC_COMMIT,
-                    0,
-                    size as u32,
-                    std::ptr::null(),
-                )
-            };
-            assert!(!handle.is_null());
-            let committed = Box::new([AtomicU64::new(u64::MAX)]);
-            Arc::new(Section(handle, committed, size, Mutex::default(), false))
-        }
 
         struct Reservation(usize);
         impl Drop for Reservation {

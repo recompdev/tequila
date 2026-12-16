@@ -28,7 +28,7 @@
 //! (256 by default).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -246,14 +246,24 @@ pub(crate) fn open(dir: PathBuf) {
     let Some(store) = STORE.get() else { return };
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
-        .spawn(move || match load(store, &dir) {
-            Ok(files) => {
-                store.state.store(READY, Release);
-                write(store, files);
+        .spawn(move || {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: the pseudo-handle refers to this store thread only.
+            if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
+                tracing::debug!("dstorage store: host declined background priority");
             }
-            Err(error) => {
-                store.fail_startup();
-                tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+            crate::modules::placement::bind_background_ecores(true);
+            match load(store, &dir) {
+                Ok(files) => {
+                    store.state.store(READY, Release);
+                    write(store, files);
+                }
+                Err(error) => {
+                    store.fail_startup();
+                    tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
+                }
             }
         });
     if started.is_err() {
@@ -464,10 +474,19 @@ fn append_batch(
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
     let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
+    // Keep the first payload for each key, in queue order. Small batches
+    // need no extra allocation. Larger ones hash references to the keys.
+    let mut seen = (batch.len() > 8).then(|| {
+        HashSet::<&Key, BuildHasherDefault<KeyHasher>>::with_capacity_and_hasher(
+            batch.len(), Default::default(),
+        )
+    });
     for entry in batch {
-        if store.lookup(&entry.key).is_some()
-            || pending.iter().any(|earlier| earlier.key == entry.key)
-        {
+        let duplicate = match &mut seen {
+            Some(keys) => !keys.insert(&entry.key),
+            None => pending.iter().any(|earlier| earlier.key == entry.key),
+        };
+        if duplicate || store.lookup(&entry.key).is_some() {
             duplicates += 1;
         } else {
             pending.push(entry);
@@ -1423,6 +1442,29 @@ mod tests {
             assert_eq!(batch.iter().map(|entry| entry.bytes.data.len()).collect::<Vec<_>>(), expected);
         }
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn large_batch_keeps_first_payload_and_skips_persisted_keys() {
+        let dir = TempDir::new("dedup");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let file = fake_file("batch.rpf");
+        let mut write_buf = Vec::new();
+        let mut index_buf = Vec::new();
+        let existing = make_entry(&file, 0, &[99; 8]);
+        append_batch(&store, &mut files, &[existing], &mut write_buf, &mut index_buf).unwrap();
+        let batch: Vec<_> = (0..WRITE_BATCH_MAX)
+            .map(|i| make_entry(&file, (i % 12) as u64, &[i as u8; 8]))
+            .collect();
+        append_batch(&store, &mut files, &batch, &mut write_buf, &mut index_buf).unwrap();
+        assert_eq!(store.entries.load(Relaxed), 12);
+        assert_eq!(files.index_end, HEADER + 12 * INDEX_RECORD as u64);
+        for (i, entry) in batch.iter().take(12).enumerate() {
+            let wanted = Wanted { key: entry.key, file: &file };
+            let expected = if i == 0 { 99 } else { i as u8 };
+            assert_eq!(wanted.get_from(&store).unwrap().bytes(), &[expected; 8]);
+        }
     }
 
     #[test]
