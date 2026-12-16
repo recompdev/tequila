@@ -312,6 +312,154 @@ fn finish_decommits(batch: Option<PendingBatch>) {
     }
 }
 
+/// `LARP_PAGER_BG_DECOMMIT` (default on; `0`/`off` decommits on the
+/// calling thread, as before): [`finish_decommits`] of a map's hand-out or
+/// release runs on a thread of its own ([`decommit_off_thread`]), so a
+/// title or streaming thread never waits in `VirtualFree` (the process's
+/// address-space lock and the TLB shootdowns across every core it costs)
+/// for pages it has given back.
+fn bg_decommit_on() -> bool {
+    #[cfg(test)]
+    {
+        tests::TEST_BG_DECOMMIT.load(Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_PAGER_BG_DECOMMIT")
+                .ok()
+                .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+            tracing::info!(on, "streamed memory: arena pages are decommitted on a thread of their own (LARP_PAGER_BG_DECOMMIT)");
+            on
+        })
+    }
+}
+
+/// Batches and bytes the background decommitter may hold, queued and in
+/// hand ([`bg_admits`]): past either the calling thread decommits its own,
+/// so what is given back never waits long to leave the commit charge.
+const BG_MOST_BATCHES: usize = 64;
+const BG_MOST_BYTES: u64 = 256 << 20;
+
+/// Whether a batch of `bytes` joins `batches` batches of `held` bytes.
+fn bg_admits(batches: usize, held: u64, bytes: u64) -> bool {
+    batches < BG_MOST_BATCHES && held.saturating_add(bytes) <= BG_MOST_BYTES
+}
+
+/// The committed bytes a batch decommits.
+fn batch_bytes(batch: &PendingBatch) -> u64 {
+    batch.items.iter().map(|item| u64::from(item.committed) * PAGE as u64).sum()
+}
+
+struct BgQueue {
+    batches: VecDeque<PendingBatch>,
+    /// Batches being decommitted now (0 or 1).
+    busy: usize,
+    /// Bytes queued and in hand.
+    bytes: u64,
+}
+
+static BG: Mutex<BgQueue> = Mutex::new(BgQueue { batches: VecDeque::new(), busy: 0, bytes: 0 });
+/// Work for the decommitter; the decommitter is idle.
+static BG_WORK: Condvar = Condvar::new();
+static BG_IDLE: Condvar = Condvar::new();
+/// Items queued or in hand: blocks and tails not given back yet, which a
+/// map that finds no room waits for ([`State::take_pages`], [`flush_bg_decommits`]).
+static BG_ITEMS: AtomicUsize = AtomicUsize::new(0);
+/// Batches decommitted by the background thread, and by their callers
+/// for want of room in its queue or under memory pressure.
+static BG_DONE: AtomicU64 = AtomicU64::new(0);
+static BG_INLINE: AtomicU64 = AtomicU64::new(0);
+
+fn bg() -> std::sync::MutexGuard<'static, BgQueue> {
+    BG.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts the decommitter once; whether it runs.
+fn bg_worker() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("larp-pager-decommit".into()).spawn(|| loop {
+            let (batch, items, bytes) = {
+                let mut q = bg();
+                loop {
+                    if let Some(batch) = q.batches.pop_front() {
+                        q.busy += 1;
+                        let items = batch.items.len();
+                        let bytes = batch_bytes(&batch);
+                        break (batch, items, bytes);
+                    }
+                    q = BG_WORK.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            finish_decommits(Some(batch));
+            BG_DONE.fetch_add(1, Relaxed);
+            let mut q = bg();
+            q.busy -= 1;
+            q.bytes = q.bytes.saturating_sub(bytes);
+            BG_ITEMS.fetch_sub(items, Ordering::AcqRel);
+            if q.batches.is_empty() && q.busy == 0 {
+                BG_IDLE.notify_all();
+            }
+        });
+        if let Err(error) = &spawned {
+            tracing::warn!(%error, "streamed memory: no background decommitter; pages are decommitted where given back");
+        }
+        spawned.is_ok()
+    })
+}
+
+/// Hands `batch` to the background decommitter, unless it is off, under
+/// memory pressure (`urgent`: [`decommit_urgent`]) or its queue is full:
+/// then decommits it here. Called with neither pager lock held.
+fn decommit_off_thread(batch: Option<PendingBatch>, urgent: bool) {
+    let Some(batch) = batch else { return };
+    if urgent || !bg_decommit_on() || !bg_worker() {
+        BG_INLINE.fetch_add(1, Relaxed);
+        finish_decommits(Some(batch));
+        return;
+    }
+    let bytes = batch_bytes(&batch);
+    let mut q = bg();
+    if !bg_admits(q.batches.len() + q.busy, q.bytes, bytes) {
+        drop(q);
+        BG_INLINE.fetch_add(1, Relaxed);
+        finish_decommits(Some(batch));
+        return;
+    }
+    BG_ITEMS.fetch_add(batch.items.len(), Ordering::AcqRel);
+    q.bytes += bytes;
+    q.batches.push_back(batch);
+    drop(q);
+    BG_WORK.notify_one();
+}
+
+/// Waits until the background decommitter has given back all it holds.
+/// Called with neither pager lock held (it takes `STATE`).
+fn flush_bg_decommits() {
+    if BG_ITEMS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut q = bg();
+    while !q.batches.is_empty() || q.busy != 0 {
+        q = BG_IDLE.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Decommits run where pages are given back while commit headroom is low
+/// (the warm pool cut below its normal cap) or the PC is short of RAM.
+fn decommit_urgent() -> bool {
+    #[cfg(test)]
+    {
+        let headroom = TEST_HEADROOM.load(Relaxed);
+        if headroom != u64::MAX {
+            return warm_cap_for_headroom(Some(headroom)) < WARM_CAP_NORMAL;
+        }
+    }
+    crate::heaps::low_ram() || LAST_WARM_CAP.load(Relaxed) < WARM_CAP_NORMAL
+}
+
 /// Where the title keeps what the allocator works with: offsets resolved to
 /// addresses in its image.
 #[derive(Clone, Copy, Debug)]
@@ -1045,7 +1193,8 @@ impl State {
             // An earlier warm hit can itself prevent buddy coalescing.
             if attempt.allow_reclaim && (1u32 << order) <= self.pages
                 && (attempt.used_warm || self.warm.bytes != 0
-                    || self.pending_decommits.iter().any(|p| p.order.is_some()))
+                    || self.pending_decommits.iter().any(|p| p.order.is_some())
+                    || BG_ITEMS.load(Ordering::Acquire) != 0)
             {
                 return Err(TakeError::ReclaimAndRetry);
             }
@@ -1553,12 +1702,18 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
-        let limit = if matches!(result, Handed::ReclaimAndRetry) { 0 } else { cap };
+        let reclaim = matches!(result, Handed::ReclaimAndRetry);
+        let limit = if reclaim { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
         let pending = st.take_pending();
         drop(g);
         drop(t);
-        finish_decommits(pending);
+        // A map that found no room retries once what was given back is
+        // in the buddy again: here, and what the decommitter holds.
+        decommit_off_thread(pending, reclaim || decommit_urgent());
+        if reclaim {
+            flush_bg_decommits();
+        }
         match result {
             Handed::Done => {
                 reset_refusal_spin();
@@ -1749,7 +1904,7 @@ pub unsafe fn free_map(map: *mut u8) {
     let pending = st.take_pending();
     drop(g);
     drop(t);
-    finish_decommits(pending);
+    decommit_off_thread(pending, decommit_urgent());
     notify_freed(freed_budget, freed_slots);
 }
 
@@ -2028,6 +2183,7 @@ pub(crate) fn line(frames: f64) {
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
          frame, {:.3} ms in them); warm pool {:.1} MB ({:.1} hits, {:.1} misses, {:.1} evicted); \
+         decommit batches since the start {} on the background thread, {} where given back; \
          {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
@@ -2060,6 +2216,8 @@ pub(crate) fn line(frames: f64) {
         c[WARM_HITS],
         c[WARM_MISSES],
         c[WARM_EVICTED],
+        BG_DONE.load(Relaxed),
+        BG_INLINE.load(Relaxed),
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
         textures,
@@ -2723,6 +2881,169 @@ mod tests {
 
         drop(arena);
         assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    /// `LARP_PAGER_BG_DECOMMIT` for the tests (off unless a test turns it
+    /// on: the others count decommits right after the call).
+    pub(super) static TEST_BG_DECOMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Turns the background decommitter on while it lives; drains it and
+    /// turns it off at the end, before the arena is dropped.
+    struct BgOn;
+    impl BgOn {
+        fn new() -> Self {
+            TEST_BG_DECOMMIT.store(true, Relaxed);
+            Self
+        }
+    }
+    impl Drop for BgOn {
+        fn drop(&mut self) {
+            flush_bg_decommits();
+            TEST_BG_DECOMMIT.store(false, Relaxed);
+        }
+    }
+
+    #[test]
+    fn background_decommit_queue_is_bounded() {
+        assert!(bg_admits(0, 0, BG_MOST_BYTES));
+        assert!(!bg_admits(0, 0, BG_MOST_BYTES + 1));
+        assert!(bg_admits(BG_MOST_BATCHES - 1, BG_MOST_BYTES - PAGE as u64, PAGE as u64));
+        assert!(!bg_admits(BG_MOST_BATCHES, 0, PAGE as u64));
+        assert!(!bg_admits(1, BG_MOST_BYTES, 1));
+        assert!(!bg_admits(1, u64::MAX, 1));
+    }
+
+    #[test]
+    fn background_decommit_gives_a_shrunk_tail_back_off_the_calling_thread() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(8, 16 * PAGE as u64);
+        let bg_on = BgOn::new();
+        let committed0 = COMMITTED.load(Relaxed);
+        let done0 = BG_DONE.load(Relaxed);
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+
+        let mut four = resource_map(1, &[4 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(four.as_mut_ptr().cast()) });
+        let at = four[3];
+        // SAFETY: live map.
+        unsafe { free_map(four.as_mut_ptr().cast()) };
+        // A 3-page map reuses the warm block; its 4th page is decommitted
+        // by the background thread.
+        let mut three = resource_map(1, &[3 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(three.as_mut_ptr().cast()) });
+        assert_eq!(three[3], at);
+        flush_bg_decommits();
+        assert_eq!(BG_DONE.load(Relaxed), done0 + 1);
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 3 * PAGE as u64);
+        assert_eq!(query_page_state(at as usize + 3 * PAGE), windows_sys::Win32::System::Memory::MEM_RESERVE);
+        assert_eq!(BG_ITEMS.load(Relaxed), 0);
+        {
+            let g = state();
+            let st = g.as_ref().expect("open");
+            assert!(st.trimming.is_empty());
+            assert!(st.pending_decommits.is_empty());
+        }
+        // SAFETY: live map.
+        unsafe { free_map(three.as_mut_ptr().cast()) };
+        drop(bg_on);
+        assert_eq!(state().as_ref().expect("open").counted, 0);
+    }
+
+    #[test]
+    fn background_decommit_stays_on_the_calling_thread_under_pressure() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, 16 * PAGE as u64);
+        let bg_on = BgOn::new();
+        let committed0 = COMMITTED.load(Relaxed);
+        let inline0 = BG_INLINE.load(Relaxed);
+        let done0 = BG_DONE.load(Relaxed);
+        let mut two = resource_map(1, &[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(two.as_mut_ptr().cast()) });
+        // Low commit headroom: the release decommits before it returns.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        assert!(decommit_urgent());
+        let decommits0 = FRAME[DECOMMITS].load(Relaxed);
+        // SAFETY: live map.
+        unsafe { free_map(two.as_mut_ptr().cast()) };
+        assert_eq!(FRAME[DECOMMITS].load(Relaxed), decommits0 + 1);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        assert_eq!(BG_INLINE.load(Relaxed), inline0 + 1);
+        assert_eq!(BG_DONE.load(Relaxed), done0);
+        TEST_HEADROOM.store(8 << 30, Relaxed);
+        assert!(!decommit_urgent());
+        drop(bg_on);
+    }
+
+    #[test]
+    fn background_decommit_never_refuses_a_map_that_reclaim_would_serve() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(4, 16 * PAGE as u64);
+        let bg_on = BgOn::new();
+        let committed0 = COMMITTED.load(Relaxed);
+        // Fragment all 4 pages with four 1-page warm entries.
+        let mut four_ones = resource_map(4, &[PAGE as u64, PAGE as u64, PAGE as u64, PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(four_ones.as_mut_ptr().cast()) });
+        // SAFETY: live map.
+        unsafe { free_map(four_ones.as_mut_ptr().cast()) };
+        // Every page leaves the warm pool for the decommitter: with the warm
+        // pool and the pending list empty, only what the decommitter holds
+        // (`BG_ITEMS`) tells the map below to wait for it and retry, if
+        // the decommitter has not given the pages back yet.
+        assert!(bg_worker());
+        {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            st.warm.evict_over(0, &mut st.pending_decommits);
+            assert_eq!(st.pending_decommits.len(), 4);
+            let batch = st.take_pending();
+            assert_eq!(st.warm.bytes, 0);
+            drop(g);
+            decommit_off_thread(batch, false);
+        }
+        let refused0 = REFUSED_FOR_SPACE.load(Relaxed);
+        let mut whole = resource_map(1, &[4 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(whole.as_mut_ptr().cast()) });
+        assert_eq!(REFUSED_FOR_SPACE.load(Relaxed), refused0);
+        assert_eq!(BG_ITEMS.load(Relaxed), 0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0 + 4 * PAGE as u64);
+        // SAFETY: live map.
+        unsafe { free_map(whole.as_mut_ptr().cast()) };
+        drop(bg_on);
+        drop(arena);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+    }
+
+    #[test]
+    fn closing_the_arena_waits_for_queued_background_decommits() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let arena = TestArena::open(4, 16 * PAGE as u64);
+        let bg_on = BgOn::new();
+        let committed0 = COMMITTED.load(Relaxed);
+        let mut two = resource_map(1, &[2 * PAGE as u64]);
+        // SAFETY: valid test map.
+        assert!(unsafe { alloc_map(two.as_mut_ptr().cast()) });
+        // SAFETY: live map.
+        unsafe { free_map(two.as_mut_ptr().cast()) };
+        {
+            let mut g = state();
+            let st = g.as_mut().expect("open");
+            st.warm.evict_over(0, &mut st.pending_decommits);
+            let batch = st.take_pending();
+            drop(g);
+            decommit_off_thread(batch, false);
+        }
+        // The arena's close (MEM_RELEASE after it) waits for the batch.
+        drop(arena);
+        assert_eq!(ACTIVE_DECOMMITS.load(Ordering::Acquire), 0);
+        assert_eq!(BG_ITEMS.load(Ordering::Acquire), 0);
+        assert_eq!(COMMITTED.load(Relaxed), committed0);
+        drop(bg_on);
     }
 
     fn query_page_state(addr: usize) -> u32 {

@@ -162,6 +162,50 @@ impl Schedule {
     }
 }
 
+/// Free physical RAM and free commit above which the automatic schedule
+/// leaves the driver's cache in the working set ([`skips_trim`]).
+const AMPLE_MEMORY: u64 = 8 << 30;
+
+/// `LARP_DRIVER_CACHE_TRIM_PRESSURE` (default on; `0`/`off` trims
+/// unconditionally, as before): the automatic schedule trims the driver's
+/// cache only under memory pressure.
+fn parse_pressure_gate(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn pressure_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pressure_gate(std::env::var("LARP_DRIVER_CACHE_TRIM_PRESSURE").ok().as_deref());
+        tracing::info!(
+            on,
+            ample_mb = AMPLE_MEMORY >> 20,
+            "driver shader cache: automatic trims only under RAM or commit pressure (LARP_DRIVER_CACHE_TRIM_PRESSURE)"
+        );
+        on
+    })
+}
+
+/// Whether `headroom` (free commit, free physical RAM; bytes) leaves
+/// [`AMPLE_MEMORY`] of both. Unknown is not ample.
+fn ample_memory(headroom: Option<(u64, u64)>) -> bool {
+    matches!(headroom, Some((commit, physical)) if commit > AMPLE_MEMORY && physical > AMPLE_MEMORY)
+}
+
+/// Whether a pass of `schedule` leaves the cache's pages in the working
+/// set: the automatic schedule with the pressure gate on, a pass not
+/// advanced by startup pressure (`early`), and ample memory. Trimming then
+/// frees nothing anyone needs and costs every page the driver reads next
+/// a fault: a page fault per 4 KiB of cache on each in-world compile after
+/// every burst. Explicit schedules (`pressure`, `report`, seconds) keep
+/// their own behaviour.
+fn skips_trim(schedule: Schedule, gate: bool, early: bool, headroom: Option<(u64, u64)>) -> bool {
+    schedule == Schedule::Automatic && gate && !early && ample_memory(headroom)
+}
+
+/// Passes that left the cache in the working set ([`skips_trim`]).
+static TRIMS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 fn physical_pressure(sample: Option<(u64, u64)>, floor: Option<u64>) -> bool {
     matches!((sample, floor), (Some((commit, ram)), Some(limit)) if ram < limit && commit >= limit)
 }
@@ -353,6 +397,30 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
         let t0 = Instant::now();
+        if trim && skips_trim(schedule, pressure_gate(), early, crate::pipeline::avail_memory_headroom()) {
+            // Consume a retrim request: nothing was trimmed for the driver to
+            // fault back in.
+            let _ = take_retrim(look);
+            let skipped = TRIMS_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            // No address-space walk unless the claim gate is still closed:
+            // the cache's view mapped is all it asks for (a mapped view in
+            // the working set serves a compile on a title thread as well
+            // as a trimmed one).
+            if !warm_mapped() {
+                let _done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+                if !needs_probe(&find()) {
+                    WARM_MAPPED.store(true, Ordering::Relaxed);
+                }
+            }
+            if look.is_some() || skipped == 1 {
+                let headroom = crate::pipeline::avail_memory_headroom().map(|(c, p)| (c >> 20, p >> 20));
+                tracing::info!(
+                    ?look, skipped, commit_physical_mb = ?headroom, elapsed_ms = t0.elapsed().as_millis(),
+                    "driver shader cache: left in the working set, RAM and commit are ample                      (LARP_DRIVER_CACHE_TRIM_PRESSURE)"
+                );
+            }
+            return;
+        }
         let retrim = take_retrim(look);
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let views = find();
@@ -775,6 +843,48 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_gate_is_default_on_with_a_kill_switch() {
+        assert!(parse_pressure_gate(None));
+        assert!(parse_pressure_gate(Some("1")));
+        assert!(parse_pressure_gate(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_pressure_gate(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_trims_are_skipped_only_with_ample_ram_and_commit() {
+        const GIB: u64 = 1 << 30;
+        let auto = Schedule::Automatic;
+        // The logged run: 31.8 GiB free RAM, 58 GiB free commit.
+        let roomy = Some((58 * GIB, 31_848 << 20));
+        assert!(skips_trim(auto, true, false, roomy));
+        // Either headroom at or under 8 GiB trims, as does an unknown sample.
+        for tight in [(8 * GIB, 31 * GIB), (58 * GIB, 8 * GIB), (4 * GIB, 4 * GIB)] {
+            assert!(!skips_trim(auto, true, false, Some(tight)), "{tight:?}");
+        }
+        assert!(!skips_trim(auto, true, false, None));
+        assert!(skips_trim(auto, true, false, Some((8 * GIB + 1, 8 * GIB + 1))));
+        // Kill switch: unconditional trims.
+        assert!(!skips_trim(auto, false, false, roomy));
+        // A pass advanced by sustained startup pressure always trims.
+        assert!(!skips_trim(auto, true, true, roomy));
+        // Explicit schedules keep their behaviour.
+        for explicit in [Schedule::Pressure, Schedule::Report, Schedule::Seconds(30)] {
+            assert!(!skips_trim(explicit, true, false, roomy), "{explicit:?}");
+        }
+    }
+
+    #[test]
+    fn ample_memory_needs_both_headrooms() {
+        const GIB: u64 = 1 << 30;
+        assert!(ample_memory(Some((9 * GIB, 9 * GIB))));
+        assert!(!ample_memory(Some((9 * GIB, GIB))));
+        assert!(!ample_memory(Some((GIB, 9 * GIB))));
+        assert!(!ample_memory(None));
+    }
 
     fn cache_view(len: usize) -> CacheView {
         CacheView { base: PAGE, len, path: String::new() }

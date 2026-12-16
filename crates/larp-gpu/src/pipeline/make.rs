@@ -156,6 +156,26 @@ fn quad_variant_wait_requested(raw: Option<&str>) -> bool {
     raw.is_none_or(|raw| raw.trim() != "0")
 }
 
+/// A default-on `LARP_*` switch: unset or anything else is on; `0`, `off`,
+/// `false` or `no` turn it off.
+fn switch_on(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Default of `LARP_QUAD_VARIANT_WAIT_MS`: what the threads of one frame
+/// may wait together for quad mask variants first asked for in it before
+/// their draws fall back to the base pipeline ([`wait_quad_bounded`]).
+const QUAD_WAIT_DEFAULT: Duration = Duration::from_millis(4);
+/// The most `LARP_QUAD_VARIANT_WAIT_MS` may ask for.
+const QUAD_WAIT_MOST: Duration = Duration::from_millis(250);
+
+/// `LARP_QUAD_VARIANT_WAIT_MS`: milliseconds, `0` (no wait, fall back at
+/// once) to [`QUAD_WAIT_MOST`]; unset or unparsable: [`QUAD_WAIT_DEFAULT`].
+fn parse_quad_wait_ms(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(QUAD_WAIT_DEFAULT, |ms| Duration::from_millis(ms).min(QUAD_WAIT_MOST))
+}
+
 // Tequila's broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only "all" includes them. "all" is the Tequila default
@@ -1040,8 +1060,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
+    // A non-lasting quad mask variant has a made base pipeline to fall back
+    // to (`draw::State::quad_pipeline` draws with it): the same geometry,
+    // drawn whole for the frames until the variant is made in the
+    // background, instead of the title thread waiting seconds for a
+    // compile (`LARP_QUAD_VARIANT_WAIT_BOUNDED`).
+    let bounded_quad = p.base.is_some()
+        && !p.lasting()
+        && !p.culls()
+        && quad_variant_waits()
+        && !wait_all_graphics()
+        && quad_variant_wait_bounded();
     if p.culls() {
         wait_for(p, frame);
+    } else if bounded_quad {
+        if !waits_for_all() || !p.is_async_geometry() {
+            wait_quad_bounded(p, frame);
+        }
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
     } else if waits_for_all() {
@@ -1079,6 +1114,118 @@ fn quad_variant_waits() -> bool {
         }
         on
     })
+}
+
+/// `LARP_QUAD_VARIANT_WAIT_BOUNDED` (default on; `0`/`off` restores the
+/// wait however long it takes): with `LARP_QUAD_VARIANT_WAIT` on, a draw
+/// waits for its non-lasting quad mask variant only within a small budget
+/// per frame (`LARP_QUAD_VARIANT_WAIT_MS`, [`wait_quad_bounded`]) and falls
+/// back to the base pipeline past it.
+fn quad_variant_wait_bounded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_QUAD_VARIANT_WAIT_BOUNDED").ok().as_deref());
+        let budget = quad_variant_wait_budget();
+        tracing::info!(
+            on,
+            budget_ms = budget.as_millis() as u64,
+            "pipelines: draws wait for a quad mask variant only within a per-frame budget, then use the base \
+             pipeline until it is made (LARP_QUAD_VARIANT_WAIT_BOUNDED, LARP_QUAD_VARIANT_WAIT_MS)"
+        );
+        on
+    })
+}
+
+/// `LARP_QUAD_VARIANT_WAIT_MS`, read once.
+fn quad_variant_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_quad_wait_ms(std::env::var("LARP_QUAD_VARIANT_WAIT_MS").ok().as_deref()))
+}
+
+/// A wait budget one frame's threads share: a thread takes what is left
+/// of it and gives back what it did not use (as [`wait`]'s).
+#[derive(Debug)]
+struct FrameBudget {
+    frame: u64,
+    spent: Duration,
+}
+
+impl FrameBudget {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, spent: Duration::ZERO }
+    }
+
+    /// Takes what is left of `budget` in `frame`.
+    fn take(&mut self, frame: u64, budget: Duration) -> Duration {
+        if self.frame != frame {
+            (self.frame, self.spent) = (frame, Duration::ZERO);
+        }
+        let left = budget.saturating_sub(self.spent);
+        self.spent += left;
+        left
+    }
+
+    /// Gives back what was not waited of `left`, taken in `frame` (a frame
+    /// that began meanwhile has its own budget).
+    fn give_back(&mut self, frame: u64, left: Duration, waited: Duration) {
+        if self.frame == frame {
+            self.spent = self.spent.saturating_sub(left.saturating_sub(waited));
+        }
+    }
+}
+
+/// Draws that fell back to their base pipeline as their quad mask variant
+/// was not made within the budget ([`wait_quad_bounded`]), and the
+/// microseconds waited for variants within it.
+static QUAD_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static QUAD_WAITED_US: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for the non-lasting quad mask variant `p` only in the frame that
+/// first asked for it, within what is left of the frame's budget
+/// ([`quad_variant_wait_budget`]), with it put at the front of the queue
+/// for the workers; never made on this thread (a compile can take
+/// seconds). Past it the draw uses the variant's base pipeline, which is
+/// made (a variant is asked for only by a draw of its base), until a
+/// worker has made the variant.
+fn wait_quad_bounded(p: &Arc<Pending>, frame: u64) {
+    static SPENT: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    if p.made.get().is_some() {
+        return;
+    }
+    let left = if p.asked.load(Ordering::Relaxed) == frame {
+        SPENT.lock().unwrap_or_else(|e| e.into_inner()).take(frame, quad_variant_wait_budget())
+    } else {
+        Duration::ZERO
+    };
+    if !left.is_zero() {
+        let _zone = larp_tracy::zone!("pipeline: wait for a quad mask variant (bounded)");
+        // Ahead of the asked-for ones (only while it is waited for: a draw
+        // that falls back puts nothing in the queue again).
+        bump(p);
+        let started = Instant::now();
+        until_made(p, left);
+        let waited = started.elapsed().min(left);
+        SPENT.lock().unwrap_or_else(|e| e.into_inner()).give_back(frame, left, waited);
+        QUAD_WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+    }
+    if p.made.get().is_none() {
+        let fallbacks = QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if fallbacks == 1 {
+            tracing::info!(
+                frame,
+                key = %p.key(),
+                "pipeline: a quad mask variant is still being made; its draws use the base pipeline until it is \
+                 (the first; LARP_QUAD_VARIANT_WAIT_BOUNDED)"
+            );
+        }
+    }
+}
+
+/// Quad mask variant fallbacks to the base pipeline and the milliseconds
+/// waited within the budget, since the start ([`wait_quad_bounded`]).
+fn quad_wait_counts() -> (u64, u64) {
+    (QUAD_FALLBACKS.load(Ordering::Relaxed), QUAD_WAITED_US.load(Ordering::Relaxed) / 1000)
 }
 
 /// Whether a draw or dispatch waits beyond the frame's budget, up to
@@ -2895,20 +3042,53 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+/// The most in-world workers [`in_world_default_cap`] gives with
+/// `LARP_IN_WORLD_WORKERS_WIDE` on (3 with it off).
+const IN_WORLD_WIDE_MOST: usize = 4;
+
+/// `LARP_IN_WORLD_WORKERS_WIDE` (default on; `0`/`off` restores the cap of 3).
+fn in_world_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_IN_WORLD_WORKERS_WIDE").ok().as_deref()))
+}
+
+/// The in-world worker cap for `logical` processors: a sixth of them, 1 to
+/// 3 (MiniXS #501, 2 on 6C/12T), or to [`IN_WORLD_WIDE_MOST`] with `wide`:
+/// 4 on a 24-thread CPU (8P+8E), whose idle efficiency cores drain the
+/// pipelines a drive's cell crossings and a fight's first effects ask for;
+/// unchanged under 24 threads.
+fn in_world_default_cap(logical: usize, wide: bool) -> usize {
+    (logical / 6).clamp(1, if wide { IN_WORLD_WIDE_MOST } else { 3 })
+}
+
+/// The workers that take pipelines draws are waiting for in-world: a third
+/// of the processors, 2 to 3, and at least the cap ([`in_world_default_cap`]);
+/// with the cap at [`IN_WORLD_WIDE_MOST`], one more past it, so an asked-for
+/// pipeline finds a worker free while the others make queued ones.
+fn in_world_requested_default(logical: usize, cap: usize, wide: bool) -> usize {
+    let extra = usize::from(wide && cap >= IN_WORLD_WIDE_MOST);
+    (logical / 3).clamp(2, 3).max(cap + extra)
+}
+
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501, 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): [`in_world_default_cap`], overrideable via
+/// `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default = in_world_default_cap(logical, in_world_wide());
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
             .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+        tracing::info!(
+            in_world_cap = cap,
+            logical,
+            wide = in_world_wide(),
+            "host pipeline workers: in-world concurrency cap (LARP_IN_WORLD_WORKERS_WIDE)"
+        );
         cap
     })
 }
@@ -2917,7 +3097,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        in_world_requested_default(logical, in_world_worker_cap(), in_world_wide())
     })
 }
 
@@ -3735,6 +3915,8 @@ fn say_drained() {
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
             lasting_waits_lost = KEPT[1].load(Ordering::Relaxed),
             lasting_wait_ms = KEPT_MS.load(Ordering::Relaxed),
+            quad_variant_fallbacks = quad_wait_counts().0,
+            quad_variant_wait_ms = quad_wait_counts().1,
             created_graphics = CREATED[0].load(Ordering::Relaxed),
             created_compute = CREATED[1].load(Ordering::Relaxed),
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
@@ -4236,6 +4418,70 @@ mod tests {
         }
         assert!(retention(" BASE ") == Retention::Base);
         assert!(retention("all") == Retention::All);
+    }
+
+    #[test]
+    fn default_on_switches_turn_off_only_on_explicit_off_words() {
+        assert!(switch_on(None));
+        for on in ["1", "on", "yes", "", "bogus"] {
+            assert!(switch_on(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn quad_variant_wait_budget_defaults_small_and_is_capped() {
+        assert_eq!(parse_quad_wait_ms(None), QUAD_WAIT_DEFAULT);
+        assert_eq!(parse_quad_wait_ms(Some("bogus")), QUAD_WAIT_DEFAULT);
+        assert_eq!(parse_quad_wait_ms(Some(" 0 ")), Duration::ZERO);
+        assert_eq!(parse_quad_wait_ms(Some("12")), Duration::from_millis(12));
+        assert_eq!(parse_quad_wait_ms(Some("4000")), QUAD_WAIT_MOST);
+        // Far under the 4 s a lasting wait may take in a frame.
+        assert!(QUAD_WAIT_DEFAULT < Duration::from_millis(17));
+    }
+
+    #[test]
+    fn quad_variant_waits_share_one_budget_per_frame() {
+        let budget = Duration::from_millis(4);
+        let mut b = FrameBudget::new();
+        // The first thread takes all that is left, the second none.
+        let first = b.take(7, budget);
+        assert_eq!(first, budget);
+        assert_eq!(b.take(7, budget), Duration::ZERO);
+        // What the first did not wait goes back to the frame.
+        b.give_back(7, first, Duration::from_millis(1));
+        assert_eq!(b.take(7, budget), Duration::from_millis(3));
+        // A new frame has its own budget; a late give-back of an old frame
+        // does not inflate it.
+        assert_eq!(b.take(8, budget), budget);
+        b.give_back(7, budget, Duration::ZERO);
+        assert_eq!(b.take(8, budget), Duration::ZERO);
+        // A zero budget never waits.
+        assert_eq!(FrameBudget::new().take(1, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn wide_in_world_workers_use_idle_cores_only_on_large_cpus() {
+        // 24-thread i9-12900K (8P+8E): 4 in-world workers, 5 for asked-for ones.
+        assert_eq!(in_world_default_cap(24, true), 4);
+        assert_eq!(in_world_requested_default(24, 4, true), 5);
+        assert_eq!(in_world_default_cap(32, true), 4);
+        // Unchanged under 24 threads (MiniXS #501: 2 on 6C/12T).
+        for logical in [1, 4, 6, 8, 12, 16, 20] {
+            let cap = in_world_default_cap(logical, true);
+            assert_eq!(cap, in_world_default_cap(logical, false), "{logical}");
+            assert_eq!(in_world_requested_default(logical, cap, true), in_world_requested_default(logical, cap, false));
+        }
+        assert_eq!(in_world_default_cap(12, true), 2);
+        assert_eq!(in_world_requested_default(12, 2, true), 3);
+        // Kill switch: the previous cap of 3.
+        assert_eq!(in_world_default_cap(24, false), 3);
+        assert_eq!(in_world_default_cap(64, false), 3);
+        assert_eq!(in_world_requested_default(24, 3, false), 3);
+        // An explicit cap above the default still raises the asked-for workers.
+        assert_eq!(in_world_requested_default(24, 6, false), 6);
     }
 
     #[test]

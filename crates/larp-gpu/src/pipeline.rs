@@ -985,8 +985,17 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
-/// `LARP_QUAD_PREWARM` (opt-in, off): which draws queue their pipeline's
-/// quad mask variant ahead of the title's first fade with it ([`prewarm_quad`]).
+/// `LARP_QUAD_PREWARM` (Tequila default `masked`; `0`/`off` restores
+/// VODKA's opt-in behaviour): which draws queue their pipeline's quad mask
+/// variant ahead of the title's first fade with it ([`prewarm_quad`]).
+///
+/// Default on since the in-world fade waits (`LARP_QUAD_VARIANT_WAIT`, on)
+/// otherwise met a variant nobody had queued: a shadow caster or a
+/// non-depth-tested quad first fading while driving or in combat compiled
+/// its variant on the spot. Queued ahead at the draw that first sets a
+/// whole-quad mask (the fade's start), the variant is made by the workers
+/// in the background and is ready, or nearly, by the fade's first partial
+/// mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuadPrewarm {
     /// The variant is queued when a draw first needs it, and the draws drawn
@@ -1001,11 +1010,13 @@ pub(crate) enum QuadPrewarm {
     Mesh,
 }
 
+/// Unset or unrecognised: the default, [`QuadPrewarm::Masked`]. Explicit
+/// `0`/`off`/`false`/`no`/`none` turn it off.
 fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarm::Masked,
+        Some("0" | "off" | "false" | "no" | "none") => QuadPrewarm::Off,
         Some("mesh" | "all") => QuadPrewarm::Mesh,
-        _ => QuadPrewarm::Off,
+        _ => QuadPrewarm::Masked,
     }
 }
 
@@ -1014,7 +1025,9 @@ pub(crate) fn quad_prewarm() -> QuadPrewarm {
     static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
-        if mode != QuadPrewarm::Off {
+        if mode == QuadPrewarm::Off {
+            tracing::info!("pipelines: quad mask variants are made at the first fade only (LARP_QUAD_PREWARM=0)");
+        } else {
             tracing::info!(?mode, "pipelines: quad mask variants are made ahead of the title's first fade (LARP_QUAD_PREWARM)");
         }
         mode
@@ -1799,13 +1812,19 @@ mod quad_prewarm_tests {
     use super::{QuadPrewarm, parse_quad_prewarm};
 
     #[test]
-    fn quad_prewarm_is_opt_in() {
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
-        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Off);
+    fn quad_prewarm_defaults_to_masked_and_honours_explicit_overrides() {
+        // Tequila default: masked, so the first in-world fade finds its
+        // variant queued ahead instead of compiling it on the spot.
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some("")), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
         assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
+        // Kill switch: explicit off words restore VODKA's opt-in behaviour.
+        for off in ["0", " 0 ", "off", "OFF", "false", "no", "none"] {
+            assert_eq!(parse_quad_prewarm(Some(off)), QuadPrewarm::Off, "{off:?}");
+        }
         assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
+        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
     }
 }
