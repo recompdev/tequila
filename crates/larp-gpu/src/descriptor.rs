@@ -536,15 +536,15 @@ impl View {
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view and generation, written only under [`VIEWS`]' lock
+    /// and read with none ([`ViewSlots`], [`view_at`]).
+    list: &'static ViewSlots,
+    /// Entries in `list` (`0..len` have been given out at least once).
+    len: u32,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// How many shapes of views of placed memory there are
-    /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
-    shapes: usize,
     /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
 }
@@ -554,14 +554,214 @@ const fn ownerless_cap() -> usize {
     1 << 20
 }
 
+/// The table's entries, read by every recording thread at each slot it
+/// makes ([`view_at`]).
+static VIEW_SLOTS: ViewSlots = ViewSlots::new();
+
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
+    list: &VIEW_SLOTS,
+    len: 0,
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: 0,
     ownerless: std::collections::VecDeque::new(),
 });
+
+/// How many shapes of views of placed memory there are ([`SHAPE_PAGES`];
+/// the number of each: [`SHAPE_INDEX`]). Its lock is the one writer of
+/// both, apart from [`VIEWS`]: numbering a new shape waits for no entry
+/// made, and no entry made waits for a shape.
+static SHAPE_COUNT: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Words of a [`View`] in a [`ViewSlot`]: its kind, then its fields (the
+/// largest, [`View::Placed`]: kind, flag, 14 and 16 words).
+const VIEW_WORDS: usize = 32;
+const VIEW_PAGE_BITS: u32 = 12;
+/// Entries per page of [`ViewSlots`] (each 136 bytes: 544 KiB a page).
+const VIEW_PAGE: usize = 1 << VIEW_PAGE_BITS;
+/// Pages of [`ViewSlots`]: 16,777,216 entries at most, beyond any table a
+/// run makes (the entries are views of live resource objects, samplers and
+/// at most [`ownerless_cap`] constant and placed views).
+const VIEW_PAGES: usize = 1 << 12;
+/// A reader's spins on a slot being written before it yields.
+const VIEW_READ_SPINS: u32 = 64;
+
+/// `view` as the words of a [`ViewSlot`] ([`decode_view`] reads them).
+fn encode_view(view: &View) -> [u32; VIEW_WORDS] {
+    let mut w = [0u32; VIEW_WORDS];
+    let split = |x: u64| [x as u32, (x >> 32) as u32];
+    match *view {
+        View::Constant(address, size) => {
+            w[0] = 0;
+            w[1..3].copy_from_slice(&split(address));
+            w[3] = size;
+        }
+        View::Shader(resource, desc) => {
+            w[0] = 1;
+            w[1..3].copy_from_slice(&split(resource as u64));
+            if let Some(desc) = desc {
+                w[3] = 1;
+                w[4..14].copy_from_slice(&desc);
+            }
+        }
+        View::Unordered(resource, counter, desc) => {
+            w[0] = 2;
+            w[1..3].copy_from_slice(&split(resource as u64));
+            w[3..5].copy_from_slice(&split(counter as u64));
+            if let Some(desc) = desc {
+                w[5] = 1;
+                w[6..16].copy_from_slice(&desc);
+            }
+        }
+        View::Sampler(sampler) => {
+            w[0] = 3;
+            w[1..14].copy_from_slice(&sampler);
+        }
+        View::ConsoleSampler(sampler) => {
+            w[0] = 4;
+            w[1..28].copy_from_slice(&sampler);
+        }
+        View::Placed(unordered, resource, desc) => {
+            w[0] = 5;
+            w[1] = u32::from(unordered);
+            w[2..16].copy_from_slice(&resource);
+            w[16..32].copy_from_slice(&desc);
+        }
+    }
+    w
+}
+
+/// The view [`encode_view`] wrote as `w`; `None` for words it never writes.
+fn decode_view(w: &[u32; VIEW_WORDS]) -> Option<View> {
+    let join = |at: usize| u64::from(w[at]) | u64::from(w[at + 1]) << 32;
+    let words = |from: usize| -> [u32; 10] { std::array::from_fn(|k| w[from + k]) };
+    Some(match w[0] {
+        0 => View::Constant(join(1), w[3]),
+        1 => View::Shader(join(1) as usize, (w[3] != 0).then(|| words(4))),
+        2 => View::Unordered(join(1) as usize, join(3) as usize, (w[5] != 0).then(|| words(6))),
+        3 => View::Sampler(std::array::from_fn(|k| w[1 + k])),
+        4 => View::ConsoleSampler(std::array::from_fn(|k| w[1 + k])),
+        5 => View::Placed(w[1] != 0, std::array::from_fn(|k| w[2 + k]), std::array::from_fn(|k| w[16 + k])),
+        _ => return None,
+    })
+}
+
+/// One entry of the table: its view and generation behind a sequence
+/// lock. The one writer (under [`VIEWS`]' lock) makes the count odd,
+/// stores, and makes it even again; a reader takes the words between two
+/// equal even counts, so it never waits for the views' lock, never writes
+/// a line other readers share, and never sees half of one view and half
+/// of another. The words are plain numbers ([`encode_view`]), so a read
+/// that raced a write is only thrown away.
+struct ViewSlot {
+    seq: std::sync::atomic::AtomicU32,
+    generation: std::sync::atomic::AtomicU32,
+    words: [std::sync::atomic::AtomicU32; VIEW_WORDS],
+}
+
+impl ViewSlot {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU32::new(0),
+            generation: std::sync::atomic::AtomicU32::new(0),
+            words: [const { std::sync::atomic::AtomicU32::new(0) }; VIEW_WORDS],
+        }
+    }
+
+    /// Stores `view` at `generation` (the one writer: under [`VIEWS`]' lock,
+    /// or the test's own).
+    fn publish(&self, view: &View, generation: u32) {
+        use std::sync::atomic::{Ordering::Relaxed, Ordering::Release, fence};
+        let words = encode_view(view);
+        let seq = self.seq.load(Relaxed);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        // The odd count before any word: a reader that takes a new word
+        // sees the count it read change.
+        fence(Release);
+        self.generation.store(generation, Relaxed);
+        for (slot, word) in self.words.iter().zip(words) {
+            slot.store(word, Relaxed);
+        }
+        self.seq.store(seq.wrapping_add(2), Release);
+    }
+
+    /// Its generation, for the one writer (what it stored last).
+    fn generation_owned(&self) -> u32 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Its view and generation, whole. `want`: only a view of that
+    /// generation is decoded (another gives `None` as soon as it is read
+    /// whole, with its words unread).
+    fn read(&self, want: Option<u32>) -> Option<(View, u32)> {
+        use std::sync::atomic::{Ordering::Acquire, Ordering::Relaxed, fence};
+        let mut spins = 0u32;
+        loop {
+            let before = self.seq.load(Acquire);
+            if before & 1 == 0 {
+                let generation = self.generation.load(Relaxed);
+                let wanted = want.is_none_or(|w| w == generation);
+                let words: [u32; VIEW_WORDS] =
+                    if wanted { std::array::from_fn(|k| self.words[k].load(Relaxed)) } else { [0; VIEW_WORDS] };
+                fence(Acquire);
+                if self.seq.load(Relaxed) == before {
+                    if !wanted {
+                        return None;
+                    }
+                    return decode_view(&words).map(|view| (view, generation));
+                }
+            }
+            spins += 1;
+            if spins < VIEW_READ_SPINS {
+                std::hint::spin_loop();
+            } else {
+                // The writer was taken off its processor mid-store.
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// The table's entries in pages made as the entries reach them: a page,
+/// once made, stays where it is, so a reader holds no lock to find an
+/// entry ([`ViewSlot::read`]).
+struct ViewSlots {
+    pages: [std::sync::OnceLock<Box<[ViewSlot]>>; VIEW_PAGES],
+}
+
+impl ViewSlots {
+    const fn new() -> Self {
+        Self { pages: [const { std::sync::OnceLock::new() }; VIEW_PAGES] }
+    }
+
+    /// Entry `i`, if its page is made.
+    #[inline]
+    fn get(&self, i: u32) -> Option<&ViewSlot> {
+        let i = i as usize;
+        self.pages.get(i >> VIEW_PAGE_BITS)?.get()?.get(i & (VIEW_PAGE - 1))
+    }
+
+    /// Entry `i`, its page made now if it is not (the writer).
+    fn make(&self, i: u32) -> &ViewSlot {
+        let i = i as usize;
+        let page = self
+            .pages
+            .get(i >> VIEW_PAGE_BITS)
+            .expect("the view table holds 16,777,216 entries at most")
+            .get_or_init(|| (0..VIEW_PAGE).map(|_| ViewSlot::new()).collect());
+        &page[i & (VIEW_PAGE - 1)]
+    }
+
+    /// The view of entry `i` if `generation` is still its own: with no lock.
+    #[inline]
+    fn view_if(&self, i: u32, generation: u32) -> Option<View> {
+        // (Generation 0 is no entry's: a page's unused entries hold it.)
+        if generation == 0 {
+            return None;
+        }
+        self.get(i)?.read(Some(generation)).map(|(view, _)| view)
+    }
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -592,7 +792,7 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// The shapes by number, in pages made as the numbers reach them. A shape
-/// is written once, under [`VIEWS`]' lock, before any record names its
+/// is written once, under [`SHAPE_COUNT`]'s lock, before any record names its
 /// number, and stays: a record's shape is read with no lock ([`shape_at`]).
 static SHAPE_PAGES: [std::sync::OnceLock<Box<[std::sync::OnceLock<Shape>]>>; SHAPES / SHAPE_PAGE] =
     [const { std::sync::OnceLock::new() }; SHAPES / SHAPE_PAGE];
@@ -606,7 +806,7 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 /// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
 /// lock: at the place a hash begins and the places after it, a shape's
 /// number and one; 0 ends the search. A place is stored once, under
-/// [`VIEWS`]' lock, after its shape is in its page. Twice as many places as
+/// [`SHAPE_COUNT`]'s lock, after its shape is in its page. Twice as many places as
 /// shapes, so a search ends. (The shapes are as many as the title has sizes
 /// of buffers bound by address, hundreds of thousands in a session, and a
 /// thread's own list holds few of them: what it does not hold is found
@@ -665,7 +865,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 const SHAPE_NUMBERS_SETS: usize = 1 << 12;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
-/// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
+/// [`SHAPE_INDEX`], under [`SHAPE_COUNT`]'s lock (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 static SHAPES_NUMBERED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -676,7 +876,7 @@ pub(crate) fn shapes_line(frames: f64) {
     let [own, indexed, locked] = [0, 1, 2].map(|i| SHAPES_NUMBERED[i].swap(0, Relaxed) as f64 / frames);
     tracing::debug!(
         "  placed views' shapes numbered per frame: {own:.0} from the thread's own list, {indexed:.0} from the index, \
-         {locked:.1} under the views' lock"
+         {locked:.1} under the shapes' lock"
     );
 }
 
@@ -695,8 +895,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
+/// The number of `shape` ([`number_shape`]): from the thread's own list
+/// where it is there, else from [`SHAPE_INDEX`], and under [`SHAPE_COUNT`]'s lock
 /// only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
@@ -729,7 +929,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            number_shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -872,31 +1072,46 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
     kind_words(MIP, u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(handle))
 }
 
-impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
-        // (Another thread may have numbered it since the caller looked.)
-        let place = match shape_indexed(&shape, h) {
-            Ok(n) => return Some(n),
-            Err(place) => place,
-        };
-        let limit = if setnames::enabled() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
-        if self.shapes >= limit {
-            return None;
-        }
-        let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
-        self.shapes += 1;
-        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
-        Some(at as u32)
+/// The number of `shape`, a new one if it is not there yet; `None` when
+/// the shapes are full (the view is then a table entry). Under
+/// [`SHAPE_COUNT`]'s lock, not [`VIEWS`]'.
+fn number_shape(shape: Shape, h: u64) -> Option<u32> {
+    let mut count = SHAPE_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    // (Another thread may have numbered it since the caller looked.)
+    let place = match shape_indexed(&shape, h) {
+        Ok(n) => return Some(n),
+        Err(place) => place,
+    };
+    let limit = if setnames::enabled() { setnames::FRAMED_SHAPE as usize } else { SHAPES };
+    if *count >= limit {
+        return None;
     }
+    let at = *count;
+    let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
+    let _ = page[at % SHAPE_PAGE].set(shape);
+    *count += 1;
+    SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
+    Some(at as u32)
+}
 
+impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
         self.entry_kept(view, ownerless_cap())
+    }
+
+    /// Entry `i`'s view and generation (the writer, under the lock).
+    fn at(&self, i: u32) -> Option<(View, u32)> {
+        if i >= self.len {
+            return None;
+        }
+        self.list.get(i)?.read(None)
+    }
+
+    /// Entry `i`'s generation (the writer, under the lock).
+    fn generation(&self, i: u32) -> u32 {
+        self.list.get(i).map_or(0, ViewSlot::generation_owned)
     }
 
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
@@ -905,12 +1120,16 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        // (Its generation moved on when it was freed.)
+                        let slot = self.list.make(i);
+                        slot.publish(&view, slot.generation_owned());
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.len;
+                        self.list.make(i).publish(&view, 1);
+                        self.len += 1;
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -919,7 +1138,7 @@ impl Views {
                 let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
                 if ownerless {
-                    self.ownerless.push_back((i, self.list[i as usize].1));
+                    self.ownerless.push_back((i, self.generation(i)));
                     if self.ownerless.len() > cap
                         && let Some((old, generation)) = self.ownerless.pop_front()
                     {
@@ -929,17 +1148,32 @@ impl Views {
                 i
             }
         };
-        [i, self.list[i as usize].1]
+        [i, self.generation(i)]
+    }
+
+    /// Entry `i`, holding `view` at `generation`, ends: out of the index,
+    /// its generation moved on (below the bits that say a record is no
+    /// table entry) and free for reuse. A record of the old generation
+    /// reads nothing from here on ([`view_at`]).
+    fn end_entry(&mut self, i: u32, view: &View, generation: u32) {
+        self.index.remove(view);
+        self.list.make(i).publish(view, ((generation + 1) & GENERATIONS).max(1));
+        self.free.push(i);
+        // Between the new generation and what the caller reads next
+        // (`stage::forgot`: the entry's kept view's key): a maker that
+        // stores its key and then reads the entry (`stage`'s `take_kept`,
+        // with the same fence) and this ending see at least one of each
+        // other's stores. (Under a lock both took, as `view_at` once did,
+        // that held of itself.)
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let (view, current) = &mut self.list[i as usize];
-        if *current != generation || self.index.get(view) != Some(&i) {
+        let Some((view, current)) = self.at(i) else { return };
+        if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
-        self.index.remove(view);
-        *current = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
+        self.end_entry(i, &view, generation);
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
         if ended.len() == ENDED_LOG {
             ended.pop_front();
@@ -1007,28 +1241,30 @@ fn words_for(mut view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
+    let shapes = *SHAPE_COUNT.lock().unwrap_or_else(|e| e.into_inner());
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
+    let slot = size_of::<ViewSlot>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
+    for i in 0..views.len {
+        match views.at(i) {
+            Some((View::Constant(..), _)) => constants += 1,
+            Some((View::Placed(..), _)) => placed += 1,
             _ => {}
         }
     }
     [
-        views.list.len() as u64,
+        u64::from(views.len),
         views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        (views.len as usize).next_multiple_of(VIEW_PAGE) as u64 * slot
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
+            + shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
-            + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
+            + (shapes as u64 * 4096).min(SHAPES as u64 * 8),
         constants,
         placed,
-        views.shapes as u64,
+        shapes as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1554,9 +1790,9 @@ impl Views {
             .into_iter()
             .flatten()
             .filter_map(|&i| {
-                let (view, generation) = &self.list[i as usize];
-                (view.resources()[0] == resource && self.index.get(view) == Some(&i))
-                    .then_some(u64::from(*generation) << 32 | u64::from(i))
+                let (view, generation) = self.at(i)?;
+                (view.resources()[0] == resource && self.index.get(&view) == Some(&i))
+                    .then_some(u64::from(generation) << 32 | u64::from(i))
             })
             .collect()
     }
@@ -1578,18 +1814,15 @@ pub(crate) fn forget(resource: usize) {
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let mut staged = Vec::new();
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let Some((view, generation)) = views.at(i) else { continue };
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
-        views.free.push(i);
+        views.end_entry(i, &view, generation);
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1601,8 +1834,8 @@ pub(crate) fn forget(resource: usize) {
             staged.push((i, generation));
         }
     }
-    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
-    // entry retirement must happen after dropping `VIEWS`.
+    // (`take_kept` holds `e.kept` while it makes a kept view: retirement,
+    // which takes it, waits for no maker under `VIEWS`.)
     drop(ended);
     drop(views);
     stage::retire_released(&staged);
@@ -1612,11 +1845,10 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        // With no lock ([`ViewSlot::read`]): every recording thread reads
+        // entries at each slot it makes, and the views' lock is held by
+        // whoever makes or ends one.
+        0 => VIEW_SLOTS.view_if(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
         _ => None,
@@ -2176,13 +2408,173 @@ mod placed_view_tests {
 
     fn empty_views() -> Views {
         Views {
-            list: Default::default(),
+            list: Box::leak(Box::new(ViewSlots::new())),
+            len: 0,
             index: Default::default(),
             by_resource: Default::default(),
             free: Default::default(),
-            shapes: 0,
             ownerless: Default::default(),
         }
+    }
+
+    /// A view whose every word comes from `seed`, of one of the kinds with
+    /// the most words, so a read that mixed two writes shows.
+    fn seeded_view(seed: u64) -> View {
+        let word = |k: u32| (seed as u32).wrapping_mul(0x9E37_79B9).rotate_left(k) ^ (seed >> 32) as u32 ^ k;
+        match seed % 4 {
+            0 => View::Placed(seed & 8 != 0, std::array::from_fn(|k| word(k as u32)), std::array::from_fn(|k| word(k as u32 + 14))),
+            1 => View::ConsoleSampler(std::array::from_fn(|k| word(k as u32))),
+            2 => View::Unordered(seed as usize, !seed as usize, Some(std::array::from_fn(|k| word(k as u32)))),
+            _ => View::Shader(seed as usize, (seed & 16 != 0).then(|| std::array::from_fn(|k| word(k as u32)))),
+        }
+    }
+
+    #[test]
+    fn view_slot_words_round_trip_every_kind() {
+        let views = [
+            View::Constant(0x7FFF_1234_5678, 65_536),
+            View::Shader(usize::MAX - 3, None),
+            View::Shader(17, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, u32::MAX])),
+            View::Unordered(1 << 40, 3, None),
+            View::Unordered(5, 0, Some([9; 10])),
+            View::Sampler(std::array::from_fn(|k| k as u32 * 7)),
+            View::ConsoleSampler(std::array::from_fn(|k| !(k as u32))),
+            View::Placed(true, std::array::from_fn(|k| k as u32), std::array::from_fn(|k| u32::MAX - k as u32)),
+            View::Placed(false, [0; 14], [0; 16]),
+        ];
+        for view in views.into_iter().chain((0..64).map(seeded_view)) {
+            assert_eq!(decode_view(&encode_view(&view)).as_ref(), Some(&view));
+        }
+        let mut bad = [0u32; VIEW_WORDS];
+        bad[0] = 6;
+        assert!(decode_view(&bad).is_none());
+    }
+
+    #[test]
+    fn view_table_reads_need_the_entry_s_own_generation() {
+        let mut views = empty_views();
+        let slots = views.list;
+        // Nothing made: no page, and generation 0 never names an entry.
+        assert!(slots.view_if(0, 1).is_none());
+        let view = View::Shader(7, None);
+        let [i, generation] = views.entry(view.clone());
+        assert_eq!(generation, 1);
+        assert_eq!(slots.view_if(i, generation), Some(view.clone()));
+        assert!(slots.view_if(i, 0).is_none());
+        assert!(slots.view_if(i, generation + 1).is_none());
+        // Unused entries of a made page hold generation 0.
+        assert!(slots.view_if(i + 1, 1).is_none());
+        assert!(slots.view_if(i + 1, 0).is_none());
+        views.end_entry(i, &view, generation);
+        assert!(slots.view_if(i, generation).is_none());
+        let other = View::Shader(8, None);
+        let [j, next] = views.entry(other.clone());
+        assert_eq!((j, next), (i, generation + 1));
+        assert!(slots.view_if(i, generation).is_none());
+        assert_eq!(slots.view_if(j, next), Some(other));
+        // The generation stays below the kind bits and above 0.
+        let slot = slots.make(5);
+        slot.publish(&view, GENERATIONS);
+        views.len = 6;
+        views.index.insert(view.clone(), 5);
+        views.end_entry(5, &view, GENERATIONS);
+        assert_eq!(views.generation(5), 1);
+    }
+
+    /// Writers make and end entries under the table's lock (as `entry` and
+    /// `forget` do) so entries are reused at new generations all the time,
+    /// while readers with no lock look up every (entry, generation) ever
+    /// given: a read gives exactly the view that generation was given for,
+    /// whole, or nothing; never a torn view and never the entry's next
+    /// view (no ABA).
+    #[test]
+    fn view_table_lock_free_reads_never_tear_or_name_a_reused_entry() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        use std::sync::{Barrier, Mutex, RwLock};
+
+        const WRITERS: u64 = 3;
+        const READERS: usize = 5;
+        const MADE: u64 = 12_000;
+        const LIVE: usize = 48;
+        let table = Mutex::new((empty_views(), Vec::<(u32, u32, u64)>::new()));
+        let slots = table.lock().unwrap().0.list;
+        let given = RwLock::new(Vec::<(u32, u32, u64)>::new());
+        let done = AtomicBool::new(false);
+        let (hits, misses) = (AtomicU64::new(0), AtomicU64::new(0));
+        let start = Barrier::new(WRITERS as usize + READERS);
+        std::thread::scope(|scope| {
+            let mut writers = Vec::new();
+            for w in 0..WRITERS {
+                let (table, given, start) = (&table, &given, &start);
+                writers.push(scope.spawn(move || {
+                    let mut rng = 0x2545_F491_4F6C_DD1Du64 ^ (w + 1);
+                    start.wait();
+                    for n in 0..MADE {
+                        let seed = n * WRITERS + w + 1;
+                        let mut guard = table.lock().unwrap();
+                        let (views, live) = &mut *guard;
+                        let [i, generation] = views.entry_kept(seeded_view(seed), usize::MAX);
+                        live.push((i, generation, seed));
+                        // Keep few entries live: most entries are reused soon.
+                        while live.len() > LIVE {
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let (i, generation, seed) = live.swap_remove(rng as usize % live.len());
+                            views.end_entry(i, &seeded_view(seed), generation);
+                        }
+                        drop(guard);
+                        given.write().unwrap().push((i, generation, seed));
+                    }
+                }));
+            }
+            for r in 0..READERS {
+                let (given, done, hits, misses, start) = (&given, &done, &hits, &misses, &start);
+                scope.spawn(move || {
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ r as u64;
+                    start.wait();
+                    while !done.load(Relaxed) {
+                        let picked = {
+                            let given = given.read().unwrap();
+                            if given.is_empty() {
+                                continue;
+                            }
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            // Mostly the newest (still live, being reused),
+                            // some of all.
+                            let n = given.len();
+                            let at = if rng & 3 == 0 { rng as usize % n } else { n - 1 - (rng >> 8) as usize % n.min(96) };
+                            given[at]
+                        };
+                        let (i, generation, seed) = picked;
+                        for _ in 0..16 {
+                            match slots.view_if(i, generation) {
+                                Some(view) => {
+                                    assert_eq!(view, seeded_view(seed), "entry {i} at generation {generation}");
+                                    hits.fetch_add(1, Relaxed);
+                                }
+                                None => {
+                                    misses.fetch_add(1, Relaxed);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Relaxed);
+        });
+        let (views, live) = table.into_inner().unwrap();
+        // Every entry still live reads as given; the table stayed small.
+        for &(i, generation, seed) in &live {
+            assert_eq!(slots.view_if(i, generation), Some(seeded_view(seed)));
+        }
+        assert!(views.len as usize <= LIVE + WRITERS as usize + 1, "entries were not reused: {}", views.len);
+        assert!(hits.load(Relaxed) > 0 && misses.load(Relaxed) > 0);
     }
 
     #[test]
@@ -2199,7 +2591,8 @@ mod placed_view_tests {
         // As in forget, an entry released through its counter remains in
         // the primary object's reverse index after the entry is reused.
         views.index.remove(&view);
-        views.list[index as usize].1 += 1;
+        let slot = views.list.make(index);
+        slot.publish(&view, slot.generation_owned() + 1);
         views.free.push(index);
         let [reused, next] = views.entry(View::Shader(300, None));
         assert_eq!(index, reused);
@@ -2218,7 +2611,7 @@ mod placed_view_tests {
         assert_eq!(views.entry_kept(a.clone(), 1), first);
         views.entry_kept(b.clone(), 1);
         let third = views.entry_kept(c, 1);
-        assert_eq!(views.list.len(), 2);
+        assert_eq!(views.len, 2);
         assert_eq!(views.index.len(), 1);
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
