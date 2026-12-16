@@ -18,6 +18,8 @@ use crate::host::host;
 use crate::shadow::UploadUnavailable;
 
 pub(crate) struct HostHeap {
+    // Unregister before releasing the COM heap and allowing VA reuse.
+    _range: GpuRange,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// Required for every view heap. Sampler heaps have no view copies.
@@ -484,7 +486,28 @@ fn view_kind(view: &View) -> u32 {
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
-static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
+type RangeInfo = (u64, u64, u64, bool);
+static GPU_RANGES: Mutex<Vec<RangeInfo>> = Mutex::new(Vec::new());
+
+/// One registration per HostHeap, even if two devices report the same range.
+struct GpuRange(RangeInfo);
+
+impl GpuRange {
+    fn register(gpu: u64, size: u32, step: u32, sampler: bool) -> Self {
+        let range = (gpu, u64::from(size) * u64::from(step), u64::from(step), sampler);
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push(range);
+        Self(range)
+    }
+}
+
+impl Drop for GpuRange {
+    fn drop(&mut self) {
+        let mut ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = ranges.iter().position(|r| *r == self.0) {
+            ranges.swap_remove(i);
+        }
+    }
+}
 
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
@@ -792,12 +815,7 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
+        let range = GpuRange::register(gpu, size, step, sampler);
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -839,6 +857,7 @@ impl HostHeap {
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
+            _range: range,
             heap,
             cpu,
             shadow,
@@ -5608,6 +5627,23 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_heap_range_removes_only_one_matching_registration() {
+        let gpu = 0x1234_5678_abcd_0000;
+        let first = GpuRange::register(gpu, 16, 32, false);
+        let second = GpuRange::register(gpu, 16, 32, false);
+        let sampler = GpuRange::register(gpu, 8, 16, true);
+        let count = || near_heaps(gpu + 32).matches("view heap 0x12345678abcd0000+0x200: inside, slot 1").count();
+        assert_eq!(count(), 2);
+        drop(first);
+        assert_eq!(count(), 1);
+        drop(second);
+        assert_eq!(count(), 0);
+        assert!(near_heaps(gpu).contains("sampler heap 0x12345678abcd0000"));
+        drop(sampler);
+        assert!(!near_heaps(gpu).contains("heap 0x12345678abcd0000"));
+    }
 
     #[test]
     fn view_heap_refuses_missing_cpu_copy_sources_but_samplers_need_none() {

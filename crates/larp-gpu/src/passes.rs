@@ -29,10 +29,10 @@
 //! views behind them; a clear through another descriptor of a bound
 //! image.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -151,6 +151,7 @@ fn counters() -> &'static Counters {
 #[derive(Default, Clone, Copy)]
 struct Pass {
     open: bool,
+    closed: bool,
     suspended: bool,
     draws: u32,
     /// What was recorded into the list since its reset: draws, compute and
@@ -163,51 +164,91 @@ struct Pass {
 }
 
 #[repr(align(64))]
-struct PassState(Mutex<Pass>);
+struct PassState {
+    // None invalidates cached references on other threads, including a
+    // reference upgraded just before reset.
+    pass: Mutex<Option<Pass>>,
+    born: u64,
+}
 
-type PassMap = FastMap<usize, &'static PassState>;
+type PassMap = FastMap<usize, Arc<PassState>>;
 const PASS_SHARDS: usize = 16;
 const PASS_CACHE_LEN: usize = 32;
-
-/// Each COM address has stable storage. Reset clears it when the list is
-/// reused. The recorder and submitter can find the same state from any thread.
+// Close must retain counts for repeated submissions. Some lists never
+// reset, so bound the diagnostic history independently in each shard.
+const PASS_LIMIT: usize = 256;
 static PASSES: [RwLock<Option<PassMap>>; PASS_SHARDS] = [const { RwLock::new(None) }; PASS_SHARDS];
 
 thread_local! {
-    static PASS_CACHE: [Cell<(usize, Option<&'static PassState>)>; PASS_CACHE_LEN] =
-        const { [const { Cell::new((0, None)) }; PASS_CACHE_LEN] };
+    static PASS_CACHE: [RefCell<(usize, Weak<PassState>)>; PASS_CACHE_LEN] =
+        const { [const { RefCell::new((0, Weak::new())) }; PASS_CACHE_LEN] };
 }
 
 fn address_slot(address: usize, len: usize) -> usize {
     (((address >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
 }
 
+fn shard(list: usize) -> &'static RwLock<Option<PassMap>> {
+    &PASSES[(list >> 6) & (PASS_SHARDS - 1)]
+}
+
+fn remove(passes: &mut PassMap, list: usize) {
+    if let Some(state) = passes.remove(&list) {
+        *state.pass.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 #[cold]
-fn pass_state(list: usize) -> &'static PassState {
-    let shard = &PASSES[(list >> 6) & (PASS_SHARDS - 1)];
-    if let Some(pass) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).copied()) {
+fn pass_state(list: usize) -> Arc<PassState> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let shard = shard(list);
+    if let Some(pass) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&list).cloned()) {
         return pass;
     }
-    let mut passes = shard.write().unwrap_or_else(|e| e.into_inner());
-    *passes
-        .get_or_insert_with(Default::default)
-        .entry(list)
-        .or_insert_with(|| Box::leak(Box::new(PassState(Mutex::new(Pass::default())))))
+    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+    let passes = guard.get_or_insert_with(Default::default);
+    if let Some(pass) = passes.get(&list) {
+        return pass.clone();
+    }
+    // Prefer the oldest closed list. If none are closed, discard the
+    // oldest recording's diagnostic counters to maintain the bound.
+    if passes.len() >= PASS_LIMIT
+        && let Some((&old, _)) = passes.iter().min_by_key(|(_, state)| {
+            let closed = state.pass.try_lock().is_ok_and(|p| p.as_ref().is_some_and(|p| p.closed));
+            (!closed, state.born)
+        })
+    {
+        remove(passes, old);
+    }
+    let state = Arc::new(PassState {
+        pass: Mutex::new(Some(Pass::default())),
+        born: SERIAL.fetch_add(1, Relaxed),
+    });
+    passes.insert(list, state.clone());
+    state
 }
 
 fn with<R>(list: *mut c_void, f: impl FnOnce(&mut Pass) -> R) -> R {
     let list = list as usize;
-    let pass = PASS_CACHE.with(|cache| {
+    PASS_CACHE.with(|cache| {
         let slot = &cache[address_slot(list, PASS_CACHE_LEN)];
-        let (key, pass) = slot.get();
-        if key == list && let Some(pass) = pass {
-            return pass;
+        let mut cached = {
+            let (key, weak) = &*slot.borrow();
+            if *key == list { weak.upgrade() } else { None }
+        };
+        loop {
+            let state = cached.take().unwrap_or_else(|| {
+                let state = pass_state(list);
+                *slot.borrow_mut() = (list, Arc::downgrade(&state));
+                state
+            });
+            let mut current = state.pass.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pass) = current.as_mut() {
+                return f(pass);
+            }
+            // Reset retired our reference. Retry against the shard.
         }
-        let pass = pass_state(list);
-        slot.set((list, Some(pass)));
-        pass
-    });
-    f(&mut pass.0.lock().unwrap_or_else(|e| e.into_inner()))
+    })
 }
 
 fn draw(list: *mut c_void) {
@@ -350,13 +391,15 @@ macro_rules! counted {
     };
 }
 
-counted!(close(this) -> HRESULT, l0().Close, {
-    with(this, |pass| {
+fn closed(list: *mut c_void) {
+    with(list, |pass| {
         end_of(pass, CLOSE);
         // What was recorded stays until the reset: the submission reads it.
-        *pass = Pass { said: pass.said, ..Default::default() };
+        *pass = Pass { closed: true, said: pass.said, ..Default::default() };
     });
-});
+}
+
+counted!(close(this) -> HRESULT, l0().Close, { closed(this) });
 counted!(reset(this, allocator: *mut c_void, pipeline: *mut c_void) -> HRESULT, l0().Reset, {
     forget(this);
 });
@@ -558,7 +601,54 @@ pub(crate) fn submitted(queue: usize, kind: u32, lists: impl Iterator<Item = usi
 
 /// The list at `list` is reset: nothing is bound in it, nothing recorded.
 fn forget(list: *mut c_void) {
-    with(list, |pass| *pass = Pass::default());
+    let list = list as usize;
+    if let Some(passes) = shard(list).write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        remove(passes, list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_preserves_submissions_and_cross_thread_reset_invalidates_cached_state() {
+        let list = 0x1010usize;
+        let ptr = list as *mut c_void;
+        draw(ptr);
+        closed(ptr);
+        let old = pass_state(list);
+        std::thread::spawn(move || {
+            let ptr = list as *mut c_void;
+            for _ in 0..2 {
+                assert_eq!(with(ptr, |p| p.said), [1, 0, 0]);
+            }
+            forget(ptr);
+        }).join().unwrap();
+        assert!(old.pass.lock().unwrap().is_none());
+        assert_eq!(with(ptr, |p| p.said), [0; 3]);
+        assert!(!Arc::ptr_eq(&old, &pass_state(list)));
+        let current = Arc::downgrade(&pass_state(list));
+        forget(ptr);
+        assert!(current.upgrade().is_none());
+    }
+
+    #[test]
+    fn abandoned_lists_are_bounded_and_closed_history_goes_first() {
+        let address = |i: usize| 0x2040 + i * (PASS_SHARDS << 6);
+        let recording = address(0) as *mut c_void;
+        draw(recording);
+        let oldest = Arc::downgrade(&pass_state(address(1)));
+        for i in 1..=PASS_LIMIT {
+            closed(address(i) as *mut c_void);
+        }
+        assert!(oldest.upgrade().is_none());
+        assert_eq!(with(recording, |p| p.said), [1, 0, 0]);
+        assert_eq!(shard(address(0)).read().unwrap().as_ref().unwrap().len(), PASS_LIMIT);
+        for i in 0..=PASS_LIMIT {
+            forget(address(i) as *mut c_void);
+        }
+    }
 }
 
 /// vkd3d-proton's `d3d12_command_list_barrier_is_noop`: every global and
@@ -605,6 +695,8 @@ unsafe fn no_op(count: u32, groups: *const D3D12_BARRIER_GROUP) -> bool {
 /// calls above are replaced where the table is, so the host still knows its
 /// lists by the table's address.
 pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
+    // A newly acquired list may reuse a destroyed list's COM address.
+    forget(list.as_raw());
     static INSTALL: Mutex<()> = Mutex::new(());
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };

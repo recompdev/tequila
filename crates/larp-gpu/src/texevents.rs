@@ -1410,6 +1410,7 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    last_cut: Option<std::time::Instant>,
     /// Arenas made and not cut from yet, for the next that is short of room
     /// (`LARP_UPLOAD_ARENA_SHARED`, [`upload_then`]).
     spares: Vec<Arena>,
@@ -1490,6 +1491,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        self.last_cut = Some(std::time::Instant::now());
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -1500,6 +1502,15 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 /// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory.
 const SPARES: usize = 2;
+const ARENA_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// keep_spare already caps unused arenas at two. After a lull the
+/// partially consumed arena also counts against that budget. Each cut
+/// holds its own resource reference until the upload retires.
+fn trim_idle<T>(active: &mut Option<T>, spares: usize, idle: std::time::Duration) -> Option<T> {
+    if spares >= SPARES && idle >= ARENA_IDLE { active.take() } else { None }
+}
+
 /// How long a cut short of room waits for another thread's arena before it
 /// makes one itself (a creation that never ends must not stop the uploads).
 const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1692,6 +1703,8 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
+const WARM_READ: usize = 256 << 10;
+
 thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1739,7 +1752,12 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
             }
         }
-        (f(bytes), missing)
+        let result = f(bytes);
+        if read.capacity() > WARM_READ {
+            read.clear();
+            read.shrink_to(WARM_READ);
+        }
+        (result, missing)
     })
 }
 
@@ -3033,9 +3051,8 @@ pub(crate) fn released(start: usize, len: usize) {
 
 /// GPU memory `[at, at + len)` of the streaming allocator's arena went
 /// back (`crate::pager`: a release of GPU chunks, or the mip code's unmap).
-/// Called with the allocator's lock held: this takes the lock of the
-/// staged views' entries, then two locks of its own, and calls nothing
-/// else.
+/// Called with the allocator's lock held. Release the objects lock
+/// before taking the staged views' locks, then the registry and queue.
 pub fn unmapped(at: usize, len: usize) {
     let _ = release(at as u64, len as u64, UNMAPS);
 }
@@ -3376,6 +3393,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     }
     add(why, 1);
     let end = start.saturating_add(len);
+    with_objects(|o| o.release_range(start, end));
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
@@ -3507,8 +3525,8 @@ enum Fill {
     /// texture's last event left there).
     #[default]
     Made,
-    /// The last Unmap closing locks of which one may have written.
-    Unmap,
+    /// The resource whose last Unmap closed locks that may have written.
+    Unmap(usize),
     /// The video write-back of plane `plane` (Y, cR, cB, A, H) of set `set`.
     Video { plane: u32, set: u32 },
 }
@@ -3518,6 +3536,9 @@ enum Fill {
 #[derive(Default)]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 struct Filled {
+    // The title object that supplied this event. Placed views share
+    // the bytes, and an older object may outlive reuse of its address.
+    owner: usize,
     fill: Fill,
     /// Whether an event of the title's (an Unmap after a write, a video
     /// write-back) has filled the memory: only then does a host copy made
@@ -3579,11 +3600,53 @@ struct Objects {
     fed: std::collections::HashMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: std::collections::HashMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: std::collections::HashMap<usize, u32>,
+    /// Recent players and the plane addresses of their last write-back.
+    last_set: VecDeque<VideoSet>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: std::collections::HashMap<usize, Seen>,
+}
+
+struct VideoSet {
+    player: usize,
+    set: u32,
+    planes: smallvec::SmallVec<[u64; 5]>,
+}
+
+impl Objects {
+    fn video_set(&mut self, video: VideoSet) -> bool {
+        // There is no player destruction callback. Plane releases remove
+        // entries, and a small history also bounds players with no planes.
+        const PLAYERS: usize = 64;
+        let old = self.last_set.iter().position(|v| v.player == video.player)
+            .and_then(|i| self.last_set.remove(i));
+        let same = old.is_some_and(|v| v.set == video.set);
+        if self.last_set.len() == PLAYERS {
+            self.last_set.pop_front();
+        }
+        self.last_set.push_back(video);
+        same
+    }
+
+    fn release_range(&mut self, start: u64, end: u64) {
+        while let Some((&address, _)) = self.filled.range(start..end).next() {
+            self.filled.remove(&address);
+        }
+        self.last_set.retain(|v| !v.planes.iter().any(|a| (start..end).contains(a)));
+    }
+
+    fn release_object(&mut self, key: usize, address: Option<u64>) {
+        self.fed.remove(&key);
+        self.open.remove(&key);
+        #[cfg(feature = "diagnostics")]
+        self.seen.remove(&key);
+        if let Some(address) = address
+            && self.filled.get(&address).is_none_or(|p| p.owner == key)
+        {
+            self.filled.remove(&address);
+            self.last_set.retain(|v| !v.planes.contains(&address));
+        }
+    }
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3684,13 +3747,9 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
 
 /// The title released texture `resource`: what was kept for it goes.
 pub(crate) fn object_released(resource: crate::object::This) {
-    with_objects(|o| {
-        let key = resource as usize;
-        o.fed.remove(&key);
-        o.open.remove(&key);
-        #[cfg(feature = "diagnostics")]
-        o.seen.remove(&key);
-    });
+    // Resource::drop still owns the backing at this point.
+    let address = crate::resource::texture_memory(resource).map(|(memory, _)| memory as u64);
+    with_objects(|o| o.release_object(resource as usize, address));
 }
 
 /// A Map of texture `resource` gave the title its memory.
@@ -3796,7 +3855,7 @@ pub(crate) fn object_unmapped(resource: crate::object::This) {
             host: crate::resource::host_copy_made(resource),
         }]
     };
-    if feed(address, found, Fill::Unmap, &UNMAP_COUNTS, 0) == 0 {
+    if feed(address, found, Fill::Unmap(resource as usize), &UNMAP_COUNTS, 0) == 0 {
         add(UNMAP_NO_HOST, 1);
     }
 }
@@ -3844,7 +3903,8 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     // filled from this memory at its making (`object_made`).
     with_objects(|o| {
         let p = o.filled.entry(address).or_default();
-        p.fill = Fill::Unmap;
+        p.owner = resource as usize;
+        p.fill = Fill::Unmap(resource as usize);
         p.told = true;
     });
     let host = crate::resource::host_copy_made(resource);
@@ -3902,7 +3962,7 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
         return;
     };
     let t = crate::resource::AtAddress { resource, placed: false, desc, host: Some(host) };
-    feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+    feed(address, vec![t], Fill::Unmap(resource as usize), &LOCK_COUNTS, 0);
 }
 
 /// The host copy `host` of texture `resource`, whose contents come from the
@@ -3995,6 +4055,13 @@ fn feed_made(
     from: u32,
     unmade: &mut Vec<crate::object::This>,
 ) -> usize {
+    // An Unmap identifies its writer even when multiple title objects
+    // share the address. Video events name only the plane's address.
+    let owner = match fill {
+        Fill::Unmap(key) => key,
+        Fill::Video { .. } => found.iter().rev().find(|t| !t.placed).or_else(|| found.first()).map_or(0, |t| t.resource as usize),
+        Fill::Made => 0, // Keep the existing event's owner.
+    };
     let mut jobs = Vec::with_capacity(found.len());
     for t in found {
         let kind = usize::from(!t.placed);
@@ -4057,7 +4124,7 @@ fn feed_made(
         jobs.push((t.resource, kind, host, layout, footprints, runs));
     }
     if jobs.is_empty() {
-        stated(address, fill, from);
+        stated(address, fill, from, owner);
         return 0;
     }
     let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
@@ -4102,7 +4169,7 @@ fn feed_made(
     });
     let uploaded = fed.len();
     if uploaded == 0 {
-        stated(address, fill, from);
+        stated(address, fill, from, owner);
         return 0;
     }
     for (_resource, host) in fed {
@@ -4123,9 +4190,18 @@ fn feed_made(
     }
     let frame = crate::frame::current();
     with_objects(|o| {
-        let p = o.filled.entry(address).or_default();
+        let p = if matches!(fill, Fill::Made) {
+            // A placed copy must neither take ownership nor resurrect an
+            // event whose memory went away while it was being uploaded.
+            let Some(p) = o.filled.get_mut(&address) else { return };
+            p
+        } else {
+            let p = o.filled.entry(address).or_default();
+            p.owner = owner;
+            p.told = true;
+            p
+        };
         p.fill = fill;
-        p.told |= !matches!(fill, Fill::Made);
         p.from = from;
         p.runs = runs;
         p.events += 1;
@@ -4152,13 +4228,14 @@ pub(crate) fn object_told(resource: crate::object::This) -> bool {
 /// ([`object_made`]), as after an event that uploaded. A texture the title
 /// makes, locks, fills and unlocks before its first use is such a one.
 /// Nothing is read, so the check has no hash of this event.
-fn stated(address: u64, fill: Fill, from: u32) {
+fn stated(address: u64, fill: Fill, from: u32, owner: usize) {
     if matches!(fill, Fill::Made) {
         return;
     }
     let frame = crate::frame::current();
     with_objects(|o| {
         let p = o.filled.entry(address).or_default();
+        p.owner = owner;
         p.fill = fill;
         p.told = true;
         p.from = from;
@@ -4185,7 +4262,11 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    if cfg!(feature = "diagnostics") && with_objects(|o| o.video_set(VideoSet {
+        player,
+        set,
+        planes: planes.iter().map(|&(_, at)| windows.bound(at) as u64).collect(),
+    })) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -4510,7 +4591,14 @@ pub(crate) fn take() -> Option<Drained> {
         filled_watch();
     }
     let (pending, mut mirrors, unbind, mut remakes) = loop {
+        let mut idle = None;
         let taken = with_queue(|q| {
+            if let Some(last) = q.last_cut && q.spares.len() >= SPARES {
+                idle = trim_idle(&mut q.arena, q.spares.len(), last.elapsed());
+                if idle.is_some() {
+                    q.last_cut = None;
+                }
+            }
             let unread: Vec<_> = q.uploads.iter()
                 .filter(|p| p.late.state().pending())
                 .map(|p| p.late.clone())
@@ -4529,6 +4617,7 @@ pub(crate) fn take() -> Option<Drained> {
                 std::mem::take(&mut q.remakes),
             )))
         });
+        drop(idle); // COM release outside QUEUE, even on an empty submission.
         match taken {
             Ok(taken) => break taken?,
             Err(unread) => {
@@ -6517,6 +6606,73 @@ mod filled_tests {
         assert_eq!(shown_from_levels(2, 11, 12), 11);
         // Past the host texture's levels: as before.
         assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn workers_keep_only_small_scratch_after_a_large_read() {
+        let workers: Vec<_> = (0..4).map(|_| std::thread::spawn(|| {
+            let data = [0x5au8; 64];
+            let runs = [(0, data.len() as u64)];
+            for size in [WARM_READ * 8, data.len()] {
+                let (bytes, missing) = with_runs(data.as_ptr() as u64, size, &runs, Reader::Thread, |read| {
+                    assert_eq!(read.len(), size);
+                    read[..data.len()].to_vec()
+                });
+                assert_eq!(bytes, data);
+                assert_eq!(missing, 0);
+                READ.with(|read| assert!(read.borrow().capacity() <= WARM_READ));
+            }
+        })).collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn idle_arena_trimming_leaves_two_warm_buffers_and_live_cuts() {
+        let cut = Arc::new(42);
+        let mut arena = Some(cut.clone());
+        assert!(trim_idle(&mut arena, SPARES - 1, ARENA_IDLE).is_none());
+        assert!(trim_idle(&mut arena, SPARES, ARENA_IDLE - std::time::Duration::from_millis(1)).is_none());
+        let retired = trim_idle(&mut arena, SPARES, ARENA_IDLE).unwrap();
+        assert!(arena.is_none());
+        assert!(Arc::ptr_eq(&retired, &cut));
+        drop(retired);
+        assert_eq!(Arc::strong_count(&cut), 1);
+    }
+
+    #[test]
+    fn release_keeps_other_owners_and_clears_only_the_released_plane_range() {
+        let mut objects = Objects::default();
+        for address in [9, 10, 12, 20] {
+            objects.filled.insert(address, Filled { owner: address as usize, told: true, ..Default::default() });
+        }
+        let video = |player, at| VideoSet { player, set: 2, planes: smallvec::smallvec![at] };
+        assert!(!objects.video_set(video(1, 10)));
+        assert!(objects.video_set(video(1, 10)));
+        objects.video_set(video(2, 12));
+        objects.video_set(video(3, 20));
+        objects.open.insert(99, Open::default());
+        objects.release_object(99, Some(10));
+        assert!(objects.open.is_empty());
+        assert!(objects.filled[&10].told);
+        assert_eq!(objects.last_set.len(), 3);
+        objects.release_object(10, Some(10));
+        assert!(!objects.filled.contains_key(&10));
+        assert_eq!(objects.last_set.len(), 2);
+        objects.release_range(10, 20);
+        assert_eq!(objects.filled.keys().copied().collect::<Vec<_>>(), [9, 20]);
+        assert_eq!(objects.last_set.len(), 1);
+        assert_eq!(objects.last_set[0].player, 3);
+        for player in 4..1000 {
+            objects.video_set(video(player, 0));
+        }
+        assert_eq!(objects.last_set.len(), 64);
     }
 }
 
