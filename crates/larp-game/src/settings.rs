@@ -993,7 +993,17 @@ pub const SETTINGS: &[Setting] = &[
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
-    untested("tree_tessellation_enabled", "Tree tessellation", "Tessellation of trees.", 0x5cc, Kind::Bool, SWITCH, When::Now),
+    // Restart-only after larp-more-better (GPL-3.0-or-later): a live toggle
+    // corrupts tree geometry. The default (the title's) is left alone.
+    untested(
+        "tree_tessellation_enabled",
+        "Tree tessellation",
+        "Tessellation of trees. Off can reduce tree flicker and GPU load; needs a restart.",
+        0x5cc,
+        Kind::Bool,
+        SWITCH,
+        When::Start("tessellation changes require a restart to avoid geometry corruption"),
+    ),
     untested("imposter_quality", "Imposter quality", "Quality of imposters (flat stand-ins for distant objects).", 0x5d0, Kind::I32, QUALITY, When::Now),
     untested("vehicle_lod_bias", "Vehicle detail bias", "Detail bias of vehicles.", 0x5d4, Kind::F32, &[c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
@@ -1212,6 +1222,20 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn tree_tessellation_takes_effect_at_the_next_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
+        assert_eq!(s.when, When::Start("tessellation changes require a restart to avoid geometry corruption"));
+        assert_eq!(s.page, Page::Untested);
+        assert_eq!(s.choices, SWITCH);
+        assert_eq!(s.target, Target::Field { at: 0x5cc, kind: Kind::Bool });
+        // The title's own value stays the default: no layer default, no launch-only switch.
+        assert_eq!(s.target.layer_default(), None);
+        assert!(!s.at_launch());
+        assert!(s.about.contains("flicker") && s.about.contains("restart"));
+        assert!(lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! the last second (with the rate frame generation presents at, while it
 //! runs, in brackets after the title's) and a graph of the last frames'
 //! times, the same pair
-//! for the slowest hundredth and thousandth of the last minute's frames and
-//! for its longest frame, how busy the card is and what a frame copies, how
+//! for the slowest hundredth and thousandth of the last minute's gameplay
+//! frames and for its longest frame (loading screens, pauses and the warm-up
+//! after them left out: [`StallFilter`]), how busy the card is and what a frame copies, how
 //! busy the processors are (this process and the whole PC), the
 //! process's and the card's memory (VRAM use, streaming target and DXGI
 //! budget), what of the card's memory each of the layer's
@@ -308,6 +309,53 @@ fn cpu_percent() -> Option<CpuPercentages> {
     last.1
 }
 
+/// A frame this long is a loading or pause stall, not gameplay.
+const STALL_MS: f32 = 500.0;
+/// Fewer host draws than this in a frame: a loading screen or a menu.
+const LOADING_DRAWS: u64 = 20;
+/// Frames after a stall (shader and streaming warm-up) left out of the lows.
+const WARMUP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Which frames count toward the 1% / 0.1% lows and the longest frame: a
+/// loading screen or pause (a frame of [`STALL_MS`] or more, or one of fewer
+/// than [`LOADING_DRAWS`] draws once the world has drawn) and the
+/// [`WARMUP`] after it do not, so the lows show gameplay smoothness instead
+/// of a minute poisoned by a load. After larp-more-better (GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct StallFilter {
+    warm_until: Option<std::time::Instant>,
+    /// A frame drew the world: the draw count is a usable loading signal.
+    seen_world: bool,
+}
+
+impl StallFilter {
+    /// Whether a frame of `ms` (with `draws` host draws, `None` unknown)
+    /// ending at `now` counts toward the lows.
+    pub(super) fn keep(&mut self, now: std::time::Instant, ms: f32, draws: Option<u64>) -> bool {
+        let loading = match draws {
+            Some(n) if n >= LOADING_DRAWS => {
+                self.seen_world = true;
+                false
+            }
+            Some(_) => self.seen_world,
+            None => false,
+        };
+        if ms >= STALL_MS || loading {
+            self.warm_until = Some(now + WARMUP);
+            return false;
+        }
+        self.warm_until.is_none_or(|until| now >= until)
+    }
+}
+
+/// The frame generation row's value: the backend, the multiplier measured
+/// from what was presented over the title's own rate, and the presented rate.
+fn frame_gen_value(backend: &str, presented: f64, title: f64) -> Option<String> {
+    // Real multipliers are 2x to 4x; the clamp keeps an odd window in the row.
+    (title > 0.0 && presented > 0.0)
+        .then(|| format!("{backend} {:.1}x  {presented:.0} fps", (presented / title).clamp(0.0, 9.9)))
+}
+
 pub(crate) use sampler::frame;
 pub(super) use sampler::{drawn, off_present};
 
@@ -355,7 +403,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, StallFilter, TOGGLES, frame_gen_value, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -385,6 +433,13 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// The last minute's gameplay frames for the lows ([`StallFilter`]),
+        /// oldest first, and their sum.
+        lows: VecDeque<f32>,
+        lows_ms: f32,
+        stalls: StallFilter,
+        /// The host's draws so far at the last frame.
+        drawn: u64,
     }
 
     impl Sampler {
@@ -397,6 +452,22 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                lows: VecDeque::new(),
+                lows_ms: 0.0,
+                stalls: StallFilter::default(),
+                drawn: crate::draw::drawn(),
+            }
+        }
+
+        /// Notes a frame of `ms` with `draws` host draws for the lows.
+        fn note_low(&mut self, now: Instant, ms: f32, draws: Option<u64>) {
+            if !self.stalls.keep(now, ms, draws) {
+                return;
+            }
+            self.lows.push_back(ms);
+            self.lows_ms += ms;
+            while self.lows.len() > 1 && self.lows_ms - self.lows[0] >= LOWS_OVER_MS {
+                self.lows_ms -= self.lows.pop_front().unwrap_or(0.0);
             }
         }
 
@@ -415,6 +486,10 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.lows.clone_from(&from.lows);
+            self.lows_ms = from.lows_ms;
+            self.stalls = from.stalls;
+            self.drawn = from.drawn;
         }
     }
 
@@ -578,6 +653,12 @@ mod sampler {
             while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
+            let drawn = crate::draw::drawn();
+            let draws = drawn.checked_sub(s.drawn);
+            s.drawn = drawn;
+            s.note_low(now, ms, draws);
+        } else {
+            s.drawn = crate::draw::drawn();
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
@@ -727,6 +808,11 @@ mod sampler {
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let backend = if xess.is_some() {
+                "XeSS"
+            } else {
+                crate::dlssfg::running().map_or("FG", crate::dlssfg::Generator::name)
+            };
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
@@ -746,6 +832,7 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let title_rate = if n > 0 { f64::from(n) * 1000.0 / f64::from(sum) } else { 0.0 };
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -769,7 +856,7 @@ mod sampler {
             }
             let limiter = super::super::advisor::latest();
             if Size::of(self.toggles) == Size::Simple {
-                if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
+                if let Some([one, _, _]) = super::frame_lows(self.lows.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
@@ -802,7 +889,7 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            if let Some([one, tenth, longest]) = super::frame_lows(self.lows.iter().copied()) {
                 rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 rows.push(line("0.1% low", rate_and_time(tenth), Tone::Value));
                 rows.push(line("longest", rate_and_time(longest), Tone::Dim));
@@ -810,6 +897,11 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            // Frame generation: what presents it, the multiplier it reaches
+            // (presented over the title's rate, as measured) and the rate shown.
+            if let Some(value) = shown.and_then(|shown| frame_gen_value(backend, shown, title_rate)) {
+                rows.push(line("frame gen", value, Tone::Rgb(super::super::ok_rgb())));
             }
             if let Some(d) = limiter {
                 limiter_rows(&mut rows, &d);
@@ -949,6 +1041,41 @@ mod sampler {
             s.times.clone_from(&s.minute);
             let panel = s.panel();
             assert_eq!(panel.rows[0].spans[0].text, "40");
+        }
+
+        #[test]
+        fn lows_leave_out_loading_stalls_and_their_warm_up() {
+            let t0 = Instant::now();
+            let mut s = Sampler::new(Size::Simple as u32, t0);
+            let mut at = t0;
+            let feed = |s: &mut Sampler, at: &mut Instant, ms: f32, draws: u64, n: usize| {
+                for _ in 0..n {
+                    *at += Duration::from_secs_f32(ms / 1000.0);
+                    s.note_low(*at, ms, Some(draws));
+                }
+            };
+            feed(&mut s, &mut at, 10.0, 2000, 300);
+            // A loading screen: few draws, then a 3 s stall, then warm-up hitches.
+            feed(&mut s, &mut at, 16.0, 3, 200);
+            feed(&mut s, &mut at, 3000.0, 0, 1);
+            feed(&mut s, &mut at, 40.0, 2000, 40);
+            // Gameplay again after the warm-up.
+            feed(&mut s, &mut at, 10.0, 2000, 300);
+            // Both gameplay stretches, less the 2 s warm-up after the stall
+            // (the 40 ms hitches and the first few gameplay frames).
+            assert!((555..=565).contains(&s.lows.len()), "{}", s.lows.len());
+            assert!(s.lows.iter().all(|&ms| ms == 10.0));
+            let [one, tenth, longest] = super::super::frame_lows(s.lows.iter().copied()).unwrap();
+            assert_eq!([one, tenth, longest], [10.0; 3]);
+        }
+
+        #[test]
+        fn frame_gen_row_shows_measured_multiplier_and_fits() {
+            assert_eq!(frame_gen_value("DLSS", 240.0, 60.0).as_deref(), Some("DLSS 4.0x  240 fps"));
+            assert_eq!(frame_gen_value("XeSS", 119.0, 60.0).as_deref(), Some("XeSS 2.0x  119 fps"));
+            assert_eq!(frame_gen_value("FSR", 120.0, 0.0), None);
+            let widest = frame_gen_value("DLSS", 9999.0, 1.0).unwrap();
+            assert!("frame gen".len() + 1 + widest.len() <= COLUMNS as usize, "{widest}");
         }
 
         #[test]
