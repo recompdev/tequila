@@ -948,6 +948,7 @@ fn said(call: &'static str, result: i32) {
 
 /// A mode-only caller can supply the explicit frame-rate override. Use
 /// the settings parser's range and the clock's nearest-microsecond rule.
+#[allow(dead_code)]
 fn override_interval_us(fps: Option<&str>) -> u32 {
     match fps.and_then(|s| s.trim().parse::<u32>().ok()) {
         Some(n @ 1..=1000) => (1_000_000 + n / 2) / n,
@@ -955,6 +956,7 @@ fn override_interval_us(fps: Option<&str>) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn reflex_mode(mode: u32) -> bool {
     let fps = std::env::var("LARP_FRAME_RATE").ok();
     reflex_mode_with_limit(mode, override_interval_us(fps.as_deref()))
