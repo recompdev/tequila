@@ -159,11 +159,13 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 }
 
 /// Keys from superseded placements only. As in slotfree, allow three submit
-/// frames for lists recorded before a reset to reach the queues. The host
-/// must still drain those queues before changing any shader-visible slot.
+/// frames for lists recorded before a reset to reach the queues. Capture
+/// the submission boundary once, after that grace, so later work can overlap.
 #[derive(Default)]
 struct ResetViews {
     after: u64,
+    after_submission: u64,
+    captured: bool,
     keys: HashSet<u64>,
 }
 
@@ -173,11 +175,19 @@ impl ResetViews {
             self.keys.extend(layout.released.drain(..));
             // Rapid successive resets share a pass after the last one's grace period.
             self.after = self.after.max(frame.saturating_add(3));
+            self.captured = false;
         }
     }
 
     fn take(&mut self, frame: u64, (started, finished): (u64, u64)) -> Option<HashSet<u64>> {
-        if self.keys.is_empty() || frame < self.after || started != finished {
+        if self.keys.is_empty() || frame < self.after {
+            return None;
+        }
+        if !self.captured {
+            self.after_submission = started;
+            self.captured = true;
+        }
+        if finished < self.after_submission {
             return None;
         }
         Some(std::mem::take(self).keys)
@@ -192,8 +202,20 @@ pub(crate) fn reset_due() -> bool {
     after != 0 && crate::frame::current() >= after
 }
 
-/// Under the submission lock after settling. Another reset may have
-/// extended the wait since reset_due, so recheck while taking the keys.
+fn overdue(after: u64, frame: u64) -> bool {
+    after != 0 && frame >= after.saturating_add(8)
+}
+
+pub(crate) fn reset_overdue() -> bool {
+    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let after = RESET_AFTER.load(Acquire);
+    let frame = crate::frame::current();
+    overdue(after, frame)
+        || (after != 0 && frame >= after && !*DEFER.get_or_init(|| crate::optimization("LARP_DEFER_POOL_RESET")))
+}
+
+/// Under the submission lock. Another reset may have extended the wait
+/// since reset_due, so recheck while taking the keys.
 pub(crate) fn reset_views() -> Option<HashSet<u64>> {
     let mut g = state();
     let keys = g.as_mut()?.reset.take(crate::frame::current(), crate::host::submissions())?;
@@ -612,9 +634,9 @@ impl AliasPolicy {
         shares
     }
 
-    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, protected_bytes: u64) -> bool {
         !self.automatic || memory.is_some_and(|f| {
-            bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
+            protected_bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
 }
@@ -938,10 +960,11 @@ fn try_layout(
     };
     let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
     if protected_bytes != 0 && policy.automatic {
-        let bytes = placed.iter().map(|there| heap_size(there).0).sum::<u64>();
+        // The shared layout also needs the base pool. Charge isolation
+        // only for its protected members, an upper bound on the extra cost.
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, bytes) {
-            tracing::info!(bytes, ?memory, "alias pool: isolated layout cannot confirm streaming headroom");
+        if !policy.fits(memory, protected_bytes) {
+            tracing::warn!(protected_bytes, ?memory, "alias pool: insufficient headroom for R11G11B10 isolation");
             return Err(Why::NoHeap);
         }
     }
@@ -1544,8 +1567,22 @@ mod reset_tests {
         reset.add(&mut layout(1, 42), 2, 10);
         assert!(reset.take(12, (50, 50)).is_none());
         assert!(reset.take(13, (60, 59)).is_none());
-        assert_eq!(reset.take(14, (60, 60)), Some(HashSet::from([42])));
+        assert_eq!(reset.take(14, (72, 60)), Some(HashSet::from([42])));
         assert!(reset.take(15, (61, 61)).is_none());
+    }
+
+    #[test]
+    fn reset_recaptures_after_a_second_grace_and_bounds_the_fallback() {
+        let mut reset = ResetViews::default();
+        reset.add(&mut layout(1, 1), 2, 10);
+        assert!(reset.take(13, (70, 60)).is_none());
+        reset.add(&mut layout(2, 2), 3, 14);
+        assert!(reset.take(16, (80, 80)).is_none());
+        assert!(reset.take(17, (91, 80)).is_none());
+        assert!(!overdue(reset.after, 24));
+        assert!(overdue(reset.after, 25));
+        assert!(!overdue(0, 25));
+        assert_eq!(reset.take(25, (99, 91)), Some(HashSet::from([1, 2])));
     }
 
     #[test]
@@ -1930,6 +1967,18 @@ mod alias_policy_tests {
             assert_eq!(shares[1][2], partial);
             assert!(shares[3].iter().all(|&v| !v));
         }
+    }
+
+    #[test]
+    fn tight_headroom_covers_format_26_even_when_the_pool_is_larger() {
+        let auto = AliasPolicy::new(None, None, None);
+        let mut memory = Figures { system: 8 << 30, budget: 7 << 30, used: 0 };
+        memory.used = memory.target() - memory.reserve() - (96 << 20);
+        let members = [(26, 64u64 << 20), (28, 512 << 20)];
+        let protected = members.iter().filter(|(f, _)| auto.own.contains(f)).map(|m| m.1).sum();
+        assert_eq!(protected, 64 << 20);
+        assert!(auto.fits(Some(memory), protected));
+        assert!(!auto.fits(Some(memory), members.iter().map(|m| m.1).sum()));
     }
 
     #[test]
