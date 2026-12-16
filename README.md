@@ -21,7 +21,6 @@
 
 ## What's New in Tequila 0.3.0 (`v0.3.0`)
 
-- **DLSS Frame Generation no longer capped at 60 fps:** the Reflex frame limit now stands down while DLSS FG is active, and Reflex marker-based pacing is not used under FG. Before this fix, FG ×4 showed 60 fps (15 fps rendered) and ×3 showed 60 fps (20 fps rendered).
 - **Smoother frame times:** five waves of work on submission, streaming, memory and pacing. On the reference test (RTX 4080 16 GB, i9-12900K, native 4K, hardware RT, 150 % draw distance, no upscaler or FG), stutters went from 220 to 109 in the driving route and from 185 to 103 in the gunfight route, and gunfight frame-time jitter (p95) went from 13.97 ms to 5.64 ms. Some numbers got worse (see [CHANGELOG.md](CHANGELOG.md)); other hardware was not measured.
 - **Lower memory and VRAM use:** pipelines that are never drawn are released after compiling (`LARP_KEEP_GRAPHICS_PIPELINES=drawn` is the new default), idle heaps are trimmed and compacted, and tiled pool heaps no longer hold a minimum reserve. About 485 MiB less VRAM in the steady scene on the reference test.
 - **Visual fixes:** foliage, split lighting, water, shadow atlas and several shader fixes; blue artifacts from pool heaps fixed.
