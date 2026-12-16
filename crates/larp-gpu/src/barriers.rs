@@ -479,7 +479,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::optimization("VODKA_SCOPED_BARRIERS"))
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -3592,6 +3592,12 @@ mod copy_source_layout_tests {
                 assert!(sequence.next().is_none());
             }
         }
+    }
+
+    #[test]
+    fn scoped_barriers_default_on_and_follow_runtime_override() {
+        let value = std::env::var("VODKA_SCOPED_BARRIERS").unwrap_or_default();
+        assert_eq!(scoped_barriers(), !matches!(value.trim().to_lowercase().as_str(), "0" | "off" | "false" | "no"));
     }
 
     #[test]

@@ -512,7 +512,7 @@ impl CopyBatch {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
-                    crate::residency::execute(&host.copy_queue, &[Some((*list).clone())]);
+                    crate::residency::execute_ungated(&host.copy_queue, &[Some((*list).clone())]);
                     Ok(())
                 })
             };
@@ -917,6 +917,7 @@ fn sweep() {
     tick();
     // Staged views, every few frames (`crate::descriptor::stage`).
     crate::descriptor::stage::sweep();
+    crate::resource::sweep_placed();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -8094,10 +8095,19 @@ fn coalesce_sends() -> bool {
 fn early_sends_signal() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_EARLY_SENDS_SIGNAL").is_some_and(|v| v == "1")
+        crate::enabled_by_default("LARP_EARLY_SENDS_SIGNAL")
             && crate::queues::for_kind(D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32)
                 == crate::queues::COMPUTE
     })
+}
+
+fn mip_transition_needed(before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> bool {
+    // A loaded mip can be read by shaders and copied at the same time.
+    before != after && !(after == D3D12_RESOURCE_STATE_COPY_SOURCE && before.0 & after.0 != 0)
+}
+
+fn mip_needs_wait(changed: bool, ready: bool, exposed: bool) -> bool {
+    changed && (ready || exposed)
 }
 
 fn split_sends(enabled: bool, uploads: usize, lists: usize, ends: &[usize]) -> bool {
@@ -8728,6 +8738,15 @@ impl Host {
         self.readback_up_send(number, owned, coalesce);
     }
 
+    /// For immediate sends layer_close snapshots the waits. Coalesced
+    /// layers instead join the residency gate when the batch is submitted.
+    fn close_graphics_layer(&self, list: &ID3D12GraphicsCommandList, ahead: bool) {
+        if ahead {
+            crate::residency::gate(&self.queues[crate::queues::GRAPHICS], Some(crate::queues::GRAPHICS));
+        }
+        crate::cardzones::layer_close(list);
+    }
+
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
         if owned.is_empty() {
             return;
@@ -8768,13 +8787,13 @@ impl Host {
                         list.ResourceBarrier(&to_common);
                     }
                 }
-                crate::cardzones::layer_close(&list);
+                self.close_graphics_layer(&list, ahead);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce {
                         batch.push(list.cast()?);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     }
                     Ok(())
                 })?;
@@ -8935,13 +8954,13 @@ impl Host {
                         ..Default::default()
                     }]);
                 }
-                crate::cardzones::layer_close(&list);
+                self.close_graphics_layer(&list, ahead);
                 list.Close()?;
                 if let Some(batch) = prelude {
                     batch.push(list.cast()?);
                     batch.heap_scatter = Some(scatter);
                 } else {
-                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     scatter.signal(self);
                 }
                 Ok(())
@@ -9142,9 +9161,6 @@ impl Host {
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
         if !textures.is_empty() {
-            // These textures may be named by views in heaps, which are
-            // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -9156,6 +9172,7 @@ impl Host {
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
+            self.texture_upload(crate::queues::SEND_EVENT_TEXTURES, !to_copy.is_empty());
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
             // SAFETY: the list's last submission finished; live textures and
@@ -9186,13 +9203,13 @@ impl Host {
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
                     }
-                    crate::cardzones::layer_close(&list);
+                    self.close_graphics_layer(&list, ahead);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         if let Some(batch) = coalesce {
                             batch.push(list.cast()?);
                         } else {
-                            crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         }
                         Ok(())
                     })?;
@@ -9255,6 +9272,7 @@ impl Host {
             hosted: std::sync::Arc<Hosted>,
             texture: ID3D12Resource,
             state: D3D12_RESOURCE_STATES,
+            changed: bool,
         }
         // Keep the Arc pointer identity used by the batch index (larpcity #4404).
         fn find(
@@ -9278,18 +9296,19 @@ impl Host {
                         hosted: hosted.clone(),
                         texture,
                         state,
+                        changed: false,
                     })
                 },
             )
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
+            if mip_transition_needed(seen[i].state, state) {
+                seen[i].changed = true;
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
                 seen[i].state = state;
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
@@ -9421,6 +9440,10 @@ impl Host {
                     });
                 };
                 for (at, &rop) in resolved.iter().enumerate() {
+                    // A write can conflict even when no transition was needed.
+                    let (ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. }
+                        | ResolvedOp::Copy { into, .. }) = rop;
+                    seen[into].changed = true;
                     match rop {
                         ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                             if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
@@ -9462,13 +9485,16 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                crate::cardzones::layer_close(&list);
+                self.texture_upload(crate::queues::SEND_MIP_HANDLES, seen.iter().any(|s| {
+                    mip_needs_wait(s.changed, s.hosted.ready(), s.hosted.exposed())
+                }));
+                self.close_graphics_layer(&list, ahead);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce.as_deref_mut() {
                         batch.push(list.cast()?);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     }
                     Ok(())
                 })?;
@@ -9601,13 +9627,13 @@ impl Host {
                         list7.Barrier(&[group]);
                     }
                 }
-                crate::cardzones::layer_close(&list);
+                self.close_graphics_layer(&list, ahead);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     if let Some(batch) = coalesce {
                         batch.push(list.cast()?);
                     } else {
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     }
                     Ok(())
                 })?;
@@ -9823,10 +9849,12 @@ impl Host {
         if prelude.heap_scatter.is_some() {
             self.behind_copies(crate::queues::GRAPHICS);
         }
+        let graphics = &self.queues[crate::queues::GRAPHICS];
+        crate::residency::gate(graphics, Some(crate::queues::GRAPHICS));
         crate::cardzones::layers_flush_prepended(self, crate::queues::GRAPHICS);
         crate::submitzones::host(|| {
             // SAFETY: closed lists and our graphics queue.
-            unsafe { crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &prelude.lists) };
+            unsafe { graphics.ExecuteCommandLists(&prelude.lists) };
         });
         prelude.lists.clear();
         self.card_sent(crate::queues::GRAPHICS);
@@ -10042,10 +10070,10 @@ impl Host {
                             list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                         }
                     }
-                    crate::cardzones::layer_close(list);
+                    self.close_graphics_layer(list, true);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -10079,10 +10107,10 @@ impl Host {
                     for c in &copies {
                         list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
-                    crate::cardzones::layer_close(list);
+                    self.close_graphics_layer(list, true);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
                     Ok(())
@@ -11054,10 +11082,11 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            crate::residency::gate(&self.queues[queue], Some(queue));
             crate::cardzones::sending(self, queue);
             let lists = typed_for_queue(queue, lists);
             // SAFETY: closed lists and our queue, each of its type.
-            unsafe { crate::residency::execute(&self.queues[queue], &lists) };
+            unsafe { self.queues[queue].ExecuteCommandLists(&lists) };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -11093,10 +11122,11 @@ impl Host {
         for action in actions {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
+                    crate::residency::gate(&self.queues[queue], Some(queue));
                     crate::cardzones::sending(self, queue);
                     let group = typed_for_queue(queue, &lists[a..b]);
                     // SAFETY: closed lists and our queue, each of its type.
-                    unsafe { crate::residency::execute(&self.queues[queue], &group) };
+                    unsafe { self.queues[queue].ExecuteCommandLists(&group) };
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -11154,6 +11184,17 @@ impl Host {
             return None;
         }
         Some(f(&flights, waited))
+    }
+
+    /// New destinations and simultaneous reads have no previous compute
+    /// users to wait for. Future compute must still wait for these uploads.
+    fn texture_upload(&self, kind: usize, conflict: bool) {
+        static OVERLAP: OnceLock<bool> = OnceLock::new();
+        if conflict || !*OVERLAP.get_or_init(|| crate::optimization("LARP_UPLOAD_OVERLAP")) {
+            self.graphics_send(kind, |_| false);
+        } else {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -11682,12 +11723,16 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         tick();
         if crate::poolheap::reset_due() {
-            // A frame count alone says nothing about GPU completion. Drain
-            // both queues once per reset, under the submission lock, before
-            // touching descriptors or starting this submission. No pool,
-            // view or slot lock is held while waiting for the relay.
-            self.settle(&mut submitted, WHY_SYNC);
-            if let Some(keys) = crate::poolheap::reset_views() {
+            // Later submissions do not name superseded slots. Only drain
+            // if the original boundary still hasn't landed after eight frames.
+            let keys = crate::poolheap::reset_views().or_else(|| {
+                if !crate::poolheap::reset_overdue() {
+                    return None;
+                }
+                self.settle(&mut submitted, WHY_SYNC);
+                crate::poolheap::reset_views()
+            });
+            if let Some(keys) = keys {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
                 tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
             }
@@ -15761,13 +15806,18 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
+
+fn plain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(BUFFERS.into()).clamp(2, 4) as u32
+}
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        static COUNT: OnceLock<u32> = OnceLock::new();
+        *COUNT.get_or_init(|| plain_buffers(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
     }
 }
 
@@ -20021,7 +20071,39 @@ mod in_air_seqlock_tests {
 
 #[cfg(test)]
 mod prelude_sends_tests {
-    use super::prepend_batch;
+    use super::{plain_buffers, prepend_batch, split_sends};
+
+    #[test]
+    fn swap_count_defaults_to_three_and_clamps_overrides() {
+        for (raw, count) in [(None, 3), (Some("auto"), 3), (Some("-1"), 2), (Some(" 2 "), 2), (Some("5"), 4)] {
+            assert_eq!(plain_buffers(raw), count);
+        }
+    }
+
+    #[test]
+    fn early_signal_only_splits_uploads_before_a_nonempty_group() {
+        assert!(split_sends(true, 1, 2, &[]));
+        assert!(split_sends(true, 2, 3, &[1]));
+        assert!(!split_sends(true, 1, 2, &[0]));
+        assert!(!split_sends(true, 0, 2, &[]));
+        assert!(!split_sends(false, 1, 2, &[]));
+    }
+
+    #[test]
+    fn loaded_mip_reads_preserve_shader_access_and_only_shared_changes_wait() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use super::{mip_transition_needed, mip_needs_wait};
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        assert!(!mip_transition_needed(read | src, src));
+        assert!(mip_transition_needed(read, src));
+        assert!(mip_transition_needed(src, read | src));
+        assert!(mip_transition_needed(read | src, D3D12_RESOURCE_STATE_COPY_DEST));
+        assert!(!mip_needs_wait(false, true, true));
+        assert!(!mip_needs_wait(true, false, false));
+        assert!(mip_needs_wait(true, false, true));
+        assert!(mip_needs_wait(true, true, false));
+    }
 
     #[test]
     fn prepend_batch_preserves_order_and_shifts_group_ends() {

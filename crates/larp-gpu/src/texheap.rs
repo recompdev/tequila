@@ -101,7 +101,7 @@ const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
-fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>, adapter: u64) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
@@ -113,6 +113,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
             BLOCK_COMPACT
         }
         Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        None if adapter != 0 && adapter < 10 << 30 => BLOCK_COMPACT,
         _ => BLOCK,
     }
 }
@@ -144,7 +145,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let figures = crate::cardmem::figures();
+    let adapter = if figures.is_none() && crate::cardmem::small_card_headroom() { host.adapter_memory() } else { 0 };
+    let block = select_block_size(override_mb.as_deref(), figures, adapter);
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -312,8 +315,14 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// thins textures then.
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    let tight = card_over && crate::cardmem::small_card_headroom() && crate::cardmem::tight_budget();
+    enough_slack(heaps, taken, block, card_over, tight)
+}
+
+fn enough_slack(heaps: u64, taken: u64, block: u64, card_over: bool, tight: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    let blocks = if tight && card_over { 2 } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free >= block * blocks && (card_over || free >= heaps.div_ceil(4))
 }
 
 /// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
@@ -411,7 +420,7 @@ mod tests {
         assert!(!super::compaction_wanted(heaps, taken, B, false));
         assert!(super::compaction_wanted(heaps, taken, B, true));
         // The allocator's own slack is never moved for.
-        assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
+        assert!(!super::enough_slack(40 * B, 38 * B, B, true, false));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
@@ -493,20 +502,32 @@ mod tests {
     }
 
     #[test]
+    fn tight_budget_compacts_two_blocks_only_under_pressure() {
+        let b = BLOCK_COMPACT;
+        assert!(enough_slack(40 * b, 38 * b, b, true, true));
+        assert!(!enough_slack(40 * b, 38 * b, b, true, false));
+        assert!(!enough_slack(4 * b, 2 * b, b, false, true));
+        assert!(!enough_slack(40 * b, 39 * b, b, true, true));
+    }
+
+    #[test]
     fn streaming_blocks_require_budget_and_headroom() {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
-        assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, None, 0), BLOCK);
+        assert_eq!(select_block_size(None, None, 8 * GIB), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, None, 10 * GIB), BLOCK);
+        assert_eq!(select_block_size(Some("128"), None, 8 * GIB), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(7 * GIB, GIB), 0), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(10 * GIB - 1, 0), 0), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(10 * GIB, 0), 0), BLOCK);
+        assert_eq!(select_block_size(None, card(12 * GIB, 0), 0), BLOCK);
+        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0), 0), BLOCK_STREAMING);
         for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
-            assert_eq!(select_block_size(None, card(budget, used)), expected);
-            assert_eq!(select_block_size(None, card(budget, used + 1)), BLOCK_COMPACT);
-            assert_eq!(select_block_size(None, card(budget, budget + 1)), BLOCK_COMPACT);
+            assert_eq!(select_block_size(None, card(budget, used), 0), expected);
+            assert_eq!(select_block_size(None, card(budget, used + 1), 0), BLOCK_COMPACT);
+            assert_eq!(select_block_size(None, card(budget, budget + 1), 0), BLOCK_COMPACT);
         }
     }
 
@@ -519,7 +540,7 @@ mod tests {
             system: 11175 << 20,
             used: 1295 << 20,
         };
-        let block = select_block_size(None, Some(launch));
+        let block = select_block_size(None, Some(launch), 0);
         assert_eq!(block, BLOCK);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true));
         assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true));
@@ -529,11 +550,11 @@ mod tests {
     fn explicit_block_size_takes_precedence_over_budget() {
         let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
         let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
-        assert_eq!(select_block_size(Some("auto"), None), BLOCK);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some(" 8 "), roomy, 0), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), small, 0), 256 << 20);
+        assert_eq!(select_block_size(Some("128"), None, 0), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("auto"), None, 0), BLOCK);
+        assert_eq!(select_block_size(Some("7"), small, 0), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), roomy, 0), BLOCK_STREAMING);
     }
 }

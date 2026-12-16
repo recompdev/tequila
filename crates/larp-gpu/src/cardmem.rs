@@ -681,10 +681,19 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Reserve placement headroom for reconstruction, frame generation and warp.
 fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
+        || (small_card_headroom() && extra_upscaler(crate::dlss::nr::epoch(), crate::framewarp::active(), crate::xefg::on()))
+}
+
+fn extra_upscaler(nr_epoch: u64, warp: bool, xefg: bool) -> bool {
+    nr_epoch != 0 || warp || xefg
+}
+
+pub(crate) fn small_card_headroom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_SMALL_CARD_HEADROOM"))
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -907,6 +916,15 @@ mod tests {
         assert_eq!((report.samples, report.over_target, report.at_budget, report.refused), (2, 1, 1, 15));
         assert_eq!(report.peak_used, 7 * GIB + 1, "a skipped sample does not reset the peak");
         assert_eq!(report.min_headroom_mb, Some(-1));
+    }
+
+    #[test]
+    fn nr_warp_and_xefg_each_reserve_small_card_headroom() {
+        let budget = 7 << 30;
+        assert!(!extra_upscaler(0, false, false));
+        for active in [extra_upscaler(1, false, false), extra_upscaler(0, true, false), extra_upscaler(0, false, true)] {
+            assert_eq!(placement_cap(budget, active) + UPSCALER_ROOM, placement_cap(budget, false));
+        }
     }
 
     #[test]
