@@ -2193,7 +2193,6 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let_go_idle_with(
         &LOOSE,
         &CARDED,
@@ -2205,16 +2204,108 @@ pub(crate) fn let_go_idle() {
         |s, idle_ms| {
             !s.owned
                 && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                && crate::host::references(&s.buffer) == 1
-                // An off-grid descriptor can keep just an alias alive.
-                && s.lines.as_ref().is_none_or(|lines| {
-                    lines.made.try_lock().is_ok_and(|made| {
-                        made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
-                    })
-                })
+                && unreferenced(s)
         },
         retire_idle,
     );
+}
+
+/// The frames a window goes unasked before it is let go
+/// ([`let_go_idle`], [`unmapped`]).
+const IDLE_FRAMES: u64 = 4;
+
+/// Only the copy holds its host buffer: no descriptor slot views it (a slot
+/// keeps the buffer it views, `HostHeap::kept`), and none an alias of it.
+fn unreferenced(s: &Shadow) -> bool {
+    crate::host::references(&s.buffer) == 1
+        // An off-grid descriptor can keep just an alias alive.
+        && s.lines.as_ref().is_none_or(|lines| {
+            lines.made.try_lock().is_ok_and(|made| {
+                made.iter().all(|(_, alias)| crate::host::references(alias) == 1)
+            })
+        })
+}
+
+/// How long a window goes unasked before [`let_go_idle`] lets it go: the
+/// RAM-dependent time (`crate::host::ram_idle_ms`), at most
+/// [`CARD_PRESSED_IDLE_MS`] while the card's memory in use passes 60% of
+/// its budget (`crate::cardmem`; windows the CPU writes may be in it).
+fn idle_ms(available: Option<u64>) -> u64 {
+    idle_ms_on_card(crate::host::ram_idle_ms(available), crate::cardmem::figures())
+}
+
+/// See [`idle_ms`].
+const CARD_PRESSED_IDLE_MS: u64 = 3_000;
+
+fn idle_ms_on_card(idle_ms: u64, card: Option<crate::cardmem::Figures>) -> u64 {
+    match card {
+        Some(f) if f.budget != 0 && u128::from(f.used) * 10 > u128::from(f.budget) * 6 => idle_ms.min(CARD_PRESSED_IDLE_MS),
+        _ => idle_ms,
+    }
+}
+
+/// Title memory `[at, at + len)` went back to the streaming allocator
+/// (`crate::pager`, a release of GPU chunks; called once the allocator's
+/// locks are let go). The loose windows over it copy memory nothing maps
+/// any more, and the allocator's warm pool hands the freed addresses out
+/// first, so they are let go now rather than after the idle timeout: those
+/// within the range at once, those that only meet it once nothing asked for
+/// them for [`IDLE_FRAMES`] frames. The rest of [`let_go_idle`]'s
+/// conditions hold: only the table holds the copy (no list, pass or
+/// submission), only the copy its buffer ([`unreferenced`]), and a window
+/// of memory the GPU owns is kept. `LARP_SHADOW_UNMAP_DROP=0` turns it off.
+pub(crate) fn unmapped(at: u64, len: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if len == 0 || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_UNMAP_DROP", "let go of loose windows over unmapped memory") {
+        return;
+    }
+    let gone = take_unmapped(&LOOSE, &LONGEST_WINDOW, at, len, |s, within| {
+        !s.owned
+            && (within || crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, IDLE_FRAMES))
+            && unreferenced(s)
+    });
+    if !gone.is_empty() {
+        retire_idle(gone);
+    }
+}
+
+/// The windows of `loose` that meet `[at, at + len)` and `may_go` (told
+/// whether the window lies within the range), held by the table alone:
+/// taken out. Candidates are found under the shared lock and checked again
+/// under the exclusive one, as in [`let_go_idle_with`].
+fn take_unmapped<T>(
+    loose: &RwLock<BTreeMap<(u64, u64), Arc<T>>>,
+    longest: &AtomicU64,
+    at: u64,
+    len: u64,
+    may_go: impl Fn(&T, bool) -> bool,
+) -> Vec<Arc<T>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let within = |k: &(u64, u64)| k.0 >= at && k.0.saturating_add(k.1) <= end;
+    let candidates: Vec<_> = {
+        let map = loose.read().unwrap_or_else(|e| e.into_inner());
+        overlapping_windows(&map, at, end, longest)
+            .filter(|(k, s)| Arc::strong_count(s) == 1 && may_go(s, within(k)))
+            .map(|(k, _)| *k)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut map = loose.write().unwrap_or_else(|e| e.into_inner());
+    candidates
+        .into_iter()
+        .filter_map(|k| {
+            if map.get(&k).is_some_and(|s| Arc::strong_count(s) == 1 && may_go(s, within(&k))) {
+                map.remove(&k)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 // Adapted from ExzoTikStyle's LarpCity #6291, based on ZerefDragnee1l's #3987.
@@ -2244,7 +2335,7 @@ fn let_go_idle_with<T>(
     if !have_windows {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(available);
+    let idle_ms = idle_ms(available);
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
@@ -2615,7 +2706,8 @@ impl Shadow {
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed before or zeroed since its last buffer was destroyed
+    /// (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2636,10 +2728,13 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let (heap, offset, mut placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            // The range goes back to the heap when the host destroys the
+            // buffer, after every slot and list let go of it.
+            placed.attach(&buffer);
             slab = Some(placed);
             Some(buffer)
         });
@@ -6420,6 +6515,62 @@ mod idle_sweep_tests {
         );
         assert!(carded.lock().unwrap().is_empty());
         assert_eq!(loose.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn card_pressure_past_sixty_percent_shortens_the_idle_time() {
+        let card = |used, budget| Some(crate::cardmem::Figures { budget, system: budget, used });
+        const GIB: u64 = 1 << 30;
+        assert_eq!(idle_ms_on_card(10_000, None), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(6 * GIB, 10 * GIB)), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(6 * GIB + 1, 10 * GIB)), CARD_PRESSED_IDLE_MS);
+        assert_eq!(idle_ms_on_card(5_000, card(9 * GIB, 10 * GIB)), CARD_PRESSED_IDLE_MS);
+        // Shorter RAM-pressed times stand.
+        assert_eq!(idle_ms_on_card(2_000, card(9 * GIB, 10 * GIB)), 2_000);
+        // No budget: no pressure signal.
+        assert_eq!(idle_ms_on_card(10_000, card(9 * GIB, 0)), 10_000);
+        assert_eq!(idle_ms_on_card(10_000, card(u64::MAX, u64::MAX - 1)), CARD_PRESSED_IDLE_MS);
+    }
+
+    #[test]
+    fn unmapped_memory_lets_go_of_windows_within_it_and_idle_ones_meeting_it() {
+        const MIB: u64 = 1 << 20;
+        // (idle, owned): the window's value says how it may go.
+        let loose = RwLock::new(BTreeMap::from([
+            ((0, 4 * MIB), Arc::new((true, false))),
+            ((4 * MIB, 4 * MIB), Arc::new((false, false))),
+            ((8 * MIB, 4 * MIB), Arc::new((false, false))),
+            ((12 * MIB, 4 * MIB), Arc::new((true, false))),
+            ((16 * MIB, 4 * MIB), Arc::new((true, true))),
+            ((20 * MIB, 4 * MIB), Arc::new((true, false))),
+        ]));
+        let longest = AtomicU64::new(4 * MIB);
+        // A list still holds the window at 8 MiB.
+        let held = loose.read().unwrap()[&(8 * MIB, 4 * MIB)].clone();
+        let may_go = |w: &(bool, bool), within: bool| !w.1 && (within || w.0);
+        // Unmapped: [2 MiB, 18 MiB). Within it: 4, 8 (held), 12. Meeting
+        // it: 0 (idle), 16 (owned); nothing from 18 MiB on is looked at.
+        let gone = take_unmapped(&loose, &longest, 2 * MIB, 16 * MIB, may_go);
+        let map = loose.read().unwrap();
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [(8 * MIB, 4 * MIB), (16 * MIB, 4 * MIB), (20 * MIB, 4 * MIB)]);
+        assert_eq!(gone.len(), 3);
+        drop(map);
+        // A window that is not idle and only meets the range stays.
+        let busy = RwLock::new(BTreeMap::from([((0, 4 * MIB), Arc::new((false, false)))]));
+        assert!(take_unmapped(&busy, &longest, 2 * MIB, MIB, may_go).is_empty());
+        assert_eq!(busy.read().unwrap().len(), 1);
+        // Nothing meets an empty or a far range.
+        assert!(take_unmapped(&busy, &longest, 2 * MIB, 0, |_, _| true).is_empty());
+        assert!(take_unmapped(&busy, &longest, 64 * MIB, MIB, |_, _| true).is_empty());
+        drop(held);
+    }
+
+    #[test]
+    fn unmapped_windows_need_no_lock_when_none_may_go() {
+        let loose = RwLock::new(BTreeMap::from([((0, 4096), Arc::new(()))]));
+        let _reader = loose.read().unwrap();
+        // Would deadlock on `loose.write()` with a candidate.
+        assert!(take_unmapped(&loose, &AtomicU64::new(4096), 0, 4096, |_, _| false).is_empty());
     }
 }
 
