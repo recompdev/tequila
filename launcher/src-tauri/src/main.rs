@@ -93,6 +93,24 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
 }
 
 #[tauri::command]
+fn has_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<bool> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::has_settings_backup(&dir)))
+}
+
+#[tauri::command]
+fn apply_ps5_pro_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_preset(&dir)))
+}
+
+#[tauri::command]
+fn restore_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir)))
+}
+
+#[tauri::command]
 fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
@@ -397,6 +415,9 @@ fn main() {
             save_config,
             load_settings,
             save_settings,
+            has_settings_backup,
+            apply_ps5_pro_preset,
+            restore_settings_backup,
             load_bindings,
             save_bindings,
             reset_bindings,

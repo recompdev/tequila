@@ -786,6 +786,11 @@ select:disabled {
   font-size: 13.5px;
 }
 
+.ps5-pro-preset .callout-actions {
+  flex-direction: column;
+  align-items: stretch;
+}
+
 .update-banner {
   padding: 14px 16px 14px 18px;
   margin-bottom: 18px;

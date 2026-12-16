@@ -157,8 +157,10 @@ let modsRequest = 0
 /** A picked file that would replace an installed mod, waiting for confirmation. */
 let modReplace: string | undefined
 let settingsRequest = 0
+let hasSettingsBackup = false
+let presetBusy = false
 let configQueue: Promise<void> = Promise.resolve()
-let settingsQueue: Promise<void> = Promise.resolve()
+let settingsQueue: Promise<boolean> = Promise.resolve(true)
 let pendingSettingWrites: Values = {}
 let settingFlushTimer: number | undefined
 let savingCount = 0
@@ -523,7 +525,34 @@ function saveConfig(flashLabel?: string): Promise<void> {
   return write
 }
 
-function flushSettingWrites(flashLabel?: string): Promise<void> {
+// Carry failures through the current batch so a preset never replaces unsaved edits.
+function queueSettingsWrite(write: (previousSaved: boolean) => Promise<void>): Promise<boolean> {
+  savingCount++
+  settingsRequest++
+  updateSyncPill()
+  const queued = settingsQueue
+    .then(async previousSaved => {
+      await write(previousSaved)
+      return previousSaved
+    })
+    .catch(error => {
+      setNotice(error, true)
+      return false
+    })
+    .then(saved => {
+      savingCount--
+      updateSyncPill()
+      if (settingsQueue === queued) {
+        settingsQueue = Promise.resolve(true)
+        if (!saved) void refreshSettings()
+      }
+      return saved
+    })
+  settingsQueue = queued
+  return queued
+}
+
+function flushSettingWrites(flashLabel?: string): Promise<boolean> {
   window.clearTimeout(settingFlushTimer)
   settingFlushTimer = undefined
   const batch = { ...pendingSettingWrites }
@@ -533,28 +562,14 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
 
   if (!config.paths.dataDir) {
     setNotice('Configure Data Directory in Settings → Game & Paths to save settings.ini.', true)
-    return Promise.resolve()
+    return Promise.resolve(false)
   }
 
-  savingCount++
-  settingsRequest++
-  updateSyncPill()
   const dataDir = config.paths.dataDir
-  const write = settingsQueue.then(() => invoke<Values>('save_settings', { dataDir, changes: batch }))
-  settingsQueue = write
-    .then(result => {
-      values = result
-      if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
-    })
-    .catch(error => {
-      setNotice(error, true)
-      void refreshSettings()
-    })
-    .finally(() => {
-      savingCount = Math.max(0, savingCount - 1)
-      updateSyncPill()
-    })
-  return settingsQueue
+  return queueSettingsWrite(async () => {
+    values = await invoke<Values>('save_settings', { dataDir, changes: batch })
+    if (flashLabel) flashSaved(`Saved · ${flashLabel}`)
+  })
 }
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
@@ -860,6 +875,9 @@ function updateChrome(): void {
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+  }
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.ps5-pro-preset button')) {
+    btn.disabled = presetDisabled()
   }
 }
 
@@ -1595,6 +1613,30 @@ function renderFieldByKey(key: string): string {
   return ''
 }
 
+function presetDisabled(): boolean {
+  return !config.paths.dataDir || isBusyProcess() || presetBusy
+}
+
+function renderPs5ProPreset(): string {
+  const disabled = presetDisabled() ? ' disabled' : ''
+  return `
+    <div class="callout ps5-pro-preset" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.spark}</span>
+        <p class="callout-text">
+          <strong>PS5 Pro Preset</strong><br>
+          Balanced RTX graphics targeting 60 FPS with DLSS Quality and Ray Reconstruction.
+          Ultra BVH and vehicle textures, High GI, reflections, water and lighting, with tuned shadows and volumetrics.<br>
+          Replaces settings.ini and automatically saves the previous version to settings-old.ini. Check your resolution after applying.
+        </p>
+      </div>
+      <div class="callout-actions">
+        <button type="button" class="btn sm primary" id="apply-ps5-pro-preset" data-action="apply-ps5-pro-preset"${disabled}>Apply PS5 Pro Preset</button>
+        ${hasSettingsBackup ? `<button type="button" class="btn sm" id="restore-settings-backup" data-action="restore-settings-backup"${disabled}>Restore Previous</button>` : ''}
+      </div>
+    </div>`
+}
+
 function renderUpscalingCallout(): string {
   const nvidia = isNvidiaGpu()
   const stack = dlssFgStackState()
@@ -2211,6 +2253,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
+      ${renderPs5ProPreset()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
@@ -3131,18 +3174,23 @@ async function refreshReady(): Promise<void> {
 async function refreshSettings(report = false): Promise<void> {
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
   const request = ++settingsRequest
-  try {
-    const snapshot = await invoke<Values>('load_settings', { dataDir: config.paths.dataDir })
-    if (request !== settingsRequest) return
-    const changed = JSON.stringify(snapshot) !== JSON.stringify(values)
-    values = snapshot
-    if (changed) {
-      if (tab === 'Play') updateQuickGraphics()
-      else if (tab === 'Settings') refreshSettingsViewPreservingFocus()
-    }
-    if (report) setNotice('Reloaded settings.ini from disk.')
-  } catch (error) {
-    if (report && request === settingsRequest) setNotice(error, true)
+  const dataDir = config.paths.dataDir
+  const [snapshot, backup] = await Promise.allSettled([
+    invoke<Values>('load_settings', { dataDir }),
+    invoke<boolean>('has_settings_backup', { dataDir }),
+  ])
+  if (request !== settingsRequest || dataDir !== config.paths.dataDir) return
+  const changed = snapshot.status === 'fulfilled' && JSON.stringify(snapshot.value) !== JSON.stringify(values)
+  const backupChanged = backup.status === 'fulfilled' && backup.value !== hasSettingsBackup
+  if (snapshot.status === 'fulfilled') values = snapshot.value
+  if (backup.status === 'fulfilled') hasSettingsBackup = backup.value
+  if (changed || (backupChanged && tab === 'Settings' && settingsTab === 'graphics')) {
+    refreshSettingsViewPreservingFocus()
+  }
+  if (report) {
+    if (snapshot.status === 'rejected') setNotice(snapshot.reason, true)
+    else if (backup.status === 'rejected') setNotice(backup.reason, true)
+    else setNotice('Reloaded settings.ini from disk.')
   }
 }
 
@@ -3162,6 +3210,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     if (key === 'dataDir') {
       settingsRequest++
       values = {}
+      hasSettingsBackup = false
       await refreshSettings()
       if (previous) {
         setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
@@ -3415,6 +3464,30 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     return
   }
   setLaunchOptionValue(key, value)
+}
+
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settings_backup'): Promise<void> {
+  if (presetDisabled()) return
+  const dataDir = config.paths.dataDir
+  const applying = command === 'apply_ps5_pro_preset'
+  const focusId = document.querySelector<HTMLButtonElement>('.ps5-pro-preset button:focus')?.id
+  presetBusy = true
+  updateChrome()
+  void flushSettingWrites()
+  await queueSettingsWrite(async previousSaved => {
+    if (!previousSaved) return
+    values = await invoke<Values>(command, { dataDir })
+    hasSettingsBackup = applying
+    setNotice(applying
+      ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
+      : 'Previous settings.ini restored')
+  })
+  presetBusy = false
+  updateChrome()
+  refreshSettingsViewPreservingFocus()
+  if (focusId && document.activeElement === document.body) {
+    (el(focusId) ?? el('apply-ps5-pro-preset'))?.focus({ preventScroll: true })
+  }
 }
 
 function applyBestPreset(): void {
@@ -4002,6 +4075,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'apply-best-preset':
       applyBestPreset()
+      break
+    case 'apply-ps5-pro-preset':
+      await replaceSettings('apply_ps5_pro_preset')
+      break
+    case 'restore-settings-backup':
+      await replaceSettings('restore_settings_backup')
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
