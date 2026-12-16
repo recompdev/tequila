@@ -50,6 +50,24 @@
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+pub(crate) use widen::widen_32_groups;
+
+/// [`crate::emit::widened_group`].
+pub(crate) fn widened_group() -> Option<[u32; 3]> {
+    widen::WIDENED.with(std::cell::Cell::get)
+}
+
+/// [`crate::emit::lane_reads_deduped`].
+pub(crate) fn lane_reads_deduped() -> u32 {
+    lanes::DEDUPED.with(std::cell::Cell::get)
+}
+
+/// Clears what [`widened_group`] and [`lane_reads_deduped`] report, for a new shader.
+pub(crate) fn reset_wave4_notes() {
+    widen::WIDENED.with(|w| w.set(None));
+    lanes::DEDUPED.with(|n| n.set(0));
+}
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
@@ -64,6 +82,8 @@ use crate::emit::shader::{
 
 mod amd_branches;
 mod guarded;
+mod lanes;
+mod widen;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -118,6 +138,33 @@ pub(crate) fn abi_wide_loads() -> bool {
 pub(crate) fn nextgen_codegen() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_NEXTGEN_CODEGEN"))
+}
+
+/// `LARP_GFX10_IDIOMS` (default on; `0`, `off` or `false` turns it off):
+/// retypes constant-buffer and raw-buffer loads whose every lane is bitcast
+/// to the other type to the matching DXIL overload, and shares integer
+/// median bounds without assuming their order.
+pub(crate) fn gfx10_idioms() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_GFX10_IDIOMS"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests that read the emitted loads' `.f32` overloads by name hold back
+    /// [`Module::retype_bitcast_loads`] (its own tests cover it).
+    pub(crate) static HOLD_LOAD_RETYPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn load_retype_held() -> bool {
+    #[cfg(test)]
+    {
+        HOLD_LOAD_RETYPE.get()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// `LARP_EXACT_VIEW_ID` (default on; `0`, `off`, `false`, `no` turns it off):
@@ -2253,6 +2300,9 @@ impl Module {
             self.fold_scaled_integer_guards();
             self.merge_linear_blocks();
         }
+        if passes & REUSE != 0 && lanes::dedup_quad_lanes() {
+            self.dedup_lane_reads();
+        }
         if passes & WIDE != 0 {
             if Self::bindless_wide() && self.abi_wide() && passes & DEAD != 0 {
                 self.local_heap_values();
@@ -2277,6 +2327,15 @@ impl Module {
             // Retyping and widening can expose matches after the first walk.
             self.merge(passes & (REUSE | FIXED), cfg);
         }
+        static CHANNELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let narrow = passes & (LOADS | DEAD) == (LOADS | DEAD)
+            && *CHANNELS.get_or_init(|| crate::emit::lower::env_switch_on("LARP_DEAD_CHAN_NARROW"));
+        if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
+            let half = crate::emit::f16native::expand();
+            if half || narrow {
+                self.trim_packed_inputs(narrow, half);
+            }
+        }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if self.abi_wide()
@@ -2285,10 +2344,15 @@ impl Module {
             {
                 self.drop_dead();
             }
-            self.narrow_raw_loads();
+            if !narrow {
+                self.narrow_raw_loads();
+            }
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            if narrow {
+                self.narrow_raw_loads();
+            }
             self.dedup_barriers();
             self.narrow_barrier_modes();
             if passes & REUSE != 0
@@ -2318,6 +2382,9 @@ impl Module {
                 if *INPUTS.get_or_init(|| crate::emit::lower::env_switch_on("LARP_LOCAL_INPUTS")) {
                     self.local_inputs();
                 }
+            }
+            if passes & IDIOMS != 0 && gfx10_idioms() && !load_retype_held() {
+                self.retype_bitcast_loads();
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
@@ -10826,6 +10893,160 @@ impl Module {
         }
     }
 
+    fn low_half_input(&self, word: V) -> V {
+        let word = self.and_mask(word, 0xffff).unwrap_or(word);
+        if let Some(&Op::Bin(Bin::Or, left, right)) = self.op_of(word) {
+            for (low, high) in [(left, right), (right, left)] {
+                if self.low_bits_zero(high, 16, 4) {
+                    return self.and_mask(low, 0xffff).unwrap_or(low);
+                }
+            }
+        }
+        word
+    }
+
+    fn trim_packed_inputs(&mut self, narrow: bool, half: bool) {
+        for block in &self.blocks {
+            for &id in &block.body {
+                let index = id as usize;
+                if half && let Some(bits) = self.unary_arg(V::Inst(id), "dx.op.legacyF16ToF32", 131) {
+                    let low = self.low_half_input(bits);
+                    if let Op::Call(_, args) = &mut self.insts[index].op {
+                        args[1] = low;
+                    }
+                } else if narrow && let Op::Bin(op, word, amount) = self.insts[index].op
+                    && self.int_bits(self.insts[index].ty) == Some(32)
+                {
+                    match (op, self.int_k(amount)) {
+                        (Bin::Shl, Some((32, 16))) | (Bin::And, Some((32, 0xffff))) => {
+                            self.insts[index].op = Op::Bin(op, self.low_half_input(word), amount);
+                        }
+                        (Bin::LShr, Some((32, 16))) => {
+                            if let Some(&Op::Bin(Bin::Or, left, right)) = self.op_of(word) {
+                                for (low, high) in [(left, right), (right, left)] {
+                                    if self.unsigned_max(low, 32, 4) <= 0xffff {
+                                        self.insts[index].op = Op::Bin(op, high, amount);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn bitcast_overload(&mut self, func: u32) -> Option<(u32, Ty, Ty)> {
+        let function = &self.funcs[func as usize];
+        let TypeDef::Func(_, params) = &self.types[function.ty.0 as usize] else { return None };
+        let params = params.clone();
+        let (name, result, lane, width) = match function.name.as_str() {
+            "dx.op.cbufferLoadLegacy.i32" => {
+                ("dx.op.cbufferLoadLegacy.f32", "dx.types.CBufRet.f32", self.float(), 4)
+            }
+            "dx.op.rawBufferLoad.f32" => {
+                ("dx.op.rawBufferLoad.i32", "dx.types.ResRet.i32", self.int(32), 5)
+            }
+            _ => return None,
+        };
+        let ret = self.named_struct(result, vec![lane; width]);
+        let signature = self.func_ty(ret, params);
+        self.ptr(signature);
+        let V::Func(overload) = self.function(name, signature, Some(Attr::ReadOnly), false) else {
+            unreachable!()
+        };
+        Some((overload, ret, lane))
+    }
+
+    fn retype_bitcast_loads(&mut self) {
+        let mut pinned = vec![false; self.insts.len()];
+        let mut extracts = Vec::new();
+        let mut casts = Vec::new();
+        let mut pin = |value| {
+            if let V::Inst(id) = value {
+                pinned[id as usize] = true;
+            }
+        };
+        for block in &self.blocks {
+            for &id in block.phis.iter().chain(&block.body) {
+                let inst = &self.insts[id as usize];
+                match inst.op {
+                    Op::Extract(V::Inst(load), 0..=3) => extracts.push((id, load)),
+                    Op::Cast(Cast::Bitcast, source @ V::Inst(from))
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Int(32))
+                            && inst.ty != self.type_of(source)
+                            && matches!(self.op_of(source), Some(Op::Extract(_, 0..=3))) =>
+                    {
+                        casts.push((id, from));
+                    }
+                    _ => for_each_operand(&inst.op, &mut pin),
+                }
+            }
+            if let Some(Term::CondBr(cond, ..)) = block.term {
+                pin(cond);
+            }
+        }
+        if casts.is_empty() {
+            return;
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, value) = *md {
+                pin(value);
+                if let Some(&Op::Cast(Cast::Bitcast, source)) = self.op_of(value) {
+                    pin(source);
+                }
+            }
+        }
+        for &(id, load) in &extracts {
+            if pinned[id as usize] {
+                pinned[load as usize] = true;
+            }
+        }
+        let mut overloads = vec![None; self.funcs.len()];
+        let mut converted = vec![None; self.insts.len()];
+        let mut changed = false;
+        for (id, load) in extracts {
+            let index = load as usize;
+            if pinned[index] {
+                continue;
+            }
+            if let Some(ty) = converted[index] {
+                self.insts[id as usize].ty = ty;
+                continue;
+            }
+            let Op::Call(func, _) = self.insts[index].op else { continue };
+            let Some((new_func, ret, lane)) = *overloads[func as usize]
+                .get_or_insert_with(|| self.bitcast_overload(func))
+            else {
+                continue;
+            };
+            if let Op::Call(ref mut func, _) = self.insts[index].op {
+                *func = new_func;
+            }
+            self.insts[index].ty = ret;
+            self.insts[id as usize].ty = lane;
+            converted[index] = Some(lane);
+            changed = true;
+        }
+        if changed {
+            let mut repl = vec![None; self.insts.len()];
+            for (id, from) in casts {
+                if let Op::Extract(V::Inst(load), _) = self.insts[from as usize].op
+                    && converted[load as usize] == Some(self.insts[id as usize].ty)
+                {
+                    repl[id as usize] = Some(V::Inst(from));
+                }
+            }
+            for block in &mut self.blocks {
+                block.body.retain(|&id| repl[id as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+            self.drop_unused_functions();
+        }
+    }
+
     /// Trims unused trailing components from wide
     /// `dx.op.rawBufferLoad.{f32,i32}` calls (`mask` in `{3, 7, 15}`), reducing
     /// VGPR return-tuple pressure and L1 memory bandwidth.
@@ -11267,7 +11488,7 @@ impl Module {
     }
 
     pub(super) fn wave_uniformity(&self) -> WaveUniform {
-        self.wave_uniformity_impl(false)
+        self.wave_uniformity_impl(false, false)
     }
 
     fn is_helper_lane(&self, v: V) -> bool {
@@ -11275,7 +11496,7 @@ impl Module {
             .is_some_and(|a| a.first().and_then(|&op| self.int_value(op)) == Some(221))
     }
 
-    fn wave_uniformity_impl(&self, active_only: bool) -> WaveUniform {
+    fn wave_uniformity_impl(&self, active_only: bool, include_helpers: bool) -> WaveUniform {
         let strict = self.wave_uniform_mode().0;
         let ni = self.insts.len();
         let nb = self.blocks.len();
@@ -11340,6 +11561,7 @@ impl Module {
         let op_uniform = |id: u32, uni: &[bool], state: &WaveUniform| -> bool {
             let here = state.block_of[id as usize];
             let is_u_at = |v: V, read: usize| match v {
+                V::Const(_) if include_helpers && self.undef_value(v) => false,
                 V::Const(_) | V::Global(_) | V::Func(_) => true,
                 V::Inst(i) => {
                     uni[i as usize] && (!strict || state.together(state.block_of[i as usize], read))
@@ -11457,7 +11679,13 @@ impl Module {
                     };
                     let name = func.name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                    if short.starts_with("groupId.")
+                    if include_helpers && (short.starts_with("wave")
+                        || (short == "unary.f32" && !matches!(args.first().and_then(|&op| self.int_value(op)), Some(6..=29))))
+                    {
+                        false
+                    } else if include_helpers && short == "createHandleFromBinding" {
+                        args.get(2).is_some_and(|&idx| is_u(idx))
+                    } else if short.starts_with("groupId.")
                         || short.starts_with("waveReadLaneFirst.")
                         || short.starts_with("waveActiveAllEqual.")
                         || short.starts_with("waveActiveOp.")
@@ -11472,7 +11700,7 @@ impl Module {
                         args.get(1).is_some_and(|&h| is_u(h))
                             && args.get(2).is_some_and(|&row| is_u(row))
                     } else if short == "createHandleFromHeap" {
-                        args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
+                        (!include_helpers && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0))))
                             || args.get(1).is_some_and(|&idx| is_u(idx))
                     } else if short == "annotateHandle" {
                         args.get(1).is_some_and(|&h| is_u(h))
@@ -11572,8 +11800,8 @@ impl Module {
     /// clears `nonUniformIndex` on uniform handles, and folds uniform wave broadcasts.
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let (strict, nvidia) = self.wave_uniform_mode();
-        let facts = self.wave_uniformity_impl(false);
-        let active_facts = (strict && self.pixel_stage).then(|| self.wave_uniformity_impl(true));
+        let facts = self.wave_uniformity();
+        let active_facts = (strict && self.pixel_stage).then(|| self.wave_uniformity_impl(true, false));
         // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
         // (directly or via `annotateHandle`) on AMD to prevent driver compiler crashes.
         let mut keep_nu = vec![false; self.insts.len()];
@@ -19106,6 +19334,74 @@ mod pr3145_tests {
         // Original had 7 selects; collapsing + factoring leaves only 2 selects:
         // `select(c3 & c2 & c1, false, select(d, x, y))`!
         assert_eq!(select_count, 2, "7 nested duplicated selects should collapse to 2");
+    }
+
+    #[test]
+    fn retargets_only_bitcast_only_loads_without_status_or_mixed_users() {
+        for mixed in [None, Some(0), Some(2), Some(4)] {
+            let mut shader = crate::emit::shader::Shader::new(false);
+            let block = shader.entry;
+            let handle = shader.root_srv_handle(3);
+            let undef = shader.m.undef(shader.t.i32);
+            let align = shader.m.i32(4);
+            let offset = shader.m.i32(64);
+            let mask = shader.m.i8(15);
+            let load = shader.op(block, "rawBufferLoad.f32", Attr::ReadOnly, shader.t.res_ret,
+                139, &[handle, offset, undef, mask, align]);
+            let first = shader.m.extract(block, load, 0);
+            let bits = shader.m.cast(block, Cast::Bitcast, first, shader.t.i32);
+            let output = shader.m.global("out", shader.t.i32, 3);
+            shader.m.store(block, output, bits);
+            if let Some(lane) = mixed {
+                let value = if lane == 0 { first } else { shader.m.extract(block, load, lane) };
+                let other = shader.m.global("other", shader.m.type_of(value), 3);
+                shader.m.store(block, other, value);
+            }
+            shader.m.terminate(block, Term::Ret);
+            shader.m.retype_bitcast_loads();
+            let converted = mixed.is_none();
+            assert_eq!(shader.m.call_args(load, "dx.op.rawBufferLoad.i32").is_some(), converted);
+            assert_eq!(shader.m.type_of(first) == shader.t.i32, converted);
+            assert_eq!(shader.m.blocks[block].body.iter().any(|&id| V::Inst(id) == bits), !converted);
+        }
+    }
+
+    #[test]
+    fn dead_packed_channel_drops_input_and_shrinks_raw_prefix() {
+        let mut shader = crate::emit::shader::Shader::new(false);
+        let block = shader.entry;
+        let handle = shader.root_srv_handle(3);
+        let undef = shader.m.undef(shader.t.i32);
+        let align = shader.m.i32(4);
+        let offset = shader.m.i32(64);
+        let mask = shader.m.i8(15);
+        let ret = shader.m.named_struct("dx.types.ResRet.i32", vec![shader.t.i32; 5]);
+        let load = shader.op(block, "rawBufferLoad.i32", Attr::ReadOnly, ret,
+            139, &[handle, offset, undef, mask, align]);
+        let bounded_offset = shader.m.call_args(load, "dx.op.rawBufferLoad.i32").unwrap()[2];
+        let first = shader.m.extract(block, load, 0);
+        let last = shader.m.extract(block, load, 3);
+        let zero = shader.m.i32(0);
+        let col = shader.m.i8(2);
+        let input = shader.op(block, "loadInput.i32", Attr::ReadNone, shader.t.i32, 4, &[zero, zero, col, undef]);
+        let high = shader.m.bin(block, Bin::Xor, last, input);
+        let shift = shader.m.i32(16);
+        let high = shader.m.bin(block, Bin::Shl, high, shift);
+        let packed = shader.m.bin(block, Bin::Or, high, first);
+        let mask = shader.m.i32(0xffff);
+        let low = shader.m.bin(block, Bin::And, packed, mask);
+        let wide = shader.op(block, "legacyF16ToF32", Attr::ReadNone, shader.t.f32, 131, &[low]);
+        let out = shader.m.global("out", shader.t.f32, 3);
+        shader.m.store(block, out, wide);
+        shader.m.terminate(block, Term::Ret);
+        shader.m.trim_packed_inputs(true, true);
+        shader.m.drop_dead();
+        shader.m.narrow_raw_loads();
+        assert_eq!(shader.m.unary_arg(wide, "dx.op.legacyF16ToF32", 131), Some(first));
+        assert!(!shader.m.funcs.iter().any(|func| func.name == "dx.op.loadInput.i32"));
+        let args = shader.m.call_args(load, "dx.op.rawBufferLoad.i32").unwrap();
+        assert_eq!(shader.m.int_k(args[4]), Some((8, 1)));
+        assert_eq!(args[2], bounded_offset);
     }
 
     #[test]
