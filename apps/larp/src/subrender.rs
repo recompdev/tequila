@@ -114,7 +114,16 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
+/// Total thread-local `track_cell` cache entries, arranged as
+/// [`TRACK_CACHE_SETS`] sets of [`TRACK_CACHE_WAYS`] ways (same footprint as
+/// the old 4096-entry direct-mapped cache: 64 KiB per thread).
 const TRACK_CACHE_LEN: usize = 4096;
+/// Ways per set. Two records whose addresses alias one set no longer evict
+/// each other on every alternate lookup (open-world driving touches ~20k
+/// records a frame), so a miss falls through to the shared `TRACK` shard lock
+/// far less often.
+const TRACK_CACHE_WAYS: usize = 2;
+const TRACK_CACHE_SETS: usize = TRACK_CACHE_LEN / TRACK_CACHE_WAYS;
 const VIEW_CACHE_LEN: usize = 64;
 
 #[derive(Default)]
@@ -166,9 +175,13 @@ fn cache_slot(hash: u64, len: usize) -> usize {
 type TrackCells = [AtomicU64; 6];
 type ViewKey = (usize, usize, usize);
 
+type TrackSlot = Cell<(usize, Option<&'static TrackCells>)>;
+/// One 32-byte set: way 0 is the most recently used, way 1 the eviction victim.
+type TrackSet = [TrackSlot; TRACK_CACHE_WAYS];
+
 thread_local! {
-    static TRACK_CACHE: [Cell<(usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
-        const { [const { Cell::new((0, None)) }; TRACK_CACHE_LEN] };
+    static TRACK_CACHE: [TrackSet; TRACK_CACHE_SETS] =
+        const { [const { [const { Cell::new((0, None)) }; TRACK_CACHE_WAYS] }; TRACK_CACHE_SETS] };
     static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
         const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
 }
@@ -179,20 +192,38 @@ thread_local! {
 /// title clears a record it allocates, and so are they then.
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
+/// Looks `entry` up in one 2-way LRU set, calling `miss` (and inserting its
+/// result as most recently used, evicting the least recently used way) only
+/// when neither way holds it. A hit in way 1 is promoted to way 0, so two
+/// records alternating on one set both stay cached. A record's cells are
+/// never freed or moved, so a cached pointer never needs invalidating.
+#[inline]
+fn track_cache_lookup(set: &TrackSet, entry: usize, miss: impl FnOnce() -> &'static TrackCells) -> &'static TrackCells {
+    let mru = set[0].get();
+    if mru.0 == entry && let Some(cells) = mru.1 {
+        return cells;
+    }
+    let lru = set[1].get();
+    if lru.0 == entry && let Some(cells) = lru.1 {
+        set[1].set(mru);
+        set[0].set(lru);
+        return cells;
+    }
+    let cells = miss();
+    set[1].set(mru);
+    set[0].set((entry, Some(cells)));
+    cells
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
     let cells = TRACK_CACHE.with(|cache| {
-        let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
-        let (key, cells) = cached.get();
-        if key == entry && let Some(cells) = cells {
-            return cells;
-        }
-        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
-            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
-        cached.set((entry, Some(cells)));
-        cells
+        let set = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_SETS)];
+        track_cache_lookup(set, entry, || {
+            TRACK[(entry >> 6) & (SHARDS - 1)].get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])))
+        })
     });
     &cells[at]
 }
@@ -514,16 +545,44 @@ mod tests {
         active: AtomicU32,
         initial: AtomicU32,
         workers: AtomicU32,
+        reserve: AtomicU32,
         pops: u32,
     }
 
     impl Credits {
         fn new() -> Self {
-            Self { active: AtomicU32::new(0), initial: AtomicU32::new(0), workers: AtomicU32::new(8), pops: 0 }
+            Self {
+                active: AtomicU32::new(0),
+                initial: AtomicU32::new(0),
+                workers: AtomicU32::new(8),
+                reserve: AtomicU32::new(FIFO_RESERVE_DEFAULT),
+                pops: 0,
+            }
         }
 
+        /// A wave with the legacy two-worker FIFO reserve.
         fn start_wave(&mut self, mode: LptMode, cap_hoist: usize, workers: u32, tracking: bool) -> usize {
-            let (room, _) = begin_wave_credits(&self.active, &self.initial, &self.workers, self.pops, workers, tracking);
+            self.start_wave_reserving(mode, cap_hoist, workers, FIFO_RESERVE_DEFAULT, tracking)
+        }
+
+        fn start_wave_reserving(
+            &mut self,
+            mode: LptMode,
+            cap_hoist: usize,
+            workers: u32,
+            reserve: u32,
+            tracking: bool,
+        ) -> usize {
+            let (room, _) = begin_wave_credits(
+                &self.active,
+                &self.initial,
+                &self.workers,
+                &self.reserve,
+                self.pops,
+                workers,
+                reserve,
+                tracking,
+            );
             self.pops = 0;
             let hoisted = initial_hoist_limit(mode, cap_hoist, room);
             grant_initial_credits(&self.active, &self.initial, hoisted as u32, tracking);
@@ -535,6 +594,7 @@ mod tests {
                 self.pops,
                 self.initial.load(Ordering::Relaxed),
                 self.workers.load(Ordering::Relaxed),
+                self.reserve.load(Ordering::Relaxed),
                 self.active.load(Ordering::Acquire),
                 count,
             );
@@ -565,7 +625,7 @@ mod tests {
         assert_eq!(c.pop(34), PopCredit::Fifo);
         assert_eq!(c.pop(33), PopCredit::Fifo);
         assert_eq!(c.active(), 6);
-        assert_eq!(hoist_room(8, c.active()), 0);
+        assert_eq!(hoist_room(8, 2, c.active()), 0);
         assert_eq!(c.pop(32), PopCredit::Fifo);
         assert_eq!(c.active(), 6);
 
@@ -578,7 +638,7 @@ mod tests {
         assert_eq!(c6.pop(36), PopCredit::Fifo);
         assert_eq!(c6.pop(35), PopCredit::Fifo);
         assert_eq!(c6.active(), 4);
-        assert_eq!(hoist_room(6, c6.active()), 0);
+        assert_eq!(hoist_room(6, 2, c6.active()), 0);
     }
 
     #[test]
@@ -590,7 +650,7 @@ mod tests {
         }
         c.finish_hoisted();
         assert_eq!(c.active(), 5);
-        assert_eq!(hoist_room(8, c.active()), 1);
+        assert_eq!(hoist_room(8, 2, c.active()), 1);
         assert_eq!(c.pop(30), PopCredit::MayHoist);
         assert_eq!(c.active(), 6);
         assert_eq!(c.pop(29), PopCredit::Fifo);
@@ -703,6 +763,390 @@ mod tests {
         }
         assert!(LightingOrder::new(true, false, 0, true, ThreeWaySync::Past46).is_none());
         assert!(LightingOrder::new(false, false, source, true, ThreeWaySync::Past46).is_none());
+    }
+
+    #[test]
+    fn a2_first_and_fast_pop_switches_default_on_with_opt_out() {
+        for on in [None, Some("1"), Some("on"), Some("true"), Some("yes"), Some("garbage"), Some("")] {
+            assert!(parse_default_on(on), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", " OFF ", "False"] {
+            assert!(!parse_default_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn lighting_order_is_released_once_the_producer_signals_past_46() {
+        let source = 12;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+
+        // Four-way, A2-first (the new default): both B and C are owed A2.
+        let fresh = || LightingOrder::new(true, true, source, true, ThreeWaySync::Past46).unwrap();
+        let order = fresh().pending(false, false).unwrap();
+        assert_eq!(order.producer, a2);
+        assert!(order.before_b && order.before_c);
+        assert!(order.is_consumer(b) && order.is_consumer(c));
+        // Each consumer is released independently (every C sync mode today
+        // implies PAST_46, but `pending` does not rely on it).
+        let order = fresh().pending(false, true).unwrap();
+        assert!(order.before_b && !order.before_c);
+        assert!(order.is_consumer(b) && !order.is_consumer(c));
+        let order = fresh().pending(true, false).unwrap();
+        assert!(!order.before_b && order.before_c);
+        // PAST_46 reached for both: nothing is owed, the O(1) fast path reopens.
+        assert!(fresh().pending(true, true).is_none());
+
+        // Three-way: only C is ever owed Part A.
+        let three = || LightingOrder::new(true, false, source, true, ThreeWaySync::Past46).unwrap();
+        assert_eq!(three().pending(false, false).unwrap().producer, source);
+        assert!(three().pending(true, false).unwrap().before_c);
+        assert!(three().pending(false, true).is_none());
+
+        // Four-way without C's sync: B alone, released by PAST_46.
+        let four = LightingOrder::new(true, true, source, true, ThreeWaySync::None).unwrap();
+        assert!(four.before_b && !four.before_c);
+        assert!(LightingOrder::new(true, true, source, true, ThreeWaySync::None).unwrap().pending(true, false).is_none());
+        // A2-first opted out keeps the previous behavior (no B constraint).
+        assert!(LightingOrder::new(true, true, source, false, ThreeWaySync::None).is_none());
+    }
+
+    #[test]
+    fn four_way_wave_orders_a2_before_b_and_c_whatever_their_weights() {
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        let a1 = 12;
+        let order = LightingOrder::new(true, true, a1, true, ThreeWaySync::Past46).unwrap();
+        // Task ids 1..; LPT puts B (7.5 ms) ahead of A2 (6 ms).
+        let tasks = [(1, 4_000, 0), (2, 7_500, 1), (3, 6_000, 2), (4, 5_000, 3), (5, 100, 4)];
+        let phase_of = |task: usize| [a1, b, a2, c, 99][task - 1];
+        let mut out = [0usize; 5];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 4, &mut out), 4);
+        assert_eq!(out, [2, 3, 4, 1, 5]);
+        order.order_wave(&mut out, tasks.iter().map(|&(task, _, _)| (task, phase_of(task))));
+        let at = |task: usize| out.iter().position(|&t| t == task).unwrap();
+        assert!(at(3) < at(2), "A2 before B: {out:?}");
+        assert!(at(3) < at(4), "A2 before C: {out:?}");
+        // The worker pick never hands a credit to a consumer ahead of a ready A2.
+        assert_eq!(order.worker_pick(Some(b), b, 0, Some(3)), 3);
+        assert_eq!(order.worker_pick(Some(a2), b, 2, None), 0);
+    }
+
+    #[test]
+    fn fifo_reserve_keeps_one_fifo_worker_on_five_workers_and_lighting_waves() {
+        assert_eq!(fifo_reserve(5, false, false), 1);
+        assert_eq!(fifo_reserve(5, true, false), 1);
+        assert_eq!(fifo_reserve(4, true, false), 1);
+        assert_eq!(fifo_reserve(6, true, false), 1);
+        assert_eq!(fifo_reserve(6, false, false), 2);
+        assert_eq!(fifo_reserve(7, true, false), 2);
+        assert_eq!(fifo_reserve(8, true, false), 2);
+        assert_eq!(fifo_reserve(8, false, false), 2);
+        assert_eq!(fifo_reserve(3, true, false), 2);
+        // Legacy opt-out always keeps two.
+        for workers in 1..=8 {
+            for lighting in [false, true] {
+                assert_eq!(fifo_reserve(workers, lighting, true), 2);
+            }
+        }
+        assert!(!parse_fifo_reserve_legacy(None));
+        assert!(!parse_fifo_reserve_legacy(Some("auto")));
+        assert!(parse_fifo_reserve_legacy(Some("2")));
+        assert!(parse_fifo_reserve_legacy(Some(" Legacy ")));
+        assert!(parse_fifo_reserve_legacy(Some("off")));
+
+        // 5 workers (async compute auto): room for all four lighting parts.
+        assert_eq!(hoist_room(5, fifo_reserve(5, true, false), 0), 4);
+        assert_eq!(hoist_room(5, 2, 0), 3);
+        // A reserve of 0 still keeps one FIFO worker.
+        assert_eq!(hoist_room(5, 0, 0), 4);
+        assert_eq!(hoist_room(1, 1, 0), 0);
+    }
+
+    #[test]
+    fn every_reserve_keeps_at_least_one_fifo_worker_and_never_starves_fifo() {
+        let modes = [LptMode::TopN(4), LptMode::TopN(32), LptMode::Dynamic, LptMode::All];
+        for workers in 1..=8u32 {
+            for lighting in [false, true] {
+                let reserve = fifo_reserve(workers, lighting, false);
+                assert!(reserve >= 1);
+                for mode in modes {
+                    for cap_hoist in [4, 6, 128] {
+                        for carried_active in [0, 2] {
+                            let mut c = Credits::new();
+                            c.active.store(carried_active, Ordering::Release);
+                            let hoisted = c.start_wave_reserving(mode, cap_hoist, workers, reserve, true) as u32;
+                            let fifo_floor = workers.saturating_sub(reserve);
+                            assert!(carried_active + hoisted <= fifo_floor.max(carried_active), "{mode:?} w={workers}");
+                            let mut fifo_pops = 0;
+                            for _ in 0..3 * workers {
+                                if c.pop(60) == PopCredit::Fifo {
+                                    fifo_pops += 1;
+                                }
+                                assert!(
+                                    c.active() <= fifo_floor.max(carried_active),
+                                    "{mode:?} cap={cap_hoist} w={workers} lighting={lighting}"
+                                );
+                            }
+                            // Some pops of the wave always drain strict FIFO.
+                            assert!(fifo_pops >= 1, "{mode:?} cap={cap_hoist} w={workers} lighting={lighting}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `ring` on `workers` workers in time steps of 100 us: an idle
+    /// worker pops the next task; a consumer (`waits_on`) that started before
+    /// its producer has run `signal_us` stays parked. Returns each task's
+    /// start time and the total time parked, or `None` if nothing can make
+    /// progress (deadlock).
+    fn simulate_wave(
+        ring: &[usize],
+        workers: usize,
+        dur_us: impl Fn(usize) -> u32,
+        waits_on: impl Fn(usize) -> Option<usize>,
+        signal_us: u32,
+    ) -> Option<(Vec<(usize, u32)>, u32)> {
+        const STEP: u32 = 100;
+        let mut next = 0;
+        let mut running: Vec<Option<(usize, u32)>> = vec![None; workers]; // (task, work left)
+        let mut started: Vec<(usize, u32)> = Vec::new();
+        let mut done_us = std::collections::HashMap::new();
+        let mut parked_us = 0;
+        let mut now = 0u32;
+        while next < ring.len() || running.iter().any(Option::is_some) {
+            for slot in running.iter_mut() {
+                if slot.is_none() && next < ring.len() {
+                    *slot = Some((ring[next], dur_us(ring[next])));
+                    started.push((ring[next], now));
+                    next += 1;
+                }
+            }
+            let start_of = |task: usize, started: &[(usize, u32)]| started.iter().find(|s| s.0 == task).map(|s| s.1);
+            let mut progressed = false;
+            for slot in running.iter_mut() {
+                let Some((task, left)) = *slot else { continue };
+                let released = waits_on(task).is_none_or(|producer| {
+                    done_us.contains_key(&producer)
+                        || start_of(producer, &started).is_some_and(|s| now >= s + signal_us)
+                });
+                if !released {
+                    parked_us += STEP;
+                    // Parked, but its producer may still be running or queued.
+                    let producer = waits_on(task).unwrap();
+                    if start_of(producer, &started).is_some() || next < ring.len() {
+                        progressed = true;
+                    }
+                    continue;
+                }
+                progressed = true;
+                if left <= STEP {
+                    *slot = None;
+                    done_us.insert(task, now + left);
+                } else {
+                    *slot = Some((task, left - STEP));
+                }
+            }
+            if !progressed {
+                return None;
+            }
+            now += STEP;
+            if now > 1_000_000 {
+                return None;
+            }
+        }
+        Some((started, parked_us))
+    }
+
+    #[test]
+    fn five_worker_lighting_wave_launches_all_four_parts_without_parking_or_deadlock() {
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        let a1 = 12;
+        // ids: 1 = A1, 2 = A2, 3 = B, 4 = C, 5 = P11, 6.. = light FIFO filler.
+        let mut tasks = vec![(5usize, 3_500u32, 0u8)];
+        for id in 6..=14usize {
+            tasks.push((id, 300, tasks.len() as u8));
+        }
+        tasks.push((1, 5_000, tasks.len() as u8));
+        tasks.push((3, 7_500, tasks.len() as u8));
+        tasks.push((2, 6_000, tasks.len() as u8));
+        tasks.push((4, 4_000, tasks.len() as u8));
+        let phase_of = |task: usize| match task {
+            1 => a1,
+            2 => a2,
+            3 => b,
+            4 => c,
+            _ => 1000 + task,
+        };
+        let dur = |task: usize| tasks.iter().find(|t| t.0 == task).unwrap().1;
+        let waits_on = |task: usize| (task == 3 || task == 4).then_some(2);
+        let order = LightingOrder::new(true, true, a1, parse_default_on(None), ThreeWaySync::Past46).unwrap();
+
+        let schedule = |reserve: u32| {
+            let room = hoist_room(5, reserve, 0);
+            let mut out = vec![0usize; tasks.len()];
+            let hoisted = lpt_schedule_wave(&tasks, LptMode::Dynamic, initial_hoist_limit(LptMode::Dynamic, 128, room), &mut out);
+            order.order_wave(&mut out, tasks.iter().map(|&(task, _, _)| (task, phase_of(task))));
+            (out, hoisted)
+        };
+
+        // New default: one FIFO worker, all four parts start together, A2 first.
+        let (ring, hoisted) = schedule(fifo_reserve(5, true, false));
+        assert_eq!(hoisted, 4);
+        assert_eq!(&ring[..4], &[2, 3, 1, 4], "A2 swapped ahead of B");
+        let (started, parked) = simulate_wave(&ring, 5, dur, waits_on, 1_000).expect("no deadlock");
+        assert_eq!(started.len(), tasks.len());
+        for part in [1, 2, 3, 4] {
+            assert_eq!(started.iter().find(|s| s.0 == part).unwrap().1, 0, "part {part} launched at once");
+        }
+        // B and C only wait out A2's head start to Marker 0x46, never a whole part.
+        assert!(parked <= 2 * 1_000, "parked {parked} us");
+
+        // Legacy two-worker reserve: C is stranded behind FIFO.
+        let (legacy_ring, legacy_hoisted) = schedule(2);
+        assert_eq!(legacy_hoisted, 3);
+        let (legacy_started, _) = simulate_wave(&legacy_ring, 5, dur, waits_on, 1_000).expect("no deadlock");
+        assert!(legacy_started.iter().find(|s| s.0 == 4).unwrap().1 > 0);
+
+        // Even with B popped ahead of A2 (A2-first opted out) the wave drains.
+        let mut b_first = ring.clone();
+        b_first.swap(0, 1);
+        assert!(simulate_wave(&b_first, 5, dur, waits_on, 1_000).is_some());
+        // With a single worker the producer-first order still drains.
+        assert!(simulate_wave(&ring, 1, dur, waits_on, 1_000).is_some());
+    }
+
+    #[test]
+    fn weight_revision_bumps_only_on_meaningful_or_threshold_crossing_shifts() {
+        assert!(!weight_shift_matters(5_000, 5_000));
+        assert!(!weight_shift_matters(5_000, 5_099));
+        assert!(!weight_shift_matters(5_000, 4_901));
+        assert!(weight_shift_matters(5_000, 5_100));
+        assert!(weight_shift_matters(5_000, 4_900));
+        assert!(!weight_shift_matters(0, 50));
+        assert!(weight_shift_matters(0, 5_000));
+        // Small moves across a hoist threshold still invalidate cached bounds.
+        assert!(weight_shift_matters(LPT_HEAVY_US - 10, LPT_HEAVY_US + 10));
+        assert!(weight_shift_matters(LPT_HEAVY_US, LPT_HEAVY_US - 1));
+        assert!(weight_shift_matters(DYN_HEAVY_US - 1, DYN_HEAVY_US));
+        assert!(weight_shift_matters(DYN_HEAVY_US + 30, DYN_HEAVY_US - 30));
+        // A steady 6 ms phase converges and then stops bumping.
+        let mut ema = 0;
+        let mut bumps = 0;
+        for _ in 0..200 {
+            let next = ema_blend(ema, 6_000);
+            if next != ema && weight_shift_matters(ema, next) {
+                bumps += 1;
+            }
+            ema = next;
+        }
+        assert_eq!(ema, 6_000);
+        assert!(bumps <= 1, "bumps={bumps}");
+        let mut ema = 4_000;
+        let mut bumps = 0;
+        for _ in 0..200 {
+            let next = ema_blend(ema, 6_000);
+            if next != ema && weight_shift_matters(ema, next) {
+                bumps += 1;
+            }
+            ema = next;
+        }
+        assert!(ema >= 6_000 - 8 && ema <= 6_000, "ema={ema}");
+        assert!(bumps < 20, "bumps={bumps}");
+    }
+
+    #[test]
+    fn default_boost_scope_raises_only_a2_or_producer_and_rt_phase_78() {
+        assert_eq!(parse_boost_scope(None), BoostScope::Producers);
+        assert_eq!(parse_boost_scope(Some("above")), BoostScope::Producers);
+        assert_eq!(parse_boost_scope(Some("highest")), BoostScope::Producers);
+        assert_eq!(parse_boost_scope(Some(" ALL ")), BoostScope::All);
+        assert_eq!(parse_boost_priority(Some("all")), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+
+        let light = |light: u8| ExecKind { light, p11: 0, rt_bvh: false };
+        let rt = ExecKind { light: 0, p11: 0, rt_bvh: true };
+        let p = BoostScope::Producers;
+        // Four-way: A2 boosts, A1 and B stay NORMAL, C never boosts.
+        assert!(boost_wanted(light(5), 4, true, false, p));
+        assert!(!boost_wanted(light(1), 4, true, false, p));
+        assert!(!boost_wanted(light(2), 4, true, false, p));
+        assert!(!boost_wanted(light(3), 4, true, false, p));
+        // Without A2, Part A is the PAST_46 producer; unsplit lighting is the whole path.
+        assert!(boost_wanted(light(1), 3, true, false, p));
+        assert!(boost_wanted(light(1), 2, true, false, p));
+        assert!(!boost_wanted(light(2), 3, true, false, p));
+        assert!(boost_wanted(light(4), 0, true, false, p));
+        assert!(boost_wanted(rt, 0, false, true, p));
+        assert!(!boost_wanted(rt, 0, false, false, p));
+        assert!(!boost_wanted(light(5), 4, false, false, p));
+        assert!(!boost_wanted(ExecKind::default(), 0, false, false, p));
+        // A four-way frame boosts at most two subrender threads by default.
+        let four_way = [light(1), light(5), light(2), light(3), rt];
+        let boosted = |scope| four_way.iter().filter(|&&k| boost_wanted(k, 4, k.light != 0, k.rt_bvh, scope)).count();
+        assert_eq!(boosted(p), 2);
+        // `all` restores the legacy scope: every part but C.
+        assert_eq!(boosted(BoostScope::All), 4);
+        assert!(boost_wanted(light(2), 4, true, false, BoostScope::All));
+        assert!(!boost_wanted(light(3), 4, true, false, BoostScope::All));
+    }
+
+    #[test]
+    fn track_cache_two_way_set_keeps_aliasing_records_and_evicts_lru() {
+        let set: TrackSet = [const { Cell::new((0, None)) }; TRACK_CACHE_WAYS];
+        let cells: Vec<&'static TrackCells> =
+            (0..3).map(|_| &*Box::leak(Box::new([const { AtomicU64::new(0) }; 6]))).collect();
+        let misses = Cell::new(0);
+        let look = |entry: usize| {
+            track_cache_lookup(&set, entry, || {
+                misses.set(misses.get() + 1);
+                cells[entry - 1]
+            })
+        };
+        // Two records alternating on one set both stay cached.
+        for _ in 0..50 {
+            assert!(std::ptr::eq(look(1), cells[0]));
+            assert!(std::ptr::eq(look(2), cells[1]));
+        }
+        assert_eq!(misses.get(), 2);
+        // A third evicts the least recently used (1); 2 stays.
+        assert!(std::ptr::eq(look(3), cells[2]));
+        assert_eq!(misses.get(), 3);
+        assert!(std::ptr::eq(look(2), cells[1]));
+        assert_eq!(misses.get(), 3);
+        assert!(std::ptr::eq(look(1), cells[0]));
+        assert_eq!(misses.get(), 4);
+        // Hit in way 1 is promoted: 2 was LRU after 1's insert, 3 got evicted.
+        assert!(std::ptr::eq(look(2), cells[1]));
+        assert!(std::ptr::eq(look(1), cells[0]));
+        assert_eq!(misses.get(), 4);
+        // An empty slot never matches entry 0.
+        let empty: TrackSet = [const { Cell::new((0, None)) }; TRACK_CACHE_WAYS];
+        let hit = Cell::new(false);
+        let got = track_cache_lookup(&empty, 0, || {
+            hit.set(true);
+            cells[0]
+        });
+        assert!(hit.get() && std::ptr::eq(got, cells[0]));
+    }
+
+    #[test]
+    fn track_cell_aliasing_records_in_one_set_return_stable_cells() {
+        assert_eq!(TRACK_CACHE_SETS * TRACK_CACHE_WAYS, TRACK_CACHE_LEN);
+        let base_addr = 0x3000_0000usize;
+        let target = cache_slot((base_addr >> 4) as u64, TRACK_CACHE_SETS);
+        let aliases: Vec<usize> = (0..1_000_000usize)
+            .map(|i| base_addr + i * 0x10)
+            .filter(|&e| cache_slot((e >> 4) as u64, TRACK_CACHE_SETS) == target)
+            .take(3)
+            .collect();
+        assert_eq!(aliases.len(), 3);
+        let first: Vec<*const AtomicU64> = aliases.iter().map(|&e| track_cell(e, BUILT, 0)).collect();
+        for _ in 0..4 {
+            for (n, &e) in aliases.iter().enumerate() {
+                assert_eq!(track_cell(e, BUILT, 0), first[n]);
+                assert_eq!(track_cell(e, BUILT + 2, 1), first[n].wrapping_add(5));
+            }
+        }
     }
 
     #[test]
@@ -1840,6 +2284,10 @@ const EMA_LIGHT_C: usize = 503;
 const EMA_P11_A: usize = 504;
 const EMA_P11_B: usize = 505;
 const LPT_HEAVY_US: u32 = 1_200;
+/// A dynamic hoist must beat the ring head and weigh at least this much.
+const DYN_HEAVY_US: u32 = 3_000;
+/// EMA moves smaller than this (microseconds) do not bump `WEIGHT_REVISION`.
+const WEIGHT_REVISION_MIN_SHIFT_US: u32 = 100;
 const LPT_EMA_CLAMP_US: u32 = 50_000;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 
@@ -1850,21 +2298,44 @@ static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
 
 static INITIAL_HOISTS: AtomicU32 = AtomicU32::new(0);
 static WAVE_WORKERS: AtomicU32 = AtomicU32::new(8);
+static WAVE_FIFO_RESERVE: AtomicU32 = AtomicU32::new(FIFO_RESERVE_DEFAULT);
 static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
 static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
 static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
+/// A switch that is on unless explicitly opted out (`0`/`off`/`false`/`no`).
+fn parse_default_on(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// O(1) `SEGMENT_BOUND` fast path in the worker pop (`LARP_SUBRENDER_FAST_POP`,
+/// default on; `0`/`off` scans the whole segment on every pop).
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| {
+            let on = parse_default_on(std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref());
+            tracing::info!("perf: O(1) segment-bound subrender pop (LARP_SUBRENDER_FAST_POP) on={on}");
+            on
+        })
 }
 
+/// Orders four-way Part A2 ahead of Part B (`LARP_SUBRENDER_A2_FIRST`,
+/// default on). B (~7.5 ms) outweighs A2 (~6 ms), so weight order alone
+/// pops B first and parks its worker on `LIGHT_SYNC` until A2 reaches
+/// Marker 0x46; producer-first keeps every lighting worker busy.
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        let on = parse_default_on(std::env::var("LARP_SUBRENDER_A2_FIRST").ok().as_deref());
+        tracing::info!("perf: four-way lighting A2-before-B producer ordering (LARP_SUBRENDER_A2_FIRST) on={on}");
+        on
+    })
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
@@ -1876,14 +2347,24 @@ struct LightingOrder {
 }
 
 impl LightingOrder {
+    /// The ordering still owed this frame: a consumer whose wait the producer
+    /// has already released (B on `PAST_46`, C on its `LARP_LIGHTING_3WAY_SYNC`
+    /// condition) no longer needs it, and once neither does this is `None`,
+    /// so the remaining phases of the frame take the O(1) fast pop again.
     fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
-        Self::new(
-            split_3way,
-            split_4way,
-            LIGHT_SRC_PHASE.load(Ordering::Acquire),
-            a2_first_enabled(),
-            lighting_3way_sync(),
-        )
+        let sync = lighting_3way_sync();
+        Self::new(split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire), a2_first_enabled(), sync)?
+            .pending(PAST_46_FAST.load(Ordering::Acquire), part_c_released_fast(sync))
+    }
+
+    /// Drops the constraints whose consumer can no longer block: `b_released`
+    /// once `PAST_46` is signaled, `c_released` once Part C's sync condition
+    /// holds. Both flags are reset (`light_sync_reset`) before the split
+    /// flags of the frame they belong to are published.
+    fn pending(self, b_released: bool, c_released: bool) -> Option<Self> {
+        let before_b = self.before_b && !b_released;
+        let before_c = self.before_c && !c_released;
+        (before_b || before_c).then_some(Self { before_b, before_c, ..self })
     }
 
     fn new(split_3way: bool, split_4way: bool, source: usize, a2_first: bool, sync: ThreeWaySync) -> Option<Self> {
@@ -1943,23 +2424,65 @@ fn order_lighting_producer(tasks: &mut [usize], producer: usize, consumer: usize
     }
 }
 
-fn hoist_room(workers: u32, active: u32) -> usize {
-    workers.saturating_sub(2).saturating_sub(active) as usize
+/// Strict-FIFO workers kept out of hoisting outside the cases below.
+const FIFO_RESERVE_DEFAULT: u32 = 2;
+
+/// Strict-FIFO workers a wave keeps (`LARP_SUBRENDER_FIFO_RESERVE`): `auto`
+/// (default) keeps one when the wave has 5 workers (async compute
+/// `LARP_SUBRENDER_WORKERS=auto`) or while a lighting split set is in flight
+/// on 4..=6 workers, so all four lighting parts (A1, A2, B, C) can launch at
+/// once instead of Part C waiting behind FIFO. `2`/`legacy` always keeps two.
+///
+/// One FIFO worker stays cycle-safe: hoisted phases are ready (an unready
+/// phase weighs 0 and is never hoisted, P11 B only once `P11_READY`), and the
+/// only hoisted phases that can still block, lighting B and C, have their
+/// producer ordered ahead of them (`LightingOrder`), so every hoisted phase
+/// finishes and the FIFO worker drains the title's own dependency order.
+fn fifo_reserve(workers: u32, lighting_in_flight: bool, legacy: bool) -> u32 {
+    if !legacy && (workers == 5 || (lighting_in_flight && (4..=6).contains(&workers))) {
+        1
+    } else {
+        FIFO_RESERVE_DEFAULT
+    }
+}
+
+fn fifo_reserve_legacy() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        let legacy = parse_fifo_reserve_legacy(std::env::var("LARP_SUBRENDER_FIFO_RESERVE").ok().as_deref());
+        tracing::info!("perf: subrender FIFO reserve (LARP_SUBRENDER_FIFO_RESERVE) legacy_two={legacy}");
+        legacy
+    })
+}
+
+fn parse_fifo_reserve_legacy(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("2" | "legacy" | "0" | "off" | "false" | "no")
+    )
+}
+
+fn hoist_room(workers: u32, reserve: u32, active: u32) -> usize {
+    workers.saturating_sub(reserve.max(1)).saturating_sub(active) as usize
 }
 
 fn wave_workers(pending: usize, threads: u32) -> u32 {
     pending.min(threads as usize).min(8) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_wave_credits(
     active: &AtomicU32,
     initial: &AtomicU32,
     wave_workers_slot: &AtomicU32,
+    wave_reserve_slot: &AtomicU32,
     previous_pops: u32,
     workers: u32,
+    reserve: u32,
     credit_tracking: bool,
 ) -> (usize, usize) {
     wave_workers_slot.store(workers, Ordering::Relaxed);
+    wave_reserve_slot.store(reserve, Ordering::Relaxed);
     if !credit_tracking {
         initial.store(0, Ordering::Relaxed);
         active.store(0, Ordering::Release);
@@ -1967,7 +2490,7 @@ fn begin_wave_credits(
     }
     let carried = initial.load(Ordering::Relaxed).saturating_sub(previous_pops);
     initial.store(carried, Ordering::Relaxed);
-    (hoist_room(workers, active.load(Ordering::Acquire)), carried as usize)
+    (hoist_room(workers, reserve, active.load(Ordering::Acquire)), carried as usize)
 }
 
 fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
@@ -2002,10 +2525,10 @@ enum PopCredit {
     MayHoist,
 }
 
-fn pop_credit(pop_idx: u32, initial: u32, workers: u32, active: u32, count: usize) -> PopCredit {
+fn pop_credit(pop_idx: u32, initial: u32, workers: u32, reserve: u32, active: u32, count: usize) -> PopCredit {
     if pop_idx < initial {
         PopCredit::InheritInitial
-    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, active) == 0 {
+    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, reserve, active) == 0 {
         PopCredit::Fifo
     } else {
         PopCredit::MayHoist
@@ -2124,17 +2647,36 @@ fn ema_blend(old: u32, dt_us: u32) -> u32 {
     }
 }
 
+/// Whether an EMA move from `old` to `next` must invalidate cached segment
+/// bounds (`WEIGHT_REVISION`): a shift of at least
+/// [`WEIGHT_REVISION_MIN_SHIFT_US`], or any move across a hoist threshold
+/// (`LPT_HEAVY_US`, `DYN_HEAVY_US`) so heavy/light classification is never stale.
+#[inline]
+fn weight_shift_matters(old: u32, next: u32) -> bool {
+    let crosses = |at: u32| (old < at) != (next < at);
+    next.abs_diff(old) >= WEIGHT_REVISION_MIN_SHIFT_US || crosses(LPT_HEAVY_US) || crosses(DYN_HEAVY_US)
+}
+
+/// Folds a phase's duration into its EMA slot. Only meaningful moves
+/// ([`weight_shift_matters`]) pay the two `WEIGHT_REVISION` RMWs (a global
+/// cacheline every worker reads under `queue_mutex`); smaller ones store the
+/// new weight quietly. A cached `SEGMENT_BOUND` can then lag a weight by
+/// under 100 us for the rest of its wave (it is cleared every wave), which
+/// never changes a heavy/light decision; an unchanged weight writes nothing.
 #[inline]
 fn lpt_ema_update(slot: usize, dt_us: u32) {
     let cell = &LPT_EMA_US[slot & 0x1FF];
     let old = cell.load(Ordering::Relaxed);
     let next = ema_blend(old, dt_us);
-    let fast = fast_pop_enabled();
-    if fast {
+    if next == old {
+        return;
+    }
+    let bump = fast_pop_enabled() && weight_shift_matters(old, next);
+    if bump {
         WEIGHT_REVISION.fetch_add(1, Ordering::AcqRel);
     }
     cell.store(next, Ordering::Relaxed);
-    if fast {
+    if bump {
         WEIGHT_REVISION.fetch_add(EMA_WRITE_DONE - 1, Ordering::Release);
     }
 }
@@ -2322,12 +2864,15 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
     let fast = fast_pop_enabled() && lpt_dynamic_pop_enabled();
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
+    let reserve = fifo_reserve(workers, LIGHT_IN_FLIGHT.load(Ordering::Acquire) != 0, fifo_reserve_legacy());
     let (room, carried) = begin_wave_credits(
         &ACTIVE_DYN_HOISTED,
         &INITIAL_HOISTS,
         &WAVE_WORKERS,
+        &WAVE_FIFO_RESERVE,
         previous_pops,
         workers,
+        reserve,
         credit_tracking,
     );
     if fast {
@@ -2500,8 +3045,9 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
 /// While holding `queue_mutex`, if a heavy phase whose `dep_sem` was still unready at wave start
 /// (e.g. RT BVH `phase=78`, `phase=67/69/76`, `phase=11`) has now become ready (`*dep_sem < 0`),
 /// rotates it to the ring head so this worker pops it immediately instead of leaving it stranded
-/// at the tail of FIFO. Keeps at least 2 workers draining strict FIFO (`hoist_room > 0`)
-/// and never swaps across a NULL wave sentinel.
+/// at the tail of FIFO. Keeps the wave's FIFO reserve (`fifo_reserve`: 2, or 1 on
+/// 5-worker / lighting waves) draining strict FIFO (`hoist_room > 0`) and never
+/// swaps across a NULL wave sentinel.
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
@@ -2532,6 +3078,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             pop_idx,
             INITIAL_HOISTS.load(Ordering::Relaxed),
             WAVE_WORKERS.load(Ordering::Relaxed),
+            WAVE_FIFO_RESERVE.load(Ordering::Relaxed),
             ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
             count,
         ) {
@@ -2544,7 +3091,6 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             PopCredit::MayHoist => {}
         }
 
-        const DYN_HEAVY_US: u32 = 3_000;
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
@@ -3038,18 +3584,22 @@ fn light_wait_past_46() {
     }
 }
 
+/// Whether Part C's wait under `mode` is already released (lock-free flags).
+fn part_c_released_fast(mode: ThreeWaySync) -> bool {
+    match mode {
+        ThreeWaySync::None => true,
+        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
+        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
+        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
+    }
+}
+
 fn light_wait_part_c() {
     let mode = lighting_3way_sync();
     if mode == ThreeWaySync::None {
         return;
     }
-    let ready_fast = || match mode {
-        ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
-    };
-    if !ready_fast() {
+    if !part_c_released_fast(mode) {
         let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
         let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3861,28 +4411,77 @@ larp_p11_at_6d:
 );
 
 /// Parses `LARP_SUBRENDER_BOOST_PRIORITY`, the priority critical-path phases
-/// (lighting parts, RT `phase=78`) run at. Defaults to `above` (+1) so
+/// (see [`BoostScope`]) run at. Defaults to `above` (+1) so
 /// critical recording stays ahead of background work while staying strictly
 /// below Opus/DSP audio workers (`HIGHEST`, +2) and XMA/mixer (`TIME_CRITICAL`,
 /// +15), and without preempting `Host::submit` / `thin` on <=16T CPUs.
-/// Set `0`/`off` to disable, or `highest` (+2) / `critical` (+15) on request.
+/// Set `0`/`off` to disable, `highest` (+2) / `critical` (+15) on request,
+/// or `all` to boost every lighting part but C at `above` (legacy scope).
 fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
     match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "none" | "normal") => None,
-        Some("above" | "above_normal" | "1") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
+        Some("above" | "above_normal" | "1" | "all") => Some(THREAD_PRIORITY_ABOVE_NORMAL),
         Some("highest" | "2") => Some(THREAD_PRIORITY_HIGHEST),
         Some("critical" | "time_critical" | "15") => Some(THREAD_PRIORITY_TIME_CRITICAL),
         _ => Some(THREAD_PRIORITY_ABOVE_NORMAL),
     }
 }
 
+/// Which phases a worker boosts for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoostScope {
+    /// Only the producers the rest of the frame waits on: four-way Part A2,
+    /// the 2/3-way Part A (the `PAST_46` producer when there is no A2),
+    /// unsplit lighting (its whole critical path on one thread) and RT
+    /// `phase=78`. Four-way A1 and Part B run at `NORMAL`, so at most two
+    /// boosted subrender threads preempt `Host::submit` / `larp-list-*`.
+    Producers,
+    /// Every lighting part but C, plus RT `phase=78` (`LARP_SUBRENDER_BOOST_PRIORITY=all`).
+    All,
+}
+
+fn parse_boost_scope(val: Option<&str>) -> BoostScope {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("all") => BoostScope::All,
+        _ => BoostScope::Producers,
+    }
+}
+
 fn boost_priority() -> Option<i32> {
-    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
-    *PRIORITY.get_or_init(|| {
-        let priority = parse_boost_priority(std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
-        tracing::info!(?priority, "perf: critical-path subrender priority boost (LARP_SUBRENDER_BOOST_PRIORITY)");
-        priority
+    boost_config().0
+}
+
+fn boost_scope() -> BoostScope {
+    boost_config().1
+}
+
+fn boost_config() -> (Option<i32>, BoostScope) {
+    static CONFIG: OnceLock<(Option<i32>, BoostScope)> = OnceLock::new();
+    *CONFIG.get_or_init(|| {
+        let val = std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok();
+        let (priority, scope) = (parse_boost_priority(val.as_deref()), parse_boost_scope(val.as_deref()));
+        tracing::info!(?priority, ?scope, "perf: critical-path subrender priority boost (LARP_SUBRENDER_BOOST_PRIORITY)");
+        (priority, scope)
     })
+}
+
+/// Whether a worker about to run `kind` (lighting set tier `tier`) boosts.
+/// `lighting` / `rt` are `LARP_LIGHTING_BOOST` / `LARP_RT_PHASE_BOOST`.
+fn boost_wanted(kind: ExecKind, tier: u8, lighting: bool, rt: bool, scope: BoostScope) -> bool {
+    if kind.rt_bvh {
+        return rt;
+    }
+    if !lighting {
+        return false;
+    }
+    match (scope, kind.light) {
+        (_, 0 | 3) => false,
+        (BoostScope::All, _) => true,
+        // A2, unsplit lighting, and Part A when it is the producer (no A2).
+        (BoostScope::Producers, 5 | 4) => true,
+        (BoostScope::Producers, 1) => tier != 4,
+        (BoostScope::Producers, _) => false,
+    }
 }
 
 /// The priority to restore after a boost to `target`, or `None` when no
@@ -3999,7 +4598,8 @@ fn split_part_bits(kind: ExecKind) -> (u32, u32) {
 }
 
 /// Replaces `0x43c430f: call 0x43c4370` in the subrender worker loop so the
-/// critical-path lighting phase (`Part A1/A2/B`) and RT BVH phase (`phase=78`)
+/// critical-path producers (`Part A2`, or Part A without A2, and RT BVH
+/// `phase=78`; every part but C with `LARP_SUBRENDER_BOOST_PRIORITY=all`)
 /// run at the boost priority (`THREAD_PRIORITY_ABOVE_NORMAL` by default), track
 /// split roles / profiling cleanly, release each split part's in-flight bit
 /// after its last signal, and feed the live dynamic EMA LPT table.
@@ -4026,11 +4626,18 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let (light_kind, p11_kind, is_rt_bvh) = (kind.light, kind.p11, kind.rt_bvh);
     let (light_part, p11_part) = split_part_bits(kind);
     let is_lighting = light_kind != 0;
-    let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     // The tier of the set this part belongs to, fixed when the set was injected.
     let tier = if light_part != 0 { LIGHT_TIER.load(Ordering::Acquire) } else { 0 };
     let is_4way = tier == 4;
-    let prev_prio = if rt_boost || (is_lighting && lighting_boost_enabled() && light_kind != 3) {
+    let wants_boost = (is_rt_bvh || is_lighting)
+        && boost_wanted(
+            kind,
+            tier,
+            is_lighting && lighting_boost_enabled(),
+            is_rt_bvh && rt_phase_boost_enabled(),
+            boost_scope(),
+        );
+    let prev_prio = if wants_boost {
         boost_current_thread_priority()
     } else {
         None
