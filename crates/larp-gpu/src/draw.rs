@@ -846,6 +846,22 @@ struct VertexInput {
     /// The pipeline's slots at the last fresh recording (with per-slot
     /// recording off, another set records every slot again).
     slots: u32,
+    /// What the host list's input assembler holds, as last set here
+    /// ([`Self::vertex_needs_set`], [`Self::index_needs_set`]): a draw that
+    /// records its inputs again (a new [`VertexEpoch`] or index key, which
+    /// the list's refresh epoch and the global stage count move many times a
+    /// frame) but resolves them to the views already there skips the
+    /// `IASetVertexBuffers` / `IASetIndexBuffer` call. Kept for one host
+    /// list (`HostList::id`), and forgotten with [`Self::forget`] and
+    /// [`Self::clear`]: a new list, a foreign recording, an expansion of our
+    /// own, a reset.
+    host_list: u64,
+    /// Slots whose view on the host list is known (`host_views`).
+    host_known: u32,
+    host_views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    /// The index buffer view on the host list (address, size, format), when
+    /// known.
+    host_index: Option<(u64, u32, i32)>,
 }
 
 impl Default for VertexInput {
@@ -857,6 +873,10 @@ impl Default for VertexInput {
             shadows: std::array::from_fn(|_| None),
             epoch: None,
             slots: 0,
+            host_list: 0,
+            host_known: 0,
+            host_views: [D3D12_VERTEX_BUFFER_VIEW::default(); 32],
+            host_index: None,
         }
     }
 }
@@ -867,6 +887,7 @@ impl VertexInput {
     /// The copies stay held until they are replaced.
     fn forget(&mut self) {
         self.epoch = None;
+        self.forget_host();
     }
 
     /// The list's copies are let go (its tables are done, or a reset).
@@ -878,6 +899,51 @@ impl VertexInput {
             self.shadows.iter_mut().for_each(|s| *s = None);
         }
         self.views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        self.forget_host();
+    }
+
+    /// Nothing is known of the host list's input assembler.
+    fn forget_host(&mut self) {
+        self.host_list = 0;
+        self.host_known = 0;
+        self.host_index = None;
+    }
+
+    /// The mirror describes host list `list` (another list: nothing known).
+    fn host_on(&mut self, list: u64) {
+        if self.host_list != list {
+            self.host_list = list;
+            self.host_known = 0;
+            self.host_index = None;
+        }
+    }
+
+    /// Whether `self.views[span]` must be set on host list `list`: false
+    /// when every slot of the span is known there with the same view. When
+    /// true, the mirror takes them as set (the caller sets them).
+    fn vertex_needs_set(&mut self, list: u64, span: std::ops::Range<usize>) -> bool {
+        self.host_on(list);
+        let bits = span_bits(&span);
+        if self.host_known & bits == bits
+            && self.host_views[span.clone()].iter().zip(&self.views[span.clone()]).all(|(a, b)| vertex_view_eq(a, b))
+        {
+            return false;
+        }
+        self.host_views[span.clone()].copy_from_slice(&self.views[span]);
+        self.host_known |= bits;
+        true
+    }
+
+    /// Whether index buffer `view` must be set on host list `list`; when
+    /// true, the mirror takes it as set (the caller sets it).
+    fn index_needs_set(&mut self, list: u64, view: &D3D12_INDEX_BUFFER_VIEW) -> bool {
+        self.host_on(list);
+        let key = (view.BufferLocation, view.SizeInBytes, view.Format.0);
+        if self.host_index == Some(key) {
+            return false;
+        }
+        self.host_index = Some(key);
+        true
     }
 
     /// The title set `slot` anew.
@@ -898,6 +964,24 @@ fn per_slot_vertex_dirty() -> bool {
         !std::env::var("LARP_VB_SLOT_DIRTY")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+/// The slot bits of `span` (within `0..32`).
+fn span_bits(span: &std::ops::Range<usize>) -> u32 {
+    let below = |n: usize| if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    below(span.end) & !below(span.start)
+}
+
+fn vertex_view_eq(a: &D3D12_VERTEX_BUFFER_VIEW, b: &D3D12_VERTEX_BUFFER_VIEW) -> bool {
+    (a.BufferLocation, a.SizeInBytes, a.StrideInBytes) == (b.BufferLocation, b.SizeInBytes, b.StrideInBytes)
+}
+
+/// Whether input assembler sets that change nothing on the host list are
+/// skipped ([`VertexInput::vertex_needs_set`]): on unless `LARP_IA_DEDUP`
+/// says `0`, `off`, `false` or `no` (every recording sets them, as before).
+fn ia_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_IA_DEDUP"))
 }
 
 /// Whether a draw records all its pipeline's `slots` (`fresh`: the epoch
@@ -5608,7 +5692,9 @@ impl State {
             // Fresh: the complete range through the highest slot read
             // (holes as zero views); else the span of the slots recorded
             // again, the slots between them as they are on the host list.
-            if let Some(span) = vertex_span(fresh, slots, todo) {
+            if let Some(span) = vertex_span(fresh, slots, todo)
+                && (!ia_dedup() || vi.vertex_needs_set(list.id(), span.clone()))
+            {
                 let from = span.start as u32;
                 // SAFETY: an open list; the views name live host buffers.
                 unsafe { l.IASetVertexBuffers(from, Some(&vi.views[span])) };
@@ -5627,8 +5713,10 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !ia_dedup() || self.vertex_input.index_needs_set(list.id(), &view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -14031,6 +14119,108 @@ mod promoted_stage_cache_tests {
             }
             assert_eq!((32 - mask.leading_zeros()) as usize, expected.last().map_or(0, |n| n + 1));
         }
+    }
+
+    fn vb(at: u64, size: u32, stride: u32) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: size, StrideInBytes: stride }
+    }
+
+    fn ib(at: u64, size: u32, format: i32) -> D3D12_INDEX_BUFFER_VIEW {
+        D3D12_INDEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: size, Format: DXGI_FORMAT(format) }
+    }
+
+    #[test]
+    fn span_bits_cover_exactly_the_span() {
+        assert_eq!(span_bits(&(0..1)), 1);
+        assert_eq!(span_bits(&(0..4)), 0xf);
+        assert_eq!(span_bits(&(2..5)), 0b1_1100);
+        assert_eq!(span_bits(&(31..32)), 0x8000_0000);
+        assert_eq!(span_bits(&(0..32)), u32::MAX);
+        assert_eq!(span_bits(&(5..32)), u32::MAX << 5);
+    }
+
+    #[test]
+    fn vertex_sets_are_skipped_only_when_every_slot_is_known_and_identical() {
+        let mut vi = VertexInput::default();
+        vi.views[0] = vb(0x1000, 256, 16);
+        vi.views[1] = vb(0x2000, 512, 32);
+        // Nothing known: set, and then known.
+        assert!(vi.vertex_needs_set(7, 0..2));
+        assert!(!vi.vertex_needs_set(7, 0..2), "the same views again on the same list");
+        assert!(!vi.vertex_needs_set(7, 1..2), "a known sub-span");
+        // Any field of any slot differing sets the span again.
+        for changed in [vb(0x2010, 512, 32), vb(0x2000, 500, 32), vb(0x2000, 512, 16)] {
+            vi.views[1] = changed;
+            assert!(vi.vertex_needs_set(7, 0..2), "{changed:?}");
+            assert!(!vi.vertex_needs_set(7, 0..2));
+        }
+        // A span reaching a slot never set here is set.
+        assert!(vi.vertex_needs_set(7, 0..3));
+        assert!(!vi.vertex_needs_set(7, 0..3));
+        // Zero views (holes) are views like any other.
+        vi.views[2] = D3D12_VERTEX_BUFFER_VIEW::default();
+        assert!(!vi.vertex_needs_set(7, 2..3));
+    }
+
+    #[test]
+    fn index_sets_are_skipped_only_for_the_identical_view_on_the_same_list() {
+        let mut vi = VertexInput::default();
+        assert!(vi.index_needs_set(3, &ib(0x4000, 1024, 57)));
+        assert!(!vi.index_needs_set(3, &ib(0x4000, 1024, 57)));
+        assert!(vi.index_needs_set(3, &ib(0x4000, 1024, 42)), "another format");
+        assert!(vi.index_needs_set(3, &ib(0x4000, 2048, 42)), "another size");
+        assert!(vi.index_needs_set(3, &ib(0x8000, 2048, 42)), "another address");
+        assert!(!vi.index_needs_set(3, &ib(0x8000, 2048, 42)));
+    }
+
+    /// No stale input assembler state: another host list, a forget (new
+    /// list part, foreign recording, rectangle expansion) and a clear (tables
+    /// done, reset) each make the next draw set its inputs.
+    #[test]
+    fn input_assembler_mirror_is_forgotten_at_every_list_boundary() {
+        let fill = |vi: &mut VertexInput, list: u64| {
+            vi.views[0] = vb(0x1000, 256, 16);
+            vi.vertex_needs_set(list, 0..1);
+            vi.index_needs_set(list, &ib(0x4000, 1024, 57));
+            assert!(!vi.vertex_needs_set(list, 0..1));
+            assert!(!vi.index_needs_set(list, &ib(0x4000, 1024, 57)));
+        };
+        let mut vi = VertexInput::default();
+        fill(&mut vi, 1);
+        // Another host list (a reset gives the list a fresh id).
+        assert!(vi.vertex_needs_set(2, 0..1));
+        assert!(vi.index_needs_set(2, &ib(0x4000, 1024, 57)));
+
+        fill(&mut vi, 1);
+        vi.forget();
+        assert!(vi.vertex_needs_set(1, 0..1));
+        assert!(vi.index_needs_set(1, &ib(0x4000, 1024, 57)));
+
+        fill(&mut vi, 1);
+        vi.views[0] = vb(0x1000, 256, 16);
+        vi.clear();
+        vi.views[0] = vb(0x1000, 256, 16);
+        assert!(vi.vertex_needs_set(1, 0..1));
+        assert!(vi.index_needs_set(1, &ib(0x4000, 1024, 57)));
+
+        // Through the draw state: a replay (cut list or foreign recording)
+        // and a state clear forget the mirror too.
+        let mut s = State::default();
+        fill(&mut s.vertex_input, 9);
+        s.mark_replay_needed(false);
+        assert!(s.vertex_input.vertex_needs_set(9, 0..1));
+        assert!(s.vertex_input.index_needs_set(9, &ib(0x4000, 1024, 57)));
+        fill(&mut s.vertex_input, 9);
+        s.clear();
+        assert_eq!((s.vertex_input.host_list, s.vertex_input.host_known, s.vertex_input.host_index), (0, 0, None));
+        fill(&mut s.vertex_input, 9);
+        s.tables_done();
+        assert_eq!((s.vertex_input.host_list, s.vertex_input.host_known, s.vertex_input.host_index), (0, 0, None));
+    }
+
+    #[test]
+    fn ia_dedup_follows_its_variable() {
+        assert_eq!(ia_dedup(), crate::optimization("LARP_IA_DEDUP"));
     }
 
     fn make_epoch() -> PromotedStageEpoch {

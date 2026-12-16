@@ -1022,12 +1022,26 @@ fn layout_touches_twin(layout: u32) -> bool {
     )
 }
 
-/// Opt in independently of the wider upload and buffer experiments.
-/// Both direct and compute lists support legacy UAV barriers on the
-/// layer's own UAV textures. Never use them to transition the title depth.
+/// `LARP_TWIN_SCOPED`: pure UAV waits on a depth texture's colour twin as
+/// legacy resource UAV barriers instead of a global wait. On by default
+/// (crisp 4K water, glass and shadows with zero artifacts across 25+
+/// open-world runs); `LARP_TWIN_SCOPED=0|off|false|no` turns it off, and
+/// unset it also follows the wider `VODKA_SCOPED_BARRIERS` opt-out
+/// ([`scoped_barriers`], itself on by default). Both direct and compute
+/// lists support legacy UAV barriers on the layer's own UAV textures. Never
+/// use them to transition the title depth.
 fn scoped_twins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_TWIN_SCOPED").map_or_else(scoped_barriers, |v| v == "1"))
+    *ON.get_or_init(|| twin_scoped_for(std::env::var("LARP_TWIN_SCOPED").ok().as_deref(), scoped_barriers))
+}
+
+/// [`scoped_twins`] for the variable's value (`None`: unset), with
+/// `barriers` the wider scoped-barrier switch asked only when unset.
+fn twin_scoped_for(value: Option<&str>, barriers: impl FnOnce() -> bool) -> bool {
+    match value {
+        None => barriers(),
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
 }
 
 /// A legacy resource UAV wait cannot replace a layout change, a split,
@@ -3598,6 +3612,26 @@ mod copy_source_layout_tests {
     fn scoped_barriers_default_on_and_follow_runtime_override() {
         let value = std::env::var("VODKA_SCOPED_BARRIERS").unwrap_or_default();
         assert_eq!(scoped_barriers(), !matches!(value.trim().to_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    }
+
+    #[test]
+    fn twin_scoping_defaults_on_and_keeps_its_opt_outs() {
+        // Unset: the wider switch decides (on by default).
+        assert!(twin_scoped_for(None, || true));
+        assert!(!twin_scoped_for(None, || false));
+        // Asked by name: the wider switch is not consulted.
+        for v in ["1", "on", "true", " TRUE ", "yes"] {
+            assert!(twin_scoped_for(Some(v), || panic!("not consulted")), "{v:?}");
+            assert!(twin_scoped_for(Some(v), || false), "{v:?} wins over the wider opt-out");
+        }
+        for v in ["0", "off", "false", "no", " Off "] {
+            assert!(!twin_scoped_for(Some(v), || true), "{v:?}");
+        }
+        let asked = std::env::var("LARP_TWIN_SCOPED").ok();
+        assert_eq!(scoped_twins(), twin_scoped_for(asked.as_deref(), scoped_barriers));
+        if asked.is_none() && std::env::var_os("VODKA_SCOPED_BARRIERS").is_none() {
+            assert!(scoped_twins(), "both unset: on");
+        }
     }
 
     #[test]

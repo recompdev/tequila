@@ -1152,11 +1152,19 @@ fn boost_owner(rec: &Recording, blocked: bool) {
     }
 }
 
+/// Wakes `wake_count` idle workers: one `notify_one` each, never
+/// `notify_all`. The count is at most the idle workers seen under [`READY`]
+/// (`promote_pending`), so each wake lands on a distinct parked worker (a
+/// woken one no longer waits); waking every idle worker for two promoted
+/// lists made the rest re-lock `READY`, find nothing and park again: a
+/// thundering herd on the submitter's critical path.
 fn wake_workers(wake_count: usize) {
-    if wake_count > 1 {
-        WORK.notify_all();
-    } else if wake_count == 1 {
-        WORK.notify_one();
+    wake_with(wake_count, || WORK.notify_one());
+}
+
+fn wake_with(wake_count: usize, mut notify_one: impl FnMut()) {
+    for _ in 0..wake_count {
+        notify_one();
     }
 }
 
@@ -2025,6 +2033,15 @@ fn promote_pending(
     (first, wake)
 }
 
+/// Whether the submitter scans [`READY`] for its pending lists again after
+/// a wait on one of them: after a timeout (a claim can race a worker), or
+/// when any of them may have been put back there. A `required` list never is
+/// ([`handoff`] and the excess yield in [`Recording::run_inner`] keep it), so
+/// with the whole batch required a wake for a completion skips the lock.
+fn recheck_ready(notified: bool, pending: &[Arc<Recording>]) -> bool {
+    !notified || pending.iter().any(|r| !r.done() && !r.required.load(Acquire))
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -2188,7 +2205,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                if !notified {
+                // A pending list not marked `required` (early priority off)
+                // can be handed back to `READY` at a chunk boundary
+                // (`handoff`, `yield_excess`): look there again at once
+                // rather than after the next 5 ms timeout.
+                if recheck_ready(notified, &pending) {
                     check_ready = true;
                 }
                 if let Some(start) = start {
@@ -3643,6 +3664,31 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    #[test]
+    fn wakes_are_one_notify_per_promoted_list_never_a_broadcast() {
+        for n in [0usize, 1, 2, 7] {
+            let mut notified = 0;
+            wake_with(n, || notified += 1);
+            assert_eq!(notified, n, "{n} promoted lists for idle workers wake exactly {n}");
+        }
+    }
+
+    #[test]
+    fn a_wake_for_a_completion_rescans_ready_only_when_a_list_could_be_back_there() {
+        let (required, background) = (job(true), job(false));
+        // A timeout always rescans (a claim can race a worker).
+        assert!(recheck_ready(false, &[required.clone()]));
+        assert!(recheck_ready(false, &[]));
+        // The whole batch required: nothing can have been handed back.
+        assert!(!recheck_ready(true, &[required.clone()]));
+        assert!(!recheck_ready(true, &[]));
+        // One not required (early priority off) may be back in READY.
+        assert!(recheck_ready(true, &[required.clone(), background.clone()]));
+        // ... unless it is already done.
+        background.done.store(true, Release);
+        assert!(!recheck_ready(true, &[required, background]));
     }
 
     #[test]

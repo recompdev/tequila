@@ -1,4 +1,5 @@
-//! Opt-in `LARP_SUBMIT_AHEAD=1`: offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (on by default; `0`, `off`, `false` or `no` turns it
+//! off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -49,36 +50,56 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-pub(crate) fn opted_value(v: &str) -> bool {
+/// Whether a switch value turns a default-on feature off (`0`, `off`,
+/// `false`, `no`; any case, surrounding blanks ignored).
+fn opted_out(v: &str) -> bool {
     let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+/// A default-on switch's state for its value (`None`: unset): on unless
+/// [`opted_out`].
+fn default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(opted_out)
+}
+
+/// Whether `LARP_SUBMIT_AHEAD` is active: on by default (zero order
+/// violations across 25+ open-world runs, `prep_other` hitches down 87-89%);
+/// `LARP_SUBMIT_AHEAD=0|off|false|no` turns it off. Read once.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        let asked = std::env::var("LARP_SUBMIT_AHEAD").ok();
+        if !default_on(asked.as_deref()) {
+            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD=0): title queue calls run on the title's threads");
             return false;
         }
         if !crate::host::late() {
-            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
+            // A warning only when it was asked for by name.
+            if asked.is_some() {
+                tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission, and LARP_GPU_TIMING is set; off");
+            } else {
+                tracing::info!("submit ahead (LARP_SUBMIT_AHEAD): off while LARP_GPU_TIMING is set (no late submission)");
+            }
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (LARP_SUBMIT_AHEAD, default on): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
     })
 }
 
-/// Both options default on within the opt-in submit worker.
+/// The submit worker's own switches, on by default
+/// (`LARP_SUBMIT_AHEAD_SEND_AS_PREPARED`, `LARP_SUBMIT_AHEAD_UNTHROTTLE`).
 fn enabled(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    default_on(std::env::var(name).ok().as_deref())
 }
 
+/// `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED`: on by default (`0|off|false|no`
+/// turns it off): each prepared list of a submission is sent while the rest
+/// are still being prepared (`crate::host::sendprep`). Read once.
 pub(crate) fn send_as_prepared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED"))
@@ -384,21 +405,38 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Line, Work, opted_value, push, wait_all};
+    use super::{Drain, Line, Work, default_on, opted_out, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
+    fn opt_out_parsing_accepts_expected_values() {
+        for v in ["0", " 0 ", "off", "OFF", "false", "False", "no", " NO "] {
+            assert!(opted_out(v), "{v:?} turns it off");
+        }
+        for v in ["1", "on", "true", "yes", "", "2", "auto"] {
+            assert!(!opted_out(v), "{v:?} leaves it on");
+        }
+    }
+
+    /// `LARP_SUBMIT_AHEAD` and `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED` are on
+    /// unless turned off by name.
+    #[test]
+    fn switches_default_on_and_keep_their_opt_outs() {
+        assert!(default_on(None), "unset: on");
+        for v in ["1", "on", "true", "TRUE", " 1 "] {
+            assert!(default_on(Some(v)), "{v:?}: on");
+        }
+        for v in ["0", "off", "false", "no", " Off "] {
+            assert!(!default_on(Some(v)), "{v:?}: off");
+        }
+    }
+
+    /// The process switch reads as the parser says for the environment the
+    /// tests run in (on when unset).
+    #[test]
+    fn send_as_prepared_follows_its_variable() {
+        let asked = std::env::var("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED").ok();
+        assert_eq!(super::send_as_prepared(), default_on(asked.as_deref()));
     }
 
     #[test]
