@@ -3,6 +3,7 @@
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -43,14 +44,15 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) -> Vec<Arc<Vec<u8>>> {
+        let mut evicted = Vec::new();
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
-            return;
+            return evicted;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
             let Some(old) = self.order.pop_front() else {
-                return;
+                return evicted;
             };
             if let Some((_, referenced)) = self.data.get_mut(&old)
                 && std::mem::take(referenced)
@@ -60,11 +62,13 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                evicted.push(old);
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
+        evicted
     }
 }
 
@@ -183,6 +187,76 @@ pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
     serve_with_limit(request, budget())
 }
 
+// larp_deflate::Decompressor::zlib requires initialized &mut [u8]. Use the
+// linked library's raw output API for Vec spare capacity, never a byte slice
+// over uninitialized memory. Keep this decoder local to the storage worker.
+unsafe extern "C" {
+    fn libdeflate_alloc_decompressor() -> *mut c_void;
+    fn libdeflate_free_decompressor(decoder: *mut c_void);
+    fn libdeflate_zlib_decompress(
+        decoder: *mut c_void,
+        input: *const c_void,
+        input_len: usize,
+        output: *mut c_void,
+        capacity: usize,
+        written: *mut usize,
+    ) -> i32;
+}
+
+struct CacheDecoder(std::ptr::NonNull<c_void>);
+
+impl Drop for CacheDecoder {
+    fn drop(&mut self) {
+        // SAFETY: this worker owns the decoder returned by libdeflate.
+        unsafe { libdeflate_free_decompressor(self.0.as_ptr()) };
+    }
+}
+
+fn inflate_block(source: &[u8], size: usize) -> Result<Vec<u8>, HRESULT> {
+    thread_local! {
+        // SAFETY: no arguments, and a failed allocation selects the safe fallback.
+        static DECODER: Option<CacheDecoder> =
+            std::ptr::NonNull::new(unsafe { libdeflate_alloc_decompressor() }).map(CacheDecoder);
+    }
+    let mut data = Vec::<u8>::with_capacity(size);
+    if size != 0
+        && super::use_libdeflate()
+        && let Some((status, written)) = DECODER.with(|decoder| {
+            let decoder = decoder.as_ref()?;
+            let _zone = larp_tracy::zone!("dstorage: inflate");
+            Some(super::stats::timed(super::Phase::Inflate, || {
+                let mut written = 0;
+                // SAFETY: the decoder is thread-local and this call has no
+                // callbacks. Input is live, output has exactly size writable
+                // bytes in this slice and cannot alias the input.
+                let status = unsafe {
+                    libdeflate_zlib_decompress(
+                        decoder.0.as_ptr(),
+                        source.as_ptr().cast(),
+                        source.len(),
+                        data.spare_capacity_mut()[..size].as_mut_ptr().cast(),
+                        size,
+                        &mut written,
+                    )
+                };
+                (status, written)
+            }))
+        })
+    {
+        if status != 0 || written > size {
+            return Err(super::INVALID_DATA);
+        }
+        // SAFETY: success verifies the checksum and initializes exactly
+        // this prefix. Short streams are valid; never expose the tail.
+        unsafe { data.set_len(written) };
+    } else {
+        data.resize(size, 0);
+        let written = super::inflate(source, &mut data)?;
+        data.truncate(written);
+    }
+    Ok(data)
+}
+
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
@@ -234,20 +308,19 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+        let Ok(data) = inflate_block(&compressed, size as usize) else {
             return Ok(Entry::Replay(compressed));
         };
-        data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        let evicted = {
+            let mut cache = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(key, decoded.clone(), limit)
+        };
+        drop(evicted);
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -400,6 +473,35 @@ pub(super) mod tests {
             zlib_rs::compress_slice(&mut output, &vec![0x33; len], Default::default());
         assert_eq!(code, zlib_rs::ReturnCode::Ok);
         stream.to_vec()
+    }
+
+    #[test]
+    fn cache_inflate_publishes_only_verified_bytes() {
+        let mut source = compressed(MAX_RECORD_BYTES);
+        let exact = inflate_block(&source, MAX_RECORD_BYTES).unwrap();
+        assert_eq!(exact.len(), MAX_RECORD_BYTES);
+        assert!(exact.iter().all(|&byte| byte == 0x33));
+        assert_eq!(inflate_block(&source, MAX_RECORD_BYTES - 1), Err(INVALID_DATA));
+        *source.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_block(&source, MAX_RECORD_BYTES), Err(INVALID_DATA));
+        assert_eq!(inflate_block(&compressed(37), 4096).unwrap(), [0x33; 37]);
+        assert!(inflate_block(&compressed(0), 4096).unwrap().is_empty());
+    }
+
+    #[test]
+    fn eviction_returns_all_retired_buffers_for_release_after_unlock() {
+        let bucket = Mutex::new(Shard::default());
+        let mut cache = bucket.lock().unwrap();
+        for i in 0..3 {
+            cache.insert(key(i), Arc::new(vec![7; 8]), 24);
+        }
+        let idle = Arc::downgrade(&cache.data[&key(0)].0);
+        let evicted = cache.insert(key(3), Arc::new(vec![9; 24]), 24);
+        assert_eq!((cache.used, cache.data.len(), evicted.len()), (24, 1, 3));
+        drop(cache);
+        assert!(idle.upgrade().is_some());
+        drop(evicted);
+        assert!(idle.upgrade().is_none());
     }
 
     // Compare the actual request dispatcher with the cache disabled, on a

@@ -450,10 +450,27 @@ const INPUT_INVALID: u32 = 4;
 const SAMPLE_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 
 struct Tuning {
-    priority: bool,
+    priority: Option<i32>,
     lead_ms: u32,
     hold: Duration,
     refill: bool,
+}
+
+fn xma_priority(enabled: bool, value: Option<&str>) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    enabled.then(|| match value.map(str::trim) {
+        Some("time_critical") => THREAD_PRIORITY_TIME_CRITICAL,
+        Some("above_normal") => THREAD_PRIORITY_ABOVE_NORMAL,
+        Some("normal") => THREAD_PRIORITY_NORMAL,
+        None | Some("highest") => THREAD_PRIORITY_HIGHEST,
+        Some(value) => {
+            tracing::warn!(value, "XMA: invalid LARP_XMA_PRIORITY, using highest");
+            THREAD_PRIORITY_HIGHEST
+        }
+    })
 }
 
 fn tuning() -> &'static Tuning {
@@ -478,7 +495,10 @@ fn tuning() -> &'static Tuning {
             }
         };
         Tuning {
-            priority: enabled("LARP_AUDIO_PRIORITY"),
+            priority: xma_priority(
+                enabled("LARP_AUDIO_PRIORITY"),
+                std::env::var("LARP_XMA_PRIORITY").ok().as_deref(),
+            ),
             lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
@@ -1258,11 +1278,10 @@ fn wake_decoder_slot(index: u32) {
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
-                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
-                    // LARP_AUDIO_PRIORITY controls both priority and Pro Audio for XMA.
-                    let enabled = tuning().priority;
-                    let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
-                    let _audio = super::placement::audio_thread(priority, "XMA", enabled);
+                    // As for Opus, keep real-time Pro Audio scheduling opt-in.
+                    let _audio = super::placement::audio_thread(
+                        tuning().priority, "XMA", super::placement::audio_mmcss(),
+                    );
                     #[cfg(feature = "diagnostics")]
                     if worker == 0 {
                         larp_gpu::on_report(count::report);
@@ -1438,6 +1457,12 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     S_OK
 }
 
+fn first_command(seen: &AtomicU64, command: u32) -> bool {
+    let Some(bit) = 1u64.checked_shl(command) else { return false };
+    // Only the first observation needs a write to the shared cache line.
+    seen.load(Ordering::Relaxed) & bit == 0 && seen.fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
@@ -1449,9 +1474,8 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if first_command(&SEEN, command) {
         tracing::debug!(command, "audio coprocessor: first command of this kind");
     }
     let word = |at: usize| -> Option<u32> {
@@ -1562,6 +1586,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xma_priority_respects_the_master_switch_and_defaults_to_highest() {
+        assert_eq!(xma_priority(true, None), Some(2));
+        for (value, expected) in [
+            ("highest", 2),
+            ("time_critical", 15),
+            ("above_normal", 1),
+            (" normal ", 0),
+            ("bad", 2),
+        ] {
+            assert_eq!(xma_priority(true, Some(value)), Some(expected));
+            assert_eq!(xma_priority(false, Some(value)), None);
+        }
+    }
+
+    #[test]
+    fn command_log_claims_each_bit_once_across_submitters() {
+        let seen = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let claims = (0..4)
+                .map(|_| scope.spawn(|| (0..=64).filter(|&cmd| first_command(&seen, cmd)).count()))
+                .collect::<Vec<_>>();
+            assert_eq!(claims.into_iter().map(|c| c.join().unwrap()).sum::<usize>(), 64);
+        });
+        assert_eq!(seen.load(Ordering::Relaxed), u64::MAX);
+        assert!(!first_command(&seen, u32::MAX));
+    }
+
+    #[test]
     fn active_slots_follow_enable_disable_and_single_worker_fallback() {
         let mut words = [[0u32; 16]; 130];
         let xma = Xma::new(words.as_mut_ptr() as usize, words.len() as u32);
@@ -1631,7 +1683,7 @@ mod tests {
         context.set_field(1, 31, 1, 1);
         let ring = Mutex::new(Taken::default());
         let tuning = Tuning {
-            priority: false,
+            priority: None,
             lead_ms: 60,
             hold: Duration::from_secs(1),
             refill: true,
@@ -1820,7 +1872,7 @@ mod tests {
         let mut words = [0; 16];
         let context = Context(words.as_mut_ptr());
         let mut tuning = Tuning {
-            priority: false,
+            priority: None,
             lead_ms: 60,
             hold: Duration::from_secs(60),
             refill: true,

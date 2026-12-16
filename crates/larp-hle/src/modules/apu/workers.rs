@@ -3,7 +3,7 @@
 //! changing the normal job layout or reading clocks on the normal path.
 
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::modules::placement;
@@ -79,7 +79,7 @@ impl Config {
     }
 }
 
-type Queues<J> = Vec<Mutex<Sender<J>>>;
+type Queues<J> = Vec<Sender<J>>;
 
 pub(crate) enum Workers<J> {
     Plain(Queues<J>),
@@ -111,13 +111,11 @@ impl<J: Send + 'static> Workers<J> {
         Self::Plain(spawn(name, count, |_| run))
     }
 
-    /// A stream always maps to one FIFO. Timestamp after taking the sender
-    /// lock so producer-side contention is not charged to the worker queue.
+    /// Each stream maps to one FIFO. Sender is Sync, so unrelated streams
+    /// on the same worker need no additional producer lock.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
-        fn sender<J>(queues: &Queues<J>, stream: usize) -> std::sync::MutexGuard<'_, Sender<J>> {
-            queues[stream % queues.len()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        fn sender<J>(queues: &Queues<J>, stream: usize) -> &Sender<J> {
+            &queues[stream % queues.len()]
         }
         match self {
             Self::Plain(q) => sender(q, stream).send(job).map_err(|e| e.0),
@@ -125,7 +123,6 @@ impl<J: Send + 'static> Workers<J> {
                 let queue = sender(q, stream);
                 let sent = Instant::now();
                 queue.send((sent, job)).map_err(|e| e.0.1)?;
-                drop(queue);
                 producer::submitted(sent);
                 Ok(())
             }
@@ -152,7 +149,7 @@ where
                     }
                 })
                 .expect("audio worker thread");
-            Mutex::new(tx)
+            tx
         })
         .collect()
 }
@@ -349,10 +346,10 @@ mod tests {
     fn both_modes_route_by_stream_and_return_unsent_job_for_inline_execution() {
         let (a, first) = channel();
         let (b, second) = channel();
-        let plain = Workers::Plain(vec![Mutex::new(a), Mutex::new(b)]);
+        let plain = Workers::Plain(vec![a, b]);
         let (a, timed_first) = channel();
         let (b, timed_second) = channel();
-        let timed = Workers::Timed(vec![Mutex::new(a), Mutex::new(b)]);
+        let timed = Workers::Timed(vec![a, b]);
         for pool in [&plain, &timed] {
             pool.send(3, 1).unwrap();
             pool.send(2, 2).unwrap();

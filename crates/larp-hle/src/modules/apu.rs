@@ -214,6 +214,8 @@ struct Shared {
 struct State {
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
+    /// Last reserved slot per stream, for ordering concurrent dispatches.
+    tail: Vec<Option<Arc<Slot>>>,
     results: VecDeque<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
@@ -221,6 +223,7 @@ struct State {
 
 struct Slot {
     signal: bool,
+    dispatched: OnceLock<()>,
     done: AtomicBool,
     result: UnsafeCell<ApuResult>,
 }
@@ -280,6 +283,35 @@ thread_local! {
     static PCM: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+/// An auto-reset event can be consumed without dequeuing a result. Polling
+/// it with a zero-time wait would steal that wake. Query it non-destructively
+/// and fall back to signalling if the host cannot report its state.
+fn event_signaled(event: HANDLE) -> bool {
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInformation {
+        kind: i32,
+        state: i32,
+    }
+    type Query =
+        unsafe extern "system" fn(HANDLE, i32, *mut BasicInformation, u32, *mut u32) -> i32;
+    static QUERY: OnceLock<Option<Query>> = OnceLock::new();
+    let Some(query) = QUERY.get_or_init(|| {
+        let address = crate::host::function("ntdll.dll", "NtQueryEvent")?;
+        // SAFETY: the System32 export has the NtQueryEvent signature.
+        Some(unsafe { std::mem::transmute::<usize, Query>(address) })
+    }) else {
+        return false;
+    };
+    let mut info = BasicInformation::default();
+    // SAFETY: EventBasicInformation (0) writes this pair of LONGs. The
+    // event stays live until the last job releases its in-flight count.
+    let status = unsafe {
+        query(event, 0, &mut info, size_of::<BasicInformation>() as u32, std::ptr::null_mut())
+    };
+    status == 0 && info.state != 0
+}
+
 fn run(job: Job) {
     let Job { shared, stream, signal, wake_owed, command, slot } = job;
     // SAFETY: this job owns the unpublished result (see Slot).
@@ -294,11 +326,14 @@ fn run(job: Job) {
     });
     // SAFETY: final access by the sole producer, before publishing done.
     unsafe { slot.result.get().write(result) };
-    if signal {
-        shared.owed.fetch_add(1, Ordering::AcqRel);
-    }
+    let first = signal && shared.owed.fetch_add(1, Ordering::AcqRel) == 0;
     slot.done.store(true, Ordering::Release);
-    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
+    // A later SIGNAL may have woken the title before the FIFO head was
+    // ready. Re-arm even for an unsignalled completion in that case.
+    if shared.event != 0
+        && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0))
+        && (first || !event_signaled(shared.event as HANDLE))
+    {
         // SAFETY: our event, closed only once `in_flight` reaches zero.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
@@ -431,6 +466,7 @@ pub extern "system" fn XApuConnect(
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
+            tail: vec![None; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
@@ -518,6 +554,7 @@ fn enqueue(
     let signal = id.options & SIGNAL != 0;
     let slot = Arc::new(Slot {
         signal,
+        dispatched: OnceLock::new(),
         done: AtomicBool::new(false),
         result: UnsafeCell::new(ApuResult {
             id,
@@ -539,21 +576,27 @@ fn enqueue(
     }
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
+    let previous = state.tail[stream].replace(Arc::clone(&slot));
     state.results.push_back(Arc::clone(&slot));
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+    let commands = state.commands;
+    drop(state);
+    // A packet cannot overtake its activation (#3858). Wait only for the
+    // previous send on this stream, never for the worker to finish decoding.
+    // The common single-producer path observes an already published marker.
+    if let Some(previous) = previous {
+        previous.dispatched.wait();
+    }
     let job = Job {
         shared: Arc::clone(&connection.shared),
         stream,
         signal,
         wake_owed: connection.asynchronous,
         command,
-        slot,
+        slot: Arc::clone(&slot),
     };
-    // Keep result reservation and dispatch in the same critical section
-    // (LarpCity #3858). Otherwise another producer can send a packet before
-    // its stream's activation. The FIFO is unbounded and run never locks state.
-    dispatch(state.commands, job);
-    drop(state);
+    dispatch(commands, job);
+    let _ = slot.dispatched.set(());
     S_OK
 }
 
@@ -665,6 +708,10 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let result = unsafe { slot.result.get().read() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
+    if state.queued[stream] == 0 {
+        // A dequeued result has already run, including inline fallback.
+        state.tail[stream] = None;
+    }
     state.dequeued = state.dequeued.wrapping_add(1);
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
@@ -744,7 +791,7 @@ fn out_of_order_worker_completion_only_publishes_the_ready_prefix() {
 
 #[cfg(test)]
 #[test]
-fn result_reservation_stays_exclusive_through_dispatch() {
+fn dispatch_preserves_stream_order_without_blocking_result_polling() {
     let input = ConnectInput {
         process: DECODE_OPUS,
         streams: 1,
@@ -768,18 +815,16 @@ fn result_reservation_stays_exclusive_through_dispatch() {
             context: 0,
         };
         let status = enqueue(connection, id, Command::Notify, |total, job| {
-            // A second submitter cannot reserve its slot and overtake us,
-            // even if we are descheduled immediately before the FIFO send.
-            assert!(matches!(
-                connection.state.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ));
+            assert!(job.slot.dispatched.get().is_none());
+            assert_eq!(connection.state.try_lock().unwrap().commands, sequence);
+            assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
             assert_eq!(total, sequence);
             jobs.push_back(job);
         });
         assert_eq!(status, if sequence <= 2 { S_OK } else { QUEUE_FULL });
     }
     assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.slot.dispatched.get().is_some()));
     assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
     for (index, job) in jobs.into_iter().enumerate() {
         run(job);
@@ -790,5 +835,103 @@ fn result_reservation_stays_exclusive_through_dispatch() {
         assert_eq!(sequence, index as u32 + 1);
     }
     assert_eq!(connection.shared.in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(XApuDisconnect(handle), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn competing_producer_can_reserve_but_cannot_overtake_dispatch() {
+    let input = ConnectInput {
+        process: DECODE_OPUS,
+        streams: 1,
+        commands_per_stream: 2,
+        memory: 16,
+        frames_per_output: 0,
+        options: 0,
+    };
+    let mut output = std::mem::MaybeUninit::uninit();
+    let mut handle = std::ptr::null_mut();
+    assert_eq!(XApuConnect(&input, output.as_mut_ptr(), &mut handle), S_OK);
+    // SAFETY: both producers finish before disconnect.
+    let connection = unsafe { &*handle };
+    let address = handle as usize;
+    let id = CommandId { kind: NOTIFY, stream: 0, sequence: 1, options: 0, context: 0 };
+    let order = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let result = enqueue(connection, id, Command::Notify, |first, job| {
+            let sends = &order;
+            scope.spawn(move || {
+                // SAFETY: this producer only uses synchronized queue state.
+                let connection = unsafe { &*(address as *const Connection) };
+                let id = CommandId { sequence: 2, ..id };
+                let result = enqueue(connection, id, Command::Notify, |second, job| {
+                    sends.lock().unwrap().push(second);
+                    run(job);
+                });
+                assert_eq!(result, S_OK);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while lock(connection).commands != 2 {
+                assert!(std::time::Instant::now() < deadline, "second reservation blocked");
+                std::thread::yield_now();
+            }
+            order.lock().unwrap().push(first);
+            run(job);
+        });
+        assert_eq!(result, S_OK);
+    });
+    assert_eq!(*order.lock().unwrap(), [1, 2]);
+    assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 2);
+    assert_eq!(XApuDisconnect(handle), S_OK);
+}
+
+#[cfg(test)]
+#[test]
+fn auto_reset_wake_survives_out_of_order_completion_and_rearms_after_a_drain() {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let input = ConnectInput {
+        process: DECODE_OPUS,
+        streams: 3,
+        commands_per_stream: 1,
+        memory: 16,
+        frames_per_output: 0,
+        options: RESULT_EVENT,
+    };
+    let mut output = std::mem::MaybeUninit::uninit();
+    let mut handle = std::ptr::null_mut();
+    assert_eq!(XApuConnect(&input, output.as_mut_ptr(), &mut handle), S_OK);
+    // SAFETY: this test owns the new connection and all its jobs.
+    unsafe { (*handle).asynchronous = true };
+    // SAFETY: the connection stays live until the last dequeue.
+    let connection = unsafe { &*handle };
+    let event = connection.shared.event as HANDLE;
+    assert!(!event.is_null());
+    // SAFETY: the event is live through the last wait.
+    let wait = || unsafe { WaitForSingleObject(event, 0) };
+    for _ in 0..2 {
+        let mut jobs = Vec::new();
+        for stream in 0..3 {
+            let options = if stream == 0 { 0 } else { SIGNAL };
+            let id = CommandId { kind: NOTIFY, stream, sequence: 1, options, context: 0 };
+            assert_eq!(enqueue(connection, id, Command::Notify, |_, job| jobs.push(job)), S_OK);
+        }
+        run(jobs.pop().unwrap());
+        assert!(event_signaled(event));
+        run(jobs.pop().unwrap());
+        assert_eq!(wait(), WAIT_OBJECT_0);
+        assert_eq!(wait(), WAIT_TIMEOUT);
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
+        run(jobs.pop().unwrap());
+        assert_eq!(wait(), WAIT_OBJECT_0);
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 3);
+        for _ in 0..3 {
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+        }
+        assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
+        assert_eq!(wait(), WAIT_TIMEOUT);
+    }
     assert_eq!(XApuDisconnect(handle), S_OK);
 }
