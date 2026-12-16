@@ -61,6 +61,52 @@ fn take_retrim(look: Option<u32>) -> bool {
     look.is_none() && RETRIM.swap(false, Ordering::Relaxed)
 }
 
+/// A pass asked for by the end of startup's pipeline warming
+/// ([`startup_warming_finished`]), not yet run.
+static AFTER_STARTUP: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP` (default on; `0`/`off` leaves the
+/// cache as the schedule decides): once startup's pipeline warming (and the
+/// render phases' batch) is over, one pass takes every DXCache view out of
+/// the working set, ample memory or not.
+fn parse_after_startup(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn after_startup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_after_startup(std::env::var("LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP").ok().as_deref()))
+}
+
+/// Startup's pipeline warming is over (`pipeline::make`: the startup queue
+/// drained, or the render phases' batch made). Warming compiled tens of
+/// thousands of pipelines through the driver, which read its `.nvph` cache
+/// files through their mapped views: 1-3+ GB of them sit in the process's
+/// working set (its `ram_mb`) and, with more than [`AMPLE_MEMORY`] free, the
+/// automatic schedule never trims them. One pass now hands those pages to
+/// the system's standby list, where they stay as file cache: the driver's
+/// next read of one is a soft fault, not a disk read, and the process drops
+/// what it only read once. Only where the trimmer runs (native NVIDIA,
+/// `LARP_DRIVER_CACHE_TRIM` automatic or `pressure`); `report` never trims.
+pub(crate) fn startup_warming_finished() {
+    if !after_startup_enabled() {
+        return;
+    }
+    if let Some(worker) = WORKER.get() {
+        request_after_startup(&AFTER_STARTUP, &PENDING);
+        worker.unpark();
+    }
+}
+
+fn request_after_startup(after: &AtomicBool, pending: &AtomicBool) {
+    after.store(true, Ordering::Relaxed);
+    pending.store(true, Ordering::Release);
+}
+
+fn take_after_startup(after: &AtomicBool) -> bool {
+    after.swap(false, Ordering::Relaxed)
+}
+
 fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
     !preloading && !pending.swap(true, Ordering::Relaxed)
 }
@@ -194,13 +240,20 @@ fn ample_memory(headroom: Option<(u64, u64)>) -> bool {
 
 /// Whether a pass of `schedule` leaves the cache's pages in the working
 /// set: the automatic schedule with the pressure gate on, a pass not
-/// advanced by startup pressure (`early`), and ample memory. Trimming then
-/// frees nothing anyone needs and costs every page the driver reads next
-/// a fault: a page fault per 4 KiB of cache on each in-world compile after
-/// every burst. Explicit schedules (`pressure`, `report`, seconds) keep
-/// their own behaviour.
-fn skips_trim(schedule: Schedule, gate: bool, early: bool, headroom: Option<(u64, u64)>) -> bool {
-    schedule == Schedule::Automatic && gate && !early && ample_memory(headroom)
+/// advanced by startup pressure (`early`) nor asked for by the end of
+/// startup's warming (`after_startup`, [`startup_warming_finished`]), and
+/// ample memory. Trimming then frees nothing anyone needs and costs every
+/// page the driver reads next a fault: a page fault per 4 KiB of cache on
+/// each in-world compile after every burst. Explicit schedules (`pressure`,
+/// `report`, seconds) keep their own behaviour.
+fn skips_trim(
+    schedule: Schedule,
+    gate: bool,
+    early: bool,
+    after_startup: bool,
+    headroom: Option<(u64, u64)>,
+) -> bool {
+    schedule == Schedule::Automatic && gate && !early && !after_startup && ample_memory(headroom)
 }
 
 /// Passes that left the cache in the working set ([`skips_trim`]).
@@ -397,7 +450,10 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
         let t0 = Instant::now();
-        if trim && skips_trim(schedule, pressure_gate(), early, crate::pipeline::avail_memory_headroom()) {
+        let after_startup = take_after_startup(&AFTER_STARTUP);
+        if trim
+            && skips_trim(schedule, pressure_gate(), early, after_startup, crate::pipeline::avail_memory_headroom())
+        {
             // Consume a retrim request: nothing was trimmed for the driver to
             // fault back in.
             let _ = take_retrim(look);
@@ -421,7 +477,9 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             }
             return;
         }
-        let retrim = take_retrim(look);
+        // After startup every view is taken out again: warming faulted the
+        // ones trimmed earlier (`warm_at_startup`) back in.
+        let retrim = take_retrim(look) | after_startup;
         let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
         let views = find();
         done.retain(|view| views.contains(view));
@@ -477,6 +535,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             crate::pipeline::resample_drawn_preloads();
         }
         let mb = |b: u64| b >> 20;
+        if after_startup && trim {
+            tracing::info!(
+                mapped_mb, views = views.len(), skipped, elapsed_ms = t0.elapsed().as_millis(),
+                "driver shader cache: taken out of the working set after startup pipeline warming, its pages stay \
+                 in the system's file cache (LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP)"
+            );
+        }
         let Some(look) = look else {
             if retrim || !fresh.is_empty() {
                 tracing::info!(
@@ -860,22 +925,61 @@ mod tests {
         let auto = Schedule::Automatic;
         // The logged run: 31.8 GiB free RAM, 58 GiB free commit.
         let roomy = Some((58 * GIB, 31_848 << 20));
-        assert!(skips_trim(auto, true, false, roomy));
+        assert!(skips_trim(auto, true, false, false, roomy));
         // Either headroom at or under 8 GiB trims, as does an unknown sample.
         for tight in [(8 * GIB, 31 * GIB), (58 * GIB, 8 * GIB), (4 * GIB, 4 * GIB)] {
-            assert!(!skips_trim(auto, true, false, Some(tight)), "{tight:?}");
+            assert!(!skips_trim(auto, true, false, false, Some(tight)), "{tight:?}");
         }
-        assert!(!skips_trim(auto, true, false, None));
-        assert!(skips_trim(auto, true, false, Some((8 * GIB + 1, 8 * GIB + 1))));
+        assert!(!skips_trim(auto, true, false, false, None));
+        assert!(skips_trim(auto, true, false, false, Some((8 * GIB + 1, 8 * GIB + 1))));
         // Kill switch: unconditional trims.
-        assert!(!skips_trim(auto, false, false, roomy));
+        assert!(!skips_trim(auto, false, false, false, roomy));
         // A pass advanced by sustained startup pressure always trims.
-        assert!(!skips_trim(auto, true, true, roomy));
+        assert!(!skips_trim(auto, true, true, false, roomy));
         // Explicit schedules keep their behaviour.
         for explicit in [Schedule::Pressure, Schedule::Report, Schedule::Seconds(30)] {
-            assert!(!skips_trim(explicit, true, false, roomy), "{explicit:?}");
+            assert!(!skips_trim(explicit, true, false, false, roomy), "{explicit:?}");
         }
     }
+
+    #[test]
+    fn the_pass_after_startup_warming_trims_even_with_ample_memory() {
+        const GIB: u64 = 1 << 30;
+        // A 64 GB machine: far more than 8 GiB of both free.
+        let roomy = Some((90 * GIB, 48 * GIB));
+        assert!(skips_trim(Schedule::Automatic, true, false, false, roomy), "steady passes leave it in");
+        assert!(!skips_trim(Schedule::Automatic, true, false, true, roomy), "the pass after startup trims");
+        // With the pressure gate off every pass trims, after startup or not.
+        assert!(!skips_trim(Schedule::Automatic, false, false, true, roomy));
+        assert!(!skips_trim(Schedule::Automatic, false, false, false, roomy));
+    }
+
+    #[test]
+    fn after_startup_trim_is_default_on_with_a_kill_switch() {
+        assert!(parse_after_startup(None));
+        assert!(parse_after_startup(Some("1")));
+        assert!(parse_after_startup(Some("on")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_after_startup(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn an_after_startup_request_wakes_one_pass_and_is_consumed_by_it() {
+        let after = AtomicBool::new(false);
+        let pending = AtomicBool::new(false);
+        assert!(!take_after_startup(&after));
+        request_after_startup(&after, &pending);
+        assert!(pending.load(Ordering::Acquire), "the idle worker's burst timer sees a pass to run");
+        assert!(take_after_startup(&after));
+        assert!(!take_after_startup(&after), "one request, one forced pass");
+        // The render phases' end asks again after the startup queue's.
+        request_after_startup(&after, &pending);
+        request_after_startup(&after, &pending);
+        assert!(take_after_startup(&after));
+        assert!(!take_after_startup(&after));
+    }
+
 
     #[test]
     fn ample_memory_needs_both_headrooms() {

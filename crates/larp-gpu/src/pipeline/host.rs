@@ -40,7 +40,6 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<Box<str>>,
 }
 
 impl Default for GraphicsState {
@@ -95,7 +94,6 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
-            described: OnceLock::new(),
         }
     }
 }
@@ -200,9 +198,6 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
-        // Invalidate before reading or returning early so a caller's failed
-        // or partial update can never leave a stale cached description.
-        self.described.take();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -282,9 +277,14 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    /// Cached across calls for the current state.
-    pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description().into_boxed_str())
+    ///
+    /// Made on demand and never kept: a state is described once when its
+    /// key is made and once more when its host pipeline is (the blob's
+    /// name). A per-state cache held ~0.5 KiB for every one of the title's
+    /// ~94k graphics states for the whole run (tens of MiB) to save one
+    /// format of a few microseconds per pipeline make.
+    pub(crate) fn describe(&self) -> String {
+        self.format_description()
     }
 
     fn format_description(&self) -> String {
@@ -1680,7 +1680,7 @@ impl HostPipeline {
         let state: Cow<'_, str> = if quad {
             Cow::Owned(format!("{} quad mask", g.describe()))
         } else {
-            Cow::Borrowed(g.describe())
+            Cow::Owned(g.describe())
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
@@ -2345,8 +2345,11 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            quad_unpromoted: OnceLock::new(),
         })
     }
+
 
     #[test]
     fn sun_tile_compute_guard_applies_across_vendors() {
@@ -2770,9 +2773,21 @@ mod tests {
 
         push_input(&mut custom, "TEXCOORD", 1, DXGI_FORMAT_R16G16_FLOAT, 1, 12);
         push_input(&mut custom, "COLOR\"SPECIAL", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24);
-        custom.described.take();
         assert_eq!(custom.describe(), custom.describe_legacy());
-        assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+        assert_eq!(custom.describe(), custom.describe());
+    }
+
+    #[test]
+    fn graphics_state_keeps_no_description_resident() {
+        // The description is made on demand, so a state holds only its D3D12
+        // fields, its input layout and its names: nothing grows with use.
+        let state = GraphicsState::default();
+        let before = std::mem::size_of_val(&state);
+        let _ = state.describe();
+        let _ = state.describe();
+        assert_eq!(std::mem::size_of_val(&state), before);
+        assert_eq!(std::mem::size_of::<GraphicsState>(), before);
+        assert!(!state.describe().is_empty());
     }
 
     #[test]
@@ -2813,8 +2828,9 @@ mod tests {
         let after_inputs = state.describe().to_owned();
         assert_ne!(after_inputs, after_depth);
         assert_eq!(after_inputs, state.describe_legacy());
-        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+        assert_eq!(state.describe(), state.describe());
     }
+
 
     #[test]
     fn graphics_state_read_unknown_kind_after_mutation_invalidates_describe() {

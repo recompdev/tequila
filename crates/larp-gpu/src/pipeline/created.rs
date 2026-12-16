@@ -146,20 +146,83 @@ impl Record {
     }
 }
 
+/// A pipeline key (`make::key_of`, `make::quad_key`: 32 lowercase hex digits)
+/// as its 16 bytes. The sets below hold one per creation the title makes
+/// (~94k) for the whole run, twice over (this run's and the files'): as a
+/// `String` each was 24 bytes inline plus a 32-byte heap block and its
+/// allocator overhead, as bytes it is 16 inline.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Key([u8; 16]);
+
+/// A shader container's hash as logged (`Shader::hash`: the first 16 hex
+/// digits of its BLAKE3) as its 8 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ShaderKey([u8; 8]);
+
+/// `N` bytes from their `2 * N` lowercase hex digits; anything else (never a
+/// key `make` gives) by the BLAKE3 of its text, so equal text still meets.
+fn packed<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    let hex = text.as_bytes();
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    if hex.len() == 2 * N
+        && out.iter_mut().zip(hex.chunks_exact(2)).all(|(o, pair)| match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => {
+                *o = hi << 4 | lo;
+                true
+            }
+            _ => false,
+        })
+    {
+        return out;
+    }
+    out.copy_from_slice(&blake3::hash(hex).as_bytes()[..N]);
+    out
+}
+
+impl Key {
+    fn of(key: &str) -> Key {
+        Key(packed(key))
+    }
+}
+
+impl ShaderKey {
+    fn of(hash: &str) -> ShaderKey {
+        ShaderKey(packed(hash))
+    }
+    /// A container's, as `Shader::hash` names it.
+    fn of_container(container: &[u8]) -> ShaderKey {
+        let mut out = [0u8; 8];
+        out.copy_from_slice(&blake3::hash(container).as_bytes()[..8]);
+        ShaderKey(out)
+    }
+}
+
+/// The 32 hex digits the key files hold, a line each.
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 /// This run's creations: their keys and their shaders' hashes, and what
 /// of them is not looked up in the files yet (records by key, containers
 /// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
-    keys: HashSet<String>,
-    fresh: Vec<(String, Vec<u8>)>,
-    shaders: HashSet<String>,
+    keys: HashSet<Key>,
+    fresh: Vec<(Key, Vec<u8>)>,
+    shaders: HashSet<ShaderKey>,
     // The shared shader already owns its immutable container until the end of the run.
     fresh_shaders: Vec<Arc<Shader>>,
-    quads: HashSet<String>,
-    fresh_quads: Vec<String>,
-    drawn: HashSet<String>,
-    fresh_drawn: Vec<String>,
+    quads: HashSet<Key>,
+    fresh_quads: Vec<Key>,
+    drawn: HashSet<Key>,
+    fresh_drawn: Vec<Key>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
@@ -174,10 +237,11 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.keys.insert(key.to_owned()) {
-        noted.fresh.push((key.to_owned(), record.body()));
+    let key = Key::of(key);
+    if noted.keys.insert(key) {
+        noted.fresh.push((key, record.body()));
         for s in shaders {
-            if noted.shaders.insert(s.hash.clone()) {
+            if noted.shaders.insert(ShaderKey::of(&s.hash)) {
                 noted.fresh_shaders.push(Arc::clone(s));
             }
         }
@@ -191,8 +255,9 @@ pub(crate) fn note_quad(key: &str) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.quads.insert(key.to_owned()) {
-        noted.fresh_quads.push(key.to_owned());
+    let key = Key::of(key);
+    if noted.quads.insert(key) {
+        noted.fresh_quads.push(key);
     }
 }
 
@@ -204,8 +269,9 @@ pub(crate) fn note_drawn(key: &str) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    if noted.drawn.insert(key.to_owned()) {
-        noted.fresh_drawn.push(key.to_owned());
+    let key = Key::of(key);
+    if noted.drawn.insert(key) {
+        noted.fresh_drawn.push(key);
     }
 }
 
@@ -227,12 +293,12 @@ pub(crate) fn waiting() -> bool {
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
-    keys: HashSet<String>,
+    keys: HashSet<Key>,
     whole: u64,
-    shaders: HashSet<String>,
+    shaders: HashSet<ShaderKey>,
     shaders_whole: u64,
-    quads: HashSet<String>,
-    drawn: HashSet<String>,
+    quads: HashSet<Key>,
+    drawn: HashSet<Key>,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -241,7 +307,11 @@ const IO_BUFFER: usize = 1024 * 1024;
 
 /// A missing file has no entries. Propagate other errors so a subsequent
 /// save retries the scan before truncating either file.
-fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> io::Result<(HashSet<String>, u64)> {
+fn index_file<K: Eq + std::hash::Hash>(
+    path: &Path,
+    tag: &[u8; 8],
+    key: fn(&[u8]) -> Option<K>,
+) -> io::Result<(HashSet<K>, u64)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((HashSet::new(), 0)),
@@ -251,11 +321,11 @@ fn index_file(path: &Path, tag: &[u8; 8], key: fn(&[u8]) -> Option<String>) -> i
 }
 
 /// The save index leaves the record buffer in place for the next read.
-fn index_records(
+fn index_records<K: Eq + std::hash::Hash>(
     input: impl Read,
     tag: &[u8; 8],
-    key: fn(&[u8]) -> Option<String>,
-) -> io::Result<(HashSet<String>, u64)> {
+    key: fn(&[u8]) -> Option<K>,
+) -> io::Result<(HashSet<K>, u64)> {
     let mut keys = HashSet::new();
     let whole = read_records(input, tag, |body| {
         let Some(key) = key(body) else { return false };
@@ -316,17 +386,16 @@ fn read_records(
 }
 
 fn load_disk(dir: &Path) -> io::Result<Disk> {
-    let (keys, whole) = index_file(&dir.join(FILE), TAG, indexed_key)?;
-    let (shaders, shaders_whole) = index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| {
-        Some(blake3::hash(body).to_hex()[..16].to_owned())
-    })?;
+    let (keys, whole) = index_file(&dir.join(FILE), TAG, |body| indexed_key(body).map(|key| Key::of(&key)))?;
+    let (shaders, shaders_whole) =
+        index_file(&dir.join(SHADERS_FILE), SHADERS_TAG, |body| Some(ShaderKey::of_container(body)))?;
     Ok(Disk {
         keys,
         whole,
         shaders,
         shaders_whole,
-        quads: read_keys(&dir.join(QUADS_FILE)),
-        drawn: read_keys(&dir.join(DRAWN_FILE)),
+        quads: read_packed_keys(&dir.join(QUADS_FILE)),
+        drawn: read_packed_keys(&dir.join(DRAWN_FILE)),
     })
 }
 
@@ -352,7 +421,7 @@ fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item
 
 /// Keep the text lists streaming too. Repeated lines after a failed
 /// append are harmless because the reader collects them into a set.
-fn append_keys(path: &Path, keys: &[String]) -> io::Result<()> {
+fn append_keys(path: &Path, keys: &[impl std::fmt::Display]) -> io::Result<()> {
     let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
     // A kill can cut the last line short. End it so the next key stands
     // alone, preserving even a complete key missing only its newline.
@@ -377,8 +446,18 @@ fn read_keys(path: &Path) -> HashSet<String> {
     read_key_lines(BufReader::new(file))
 }
 
+/// [`read_keys`] for the save's index, as bytes ([`Key`]).
+fn read_packed_keys(path: &Path) -> HashSet<Key> {
+    let Ok(file) = std::fs::File::open(path) else { return HashSet::new() };
+    read_key_lines_as(BufReader::new(file), Key::of)
+}
+
+fn read_key_lines(reader: impl BufRead) -> HashSet<String> {
+    read_key_lines_as(reader, str::to_owned)
+}
+
 // Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
-fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
+fn read_key_lines_as<K: Eq + std::hash::Hash>(mut reader: impl BufRead, of: impl Fn(&str) -> K) -> HashSet<K> {
     // Both files contain the 32 lowercase hex digits of key_of or quad_key.
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
@@ -400,10 +479,7 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
         }
         let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            let key = std::str::from_utf8(line).expect("ASCII hex");
-            if !keys.contains(key) {
-                keys.insert(key.to_owned());
-            }
+            keys.insert(of(std::str::from_utf8(line).expect("ASCII hex")));
         }
     }
     keys
@@ -441,11 +517,12 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
         return None;
     }
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    let new_shaders: Vec<_> =
+        fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&ShaderKey::of(&s.hash))).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+    let put_back = |new_shaders, new, new_quads: Vec<Key>, new_drawn: Vec<Key>| {
         if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
@@ -458,7 +535,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, bodies) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.into_iter().map(|s| s.hash.clone()));
+                disk.shaders.extend(new_shaders.iter().map(|s| ShaderKey::of(&s.hash)));
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads, new_drawn);
@@ -1278,7 +1355,44 @@ mod tests {
     }
 
     #[test]
+    fn packed_keys_round_trip_the_hex_the_files_hold() {
+        let text = "0123456789abcdef00112233445566ff";
+        let key = Key::of(text);
+        assert_eq!(key.0[0], 0x01);
+        assert_eq!(key.0[15], 0xff);
+        assert_eq!(key.to_string(), text);
+        assert_eq!(std::mem::size_of::<Key>(), 16, "no heap block per key");
+        assert_eq!(std::mem::size_of::<ShaderKey>(), 8);
+        // Every key `make` gives packs back to the same text.
+        let made = super::super::make::key_of(std::iter::once(("vertex", "0123456789abcdef")), None);
+        assert_eq!(Key::of(&made).to_string(), made);
+        // Anything else still meets itself, and not a hex key.
+        for odd in ["", "short", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdeg"] {
+            assert_eq!(Key::of(odd), Key::of(odd));
+            assert!(Key::of(odd) != Key::of("0123456789abcdef0123456789abcdef"), "{odd:?}");
+        }
+        // A container's packed hash is the one its logged hash packs to.
+        let container = b"some container bytes";
+        let logged = &blake3::hash(container).to_hex()[..16];
+        assert!(ShaderKey::of_container(container) == ShaderKey::of(logged));
+    }
+
+    #[test]
+    fn packed_key_files_read_as_the_text_ones() -> io::Result<()> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-packed-keys-{}-{nonce}", std::process::id()));
+        let one = Key::of(&format!("{:032x}", 1));
+        let two = Key::of(&format!("{:032x}", 2));
+        append_keys(&path, &[one, two, one])?;
+        assert_eq!(std::fs::read_to_string(&path)?, format!("{one}\n{two}\n{one}\n"));
+        assert_eq!(read_packed_keys(&path), HashSet::from([one, two]));
+        assert_eq!(read_keys(&path), HashSet::from([one.to_string(), two.to_string()]));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
+
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("larp-keys-{}-{nonce}", std::process::id()));
         let one = format!("{:032x}", 1);

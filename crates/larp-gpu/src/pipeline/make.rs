@@ -176,23 +176,61 @@ fn parse_quad_wait_ms(raw: Option<&str>) -> Duration {
         .map_or(QUAD_WAIT_DEFAULT, |ms| Duration::from_millis(ms).min(QUAD_WAIT_MOST))
 }
 
-// Tequila's broader retention, with the same physical and commit
-// safeguards as normal preloading. Quad variants are substantially more
-// expensive, so only "all" includes them. "all" is the Tequila default
-// since 0.3.0 (unset); `LARP_KEEP_GRAPHICS_PIPELINES=0` turns it off.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Retention { Default, Base, All }
+// What stays resident of the graphics pipelines made with nothing asking
+// for them (`LARP_KEEP_GRAPHICS_PIPELINES`):
+//
+// - `drawn` (default; also `none`, `0`, `off`): only what draws need. Every
+//   pipeline a draw asked for this run stays made, and so does every one an
+//   earlier run drew or asked a quad variant of (`TIER_DRAWN`:
+//   `created::drawn`/`created::quads`, preloaded at startup under the drawn
+//   floor), and the other preload tiers. The ~80k permutations the title
+//   creates and never draws are still compiled at startup, their blobs on
+//   disk and in the driver's cache, and then released: a first draw of one
+//   loads it back from the cache instead of compiling it.
+// - `base`: also every never-drawn base pipeline, not their quad variants.
+// - `all`: also every never-drawn quad variant (Tequila's default 0.3.0
+//   until W4C: ~95k PSOs pinned for the whole run, 2.5-5.5 GB of RAM and
+//   0.7-1.3 GB of driver VRAM, while a session draws ~3-8k of them).
+//
+// `base` and `all` keep their extra pipelines only while both system RAM
+// (`LARP_KEEP_MIN_FREE_MB`) and the card's VRAM ([`RETENTION_VRAM_FLOOR`],
+// never on a tight budget) have room ([`extra_retention`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retention { Drawn, Base, All }
 
 fn retention_from(raw: Option<&str>) -> Retention {
-    raw.map_or(Retention::All, retention)
+    raw.map_or(Retention::Drawn, retention)
 }
 
 fn retention(raw: &str) -> Retention {
     match raw.trim().to_ascii_lowercase().as_str() {
         "base" => Retention::Base,
         "all" | "1" | "on" => Retention::All,
-        _ => Retention::Default,
+        _ => Retention::Drawn,
     }
+}
+
+/// Whether `mode` keeps a never-drawn pipeline (`variant`: a quad mask
+/// variant) once made, before memory is looked at.
+fn retention_admits(mode: Retention, variant: bool) -> bool {
+    match mode {
+        Retention::Drawn => false,
+        Retention::Base => !variant,
+        Retention::All => true,
+    }
+}
+
+/// The card's free VRAM below which no extra (never-drawn) pipeline is kept:
+/// each holds driver memory outside every budget the title or we count.
+const RETENTION_VRAM_FLOOR: u64 = 3 << 30;
+
+/// The card's room for extra pipelines: none on a tight budget
+/// (`cardmem::tight_budget`), unknown (`None`) before the card is.
+fn card_headroom(tight: bool, card: Option<crate::cardmem::Figures>) -> Option<u64> {
+    if tight {
+        return Some(0);
+    }
+    card.map(|f| f.budget.saturating_sub(f.used))
 }
 
 // Tequila v0.2.0's recovery band applies only to opt-in extra PSOs. Keep
@@ -211,27 +249,38 @@ struct RetentionChecks {
 }
 
 impl RetentionChecks {
-    fn allows(&mut self, floor: u64, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+    /// `sample`: free commit and physical RAM; `card`: the card's free VRAM
+    /// ([`card_headroom`]; unknown counts as room, as before the card is).
+    fn allows(
+        &mut self,
+        floor: u64,
+        sample: impl FnOnce() -> Option<(u64, u64)>,
+        card: impl FnOnce() -> Option<u64>,
+    ) -> bool {
         if self.remaining != 0 {
             self.remaining -= 1;
             return !self.paused;
         }
         let resume = floor.saturating_add(PRELOAD_RECOVERY_MARGIN);
         let needed = if self.paused { resume } else { floor };
+        let card_resume = RETENTION_VRAM_FLOOR + PRELOAD_RECOVERY_MARGIN;
+        let card_needed = if self.paused { card_resume } else { RETENTION_VRAM_FLOOR };
         let free = sample().map(|(commit, physical)| commit.min(physical));
-        let paused = free.is_none_or(|bytes| bytes < needed);
+        let vram = card();
+        let paused = free.is_none_or(|bytes| bytes < needed) || vram.is_some_and(|bytes| bytes < card_needed);
         if self.paused != paused {
             tracing::info!(
                 paused, floor_mb = floor >> 20, free_mb = ?free.map(|n| n >> 20),
+                vram_floor_mb = RETENTION_VRAM_FLOOR >> 20, free_vram_mb = ?vram.map(|n| n >> 20),
                 "pipelines: extra graphics retention changed"
             );
             self.paused = paused;
         }
-        // When close to the floor, check every admission. A paused group
+        // When close to a floor, check every admission. A paused group
         // only polls for recovery and cannot admit on a missed sample.
         self.remaining = if paused {
             63
-        } else if free.is_some_and(|n| n >= resume) {
+        } else if free.is_some_and(|n| n >= resume) && vram.is_none_or(|n| n >= card_resume) {
             31
         } else {
             0
@@ -243,7 +292,7 @@ impl RetentionChecks {
 fn extra_retention(variant: bool) -> bool {
     static MODE: OnceLock<Retention> = OnceLock::new();
     let mode = *MODE.get_or_init(|| retention_from(std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok().as_deref()));
-    if mode == Retention::Default || (variant && mode != Retention::All) {
+    if !retention_admits(mode, variant) {
         return false;
     }
     static FLOOR: OnceLock<u64> = OnceLock::new();
@@ -251,7 +300,9 @@ fn extra_retention(variant: bool) -> bool {
     // Serialize the sample with the admission count so a slow worker cannot
     // overwrite a newer low-memory decision. PSO creation stays outside.
     static CHECKS: Mutex<RetentionChecks> = Mutex::new(RetentionChecks { paused: false, remaining: 0 });
-    CHECKS.lock().unwrap_or_else(|e| e.into_inner()).allows(floor, avail_memory_headroom)
+    CHECKS.lock().unwrap_or_else(|e| e.into_inner()).allows(floor, avail_memory_headroom, || {
+        card_headroom(crate::cardmem::tight_budget(), crate::cardmem::fresh_figures())
+    })
 }
 
 // Drawn and unseen pipelines can have different memory floors. Give
@@ -2264,6 +2315,9 @@ pub(super) fn startup_active() -> bool {
 fn end_startup() {
     set_worker_phase(&HOLD, false);
     prebind::finish();
+    // The DXCache pages warming read stay in the system's file cache, not
+    // in this process's working set (`LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP`).
+    crate::drivercache::startup_warming_finished();
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -2353,7 +2407,9 @@ pub fn wait_until_all_made() {
     set_worker_phase(&AT_PHASES, false);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    crate::drivercache::startup_warming_finished();
     let held_ms = began.elapsed().as_millis() as u64;
+
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
         queued_at_its_start = waiting,
@@ -3853,6 +3909,10 @@ fn workers() -> bool {
                         };
                         job.prepare();
                         worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+                        // In play, what this worker's translations held is shed
+                        // every 128 of them or 30 s (`LARP_SHED_DXIL`), here and
+                        // never on a draw thread.
+                        super::maybe_shed_dxil();
                     }
                 });
             if let Err(e) = spawned {
@@ -4413,11 +4473,68 @@ mod tests {
 
     #[test]
     fn broad_graphics_retention_values() {
-        for raw in ["", "auto", "off", "0", "unknown"] {
-            assert!(retention(raw) == Retention::Default);
+        for raw in ["", "auto", "off", "0", "unknown", "none", "drawn", " Drawn "] {
+            assert_eq!(retention(raw), Retention::Drawn, "{raw:?}");
         }
-        assert!(retention(" BASE ") == Retention::Base);
-        assert!(retention("all") == Retention::All);
+        assert_eq!(retention(" BASE "), Retention::Base);
+        assert_eq!(retention("all"), Retention::All);
+        assert_eq!(retention("1"), Retention::All);
+        assert_eq!(retention("on"), Retention::All);
+    }
+
+    #[test]
+    fn drawn_retention_releases_every_never_drawn_pipeline() {
+        // Drawn: only drawn and preload-tier pipelines stay (decided outside
+        // `extra_retention`); every never-drawn one is released after warming.
+        assert!(!retention_admits(Retention::Drawn, false));
+        assert!(!retention_admits(Retention::Drawn, true));
+        // Base keeps never-drawn base pipelines, not their quad variants.
+        assert!(retention_admits(Retention::Base, false));
+        assert!(!retention_admits(Retention::Base, true));
+        // All keeps both.
+        assert!(retention_admits(Retention::All, false));
+        assert!(retention_admits(Retention::All, true));
+    }
+
+    #[test]
+    fn retention_card_headroom_is_none_on_a_tight_budget() {
+        let card = crate::cardmem::Figures { budget: 12 * GIB, system: 12 * GIB, used: 4 * GIB };
+        assert_eq!(card_headroom(false, Some(card)), Some(8 * GIB));
+        assert_eq!(card_headroom(true, Some(card)), Some(0));
+        assert_eq!(card_headroom(true, None), Some(0));
+        assert_eq!(card_headroom(false, None), None);
+        let over = crate::cardmem::Figures { budget: 6 * GIB, system: 6 * GIB, used: 7 * GIB };
+        assert_eq!(card_headroom(false, Some(over)), Some(0));
+    }
+
+    #[test]
+    fn extra_retention_pauses_on_low_vram_even_with_ram_to_spare() {
+        let floor = 4 * GIB;
+        let ram = || Some((64 * GIB, 48 * GIB));
+        let card_resume = RETENTION_VRAM_FLOOR + PRELOAD_RECOVERY_MARGIN;
+        let mut checks = RetentionChecks::default();
+        assert!(checks.allows(floor, ram, || Some(8 * GIB)));
+        let mut checks = RetentionChecks::default();
+        assert!(!checks.allows(floor, ram, || Some(RETENTION_VRAM_FLOOR - 1)), "under 3 GiB of VRAM");
+        for _ in 1..64 {
+            assert!(!checks.allows(floor, ram, || panic!("early recovery check")));
+        }
+        // Recovery needs the band above the VRAM floor too.
+        assert!(!checks.allows(floor, ram, || Some(card_resume - 1)));
+        for _ in 1..64 {
+            assert!(!checks.allows(floor, ram, || panic!("early recovery check")));
+        }
+        assert!(checks.allows(floor, ram, || Some(card_resume)));
+        // A tight budget reads as no room at all.
+        let mut checks = RetentionChecks::default();
+        assert!(!checks.allows(floor, ram, || card_headroom(true, None)));
+        // Unknown VRAM keeps the RAM-only decision.
+        let mut checks = RetentionChecks::default();
+        assert!(checks.allows(floor, ram, || None));
+        // Near the VRAM floor every admission samples again.
+        let mut checks = RetentionChecks::default();
+        assert!(checks.allows(floor, ram, || Some(RETENTION_VRAM_FLOOR)));
+        assert!(!checks.allows(floor, ram, || Some(RETENTION_VRAM_FLOOR - 1)));
     }
 
     #[test]
@@ -4485,10 +4602,12 @@ mod tests {
     }
 
     #[test]
-    fn tequila_defaults_keep_all_pipelines_and_wait_for_quad_variants() {
-        assert!(retention_from(None) == Retention::All);
-        assert!(retention_from(Some("0")) == Retention::Default);
-        assert!(retention_from(Some("base")) == Retention::Base);
+    fn tequila_defaults_keep_drawn_pipelines_and_wait_for_quad_variants() {
+        assert_eq!(retention_from(None), Retention::Drawn);
+        assert_eq!(retention_from(Some("0")), Retention::Drawn);
+        assert_eq!(retention_from(Some("drawn")), Retention::Drawn);
+        assert_eq!(retention_from(Some("base")), Retention::Base);
+        assert_eq!(retention_from(Some("all")), Retention::All);
         assert!(quad_variant_wait_requested(None));
         assert!(quad_variant_wait_requested(Some("1")));
         assert!(!quad_variant_wait_requested(Some(" 0 ")));
@@ -4508,17 +4627,18 @@ mod tests {
         let floor = 4 * GIB;
         let resume = floor + (512 << 20);
         let mut checks = RetentionChecks::default();
+        let card = || None;
         for low in [None, Some((floor - 1, resume)), Some((resume, floor - 1))] {
-            assert!(checks.allows(floor, || Some((floor, floor))));
-            assert!(!checks.allows(floor, || low));
+            assert!(checks.allows(floor, || Some((floor, floor)), card));
+            assert!(!checks.allows(floor, || low, card));
             for sample in [(resume - 1, resume), (resume, resume - 1), (resume, resume)] {
                 for _ in 1..64 {
-                    assert!(!checks.allows(floor, || panic!("early recovery check")));
+                    assert!(!checks.allows(floor, || panic!("early recovery check"), card));
                 }
-                assert_eq!(checks.allows(floor, || Some(sample)), sample == (resume, resume));
+                assert_eq!(checks.allows(floor, || Some(sample), card), sample == (resume, resume));
             }
             for _ in 1..32 {
-                assert!(checks.allows(floor, || panic!("early headroom check")));
+                assert!(checks.allows(floor, || panic!("early headroom check"), card));
             }
         }
     }
@@ -4551,11 +4671,14 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            unpromoted: OnceLock::new(),
+            quad_unpromoted: OnceLock::new(),
         })
     }
 
     #[test]
     fn lazy_replay_can_select_the_recorded_transition_before_its_first_draw() {
+
         use super::super::created::{Record, replay_record};
         let mesh = test_shader("mesh", "308fb94acd6bff45");
         let mut base = Record::new(true);
