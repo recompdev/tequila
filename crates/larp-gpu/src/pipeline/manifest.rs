@@ -119,7 +119,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
     "LARP_KEEP_MIN_FREE_MB",
-    "LARP_THIN_LARGEST_FIRST",
     "LARP_RT_BATCH_COPIES",
     "LARP_RT_PARALLEL",
     "LARP_MIP_HEAP_INDEX",
@@ -130,7 +129,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INFLATE_CACHE_MB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
-    "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB",
+    "LARP_DRIVER_CACHE_TRIM",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Resource placement and which thread records the same command lists.
     "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
@@ -202,7 +201,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_DSTORAGE_PRIORITY",
-    "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
     "LARP_SUBRENDER_WORKERS",
@@ -295,6 +293,22 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_SHADOW_UNMAP_DROP",
     "LARP_SLAB_REUSE",
+    // Wave 5: buffer sequencing, mip drains, write-combined demand, the
+    // descriptor mirror, completion reaping, residency and DirectStorage
+    // scheduling change runtime work only, never a pipeline description.
+    "LARP_BUFFER_SEQ_ISOLATE",
+    "LARP_MIPS_FAST_EMPTY_DRAIN",
+    "LARP_WCDEMAND_FAST",
+    "LARP_WC_KEEP",
+    "LARP_OPT_RELEASE_HELD",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_OPT_FAST_HEAP_TABLES",
+    "LARP_HOST_BOUNDED_REAP",
+    "LARP_RESIDENCY_PRIORITY",
+    "LARP_DSTORAGE_FAST_EMPTY_PROBE",
+    "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_MIP_NORMAL_PRIO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1090,6 +1104,11 @@ mod tests {
             "LARP_XMEM_LAZY_COMMIT", "LARP_ALLOCATOR_RETIRE", "LARP_SPARE_IDLE_TRIM",
             "LARP_DRIVER_CACHE_TRIM_AFTER_STARTUP", "LARP_IA_DEDUP",
             "LARP_PLACED_UNMAP_EVICT", "LARP_SHADOW_UNMAP_DROP", "LARP_SLAB_REUSE",
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1120,6 +1139,23 @@ mod tests {
         }
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+    }
+
+    #[test]
+    fn runtime_only_switches_are_listed_once() {
+        let mut seen = std::collections::HashSet::new();
+        for knob in RUNTIME_ONLY {
+            assert!(seen.insert(*knob), "{knob} is listed twice");
+        }
+        for knob in [
+            "LARP_BUFFER_SEQ_ISOLATE", "LARP_MIPS_FAST_EMPTY_DRAIN", "LARP_WCDEMAND_FAST", "LARP_WC_KEEP",
+            "LARP_OPT_RELEASE_HELD", "LARP_OPT_VIEW_MIRROR", "LARP_OPT_FAST_HEAP_TABLES",
+            "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
+            "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
+            "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }
     }
 

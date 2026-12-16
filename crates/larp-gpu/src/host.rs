@@ -1252,7 +1252,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         }
     }
     RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-    if crate::renderopt::release_held()
+    if offloads_drops()
         && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
     {
         drop_retired([Retired(Box::new(object))]);
@@ -1294,8 +1294,16 @@ fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
         resources,
         &TARGET_VIEW_EPOCH,
         crate::renderopt::Reaped::new,
-        crate::renderopt::release_held().then_some(crate::renderopt::reap),
+        offloads_drops().then_some(crate::renderopt::reap),
     );
+}
+
+/// Whether fence-settled host resources go to the reaper
+/// (`crate::renderopt::reap`) instead of being dropped on the thread that
+/// buried them: `LARP_OPT_RELEASE_HELD` or `LARP_HOST_BOUNDED_REAP` (both
+/// default on). A full backlog still drops inline.
+fn offloads_drops() -> bool {
+    crate::renderopt::release_held() || crate::renderopt::bounded_reap()
 }
 
 /// Invalidate every raw target before handoff, even if the worker
@@ -8285,6 +8293,13 @@ fn mip_needs_wait(changed: bool, ready: bool, exposed: bool) -> bool {
     changed && (ready || exposed)
 }
 
+/// Whether a drain's texture uploads must go behind the compute queue's
+/// flights: a texture moved into the copy state, or one already exposed to
+/// a slot (its first upload must not land while async compute samples it).
+fn upload_conflicts(to_copy: bool, mut exposed: impl Iterator<Item = bool>) -> bool {
+    to_copy || exposed.any(|e| e)
+}
+
 fn split_sends(enabled: bool, uploads: usize, lists: usize, ends: &[usize]) -> bool {
     // A leading empty group already signals immediately after the prepended uploads.
     enabled && uploads != 0 && ends.first().copied().unwrap_or(lists) != 0
@@ -9302,6 +9317,15 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        // Title slots left unmade while their texture was still paging in
+        // (`crate::residency::settle` timed out): made now that it is
+        // resident, instead of staying null until the title rewrites them.
+        if crate::descriptor::host::paging_slots_waiting() {
+            crate::descriptor::host::retry_paging_slots();
+        }
+        // The room async paging is admitted under (`crate::residency`),
+        // read lock-free by the threads that create textures.
+        crate::residency::note_room(crate::cardmem::figures());
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -9347,7 +9371,14 @@ impl Host {
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
-            self.texture_upload(crate::queues::SEND_EVENT_TEXTURES, !to_copy.is_empty());
+            // A texture a slot already exposes may be sampled by async
+            // compute while its first upload lands: order behind compute
+            // as `mips_send` does (`mip_needs_wait`), even when this drain
+            // moves no texture into the copy state.
+            self.texture_upload(
+                crate::queues::SEND_EVENT_TEXTURES,
+                upload_conflicts(!to_copy.is_empty(), textures.iter().map(|(h, _)| h.exposed())),
+            );
             let to_read: Vec<D3D12_RESOURCE_BARRIER> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
             // SAFETY: the list's last submission finished; live textures and
@@ -15885,6 +15916,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -15957,6 +15989,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -17685,6 +17718,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("shared", b, size);
                 })?,
                 data.cast(),
@@ -17758,6 +17792,7 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -17810,6 +17845,7 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
+                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -17937,6 +17973,8 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        // A card-local buffer heap: title memory the frame's shaders read.
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Critical);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -17988,6 +18026,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
@@ -20275,6 +20314,11 @@ mod prelude_sends_tests {
         assert!(mip_transition_needed(src, read | src));
         assert!(mip_transition_needed(read | src, D3D12_RESOURCE_STATE_COPY_DEST));
         assert!(!mip_needs_wait(false, true, true));
+        // Texture flicker #5: an exposed texture's first upload waits for
+        // async compute even when no texture enters the copy state.
+        assert!(super::upload_conflicts(false, [false, true].into_iter()));
+        assert!(super::upload_conflicts(true, std::iter::empty()));
+        assert!(!super::upload_conflicts(false, [false, false].into_iter()));
         assert!(!mip_needs_wait(true, false, false));
         assert!(mip_needs_wait(true, false, true));
         assert!(mip_needs_wait(true, true, false));

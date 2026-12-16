@@ -11,12 +11,31 @@ pub(crate) fn enabled(var: &str) -> bool {
 
 pub(crate) fn enabled_by_default(var: &str) -> bool {
     // Opt-out render options validated on Tequila v0.2.0.
-    !std::env::var(var).is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    !std::env::var(var).is_ok_and(|v| opts_out(&v))
 }
 
+/// The values that turn an opt-out render option off.
+fn opts_out(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "false", "no"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// `LARP_OPT_RELEASE_HELD` (default on since Wave 5): queue releases that
+/// do not wait for one another, and fence-settled host resources dropped
+/// on the reaper instead of the submitting thread.
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| enabled_by_default("LARP_OPT_RELEASE_HELD"))
+}
+
+/// `LARP_HOST_BOUNDED_REAP` (default on): fence-settled COM drops go to the
+/// reaper in bounded batches ([`Limits::BOUNDED`]), so a burst of retired
+/// resources during fast cell streaming never stalls the submitting
+/// thread. Adapted from larp-more-better (GPL-3.0-or-later),
+/// `host/completion_reaper.rs`.
+pub(crate) fn bounded_reap() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| enabled_by_default("LARP_HOST_BOUNDED_REAP"))
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
@@ -168,7 +187,7 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| enabled_by_default("LARP_OPT_VIEW_MIRROR"))
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 
@@ -204,9 +223,35 @@ impl Mirror {
     }
 }
 
-const MOST_OBJECTS: usize = 16_384;
-const MOST_BYTES: u64 = 64 << 20;
-const SLICE: usize = 256;
+/// How much the reaper takes at once and how much may wait for it before
+/// [`reap`] drops the rest on the caller's thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    /// Objects dropped per pass of the worker, outside the backlog lock.
+    slice: usize,
+    /// Objects waiting at most.
+    objects: usize,
+    /// Estimated bytes waiting at most.
+    bytes: u64,
+}
+
+impl Limits {
+    /// Before `LARP_HOST_BOUNDED_REAP`.
+    const WIDE: Self = Self { slice: 256, objects: 16_384, bytes: 64 << 20 };
+    /// 64-object passes, 4096 objects or 64 MiB waiting (larp-more-better's
+    /// completion reaper watermarks).
+    const BOUNDED: Self = Self { slice: 64, objects: 4096, bytes: 64 << 20 };
+
+    fn current() -> Self {
+        if bounded_reap() { Self::BOUNDED } else { Self::WIDE }
+    }
+
+    /// Whether one more object of `bytes` fits behind a backlog of
+    /// `objects` holding `held` bytes.
+    fn admits(self, objects: usize, held: u64, bytes: u64) -> bool {
+        objects < self.objects && bytes <= self.bytes.saturating_sub(held)
+    }
+}
 
 pub(crate) struct Reaped {
     resource: ID3D12Resource,
@@ -243,21 +288,23 @@ impl Reaped {
 }
 
 fn reaper() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-    };
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    // Normal priority: below normal, the reaper starves under heavy
+    // subrender load, its backlog fills and the drops spill inline onto
+    // the submitting and recording threads. (larp-more-better, GPL-3.0.)
     // SAFETY: sets the priority of this worker only.
     unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
-    let mut slice = Vec::with_capacity(SLICE);
+    let limits = Limits::current();
+    let mut slice = Vec::with_capacity(limits.slice);
     loop {
         {
             let mut backlog = lock(&BACKLOG);
             while backlog.pending.is_empty() {
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
             }
-            let count = backlog.pending.len().min(SLICE);
+            let count = backlog.pending.len().min(limits.slice);
             slice.extend(backlog.pending.drain(..count));
         }
         let count = slice.len();
@@ -289,10 +336,12 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     }) {
         return;
     }
+    let limits = Limits::current();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
+        // Past the watermark: dropped here, as without the worker.
+        if !limits.admits(backlog.objects, backlog.bytes, item.bytes) {
             overflow.push(item);
             continue;
         }
@@ -306,4 +355,37 @@ pub(crate) fn reap(items: Vec<Reaped>) {
         WAKE.notify_one();
     }
     drop(overflow);
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::{Limits, opts_out};
+
+    #[test]
+    fn opt_out_values_turn_default_on_options_off() {
+        for off in ["0", "off", "OFF", "false", "False", "no", "NO", " 0 ", "off\t"] {
+            assert!(opts_out(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", "", "2"] {
+            assert!(!opts_out(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn bounded_reap_takes_64_and_spills_past_4096_objects_or_64_mib() {
+        let b = Limits::BOUNDED;
+        assert_eq!((b.slice, b.objects, b.bytes), (64, 4096, 64 << 20));
+        assert!(b.admits(0, 0, 0));
+        assert!(b.admits(4095, 0, 1));
+        assert!(!b.admits(4096, 0, 0), "the object watermark spills inline");
+        assert!(b.admits(10, (64 << 20) - 16, 16));
+        assert!(!b.admits(10, (64 << 20) - 16, 17), "the byte watermark spills inline");
+        assert!(!b.admits(0, 64 << 20, 1));
+        // An object larger than the whole budget never waits for the worker.
+        assert!(!b.admits(0, 0, (64 << 20) + 1));
+        // The earlier limits are kept for the opt-out.
+        let w = Limits::WIDE;
+        assert!(w.admits(4096, 0, 0) && !w.admits(16_384, 0, 0));
+        assert!(w.slice > b.slice);
+    }
 }
