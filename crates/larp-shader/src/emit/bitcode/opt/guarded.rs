@@ -99,15 +99,17 @@ impl Module {
         {
             return;
         }
-        if self.pixel_stage && !pixel_wave_skip_enabled() {
-            return;
-        }
+        static PIXEL_UNIFORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Pixel stages without LARP_PIXEL_WAVE_SKIP gate only on predicates that are
+        // uniform including helper lanes (LARP_PS_UNIFORM_SKIP), never on waveAnyTrue.
+        let wave_stage = !self.pixel_stage || pixel_wave_skip_enabled();
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
         // downstream screen-space derivatives or quad ops; disallow dynamic
         // wave skipping in pixel stages until helper-independent demand is proven.
         let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
         let allow_loops = loop_lighting_gates_enabled();
-        let uniform_strict = self.wave_uniform_mode() == (true, true);
+        let uniform_strict = self.wave_uniform_mode() == (true, true)
+            && (wave_stage || *PIXEL_UNIFORM.get_or_init(|| crate::emit::lower::env_switch_on("LARP_PS_UNIFORM_SKIP")));
         if !uniform_strict && !allow_wave_skip {
             return;
         }
@@ -127,7 +129,7 @@ impl Module {
         {
             return;
         }
-        let facts = self.wave_uniformity();
+        let facts = self.wave_uniformity_impl(false, self.pixel_stage);
         let effects = self.effects();
         let mut uses = vec![0usize; self.insts.len()];
         for block in &self.blocks {
@@ -267,7 +269,9 @@ impl Module {
                     let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, k)| k);
                     // DXIL unary.f32 opcodes 83..=86 are screen-space derivatives
                     // (DerivCoarseX/Y, DerivFineX/Y); never hoist across control flow.
-                    if matches!(code, Some(83..=86)) {
+                    // In pixel stages only plain lane-local math (6..=29) is speculated: anything
+                    // else may read neighbours (derivatives) or differ for helper lanes.
+                    if matches!(code, Some(83..=86)) || (self.pixel_stage && !matches!(code, Some(6..=29))) {
                         return None;
                     }
                     let cost = if matches!(code, Some(12..=25)) { 2 } else { 1 };
@@ -469,6 +473,55 @@ impl Module {
 mod tests {
     use super::*;
     use crate::emit::bitcode::pred;
+
+    #[test]
+    fn pixel_derivatives_fence_material_cones() {
+        let mut shader = crate::emit::shader::Shader::new(false);
+        shader.m.pixel_stage = true;
+        let input = shader.m.f32(1.0f32.to_bits());
+        for code in 83..=86 {
+            let V::Inst(id) = shader.op(shader.entry, "unary.f32", Attr::ReadNone, shader.t.f32, code, &[input]) else {
+                unreachable!()
+            };
+            assert!(shader.m.safe_speculative_op(id, &shader.m.effects()).is_none());
+            assert!(!shader.m.wave_uniformity_impl(false, true).at(V::Inst(id), shader.entry));
+        }
+    }
+
+    #[test]
+    fn pixel_skip_requires_uniformity_including_helpers() {
+        for source in ["cbuffer", "wave", "input"] {
+            let mut shader = crate::emit::shader::Shader::new(false);
+            let entry = shader.entry;
+            shader.m.pixel_stage = true;
+            shader.m.wave_uniform = Some((true, true));
+            let zero = shader.m.i32(0);
+            let handle = shader.user_data_handle();
+            let row = shader.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, shader.t.cbuf_ret, 59, &[handle, zero]);
+            let flag = match source {
+                "cbuffer" => shader.m.extract(entry, row, 0),
+                "wave" => shader.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, shader.t.i32, 118, &[zero]),
+                _ => shader.op(entry, "loadInput.i32", Attr::ReadNone, shader.t.i32, 4, &[zero, zero]),
+            };
+            let cond = shader.m.cmp(entry, pred::NE, flag, zero);
+            let one = shader.m.f32(1.0f32.to_bits());
+            let mut value = one;
+            for _ in 0..18 {
+                value = shader.m.bin(entry, Bin::Add, value, one);
+            }
+            let selected = shader.m.select(entry, cond, value, one);
+            let out = shader.m.global("out", shader.t.f32, 3);
+            shader.m.store(entry, out, selected);
+            shader.m.terminate(entry, Term::Ret);
+            shader.m.guard_material_work_with(true, false, true);
+            assert_eq!(shader.m.blocks.len(), if source == "cbuffer" { 3 } else { 1 });
+            assert!(!shader.m.funcs.iter().any(|func| func.name == "dx.op.waveAnyTrue"));
+            if source == "cbuffer" {
+                assert!(matches!(shader.m.blocks[entry].term, Some(Term::CondBr(test, ..)) if test == cond));
+                assert!(matches!(shader.m.op_of(selected), Some(Op::Phi(_))));
+            }
+        }
+    }
 
     #[test]
     fn wave_fast_skip_emits_wave_any_true_and_preserves_mixed_lane_select() {

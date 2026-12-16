@@ -82,6 +82,11 @@ pub fn f16_native_live() -> bool {
     f16_native() == F16Native::Live
 }
 
+pub(super) fn expand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    f16_native_live() && *ON.get_or_init(|| super::lower::env_switch_on("LARP_F16_EXPAND"))
+}
+
 /// Operations per narrowing (code count, before the clean-up passes): the
 /// emulation, and the short form (rounded; exact).
 pub const OPS_EMULATED: [u64; 2] = [43, 27];
@@ -325,6 +330,16 @@ pub(crate) const EXACT_KINDS: &[&str] = &[
 /// arithmetic; shifts as the hardware takes them, by the low 5 bits).
 #[cfg(test)]
 pub(crate) mod model {
+    pub fn native_exact(bits: u32, converted: u32) -> u32 {
+        let magnitude = bits & 0x7fff_ffff;
+        let sign = (bits >> 16) & 0x8000;
+        match magnitude.cmp(&0x7f80_0000) {
+            std::cmp::Ordering::Less => converted,
+            std::cmp::Ordering::Equal => sign | 0x7c00,
+            std::cmp::Ordering::Greater => sign | 0x7e00 | ((magnitude >> 13) & 0x3ff),
+        }
+    }
+
     pub fn emulated(x: u32, rtz: bool) -> u32 {
         let t = x >> 16;
         let sign = t & 0x8000;
@@ -408,7 +423,7 @@ pub(crate) mod model {
 
 #[cfg(test)]
 mod tests {
-    use super::model::{emulated, short};
+    use super::model::{emulated, native_exact, short};
     use super::{F16Native, parse};
 
     #[test]
@@ -496,6 +511,8 @@ mod tests {
                 assert_eq!(emulated(x, rtz), want, "emulation h={h:#06x} rtz={rtz}");
                 assert_eq!(short(x, rtz, false), want, "short h={h:#06x} rtz={rtz}");
                 assert_eq!(short(x, rtz, true), want, "short exact h={h:#06x} rtz={rtz}");
+                let converted = if (h & 0x7c00) == 0x7c00 { 0 } else { ieee(x, rtz) };
+                assert_eq!(native_exact(x, converted), want, "native exact h={h:#06x} rtz={rtz}");
             }
         }
     }
@@ -532,6 +549,7 @@ mod tests {
         for m in (1..0x80_0000u32).step_by(7).chain([0x40_0000, 0x7F_FFFF, 0x1FFF, 0x2000]) {
             for s in [0, 0x8000_0000] {
                 let x = s | 0x7F80_0000 | m;
+                assert_eq!(native_exact(x, 0), emulated(x, false));
                 for rtz in [false, true] {
                     assert_eq!(short(x, rtz, true), emulated(x, rtz), "x={x:#010x} rtz={rtz}");
                 }

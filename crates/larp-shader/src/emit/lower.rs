@@ -3144,6 +3144,16 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
     nvidia && stage != HwStage::Cs
 }
 
+fn vacant_user_word(layout: &[crate::RootParam], end: u32, reads: &BTreeMap<u32, UserData>) -> Option<u32> {
+    (0..end).find(|index| {
+        !reads.contains_key(index) && !layout.iter().any(|param| {
+            let start = u32::from(param.user_data);
+            matches!(param.root, RootType::Constants | RootType::Table)
+                && (start..start + param.sgprs).contains(index)
+        })
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -5190,6 +5200,7 @@ impl<'a> Lower<'a> {
                 }
                 let Val::I32(id) = id else { unreachable!() };
                 let base = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+                self.s.group_base = true;
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Add, id, base));
             }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
@@ -5508,6 +5519,14 @@ impl<'a> Lower<'a> {
                     .max()
                     .unwrap_or(0)
                     .saturating_sub(first);
+                static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if self.x.native.stage == HwStage::Vs && first == 0 && index >= 20
+                    && root_budget_guard() && !PROMOTE_CBVS_DISABLED.get()
+                    && *PACK.get_or_init(|| env_switch_on("LARP_VS_ROOT_PACK"))
+                    && let Some(hole) = vacant_user_word(layout, index, &self.user_reads)
+                {
+                    index = hole;
+                }
                 while self.user_reads.contains_key(&index) {
                     index += 1;
                 }
@@ -6342,7 +6361,9 @@ impl<'a> Lower<'a> {
         }
         let before = self.s.m.inst_count();
         let live = mode == F16Native::Live;
-        let r = if live {
+        let r = if exact && host_nvidia() && super::f16native::expand() {
+            self.f16_exact(f)
+        } else if live {
             self.f16_short(f, rtz, exact)
         } else {
             self.f16_emulated(f, rtz)
@@ -6350,6 +6371,31 @@ impl<'a> Lower<'a> {
         let ops = (self.s.m.inst_count() - before) as u64;
         self.f16_sites.add(kind, exact, rtz, live, ops);
         r
+    }
+
+    fn f16_exact(&mut self, value: V) -> V {
+        let block = self.cur;
+        let native = self.s.op(block, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[value]);
+        let bits = self.as_int(value);
+        let magnitude_mask = self.s.m.i32(0x7fff_ffff);
+        let magnitude = self.s.m.bin(block, Bin::And, bits, magnitude_mask);
+        let infinity = self.s.m.i32(0x7f80_0000);
+        let finite = self.s.m.cmp(block, pred::IULT, magnitude, infinity);
+        let nan = self.s.m.cmp(block, pred::IUGT, magnitude, infinity);
+        let shift = self.s.m.i32(13);
+        let top = self.s.m.bin(block, Bin::LShr, magnitude, shift);
+        let mask = self.s.m.i32(0x3ff);
+        let payload = self.s.m.bin(block, Bin::And, top, mask);
+        let quiet = self.s.m.i32(0x7e00);
+        let payload = self.s.m.bin(block, Bin::Or, payload, quiet);
+        let inf = self.s.m.i32(0x7c00);
+        let special = self.s.m.select(block, nan, payload, inf);
+        let shift = self.s.m.i32(16);
+        let sign = self.s.m.bin(block, Bin::LShr, bits, shift);
+        let mask = self.s.m.i32(0x8000);
+        let sign = self.s.m.bin(block, Bin::And, sign, mask);
+        let special = self.s.m.bin(block, Bin::Or, special, sign);
+        self.s.m.select(block, finite, native, special)
     }
 
     /// [`Self::f16_emulated`]'s result by a shorter sequence of operations D3D fixes
@@ -15357,6 +15403,13 @@ impl<'a> Lower<'a> {
                         pick(self, max, t, d)
                     }
                     _ => {
+                        let (a, b, d) = if super::bitcode::opt::gfx10_idioms()
+                            && self.s.m.int_value(b).is_some() && self.s.m.int_value(a).is_none()
+                        {
+                            (b, d, a)
+                        } else {
+                            (a, b, d)
+                        };
                         let lo = pick(self, min, a, b);
                         let hi = pick(self, max, a, b);
                         let t = pick(self, min, hi, d);
@@ -19311,6 +19364,27 @@ mod user_zero_tests {
     }
 }
 
+#[cfg(test)]
+mod vs_root_pack_tests {
+    use crate::RootType;
+
+    #[test]
+    fn vertex_host_words_never_overlap_later_user_reads() {
+        use crate::RootParam;
+        let param = |root, user_data, sgprs| RootParam {
+            root, user_data, sgprs, slot: 0, base_register: 0, table_offset_dwords: 0,
+        };
+        let layout = [param(RootType::Constants, 0, 16), param(RootType::Descriptor, 16, 2),
+            param(RootType::Table, 18, 2)];
+        let mut reads = super::BTreeMap::new();
+        for index in [16, 17] {
+            assert_eq!(super::vacant_user_word(&layout, 20, &reads), Some(index));
+            reads.insert(index, super::UserData { index, slot: 0, root: RootType::Other(0), dword: 0 });
+        }
+        assert_eq!(super::vacant_user_word(&layout, 20, &reads), None);
+    }
+}
+
 // Adapted from hodenbaer's #1505 at bbc4959765855a2c1938f800e5d4c37eae6aa3af.
 #[cfg(all(test, panic = "unwind"))]
 mod worker_unwind {
@@ -19830,7 +19904,10 @@ mod s_buffer_load_tests {
             parts: Vec::new(),
             raw: &[],
         };
-        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        let shader = crate::with_translation_setting(&super::super::bitcode::opt::HOLD_LOAD_RETYPE, true, || {
+            super::super::emit(&c, &native, &p, &st, &stage_io, &res)
+        })
+        .expect("emit");
         if let Ok(mut v) = super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
         ) {

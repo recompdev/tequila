@@ -78,6 +78,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/lanes.rs"),
+        include_str!("emit/bitcode/opt/widen.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
@@ -140,12 +142,16 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PASS_METADATA",
     "LARP_SUN_TILE_PACK",
     "LARP_COHERENT_VIEWS",
+    "LARP_DEAD_CHAN_NARROW",
+    "LARP_DEDUP_QUAD_LANES",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_EXACT_VIEW_ID",
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
+    "LARP_F16_EXPAND",
     "LARP_F16_NATIVE",
     "LARP_FORWARD_RAW_LANES",
+    "LARP_GFX10_IDIOMS",
     "LARP_GFX_REG_OPT",
     "LARP_HALF_INDEX",
     "LARP_HEAP_FIRST_LANE",
@@ -178,6 +184,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_PROMOTE_SRVS",
     "LARP_PROMOTE_TABLE_SRVS",
     "LARP_PROMOTE_TABLE_UAVS",
+    "LARP_PS_UNIFORM_SKIP",
     "LARP_REMATERIALIZE",
     "LARP_ROOT_BUDGET_GUARD",
     "LARP_SCHED_LOADS",
@@ -186,9 +193,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADOW_CS_RELIEF",
     "LARP_STAGE_WEIGHTS",
     "LARP_UNIFIED_ABI_PLANNER",
+    "LARP_VS_ROOT_PACK",
     "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
+    "LARP_WIDEN_32_GROUPS",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes

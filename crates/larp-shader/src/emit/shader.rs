@@ -413,6 +413,9 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// A compute shader that reads the host's group base (`USER_GROUP_BASE`): its host
+    /// groups are the console's ([`super::bitcode::opt::widen_32_groups`] leaves it).
+    pub group_base: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -474,6 +477,7 @@ impl Shader {
         m.ptr(main_ty);
         let main = m.function("main", main_ty, None, true);
         let entry = m.new_block();
+        super::bitcode::opt::reset_wave4_notes();
         Shader {
             m,
             t: Types {
@@ -508,6 +512,7 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
+            group_base: false,
             lds_dwords: 0,
             lds: None,
             main,
@@ -1055,6 +1060,19 @@ impl Shader {
                 && passes & super::bitcode::opt::GUARDS != 0
             {
                 self.m.guard_material_work();
+            }
+            // One-wave compute groups as host groups of two (Ada's 24 resident groups per SM).
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && self.wave_size.is_none()
+                && self.lds_dwords == 0
+                && self.lds.is_none()
+                && super::bitcode::opt::widen_32_groups()
+                && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
+            {
+                self.threads = Some(host);
             }
             static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {

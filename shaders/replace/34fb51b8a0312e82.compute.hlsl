@@ -10,7 +10,7 @@
 // - u0.., space2: RWTexture2D<float4> outputs as descriptor-table UAVs (.tuavs)
 //
 // Optimizations vs translated DXIL (2,110 IR insts, 83 raw loads, 155 selects, 98 branches):
-// - Native [WaveSize(32)] [numthreads(8, 4, 1)] (1 exact Ampere wave per thread group).
+// - Native [WaveSize(32)] [numthreads(8, 8, 1)]: two 8x4 waves per host group (see "Group shape").
 // - Coalesces tab1 descriptor table fetches into Load3/Load4 batches (28 scalar loads -> 9).
 // - Vectorizes all 4 bilateral reprojection taps into branchless float4 SIMD + single uniform normal check.
 // - Skips 5 history/AO texture gathers + HDR blend when disoccluded (wSum <= 0).
@@ -18,6 +18,19 @@
 // - Eliminates redundant CBV/raw/texture re-loads (cbMain+32 4x->1x, cbMain+256 5x->1x,
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
+//
+// Group shape. The console group is 8x4 (one wave), and the host dispatches one group per console group
+// (crates/larp-gpu/src/draw.rs `groups_of`, from the console's size). Ada (SM 8.9) keeps at most 24
+// resident thread groups per SM, so one-wave groups cap the SM at 24 of its 48 warps whatever the
+// register count. Each host group here is 8x8 (two waves, each the same 8x4 footprint a console group
+// had), and a pixel is SV_DispatchThreadID.xy as before, so host group (x, y) does the work of console
+// groups (x, 2y) and (x, 2y + 1). The program reads no other lane (no wave operations, group-shared
+// memory or implicit derivatives) and every output it writes is its own pixel's (or, for even pixels,
+// its half-res pixel's), so each pixel is computed by one thread exactly as before. Host groups with
+// 8y >= 4 * (console groups in y) see only rows past the screen and return at the bounds test below:
+// the program has no group base, runs once a frame (LARP_CARD_TIMES: 1.0 dispatch a frame) and its
+// full-screen outputs are read whole, so its one dispatch covers the screen (at 2160 rows, 540 console
+// groups in y: exactly 270 working host groups).
 
 cbuffer UserData : register(b0, space0)
 {
@@ -152,7 +165,7 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 }
 
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;
