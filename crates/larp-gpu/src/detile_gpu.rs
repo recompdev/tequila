@@ -337,7 +337,7 @@ pub(crate) fn prewarm() {
     if !enabled() || crate::cardmem::figures().is_some_and(|f| f.over_budget()) || pass().is_none() {
         return;
     }
-    drop(output_buffer_in(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, make_scratch));
+    drop(output_buffer_with(&SCRATCH, SCRATCH_BYTES, crate::frame::current(), 1, 1, make_scratch));
 }
 
 /// The source upload and scratch output must live until the mip send finishes.

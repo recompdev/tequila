@@ -58,6 +58,12 @@
 //! even when `LARP_AUDIO_CORES=primary` is set.
 //! `LARP_AUDIO_MMCSS=1` opts APU, DSP and time-critical title threads into
 //! Pro Audio. XMA decoders retain their separate `LARP_AUDIO_PRIORITY` policy.
+//!
+//! The threads that run the title (its main thread, the threads its images
+//! create, the layer's threads that run title code) in every mode, and the
+//! layer's frame threads where they are bound, opt out of Windows 11 EcoQoS
+//! one by one as they start ([`full_speed`]; `LARP_DISABLE_ECOQOS=0` leaves
+//! them to the process's own opt-out).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -617,6 +623,49 @@ fn ensure_title_audio(priority: i32, register: impl FnOnce() -> Option<ProAudio>
 pub fn title_thread() {
     console_float_mode();
     bind(current_thread(), Side::Title);
+    full_speed(current_thread());
+}
+
+fn ecoqos_opt_out(asked: Option<&str>) -> bool {
+    !asked
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no", "allow"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether the threads that run the title and the layer's frame threads opt
+/// out of Windows 11 EcoQoS one by one (`LARP_DISABLE_ECOQOS`, default on;
+/// `=0` leaves them to the process's setting).
+fn ecoqos_disabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ecoqos_opt_out(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref()))
+}
+
+/// The thread's own EcoQoS opt-out (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`
+/// controlled and cleared). The process opts out as a whole
+/// (`runtime::use_console_timers`); a thread's explicit state takes
+/// precedence over the process's and over the scheduler's own QoS guess for
+/// a thread of a window in the background, so a recording, submitting or
+/// frame thread is never slowed down or steered to an efficiency core for
+/// power's sake. No effect on placement or priority.
+fn full_speed(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    if !ecoqos_disabled() {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `thread` is the calling thread's pseudo-handle or a handle
+    // `CreateThread` just returned (full access); `state` outlives the call.
+    // Windows 10 before 1709 and Wine refuse the class: nothing changes.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
+    }
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -686,6 +735,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    full_speed(current_thread());
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -738,8 +788,11 @@ pub extern "system" fn CreateThread(
             // SAFETY: Windows did not create a thread to take ownership.
             drop(unsafe { Box::from_raw(wrapped) });
         }
-    } else if bind_before_start {
+    } else if !bind_before_start {
+        full_speed(thread);
+    } else {
         bind(thread, Side::Title);
+        full_speed(thread);
         if flags & CREATE_SUSPENDED == 0 {
             host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
         }
@@ -1329,6 +1382,40 @@ pub(crate) mod tests {
                 },
             );
             assert_eq!(priority.get(), changed);
+        }
+    }
+
+    #[test]
+    fn ecoqos_opt_out_is_default_on_with_an_off_switch() {
+        for value in [None, Some(""), Some("1"), Some("on"), Some("TRUE")] {
+            assert!(super::ecoqos_opt_out(value));
+        }
+        for value in ["0", "off", "OFF", "false", "no", " allow "] {
+            assert!(!super::ecoqos_opt_out(Some(value)));
+        }
+    }
+
+    #[test]
+    fn full_speed_opt_out_succeeds_on_this_thread() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+        };
+        // SAFETY: the calling thread's pseudo-handle, used synchronously.
+        let thread = unsafe { GetCurrentThread() };
+        super::full_speed(thread);
+        let mut state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        // SAFETY: `state` outlives the call.
+        let ok = unsafe {
+            GetThreadInformation(thread, ThreadPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32)
+        };
+        if ok != 0 {
+            assert_eq!(state.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+            assert_eq!(state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
         }
     }
 

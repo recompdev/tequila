@@ -452,6 +452,12 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// It has been a registry entry, or a slot or a resource object was
+    /// made of it: something may read it from now on. `crate::mips`'s
+    /// pacing never holds a copy into it, or its exchange, past the drain
+    /// that takes them (set under the registry's lock, which an exchange
+    /// takes inside the mip queue's: a drain sees it set with the op).
+    exposed: AtomicBool,
     /// A texture made early, ahead of the drain (`crate::mips`), until
     /// `made` takes it: locked while it is made, so a drain that asks for
     /// the texture meanwhile waits for that making, not makes another
@@ -686,6 +692,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
@@ -746,6 +753,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             early: Early::new(),
             early_state: Default::default(),
             rest: self.rest,
@@ -789,6 +797,9 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        if matches!(by, Maker::Slot) {
+            self.expose();
+        }
         self.made
             .get_or_init(|| {
                 // One made early is taken; one being made early is waited
@@ -882,6 +893,20 @@ impl Hosted {
     /// The host had no memory for it (it never will).
     pub(crate) fn unmade(&self) -> bool {
         matches!(self.made.get(), Some(None))
+    }
+
+    /// Whether something may read it already ([`Hosted::exposed`]'s field).
+    pub(crate) fn exposed(&self) -> bool {
+        self.exposed.load(Relaxed)
+    }
+
+    fn expose(&self) {
+        self.exposed.store(true, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expose_for_test(&self) {
+        self.expose();
     }
 
     /// An entry of the registry holds it from now on.
@@ -2051,6 +2076,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            hosted.expose();
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -3225,6 +3251,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        entry.hosted.expose();
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -3292,6 +3319,7 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
         entry.hosted.leave();
         return false;
     };
+    entry.hosted.expose();
     std::mem::replace(shown, entry).hosted.leave();
     add(HANDLE_SENT, 1);
     true

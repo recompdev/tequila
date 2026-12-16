@@ -93,6 +93,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod cores;
 mod trace;
 use trace::RecordingTrace;
 
@@ -487,17 +488,26 @@ static WORK: Condvar = Condvar::new();
 // draining a non-required background list yields at the very next chunk boundary
 // (1 chunk) so required work never waits behind multi-chunk future-frame lists.
 // `LARP_THIN_QUANTUM=N` (1..=64) sets the chunk count instead; VODKA 0.7.2 used 4.
+//
+// The quantum is not a per-chunk `READY` lock: the check short-circuits unless
+// a submission is waiting (`SUBMITTING != 0`) and the list being translated is
+// background work (not `required`, no waiter), and even then it only
+// `try_lock`s `READY` (never blocks) and scans a queue of at most a few dozen
+// entries. Required lists, which are the submitter's critical path, never take
+// this branch. A larger quantum (VODKA's 4) only delays the start of required
+// work by up to 3 more chunks of a background list, adding to `thin_wait`.
 const WORKER_QUANTUM: usize = 1;
+
+fn parse_quantum(asked: Option<&str>) -> usize {
+    asked
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| (1..=64).contains(n))
+        .unwrap_or(WORKER_QUANTUM)
+}
 
 fn worker_quantum() -> usize {
     static QUANTUM: OnceLock<usize> = OnceLock::new();
-    *QUANTUM.get_or_init(|| {
-        std::env::var("LARP_THIN_QUANTUM")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .filter(|n| (1..=64).contains(n))
-            .unwrap_or(WORKER_QUANTUM)
-    })
+    *QUANTUM.get_or_init(|| parse_quantum(std::env::var("LARP_THIN_QUANTUM").ok().as_deref()))
 }
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1199,6 +1209,10 @@ pub(crate) struct Recording {
     /// Packed `(slot + 1) | (epoch << 8)` of the worker currently translating
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
+    /// A submitter sleeping on this recording asks for it
+    /// (`LARP_THIN_TAKEOVER`): its thread of ours gives it up at the next
+    /// chunk ([`Inner::yielded`]) when [`cores::TakeoverMode::give`] says so.
+    takeover: AtomicBool,
 }
 
 #[derive(Default)]
@@ -1220,6 +1234,10 @@ struct Inner {
     progress_waiters: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Its thread of ours gave it up to the submitter that asked for it
+    /// ([`Recording::takeover`]). It stays `scheduled` (no one else queues
+    /// it); whoever clears this translates the rest.
+    yielded: bool,
 }
 
 impl Inner {
@@ -1245,6 +1263,17 @@ impl Inner {
 
     fn has_pending(&self) -> bool {
         self.finished < self.chunks.len()
+    }
+
+    /// Chunks handed over and not yet taken to translate.
+    fn pending_chunks(&self) -> usize {
+        self.chunks.len().saturating_sub(self.finished)
+    }
+
+    /// Takes a recording its thread gave up ([`Self::yielded`]); the caller
+    /// translates the rest.
+    fn take_yielded(&mut self) -> bool {
+        std::mem::take(&mut self.yielded)
     }
 
     /// The one scheduled translator takes a chunk out while the front can
@@ -1303,6 +1332,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
+            takeover: AtomicBool::new(false),
         }
     }
 
@@ -1358,10 +1388,17 @@ impl Recording {
                 self.run_guarded();
                 continue;
             }
-            let inner = held(&self.inner);
+            boost_owner(self, true);
+            let mut inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
                 return;
+            }
+            // Its thread gave it up to a submitter that has not taken it yet.
+            if inner.take_yielded() {
+                drop(inner);
+                self.run_guarded();
+                continue;
             }
             // A claim can race the worker that takes the next chunk.
             self.wait_for_change(inner, whole, std::time::Duration::from_millis(2));
@@ -1506,6 +1543,22 @@ impl Recording {
                             }
                             return Some(next);
                         }
+                        // A submitter sleeps on this list and runs on a better
+                        // core than this thread: give it the rest.
+                        if worker
+                            && self.takeover.load(Acquire)
+                            && inner.pending_chunks() >= TAKEOVER_MIN_CHUNKS
+                            && takeover_mode().give(on_slow_core())
+                        {
+                            inner.yielded = true;
+                            if let Some(t) = inner.trace_mut() {
+                                t.queued = Some(std::time::Instant::now());
+                                t.handoffs += 1;
+                            }
+                            drop(inner);
+                            self.moved.notify_all();
+                            return None;
+                        }
                         let next_chunk = inner.next_chunk();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
@@ -1629,14 +1682,60 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn cores_mode() -> cores::CoresMode {
+    static MODE: OnceLock<cores::CoresMode> = OnceLock::new();
+    *MODE.get_or_init(|| cores::CoresMode::parse(std::env::var("LARP_THIN_CORES").ok().as_deref()))
+}
+
+/// Whether the translators are bound beside the title's threads
+/// (`LARP_THIN_CORES=all|fast|auto`, [`cores::CoresMode`]). `auto` (the
+/// default) binds them on hybrid hosts with a bound pool of at least 16 fast
+/// processors (8 P-cores), where they otherwise land on idle E-cores and the
+/// submitter waits on the slower core for the largest list's serial tail.
 fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-            Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-        )
+        let available = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let pool = crate::host::effective_frame_threads();
+        let bound = (pool < available).then_some(pool);
+        let hybrid = cores::classes().is_some_and(|c| c.hybrid());
+        cores_mode().fast(hybrid, bound)
     })
+}
+
+fn takeover_mode() -> cores::TakeoverMode {
+    static MODE: OnceLock<cores::TakeoverMode> = OnceLock::new();
+    *MODE.get_or_init(|| cores::TakeoverMode::parse(std::env::var("LARP_THIN_TAKEOVER").ok().as_deref()))
+}
+
+/// Pending chunks a list must still have for its thread to give it to a
+/// waiting submitter: fewer finish sooner where they are than the wake and
+/// cache warm-up of a switch costs.
+const TAKEOVER_MIN_CHUNKS: usize = 3;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests decide where the calling thread runs.
+    static SLOW_CORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn on_slow_core() -> bool {
+    #[cfg(test)]
+    if let Some(slow) = SLOW_CORE.get() {
+        return slow;
+    }
+    cores::on_slow_core()
+}
+
+/// Whether this submitter, about to sleep on a list a thread of ours
+/// translates, asks for it instead ([`cores::TakeoverMode::ask`]).
+fn ask_takeover() -> bool {
+    let mode = takeover_mode();
+    #[cfg(test)]
+    if SLOW_CORE.get().is_some() {
+        return mode.ask(true, on_slow_core());
+    }
+    mode.ask(cores::classes().is_some_and(|c| c.hybrid()), on_slow_core())
 }
 
 static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
@@ -1753,6 +1852,9 @@ fn start() {
         priority = prio_mode.label(),
         disable_throttling = prio_mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
+        cores_mode = cores_mode().label(),
+        hybrid = cores::classes().is_some_and(|c| c.hybrid()),
+        takeover = takeover_mode().label(),
         quantum = worker_quantum(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1872,6 +1974,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
+    let mut takeovers = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
@@ -1939,6 +2042,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
+        let take_over = ask_takeover();
         loop {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
@@ -1971,9 +2075,23 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 }
             }
             // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
+            // threads; wait on the first (largest) one. Its serial tail is the
+            // submission's critical path: rather than sleep while a thread of
+            // ours translates it on a slower core, ask for it, and translate
+            // the rest here once that thread gives it up at its next chunk
+            // (`LARP_THIN_TAKEOVER`). Only this one is asked for, so the others
+            // keep running in parallel on their threads.
+            let target = pending[0].clone();
+            if take_over && !target.takeover.load(Relaxed) {
+                target.takeover.store(true, Release);
+            }
+            let mut inner = held(&target.inner);
+            if inner.take_yielded() {
+                drop(inner);
+                takeovers += 1;
+                run_inline(target);
+                continue;
+            }
             if !target.done() {
                 let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
@@ -2015,7 +2133,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
+            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, takeovers, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
             "deferred lists: submission time on the calling thread"
@@ -3492,6 +3610,140 @@ mod scheduler_tests {
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+
+    #[test]
+    fn worker_quantum_stays_one_chunk_with_a_bounded_override() {
+        assert_eq!(WORKER_QUANTUM, 1);
+        for asked in [None, Some(""), Some("0"), Some("65"), Some("-1"), Some("four")] {
+            assert_eq!(parse_quantum(asked), WORKER_QUANTUM);
+        }
+        for (asked, n) in [("1", 1), (" 4 ", 4), ("64", 64)] {
+            assert_eq!(parse_quantum(Some(asked)), n);
+        }
+    }
+
+    /// A recording a thread of ours owns (`scheduled`), with `empty` chunks
+    /// of no calls and then CLOSE, on a CPU-only list of ours.
+    fn owned_recording(empty: usize) -> (Arc<Recording>, usize) {
+        let rec = job(true);
+        let back = Box::into_raw(super::upload_tests::closed_list()) as usize;
+        let mut inner = held(&rec.inner);
+        inner.back = back;
+        inner.scheduled = true;
+        // Full-size buffers: translated chunks are recycled into the shared
+        // word pool, which other tests take chunk-sized buffers from.
+        let buffer = || Vec::with_capacity(chunk() + 256);
+        for _ in 0..empty {
+            inner.chunks.push(buffer());
+            inner.advance(&rec.handed);
+        }
+        let mut close = buffer();
+        close.push(CLOSE);
+        inner.chunks.push(close);
+        inner.advance(&rec.handed);
+        drop(inner);
+        rec.back_ptr.store(back, Release);
+        (rec, back)
+    }
+
+    fn reclaim(rec: &Recording, back: usize) {
+        assert_eq!(std::mem::take(&mut held(&rec.inner).back), back);
+        rec.back_ptr.store(0, Release);
+        // SAFETY: no thread translates it any more. Reclaim the fixture so
+        // the CPU-only list never enters the device recycling pool.
+        unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+
+    struct SlowCore;
+    impl SlowCore {
+        fn set(slow: bool) -> Self {
+            SLOW_CORE.set(Some(slow));
+            Self
+        }
+    }
+    impl Drop for SlowCore {
+        fn drop(&mut self) {
+            SLOW_CORE.set(None);
+        }
+    }
+
+    #[test]
+    fn a_slow_thread_gives_up_an_asked_for_list_only_with_chunks_enough_left() {
+        let _slow = SlowCore::set(true);
+        // Not asked for: translated to the end where it is.
+        let (rec, back) = owned_recording(4);
+        assert!(rec.run(true).is_none());
+        assert!(rec.done());
+        reclaim(&rec, back);
+
+        // Asked for, with fewer than TAKEOVER_MIN_CHUNKS left after the first.
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS - 1);
+        rec.takeover.store(true, Release);
+        assert!(rec.run(true).is_none());
+        assert!(rec.done());
+        assert!(!held(&rec.inner).yielded);
+        reclaim(&rec, back);
+
+        // Asked for with enough left: given up after one chunk, still
+        // scheduled so nobody queues it again.
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
+        rec.takeover.store(true, Release);
+        assert!(rec.run(true).is_none());
+        assert!(!rec.done());
+        assert_eq!(rec.translated.load(Acquire), 1);
+        {
+            let inner = held(&rec.inner);
+            assert!(inner.yielded && inner.scheduled);
+            assert_eq!(inner.pending_chunks(), TAKEOVER_MIN_CHUNKS + 2);
+        }
+        // An inline caller (not a worker) never gives it up: `wait` takes it
+        // and translates the rest here.
+        rec.wait(true);
+        assert!(rec.done());
+        assert!(!held(&rec.inner).yielded);
+        assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+        reclaim(&rec, back);
+    }
+
+    #[test]
+    fn a_thread_on_a_fast_core_keeps_an_asked_for_list() {
+        let _fast = SlowCore::set(false);
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
+        rec.takeover.store(true, Release);
+        assert!(rec.run(true).is_none());
+        assert!(rec.done());
+        assert!(!held(&rec.inner).yielded);
+        reclaim(&rec, back);
+    }
+
+    #[test]
+    fn a_submitter_takes_over_the_list_a_slow_thread_gives_up() {
+        let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 3);
+        let mut list = super::upload_tests::closed_list();
+        list.object = Object::new(&THIN_FUNCTIONS);
+        held(&list.thin).recording = Some(rec.clone());
+        let front: This = (&raw mut *list).cast_const().cast();
+        let _fast = SlowCore::set(false);
+        std::thread::scope(|scope| {
+            let r = &rec;
+            let worker = scope.spawn(move || {
+                let _slow = SlowCore::set(true);
+                // The thread of ours reaches a chunk boundary only once the
+                // submitter sleeps on the list and has asked for it.
+                while !r.takeover.load(Acquire) {
+                    std::thread::yield_now();
+                }
+                assert!(r.run(true).is_none());
+            });
+            assert_eq!(submitted(&[front]), [back as This]);
+            worker.join().unwrap();
+        });
+        assert!(rec.done());
+        assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+        assert!(!held(&rec.inner).yielded);
+        drop(list);
+        reclaim(&rec, back);
     }
 
     #[test]

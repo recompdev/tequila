@@ -27,6 +27,10 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// The adaptive margin never sheds below this: a sleep that overshoots by
+/// less is still covered by the spin, so a quiet run that decays the margin
+/// cannot turn the next ordinary timer jitter under load into a late flip.
+const SPIN_FLOOR: Duration = Duration::from_micros(500);
 static SPIN_US: [AtomicU64; LAST.len()] =
     [const { AtomicU64::new(SPIN_MARGIN.as_micros() as u64) }; LAST.len()];
 
@@ -35,7 +39,28 @@ fn next_spin_margin(margin: Duration, overshoot: Duration) -> Duration {
     overshoot
         .saturating_add(Duration::from_micros(100))
         .max(margin - margin / 8)
-        .min(Duration::from_millis(2))
+        .clamp(SPIN_FLOOR, Duration::from_millis(2))
+}
+
+fn default_on(asked: Option<&str>) -> bool {
+    !asked.map(str::trim).is_some_and(|v| {
+        ["0", "off", "false", "no"]
+            .iter()
+            .any(|k| v.eq_ignore_ascii_case(k))
+    })
+}
+
+/// Track each event kind's real sleep overshoot for the spin tail
+/// (`LARP_ADAPTIVE_SPIN`, default on; `=0` keeps the fixed 1.5 ms spin).
+/// Once was tied to `LARP_SMOOTH_FRAME_PACING`. Same wake time: a late
+/// sleep grows the margin at once to cover it (up to 2 ms, more than the
+/// fixed margin). Less spinning: after accurate sleeps it sheds to
+/// [`SPIN_FLOOR`], handing up to 1 ms per wait of a fast core back to the
+/// title's and the list translators' threads.
+fn adaptive_spin() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| default_on(std::env::var("LARP_ADAPTIVE_SPIN").ok().as_deref()));
+    *ON
 }
 
 fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
@@ -120,6 +145,13 @@ impl Clock {
 }
 
 type Clocks = [Clock; LAST.len()];
+// Stays opt-in (A/B: frametime regressions, README). It only binds when a flip
+// would come less than 3/4 of an interval after the previous one: a frame that
+// missed its tick by more than a quarter interval at the cap, or one shorter
+// than 3/4 interval below it. Below the cap (e.g. 35-40 FPS with a 60 FPS
+// interval) every flip misses and returns at once (`deadline = now`), so
+// neither this nor the wait's precision touches frame-to-frame variance there:
+// that comes from the frame's own CPU time (the submission's `thin_wait`).
 static SMOOTH: LazyLock<bool> =
     LazyLock::new(|| std::env::var("LARP_SMOOTH_FRAME_PACING").as_deref() == Ok("1"));
 
@@ -307,8 +339,7 @@ pub(crate) extern "system" fn wait(
     } else {
         crate::framewaits::Call::EventWait
     });
-    let adaptive_us = wait.smooth
-        .then_some(&SPIN_US[index]);
+    let adaptive_us = (wait.smooth || adaptive_spin()).then_some(&SPIN_US[index]);
     let wait_us = sleep_then_spin(wait.deadline, adaptive_us).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -437,8 +468,54 @@ mod tests {
         for _ in 0..32 {
             margin = next_spin_margin(margin, Duration::ZERO);
         }
-        assert_eq!(margin, Duration::from_micros(100));
+        assert_eq!(margin, SPIN_FLOOR);
         assert_eq!(sleep_spin_split(SIXTIETH, margin).0, SIXTIETH - margin);
+    }
+
+    #[test]
+    fn adaptive_spin_covers_any_overshoot_up_to_the_cap_at_once() {
+        let us = Duration::from_micros;
+        for margin in [SPIN_FLOOR, us(800), SPIN_MARGIN, us(2000)] {
+            for overshoot in [us(0), us(300), us(450), us(1200), us(1899)] {
+                let next = next_spin_margin(margin, overshoot);
+                // The next sleep ends early enough for the same overshoot.
+                assert!(next >= overshoot + us(100), "{margin:?} {overshoot:?}");
+                assert!((SPIN_FLOOR..=us(2000)).contains(&next));
+                // Never sheds more than an eighth per sleep.
+                assert!(next >= (margin - margin / 8).max(SPIN_FLOOR));
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_spin_switch_is_default_on() {
+        for asked in [None, Some(""), Some("1"), Some("on"), Some("auto")] {
+            assert!(default_on(asked));
+        }
+        for asked in ["0", "off", "OFF", "false", " no "] {
+            assert!(!default_on(Some(asked)));
+        }
+    }
+
+    #[test]
+    fn below_the_cap_every_flip_returns_at_once_and_smoothing_never_binds() {
+        // 60 FPS interval, frames of 25-28 ms (35-40 FPS): each flip has
+        // missed its tick, so neither mode waits and both hand out the same
+        // spacing as the frames themselves.
+        let us = Duration::from_micros;
+        for smooth in [false, true] {
+            let mut clock = test_clock();
+            clock.interval = SIXTIETH;
+            let mut now = clock.start;
+            let mut last = clock.first;
+            for work in [25_000, 28_000, 25_500, 26_000, 27_000, 25_000] {
+                now += us(work);
+                let wait = clock.plan(now, last, Duration::from_millis(100), smooth);
+                assert!(!wait.timed_out);
+                assert_eq!(wait.deadline, now, "smooth={smooth}");
+                last = wait.tick;
+            }
+        }
     }
 
     #[test]
