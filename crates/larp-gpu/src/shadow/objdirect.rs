@@ -1,4 +1,5 @@
-//! `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_OBJECT_DIRECT` (on by default, `0|off|false|no` turns it off;
+//! verified with no issue across 25+ open-world runs; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): a buffer object's copy in card
 //! memory the CPU maps (`Shadow::uploaded_copy`), and the whole object
 //! written there in place at first use and at a write lock's close, where
@@ -226,7 +227,7 @@ pub(crate) fn line(frames: f64) {
     let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2];
     tracing::info!(
-        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \
+        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT) per frame: {:.1} ({:.2} MB); queued \
          instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
@@ -239,6 +240,20 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On by default, off by name (`crate::bufobj::direct_wanted`, which
+    /// gates every object's mapped copy and this module's line).
+    #[test]
+    fn object_direct_is_on_by_default_and_keeps_its_opt_out() {
+        let asked = std::env::var("LARP_OBJECT_DIRECT").ok();
+        let off = asked
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        assert_eq!(crate::bufobj::direct_wanted(), !off);
+        if asked.is_none() {
+            assert!(crate::bufobj::direct_wanted(), "unset: on");
+        }
+    }
 
     #[test]
     fn mapped_first_write_serializes_closes_and_marks_the_next_cut() {

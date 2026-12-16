@@ -59,22 +59,25 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
-/// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
-/// the parallel `written_sharded` path measured higher mean/1%-low FPS and
-/// lower P95/P99 latency on 6C/12T CPU-bound city runs. Read once.
+/// CPU-mapped card memory for the fed heap (`LARP_HEAP_DIRECT`; adapted from
+/// VGLALALA/vodka-rdna#79, @ddxsuperman). On by default: across 25+
+/// open-world runs 96-100% of announcements were written in place with no
+/// issue, and the copy-queue wait it removes is most of the graphics queue's
+/// idle a frame. `LARP_HEAP_DIRECT=0|off|false|no` keeps the parallel
+/// `written_sharded` copy path (which measured better on some 6C/12T
+/// CPU-bound city runs). Without GPU upload heaps the heap is fed through the
+/// copy queue whatever this says ([`mapped_heap_allowed`]). Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
+/// On unless `value` turns it off (`0`, `off`, `false`, `no`; any case).
+/// `1`, `on`, `true` and `auto` (the old opt-in spellings) stay on.
 fn requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
+    !value.is_some_and(|v| {
         let v = v.trim();
-        v == "1"
-            || v.eq_ignore_ascii_case("auto")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -524,14 +527,20 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_opt_in_by_default() {
-        assert!(!super::requested(None));
-        for value in ["auto", "1", "on", " TRUE "] {
+    fn direct_is_on_by_default_and_keeps_its_opt_out() {
+        assert!(super::requested(None), "unset: on");
+        for value in ["auto", "1", "on", " TRUE ", "yes"] {
             assert!(super::requested(Some(value)), "{value}");
         }
-        for value in ["0", "off", " false ", "OFF", "unknown"] {
+        for value in ["0", "off", " false ", "OFF", "no", " No "] {
             assert!(!super::requested(Some(value)), "{value}");
         }
+    }
+
+    #[test]
+    fn direct_switch_follows_its_variable() {
+        let asked = std::env::var("LARP_HEAP_DIRECT").ok();
+        assert_eq!(super::wanted(), super::requested(asked.as_deref()));
     }
 
     #[test]
