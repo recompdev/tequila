@@ -38,7 +38,9 @@ pub struct Paths {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(default, rename_all = "camelCase")]
+// Serde's remote derive lets the trait implementations below combine the
+// numeric import field and named modes into a single wire value.
+#[serde(remote = "Self", default, rename_all = "camelCase")]
 pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
@@ -54,7 +56,17 @@ pub struct LaunchOptions {
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    // The profile importer constructs and reads this numeric override directly.
+    // Both forms share one JSON key and only one value reaches the engine.
+    #[serde(skip)]
     pub mip_bias: Option<f32>,
+    #[serde(
+        rename = "mipBias",
+        deserialize_with = "deserialize_mip_bias",
+        getter = "LaunchOptions::mip_bias_value"
+    )]
+    pub mip_bias_mode: String,
+    pub prepare_mode: String,
     pub subrender_workers: u8,
     /// Set once the worker count was checked against async compute (0.3.0).
     /// Missing in older files: those are checked once by [`review_workers`].
@@ -76,6 +88,64 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
 }
 
+fn deserialize_mip_bias<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bias {
+        Text(String),
+        Number(f32),
+    }
+    Ok(match Option::<Bias>::deserialize(input)? {
+        Some(Bias::Text(value)) => value.trim().to_owned(),
+        Some(Bias::Number(value)) => value.to_string(),
+        None => "stable".into(),
+    })
+}
+
+impl<'de> Deserialize<'de> for LaunchOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let mut options = LaunchOptions::deserialize(input)?;
+        if let Ok(offset) = options.mip_bias_mode.parse::<f32>() {
+            options.mip_bias = Some(offset);
+            options.mip_bias_mode = "stable".into();
+        }
+        Ok(options)
+    }
+}
+
+impl Serialize for LaunchOptions {
+    fn serialize<S: serde::Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
+        LaunchOptions::serialize(self, output)
+    }
+}
+
+impl LaunchOptions {
+    pub fn mip_bias_value(&self) -> String {
+        self.mip_bias
+            .map_or_else(|| self.mip_bias_mode.clone(), |v| v.to_string())
+    }
+}
+
+fn prewarm_for_ram(bytes: u64) -> bool {
+    bytes >= 24 * (1 << 30)
+}
+
+#[cfg(windows)]
+fn host_ram() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the writable buffer has the size recorded in dwLength.
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.map_or(0, |_| memory.ullTotalPhys)
+}
+
+#[cfg(not(windows))]
+fn host_ram() -> u64 {
+    0
+}
+
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
@@ -86,7 +156,7 @@ impl Default for LaunchOptions {
             card_budget: None,
             kept_mips_mb: None,
             texture_policy: None,
-            quad_prewarm: false,
+            quad_prewarm: prewarm_for_ram(host_ram()),
             rain_barriers: None,
             ultimate_edition: false,
             vice_city_pack: false,
@@ -94,6 +164,8 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
+            mip_bias_mode: "stable".into(),
+            prepare_mode: "fast".into(),
             subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             workers_reviewed: true,
             lazy_pipelines: false,
@@ -271,7 +343,7 @@ impl Config {
         ensure!(
             matches!(
                 options.dlss_preset.as_str(),
-                "default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
+                "default" | "O" | "N" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
             ),
             "Choose a supported DLSS preset"
         );
@@ -293,8 +365,16 @@ impl Config {
             "Choose a ray tracing mode"
         );
         ensure!(
-            options.mip_bias.is_none_or(f32::is_finite),
-            "Mip bias must be a finite number"
+            options.mip_bias.is_none_or(f32::is_finite)
+                && matches!(
+                    options.mip_bias_mode.as_str(),
+                    "stable" | "auto-soft" | "auto" | "off"
+                ),
+            "Choose a mip bias mode or enter a finite offset"
+        );
+        ensure!(
+            matches!(options.prepare_mode.as_str(), "fast" | "balanced" | "full"),
+            "Choose a shader preparation mode"
         );
         ensure!(options.texture_policy.as_deref().is_none_or(|v| matches!(v, "vram" | "full")), "Choose a supported texture policy");
         ensure!(options.rain_barriers.as_deref().is_none_or(|v| v == "off"), "Choose a supported rain barrier mode");
@@ -481,6 +561,59 @@ fn review_workers(launch: &mut LaunchOptions) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bias_and_preparation_round_trip_old_and_new_profiles() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.launch.prepare_mode, "fast");
+        assert_eq!(cfg.launch.mip_bias_value(), "stable");
+        for (input, expected) in [
+            ("null", "stable"),
+            ("-0.6", "-0.6"),
+            (r#""0.75""#, "0.75"),
+            (r#""auto-soft""#, "auto-soft"),
+            (r#""off""#, "off"),
+            (r#""auto""#, "auto"),
+        ] {
+            cfg = serde_json::from_str(&format!(r#"{{"launch":{{"mipBias":{input}}}}}"#)).unwrap();
+            cfg.validate().unwrap();
+            assert_eq!(cfg.launch.mip_bias_value(), expected);
+            assert_eq!(
+                serde_json::to_value(&cfg).unwrap()["launch"]["mipBias"],
+                expected
+            );
+        }
+        for (mode, preset) in [("fast", "N"), ("balanced", "O"), ("full", "default")] {
+            cfg.launch.prepare_mode = mode.into();
+            cfg.launch.dlss_preset = preset.into();
+            cfg.validate().unwrap();
+            assert_eq!(
+                serde_json::from_value::<Config>(serde_json::to_value(&cfg).unwrap()).unwrap(),
+                cfg
+            );
+        }
+        cfg.launch.prepare_mode = "other".into();
+        assert!(cfg.validate().is_err());
+        for invalid in ["NaN", "inf", "1e80", "unknown"] {
+            let cfg: Config =
+                serde_json::from_value(serde_json::json!({"launch":{"mipBias":invalid}})).unwrap();
+            assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn quad_prewarm_respects_memory_and_explicit_preferences() {
+        assert!(!prewarm_for_ram(0));
+        assert!(!prewarm_for_ram((24 << 30) - 1));
+        assert!(prewarm_for_ram(24 << 30));
+        assert!(prewarm_for_ram(32 << 30));
+        for enabled in [true, false] {
+            let cfg: Config =
+                serde_json::from_value(serde_json::json!({"launch":{"quadPrewarm":enabled}}))
+                    .unwrap();
+            assert_eq!(cfg.launch.quad_prewarm, enabled);
+        }
+    }
 
     #[test]
     fn inherited_worker_counts_that_disable_async_compute_move_to_auto_once() {

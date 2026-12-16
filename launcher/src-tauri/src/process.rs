@@ -103,6 +103,13 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;
     };
+    if config.paths.shader_replace.as_os_str().is_empty() && dir == root.join("shader-replace") {
+        match crate::pcsetup::repair_bundled_sidecars(config, &dir) {
+            Ok(0) => {}
+            Ok(count) => output.note(format!("Restored {count} missing shader declarations.")),
+            Err(reason) => output.note(format!("Shader replacements: {reason}")),
+        }
+    }
     let audit = crate::pcsetup::audit_shader_replace(&dir);
     if audit.foreign_files.is_empty() {
         return;
@@ -305,6 +312,21 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+// Older runtimes accept these Full and Fast spellings too. Balanced needs
+// a newer runtime and must never silently run a different preparation mode.
+fn prepare_args(mode: &str) -> &'static [&'static str] {
+    match mode {
+        "fast" => &[],
+        "balanced" => &["--prepare-mode", "balanced"],
+        _ => &["--pipelines"],
+    }
+}
+
+// This diagnostic override is inherited, never written by the launcher.
+fn software_preparation() -> bool {
+    std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
@@ -339,20 +361,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
-    let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
-        if !paths.shader_replace.is_dir() {
-            anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full tequila-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
-                paths.shader_replace.display()
-            );
-        }
-        Some(paths.shader_replace.clone())
-    } else {
-        [root.join("shader-replace"), source_shaders]
-            .into_iter()
-            .find(|path| path.is_dir())
-    };
+    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
     let Some(dir) = shader_replace else {
         anyhow::bail!(
             "Missing 'shader-replace' folder next to tequila.exe ({}). Extract the full tequila-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
@@ -360,13 +369,48 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
+    let launch = &config.launch;
+    if paths.data_dir.is_absolute() {
+        // Preparation reads the same settings.ini (including postfx_strips) as Play.
+        child.env("LARP_DATA_DIR", &paths.data_dir);
+    }
     if kind == Kind::Shaders {
-        return Ok(child);
+        if launch.prepare_mode != "balanced" || software_preparation() {
+            return Ok(child);
+        }
+    } else {
+        config::data_dir(&paths.data_dir)?;
+        config::validate_path("bindings", &paths.bindings)?;
+        let bindings_file = if !paths.bindings.as_os_str().is_empty() {
+            Some(paths.bindings.clone())
+        } else {
+            let candidate = paths.game_dir.join("bindings.ini");
+            if candidate.is_file() {
+                Some(candidate)
+            } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default())
+                .is_ok()
+            {
+                Some(candidate)
+            } else {
+                let fallback = paths.data_dir.join("bindings.ini");
+                if fallback.is_file()
+                    || crate::bindings::save(&fallback, crate::bindings::Bindings::default())
+                        .is_ok()
+                {
+                    Some(fallback)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(bindings) = bindings_file {
+            child.env("LARP_MNK_BINDINGS", bindings);
+        }
+        child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
 
-    config::validate_path("bindings", &paths.bindings)?;
-    let data = config::data_dir(&paths.data_dir)?;
-    child.env("LARP_DATA_DIR", data);
+    // Balanced looks up the warm manifest using the same runtime paths and
+    // rendering options as Play. It must not write bindings or plugin files.
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -388,32 +432,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
-    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-        Some(paths.bindings.clone())
+    let saved_settings = if paths.data_dir.is_absolute() {
+        crate::settings::load(&paths.data_dir).unwrap_or_default()
     } else {
-        let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
-            Some(candidate)
-        } else if crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok() {
-            Some(candidate)
-        } else {
-            let fallback = paths.data_dir.join("bindings.ini");
-            if fallback.is_file()
-                || crate::bindings::save(&fallback, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(fallback)
-            } else {
-                None
-            }
-        }
+        Values::new()
     };
-    if let Some(bindings) = bindings_file {
-        child.env("LARP_MNK_BINDINGS", bindings);
-    }
-    child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
-
-    let launch = &config.launch;
-    let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
         .map(String::as_str)
@@ -429,18 +452,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         None
     };
     if let Some(mult) = xess_fg_mult {
-        child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
-        child.env("LARP_MFG_UNLOCKER", mfg);
-        // VODKA already configures the unlocker: keep its first-launch menu closed.
-        let ini = root.join(MFG_UI_INI);
-        let text = fs::read_to_string(&ini).unwrap_or_default();
-        if let Some(seen) = mfg_menu_marked_seen(&text) {
-            if let Err(error) = fs::write(&ini, seen) {
-                eprintln!("could not write {}: {error}", ini.display());
+        if kind == Kind::Play {
+            child.env("LARP_XESS_FG", mult);
+        }
+    } else {
+        match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
+            Ok(Some(mfg)) => {
+                child.env("LARP_MFG_UNLOCKER", mfg);
+                if kind == Kind::Play {
+                    // TEQUILA already configures the unlocker: keep its first-launch menu closed.
+                    let ini = root.join(MFG_UI_INI);
+                    let text = fs::read_to_string(&ini).unwrap_or_default();
+                    if let Some(seen) = mfg_menu_marked_seen(&text) {
+                        if let Err(error) = fs::write(&ini, seen) {
+                            eprintln!("could not write {}: {error}", ini.display());
+                        }
+                    }
+                }
             }
+            Err(error) if kind == Kind::Play => return Err(error),
+            _ => {}
         }
     }
     if launch.resolution != DEFAULT {
@@ -457,6 +488,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
     }
+    child
+        .env("LARP_RT", "hardware")
+        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" })
+        .env("LARP_MIP_BIAS", launch.mip_bias_value());
+    if kind == Kind::Shaders {
+        return Ok(child);
+    }
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -469,7 +507,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     child
-        .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
             match launch.subrender_workers {
@@ -484,8 +521,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env(
             "LARP_PERF_OVERLAY",
             if launch.perf_overlay { "1" } else { "0" },
-        )
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+        );
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
     }
@@ -520,18 +556,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
-    if let Some(bias) = launch.mip_bias {
-        child.env("LARP_MIP_BIAS", bias.to_string());
-    }
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
     }
     if let Some(policy) = &launch.texture_policy {
         child.env("LARP_TEXTURE_POLICY", policy);
     }
-    if launch.quad_prewarm {
-        child.env("LARP_QUAD_PREWARM", "1");
-    }
+    child.env(
+        "LARP_QUAD_PREWARM",
+        if launch.quad_prewarm { "1" } else { "0" },
+    );
     if launch.rain_barriers.as_deref() == Some("off") {
         child.env("LARP_RAIN_BARRIERS", "off");
     }
@@ -766,7 +800,7 @@ impl Runner {
                 first
                     .arg("prepare-shaders")
                     .arg(&config.paths.game_dir)
-                    .arg("--pipelines");
+                    .args(prepare_args(&config.launch.prepare_mode));
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -789,15 +823,19 @@ impl Runner {
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled
         {
+            ensure!(
+                config.launch.prepare_mode != "balanced",
+                "Balanced requires a newer TEQUILA core. Update or choose Fast or Full."
+            );
             output.status.done = None;
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
-            output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
+            output.note("This core uses translate. Compatibility mode may leave the gameplay cache unchanged.");
             let mut fallback = prepare_command(config, root, kind)?;
             fallback
                 .arg("translate")
                 .arg(&config.paths.game_dir)
-                .arg("--pipelines");
+                .args(prepare_args(&config.launch.prepare_mode));
             let mut report = self.execute(fallback, output)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -865,7 +903,8 @@ impl Runner {
                 {
                     fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
                 }
-                unknown_prepare |= lower.contains("prepare-shaders")
+                unknown_prepare |= (lower.contains("prepare-shaders")
+                    || lower.contains("--prepare-mode"))
                     && (lower.contains("unrecognized subcommand")
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
@@ -1157,6 +1196,49 @@ mod tests {
     }
 
     #[test]
+    fn shader_modes_read_profile_without_creating_bindings() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.game_dir = root.into();
+        cfg.paths.larp_exe = root.join("tequila.exe");
+        cfg.paths.cache_dir = root.join("cache");
+        cfg.paths.data_dir = root.join("custom profile");
+        cfg.paths.bindings = root.join("stale.ini");
+        for (mode, args) in [
+            ("fast", &[][..]),
+            ("balanced", &["--prepare-mode", "balanced"]),
+            ("full", &["--pipelines"]),
+        ] {
+            cfg.launch.prepare_mode = mode.into();
+            assert_eq!(prepare_args(mode), args);
+            let child = prepare_command(&cfg, root, Kind::Shaders).unwrap();
+            let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(
+                vars[OsStr::new("LARP_DATA_DIR")],
+                Some(cfg.paths.data_dir.as_os_str())
+            );
+            assert!(!root.join("bindings.ini").exists());
+            assert!(!cfg.paths.data_dir.exists());
+            assert!(child.get_args().next().is_none());
+        }
+        cfg.paths.bindings.clear();
+        for (mode, enabled) in [("stable", true), ("off", false), ("auto-soft", true)] {
+            cfg.launch.mip_bias_mode = mode.into();
+            cfg.launch.quad_prewarm = enabled;
+            let child = prepare_command(&cfg, root, Kind::Play).unwrap();
+            let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(vars[OsStr::new("LARP_MIP_BIAS")], Some(OsStr::new(mode)));
+            assert_eq!(
+                vars[OsStr::new("LARP_QUAD_PREWARM")],
+                Some(OsStr::new(if enabled { "1" } else { "0" }))
+            );
+        }
+    }
+
+    #[test]
     fn worker_preferences_reach_the_engine() {
         use std::ffi::OsStr;
         let temp = tempfile::tempdir().unwrap();
@@ -1358,10 +1440,10 @@ mod tests {
     }
 
     #[test]
-    fn new_engine_options_are_unset_by_default_and_set_when_chosen() {
+    fn engine_defaults_use_stable_bias_and_manage_overrides() {
         let defaults = Config::default().launch;
         assert_eq!(defaults.texture_policy, None);
-        assert!(!defaults.quad_prewarm);
+        assert_eq!(defaults.mip_bias_value(), "stable");
         assert_eq!(defaults.rain_barriers, None);
         for key in ["LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
             assert!(is_managed_larp_env(key));

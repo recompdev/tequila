@@ -158,6 +158,43 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
+// Read the stamp without running the configured executable. Development
+// builds have no unique release ID and must not authorize an automatic repair.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_MEMBER + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != meta.len() || !bytes.starts_with(b"MZ") {
+        return None;
+    }
+    let mut stamp = None;
+    for (offset, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b'T') {
+        let Some(id) = bytes[offset..]
+            .strip_prefix(b"TEQUILA-BUILD-ID:")
+            .and_then(|t| t.get(..28))
+        else {
+            continue;
+        };
+        if id[..12].iter().all(u8::is_ascii_hexdigit)
+            && id[12] == b'-'
+            && id[13..27].iter().all(u8::is_ascii_digit)
+            && id[27] == b';'
+        {
+            if stamp.is_some_and(|previous| previous != id) {
+                return None;
+            }
+            stamp = Some(id);
+        }
+    }
+    Some(std::str::from_utf8(&stamp?[..27]).ok()?.to_owned())
+}
+
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -435,6 +472,37 @@ fn download_verified_zip(
     Ok(temp)
 }
 
+// Restrict shader-pack extraction to an explicit safe allowlist of current and
+// planned plain-text declaration extensions (never a denylist that could miss
+// shell-handled formats like .msc/.sct/.msix). apply_archive also requires
+// a nonempty, matching DXIL in the same ZIP.
+fn update_shader_name(name: &str) -> bool {
+    let Some(ext) = crate::pcsetup::shader_extension(name) else {
+        return false;
+    };
+    !name.bytes().any(|b| b.is_ascii_uppercase())
+        && matches!(
+            ext,
+            "dxil"
+                | "views"
+                | "interface"
+                | "cbvs"
+                | "srvs"
+                | "tsrvs"
+                | "tuavs"
+                | "uavs"
+                | "samplers"
+                | "roots"
+                | "bindings"
+                | "meta"
+                | "manifest"
+                | "json"
+                | "toml"
+                | "txt"
+                | "cfg"
+        )
+}
+
 /// Relative path allowed to be extracted from a TEQUILA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -460,7 +528,16 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("scripts" | "licenses" | "shader-replace" | "docs", Some(_)) => Some(clean),
+        ("shader-replace", Some(file)) => {
+            let name = file.as_os_str().to_str()?;
+            let name = if name == "nvidia-od" {
+                iter.next()?.as_os_str().to_str()?
+            } else {
+                name
+            };
+            (iter.next().is_none() && update_shader_name(name)).then_some(clean)
+        }
+        ("scripts" | "licenses" | "docs", Some(_)) => Some(clean),
         _ => None,
     }
 }
@@ -556,8 +633,24 @@ fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
     if !committed {
         for (i, (path, old)) in info.files.iter().enumerate().rev() {
             let checked = allowed_release_entry(path.to_str().context("Invalid update path")?);
-            ensure!(checked.as_ref() == Some(path) && path != Path::new("tequila-launcher.exe"),
-                "Unexpected rollback destination");
+            // The journal also covers nested retired variants and pack markers.
+            let retired = path.strip_prefix("shader-replace").is_ok_and(|inner| {
+                inner
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+                    && inner
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            name == ".shader-pack-version"
+                                || update_shader_name(&name.to_ascii_lowercase())
+                        })
+            });
+            ensure!(
+                (checked.as_ref() == Some(path) || retired)
+                    && path != Path::new("tequila-launcher.exe"),
+                "Unexpected rollback destination"
+            );
             let dest = root.join(path);
             if let Some(expected) = old {
                 let bytes = fs::read(dir.join(i.to_string()))?;
@@ -621,6 +714,54 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Walk only the packaged trees. Retired shaders use the same rollback
+// journal as overwritten files. Never follow a symlink or junction.
+fn collect_retired_shaders(
+    root: &Path,
+    relative: &Path,
+    incoming: &std::collections::HashSet<std::ffi::OsString>,
+    destinations: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dir = root.join("shader-replace").join(relative);
+    let metadata = match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Linked shader directory {}",
+            dir.display()
+        );
+    }
+    ensure!(
+        metadata.is_dir(),
+        "Invalid shader directory {}",
+        dir.display()
+    );
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let rel = relative.join(&name);
+        let kind = entry.file_type()?;
+        if (relative.as_os_str().is_empty() && name.eq_ignore_ascii_case("nvidia-od"))
+            || (!relative.as_os_str().is_empty() && kind.is_dir())
+        {
+            collect_retired_shaders(root, &rel, incoming, destinations)?;
+        } else if kind.is_file()
+            && name.to_str().is_some_and(|n| {
+                update_shader_name(&n.to_ascii_lowercase()) || n == ".shader-pack-version"
+            })
+            && !incoming.contains(&rel.as_os_str().to_ascii_lowercase())
+        {
+            destinations.push(Path::new("shader-replace").join(rel));
+        }
+    }
+    Ok(())
+}
+
 /// Extract validated payload entries from `archive_file` into `install_dir`.
 /// Returns any new `tequila-launcher.exe` bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `tequila.exe`) succeeds.
@@ -637,6 +778,15 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             continue;
         }
         let Some(rel) = allowed_release_entry(member.name()) else {
+            ensure!(
+                !member
+                    .name()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .starts_with("shader-replace/"),
+                "Unsupported shader pack entry {}",
+                member.name()
+            );
             continue;
         };
         ensure!(
@@ -678,25 +828,29 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     // older releases are pruned once the new release is written.
     let mut new_shader_files = std::collections::HashSet::new();
     let mut destinations = Vec::new();
-    for (rel, _) in &entries {
+    for (rel, bytes) in &entries {
         destinations.push(rel.clone());
         if let Ok(inner) = rel.strip_prefix("shader-replace") {
+            ensure!(!bytes.is_empty(), "Empty shader file {}", inner.display());
             new_shader_files.insert(inner.as_os_str().to_ascii_lowercase());
         }
     }
     let retained = destinations.len();
     if !new_shader_files.is_empty() {
-        let shader_dir = install_dir.join("shader-replace");
-        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
-            for entry in read_dir.flatten() {
-                let path = entry.path();
-                if path.is_file()
-                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
-                {
-                    destinations.push(Path::new("shader-replace").join(entry.file_name()));
-                }
-            }
+        for name in &new_shader_files {
+            let dxil = Path::new(name).file_name().context("Missing shader name")?;
+            ensure!(
+                new_shader_files.contains(Path::new(dxil).with_extension("dxil").as_os_str()),
+                "Orphaned shader file {}",
+                Path::new(name).display()
+            );
         }
+        collect_retired_shaders(
+            install_dir,
+            Path::new(""),
+            &new_shader_files,
+            &mut destinations,
+        )?;
     }
 
     // The journal names the launcher that must start for the update to count: the new
@@ -891,6 +1045,108 @@ mod tests {
         let star = format!("{} *dist/tequila-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
         assert_eq!(parse_checksum("badhash  tequila-win64.zip", ASSET_NAME), None);
+    }
+
+    #[test]
+    fn release_stamps_reject_mixed_or_development_binaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("tequila.exe");
+        let id = "123456abcdef-20261216000000";
+        fs::write(&exe, format!("MZ...TEQUILA-BUILD-ID:{id};")).unwrap();
+        assert_eq!(installed_build_id(&exe).as_deref(), Some(id));
+        fs::write(
+            &exe,
+            format!("MZ...TEQUILA-BUILD-ID:{id};TEQUILA-BUILD-ID:000000abcdef-20261216000000;"),
+        )
+        .unwrap();
+        assert_eq!(installed_build_id(&exe), None);
+        fs::write(&exe, "MZ...TEQUILA-BUILD-ID:0.2.0-dev;").unwrap();
+        assert_eq!(installed_build_id(&exe), None);
+    }
+
+    #[test]
+    fn orphaned_sidecars_abort_before_the_update_is_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("tequila.exe"), b"original").unwrap();
+        let zip = root.join("partial.zip");
+        let mut archive = zip::ZipWriter::new(File::create(&zip).unwrap());
+        archive
+            .start_file("tequila.exe", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"replacement").unwrap();
+        archive
+            .start_file(
+                "shader-replace/0123456789abcdef.compute.tuavs",
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(b"declaration").unwrap();
+        drop(archive.finish().unwrap());
+        let error = apply_archive(File::open(zip).unwrap(), root).unwrap_err();
+        assert!(error.to_string().contains("Orphaned shader file"));
+        assert_eq!(fs::read(root.join("tequila.exe")).unwrap(), b"original");
+        assert!(!root.join(JOURNAL).exists());
+    }
+
+    #[test]
+    fn shader_update_prunes_retired_variants_and_rolls_back_all_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od/old")).unwrap();
+        let stale = [
+            "123456789abcdef0.compute.cbvs",
+            "nvidia-od/123456789abcdef0.compute.dxil",
+            "nvidia-od/old/123456789abcdef0.compute.views",
+            ".shader-pack-version",
+        ];
+        for name in stale {
+            fs::write(dir.join(name), b"old").unwrap();
+        }
+        fs::write(dir.join("notes.txt"), b"keep").unwrap();
+        let zip = root.join("release.zip");
+        let mut archive = zip::ZipWriter::new(File::create(&zip).unwrap());
+        let stem = "191ecaed66eea3b1.compute";
+        for ext in [
+            "dxil",
+            "cbvs",
+            "srvs",
+            "tsrvs",
+            "tuavs",
+            "views",
+            "interface",
+        ] {
+            archive
+                .start_file(
+                    format!("shader-replace/{stem}.{ext}"),
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(b"new").unwrap();
+        }
+        archive
+            .start_file(
+                format!("shader-replace/nvidia-od/{stem}.dxil"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(b"variant").unwrap();
+        drop(archive.finish().unwrap());
+        apply_archive(File::open(zip).unwrap(), root).unwrap();
+        for name in stale {
+            assert!(!dir.join(name).exists());
+        }
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"keep");
+        assert_eq!(
+            fs::read(dir.join(format!("nvidia-od/{stem}.dxil"))).unwrap(),
+            b"variant"
+        );
+        recover(root, None).unwrap();
+        for name in stale {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"old");
+        }
+        assert!(!dir.join(format!("nvidia-od/{stem}.dxil")).exists());
     }
 
     #[test]
