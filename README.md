@@ -1,5 +1,7 @@
 # Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
+**[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
+
 **Tequila 0.3.0 (`v0.3.0`)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
 
 > **Honest Hardware Expectations**  
@@ -9,6 +11,11 @@
 > **License & Upstream Attribution (GPL-3.0)**  
 > Tequila is free and open-source software licensed under the **GNU General Public License v3.0** ([LICENSE](LICENSE)), built on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** by **skuza** and the upstream **`larp`** community project (which also merged 15 of Tequila `v0.1.0`'s original patches upstream). Full source code is published in this repository in compliance with GPL-3.0.  
 > **No game files, copyrighted assets, or proprietary NVIDIA/DLSS/Streamline DLLs are distributed in this repository or its releases.**
+
+## Community & support
+
+- Chat, help and news: [Tequila on Fluxer](https://fluxer.gg/bRXXJq3X) (releases, bug reports, screenshots, and channels in English, Français, Español, Deutsch and Italiano)
+- Support development: [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
 
