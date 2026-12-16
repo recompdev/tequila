@@ -948,6 +948,8 @@ extern "system" fn hook_update_dynamic() {
     let orig: extern "system" fn() =
         unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
     orig();
+    // The rain fix rides this hook.
+    crate::rain::tick();
 
     unsafe {
         if !weather_tables_ready(t) {
@@ -1149,6 +1151,11 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
             tracing::error!("weather: rollback at {target:#x} failed: {e}");
         }
     }
+}
+
+/// Whether the built-in fixes were installed (their `update_dynamic` hook too).
+pub fn installed() -> bool {
+    AT.get().is_some()
 }
 
 /// Installs the dynamic weather and season fixes in the mapped image at `base`

@@ -26,7 +26,8 @@ use crate::hostmem::Pool;
 /// Whether promoted card-side copies use the enhanced barriers that make
 /// GPU-written shadow bytes visible to D3D12 copy operations. Set once so the
 /// fallback remains a stable diagnostic for the process lifetime.
-fn rain_barriers_enabled() -> bool {
+/// Also gates typed-to-raw SRV aliases used by the rain passes.
+pub(crate) fn rain_barriers_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         !std::env::var("LARP_RAIN_BARRIERS").is_ok_and(|value| {
