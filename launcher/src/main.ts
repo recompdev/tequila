@@ -1962,7 +1962,7 @@ function renderAppearanceSection(): string {
             <div class="setting-label-row">
               <span class="setting-label">Color Theme</span>
             </div>
-            <p class="setting-desc">Applies to the TEQUILA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Vice Album.</p>
+            <p class="setting-desc">Applies to the TEQUILA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Sunset.</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -2328,7 +2328,7 @@ function drawSettingsTabContent(): void {
               <div class="setting-label-row">
                 <span class="setting-label">Migrate from VODKA</span>
               </div>
-              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; Vice Album theme).</p>
+              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; launcher theme).</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm primary" data-action="open-vodka-migrate">${icons.download}<span>Import from VODKA</span></button>
@@ -3867,7 +3867,7 @@ function renderVodkaMigration(): string {
   const launchMeta = !p
     ? 'Scanning…'
     : configAvail
-      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps tequila.exe & Vice Album theme`
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps tequila.exe & launcher theme`
       : 'No launcher-config.json detected'
 
   const statusPill = !p

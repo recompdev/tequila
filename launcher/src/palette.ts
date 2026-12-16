@@ -38,7 +38,7 @@ export const PALETTE_PRESETS: PalettePreset[] = [
   {
     id: 'sunset',
     backendPreset: 'sunset',
-    name: 'Vice Album',
+    name: 'Sunset',
     tagline: 'Midnight cobalt blue, neon pink & silver chrome',
     scheme: 'dark',
     tokens: {

@@ -390,7 +390,7 @@ fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Resul
 /// - **Automatic backup**: backs up existing TEQUILA profile files into
 ///   `<tequila_base>/backup-before-vodka-import-<timestamp>` before writing anything.
 /// - **Identity preserved**: never overwrites TEQUILA's `larpExe` (`tequila.exe`),
-///   isolated `dataDir`, `shaderReplace`, or Vice Album `theme`.
+///   isolated `dataDir`, `shaderReplace`, or launcher `theme`.
 pub fn import_from_vodka(
     tequila_base: &Path,
     mut current_config: Config,
@@ -487,7 +487,7 @@ pub fn import_from_vodka(
     }
 
     // 4. Launcher paths & launch options — strictly preserving TEQUILA's larpExe,
-    // isolated dataDir, shaderReplace, and Vice Album theme!
+    // isolated dataDir, shaderReplace, and launcher theme!
     if options.launcher_options
         && let Some(vcfg) = vodka_cfg
     {
@@ -606,7 +606,7 @@ mod tests {
                 shader_replace: teq_shaders.clone(),
             },
             launch: LaunchOptions::default(),
-            theme: Theme::default(), // sunset (Vice Album)
+            theme: Theme::default(), // sunset (default theme)
         };
         teq_cfg.save(&teq_base).unwrap();
 

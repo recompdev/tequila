@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila 0.3.0 (`v0.3.0`)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
+**Tequila 0.3.0 (`v0.3.0`)** is a high-performance Windows D3D12 compatibility layer and custom desktop launcher, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
 
 > **Honest Hardware Expectations**  
 > Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (every pipeline the game draws kept made for the whole run, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
@@ -54,7 +54,7 @@
 | **CPU Submission & RT Batching** | `sendprep` + `heapfeed` spin-yield | Baseline `heapfeed` / list waits | **`heapfeed` `O(N log N)` zero-copy overlap + `Host::list_wait` + `LARP_THIN_LARGEST_FIRST=1` + `LARP_RT_BATCH_COPIES=1` + lazy RT compaction (`#669/#693`) + `shadow.rs` `O(N log N)` (`#641`)** |
 | **DirectStorage & Memory Pacing** | E-core offload | `inflate_cache.rs` (512 MiB on 32 GB) | **`inflate_cache.rs` (256 MiB safe default on 32 GB) + `prefetch.rs` read-ahead (`LARP_DSTORAGE_PREFETCH=1`) + `LARP_MIP_HEAP_INDEX=1` (all ON by default, opt-out)** |
 | **Build & Verification** | Fat LTO `x86-64-v3` | Standard release | **Fat LTO `x86-64-v3` (AVX2, `codegen-units=1`), `738/738` unit tests passing (0 warnings)** |
-| **Desktop Launcher & Auto-Updater** | Vice Album UI + 1-click GitHub auto-updater | Standard VODKA launcher | **Vice Album Bento UI (`v0.2.0`), isolated `app.tequila.launcher` profile, VRAM Mip Cache control, 1-click in-app update from `v0.1.0`** |
+| **Desktop Launcher & Auto-Updater** | Custom launcher UI + 1-click GitHub auto-updater | Standard VODKA launcher | **Custom Bento launcher UI (`v0.2.0`), isolated `app.tequila.launcher` profile, VRAM Mip Cache control, 1-click in-app update from `v0.1.0`** |
 
 ---
 
