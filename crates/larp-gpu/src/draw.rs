@@ -625,7 +625,9 @@ pub(crate) struct State {
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// With the bound title heaps and [`HEAP_TABLES_EPOCH`] it was asked at,
+    /// for the lookup-free path ([`HeapTable::fast`]).
+    heap_tables: [HeapTable; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2346,6 +2348,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.heap_tables = Default::default();
         self.vertex_input.clear();
         self.input_index = None;
         self.input_copies.clear();
@@ -3764,7 +3767,53 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
 /// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    // A title heap made later at the same address must not be taken for
+    // this one by a list's remembered tables ([`HeapTable::fast`]).
+    HEAP_TABLES_EPOCH.fetch_add(1, Ordering::Release);
     forget_heap_at(std::ptr::from_ref(host) as usize);
+}
+
+/// `LARP_OPT_FAST_HEAP_TABLES` (default on): [`State::heap_buffers`] and
+/// [`State::view_shifts`] answer a list that asked about the same bound
+/// heaps before without looking the heaps up. Adapted from
+/// larp-more-better v0.6.1 (`draw.rs`, GPL-3.0-or-later).
+fn fast_heap_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_OPT_FAST_HEAP_TABLES"))
+}
+
+/// Moves on whenever a title descriptor heap goes ([`forget_heap`]).
+static HEAP_TABLES_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// What [`State::heap_buffers`] or [`State::view_shifts`] last answered a
+/// list: its id, the title heaps bound then, the table's GPU address, and
+/// the [`HEAP_TABLES_EPOCH`] then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeapTable {
+    list: u64,
+    heaps: [usize; 2],
+    gpu: u64,
+    epoch: u64,
+}
+
+impl HeapTable {
+    fn new(list: u64, heaps: [usize; 2], gpu: u64) -> Self {
+        Self { list, heaps, gpu, epoch: HEAP_TABLES_EPOCH.load(Ordering::Acquire) }
+    }
+
+    /// The table, if this list asked about these heaps and no heap went since.
+    fn fast(&self, list: u64, heaps: [usize; 2]) -> Option<u64> {
+        self.fast_at(list, heaps, HEAP_TABLES_EPOCH.load(Ordering::Acquire), fast_heap_tables())
+    }
+
+    fn fast_at(&self, list: u64, heaps: [usize; 2], epoch: u64, on: bool) -> Option<u64> {
+        (on && self.gpu != 0 && self.list == list && self.heaps == heaps && self.epoch == epoch).then_some(self.gpu)
+    }
+
+    /// Whether this list already asked about the table at `gpu`.
+    fn asked(&self, list: u64, gpu: u64) -> bool {
+        self.gpu == gpu && self.list == list
+    }
 }
 
 /// [`forget_heap`] by the address `heap_buffers` keys `Picks` by.
@@ -4673,7 +4722,7 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = Default::default();
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4996,13 +5045,17 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
+        let mut next = [0; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
         }
+        if self.heaps != next {
+            self.heap_tables = Default::default();
+        }
+        self.heaps = next;
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -6612,6 +6665,10 @@ impl State {
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let id = list.id();
+        if let Some(gpu) = self.heap_tables[1].fast(id, self.heaps) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -6620,11 +6677,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
+        if self.heap_tables[1].asked(id, gpu) {
+            self.heap_tables[1] = HeapTable::new(id, self.heaps, gpu);
             return Some(gpu);
         }
-        self.heap_tables[1] = asked;
+        self.heap_tables[1] = HeapTable::new(id, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -6649,6 +6706,10 @@ impl State {
         /// Views of the pass between two looks at whether the device is gone.
         const HEAP_DEVICE_CHECK: usize = 512;
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let id = list.id();
+        if let Some(gpu) = self.heap_tables[0].fast(id, self.heaps) {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -6657,11 +6718,11 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
+        if self.heap_tables[0].asked(id, gpu) {
+            self.heap_tables[0] = HeapTable::new(id, self.heaps, gpu);
             return Some(gpu);
         }
-        self.heap_tables[0] = asked;
+        self.heap_tables[0] = HeapTable::new(id, self.heaps, gpu);
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
@@ -7132,7 +7193,13 @@ impl State {
         }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        // Past D3D12's 65,535 groups a dimension the device is removed
+        // (TrailMap dispatches 65,536): clamped, said once a signature.
+        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -11445,6 +11512,41 @@ impl State {
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
+/// D3D12's 65,535 thread groups a dimension for a direct `Dispatch`. With
+/// `has_group_base` the caller splits `x` itself (`group_base`), so only
+/// `y` and `z` are clamped; otherwise all three. Adapted from
+/// larp-more-better v0.6.1 (`draw.rs`, #100, GPL-3.0-or-later).
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(most) };
+    let out = [x, groups[1].min(most), groups[2].min(most)];
+    (out, out != groups)
+}
+
+/// Says a clamped dispatch once per pipeline and size (up to
+/// [`CLAMP_SIGNATURES`] of them).
+fn warn_clamped_dispatch(pipeline: usize, asked: [u32; 3], clamped: [u32; 3]) {
+    static SAID: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, asked)) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            requested = format_args!("{}x{}x{}", asked[0], asked[1], asked[2]),
+            clamped = format_args!("{}x{}x{}", clamped[0], clamped[1], clamped[2]),
+            "dispatch: thread groups past D3D12's 65,535 a dimension, clamped (said once for this pipeline and size)"
+        );
+    }
+}
+
+const CLAMP_SIGNATURES: usize = 64;
+
+fn first_clamp_signature(said: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if said.len() >= CLAMP_SIGNATURES || said.contains(&signature) {
+        return false;
+    }
+    said.push(signature);
+    true
+}
+
 fn groups_of(p: &HostPipeline, threads: [u32; 3]) -> [u32; 3] {
     let Some(stage) = p.stages.first() else { return threads };
     let Some(group) = stage.translated().threads.filter(|g| !g.contains(&0)) else {
@@ -15015,5 +15117,48 @@ mod promoted_stage_cache_tests {
         state.mark_replay_needed(true);
         assert!(state.vertex_input.epoch.is_none());
         assert_eq!(state.vertex_input.resolved, 0b11);
+    }
+}
+
+#[cfg(test)]
+mod heap_table_and_dispatch_tests {
+    use super::{CLAMP_SIGNATURES, HeapTable, clamp_direct_dispatch, first_clamp_signature};
+
+    #[test]
+    fn fast_heap_tables_answer_only_the_same_list_heaps_and_epoch() {
+        let t = HeapTable { list: 7, heaps: [0x100, 0x200], gpu: 0xdead_0000, epoch: 3 };
+        assert_eq!(t.fast_at(7, [0x100, 0x200], 3, true), Some(0xdead_0000));
+        // Another list, other heaps, a heap gone since, or the switch off: looked up again.
+        assert_eq!(t.fast_at(8, [0x100, 0x200], 3, true), None);
+        assert_eq!(t.fast_at(7, [0x100, 0x300], 3, true), None);
+        assert_eq!(t.fast_at(7, [0x100, 0x200], 4, true), None);
+        assert_eq!(t.fast_at(7, [0x100, 0x200], 3, false), None);
+        // A forgotten table (`clear`, `tables_done`, new heaps) answers nothing.
+        assert_eq!(HeapTable::default().fast_at(0, [0, 0], 0, true), None);
+        assert!(t.asked(7, 0xdead_0000) && !t.asked(7, 0xbeef_0000) && !t.asked(8, 0xdead_0000));
+    }
+
+    #[test]
+    fn direct_dispatch_clamps_dimensions_over_65535() {
+        // TrailMap's 65,536 groups, no group_base split.
+        assert_eq!(clamp_direct_dispatch([65_536, 1, 1], false), ([65_535, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([65_535, 65_535, 65_535], false), ([65_535, 65_535, 65_535], false));
+        assert_eq!(clamp_direct_dispatch([1, 70_000, 80_000], false), ([1, 65_535, 65_535], true));
+        // With group_base the caller splits x; y and z still clamp.
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, 65_536, 2], true), ([131_072, 65_535, 2], true));
+    }
+
+    #[test]
+    fn clamped_dispatches_are_said_once_per_signature_and_bounded() {
+        let mut said = Vec::new();
+        assert!(first_clamp_signature(&mut said, (1, [65_536, 1, 1])));
+        assert!(!first_clamp_signature(&mut said, (1, [65_536, 1, 1])));
+        assert!(first_clamp_signature(&mut said, (2, [65_536, 1, 1])));
+        assert!(first_clamp_signature(&mut said, (1, [70_000, 1, 1])));
+        for i in 0..CLAMP_SIGNATURES * 2 {
+            first_clamp_signature(&mut said, (100 + i, [65_536, 1, 1]));
+        }
+        assert_eq!(said.len(), CLAMP_SIGNATURES);
     }
 }

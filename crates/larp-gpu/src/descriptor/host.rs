@@ -52,6 +52,16 @@ pub(crate) struct HostHeap {
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
+    /// With `mirror`: the kind of null view each title slot was last made
+    /// null with by [`HostHeap::make_from`] (`NULL_KIND_*`), so a buffer
+    /// view written again over a slot that already reads the same null
+    /// writes no descriptor ([`null_kind_for`]). Any other write of the
+    /// slot ([`HostHeap::write_cpu`]) clears it. Empty without `mirror`.
+    null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// This host heap among all made in the run, for the title slots left
+    /// unmade while their texture pages in ([`PAGING_SLOTS`]): another heap
+    /// at the same title address is never taken for this one.
+    paging_id: u64,
     /// Sampler keys published only after the corresponding host slot is made.
     sampler_made: Box<[std::sync::atomic::AtomicU64]>,
     /// The host resource each slot views, held while the slot does: shaders
@@ -131,6 +141,230 @@ impl Mirrored {
             Self::Held => None,
             Self::Resolved(view) => view,
         }
+    }
+}
+
+// Null kinds of a title slot made null for a buffer view not made yet
+// ([`HostHeap::null_kind`]). Duplicate-null elision adapted from
+// larp-more-better v0.6.1 (`descriptor/host.rs`, GPL-3.0-or-later).
+const NULL_KIND_OTHER: u8 = 0;
+const NULL_KIND_CBV: u8 = 1;
+const NULL_KIND_BUF_SRV: u8 = 2;
+const NULL_KIND_BUF_UAV: u8 = 3;
+
+/// The null [`neutral_for`] writes for `view`, where it is one of a few
+/// fixed buffer nulls (it then depends on nothing else of the view);
+/// [`NULL_KIND_OTHER`] for every other view.
+fn null_kind_for(view: &View) -> u8 {
+    null_kind_with(view, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some())
+}
+
+fn null_kind_with(view: &View, is_buffer: impl Fn(&usize) -> bool) -> u8 {
+    // `neutral_for` gives these a neutral texture, not a null.
+    let neutral = match view {
+        View::Shader(_, Some(desc)) => desc[1],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        _ => 0,
+    };
+    if neutral == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || neutral == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32 {
+        return NULL_KIND_OTHER;
+    }
+    // As `write_null` tells them apart.
+    match view {
+        View::Constant(..) => NULL_KIND_CBV,
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
+        _ => NULL_KIND_OTHER,
+    }
+}
+
+/// The slot shape `write_null` gives a null of `kind`.
+fn null_kind_shape(kind: u8) -> u8 {
+    if kind == NULL_KIND_BUF_SRV { 11 } else { 0 }
+}
+
+/// Whether a making of a title slot may skip writing its null: the slot
+/// was made null last ([`HostHeap::make_from`] keyed it 0) with the same
+/// kind, and nothing wrote it since ([`HostHeap::write_cpu`]).
+fn elides_null(wanted: u8, was: u8, prev_made: u64, again: bool) -> bool {
+    wanted != NULL_KIND_OTHER && was == wanted && prev_made == 0 && !again
+}
+
+// Title slots left unmade while their texture pages in: a slot whose
+// texture's `crate::residency::settle` timed out reads its neutral view
+// and is made (`retry_paging_slots`) once the paging fence signals,
+// instead of staying missing until the title rewrites it. Adapted from
+// larp-more-better v0.6.1 (`descriptor/host.rs` `PAGING_SLOTS`,
+// GPL-3.0-or-later).
+
+/// A host heap ([`HostHeap::paging_id`]) and title slot.
+type PagingKey = (u64, u32);
+
+struct PagingSlot<F> {
+    /// Which queueing this is: a retry takes only its own.
+    ticket: u64,
+    /// The title's handle of the slot.
+    handle: u64,
+    fence: F,
+}
+
+/// The slots waiting, by heap and slot (`F`: the paging fence).
+struct PagingSlots<F> {
+    map: std::collections::HashMap<PagingKey, PagingSlot<F>>,
+    next: u64,
+}
+
+impl<F> Default for PagingSlots<F> {
+    fn default() -> Self {
+        Self { map: Default::default(), next: 1 }
+    }
+}
+
+impl<F> PagingSlots<F> {
+    /// Queues `key` (again), replacing an earlier wait; its ticket.
+    fn queue(&mut self, key: PagingKey, handle: u64, fence: F) -> u64 {
+        let ticket = self.next;
+        self.next += 1;
+        self.map.insert(key, PagingSlot { ticket, handle, fence });
+        ticket
+    }
+
+    /// Removes `key`'s entry if `ticket` is still its own (`None`: any).
+    fn remove(&mut self, key: PagingKey, ticket: Option<u64>) -> bool {
+        if self.map.get(&key).is_none_or(|slot| ticket.is_some_and(|t| t != slot.ticket)) {
+            return false;
+        }
+        self.map.remove(&key);
+        true
+    }
+
+    /// Drops every slot of host heap `paging_id`.
+    fn forget(&mut self, paging_id: u64) {
+        self.map.retain(|&(id, _), _| id != paging_id);
+    }
+
+    /// The slots whose fence no longer waits: key, ticket, handle, status.
+    fn settled(
+        &self,
+        status: impl Fn(&F) -> crate::residency::Publication,
+    ) -> Vec<(PagingKey, u64, u64, crate::residency::Publication)> {
+        self.map
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let now = status(&slot.fence);
+                (now != crate::residency::Publication::Waiting).then_some((key, slot.ticket, slot.handle, now))
+            })
+            .collect()
+    }
+}
+
+static PAGING_SLOTS: Mutex<Option<PagingSlots<crate::residency::PublicationFence>>> = Mutex::new(None);
+/// Entries of [`PAGING_SLOTS`]: 0 lets the drain and the makings go by
+/// without its lock.
+static PAGING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Runs `f` on [`PAGING_SLOTS`] and publishes its count.
+fn with_paging_slots<R>(f: impl FnOnce(&mut PagingSlots<crate::residency::PublicationFence>) -> R) -> R {
+    let mut slots = PAGING_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = slots.get_or_insert_with(Default::default);
+    let r = f(slots);
+    PAGING_COUNT.store(slots.map.len(), std::sync::atomic::Ordering::Release);
+    r
+}
+
+fn queue_paging_slot(key: PagingKey, handle: u64, fence: crate::residency::PublicationFence) {
+    with_paging_slots(|slots| slots.queue(key, handle, fence));
+}
+
+fn remove_paging_slot(key: PagingKey, ticket: Option<u64>) -> bool {
+    with_paging_slots(|slots| slots.remove(key, ticket))
+}
+
+fn forget_paging_slots_of(paging_id: u64) {
+    with_paging_slots(|slots| slots.forget(paging_id));
+}
+
+/// Whether any title slot waits for its texture's paging.
+pub(crate) fn paging_slots_waiting() -> bool {
+    PAGING_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Per submission's drain: the title slots whose texture's paging has
+/// finished are made from their record now (a lost device drops them).
+pub(crate) fn retry_paging_slots() {
+    use crate::residency::Publication;
+    let settled = with_paging_slots(|slots| slots.settled(crate::residency::PublicationFence::status));
+    for ((id, index), ticket, handle, status) in settled {
+        // Taken out first: the making queues the slot again if another
+        // texture of its record is still paging in.
+        if remove_paging_slot((id, index), Some(ticket)) && status == Publication::Ready {
+            super::remake_paging_slot(id, index, handle);
+        }
+    }
+}
+
+/// The title slot making on this thread ([`HostHeap::make_from`]) and
+/// whether a texture of it is still paging in ([`settle_view`]).
+#[derive(Default)]
+enum Capture {
+    /// Not making a title slot: a view no sent list reads.
+    #[default]
+    Off,
+    Armed,
+    Blocked(Option<crate::residency::PublicationFence>),
+}
+
+thread_local! {
+    static PAGING_CAPTURE: std::cell::Cell<Capture> = const { std::cell::Cell::new(Capture::Off) };
+}
+
+/// Arms [`PAGING_CAPTURE`] over one title slot's making.
+struct PagingCapture(Option<Capture>);
+
+impl PagingCapture {
+    fn arm() -> Self {
+        Self(Some(PAGING_CAPTURE.replace(Capture::Armed)))
+    }
+
+    /// `Some(fence)`: a texture of the view was still paging in, so the
+    /// slot must not count as made (the fence `None`: the device is lost).
+    fn finish(mut self) -> Option<Option<crate::residency::PublicationFence>> {
+        let before = self.0.take().unwrap_or_default();
+        match PAGING_CAPTURE.replace(before) {
+            Capture::Blocked(fence) => Some(fence),
+            Capture::Armed | Capture::Off => None,
+        }
+    }
+}
+
+impl Drop for PagingCapture {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            PAGING_CAPTURE.set(before);
+        }
+    }
+}
+
+/// Before a view of `texture` is written: waits, bounded, for its paging
+/// (`crate::residency::settle`). In a title slot's making a timeout leaves
+/// the view unmade (`false`) and the slot to [`retry_paging_slots`]; any
+/// other view is written, the lists that read it go behind the paging.
+fn settle_view(texture: &ID3D12Resource) -> bool {
+    let title_slot = PAGING_CAPTURE.with(|c| {
+        let now = c.take();
+        let armed = !matches!(now, Capture::Off);
+        c.set(now);
+        armed
+    });
+    match crate::residency::settle(texture, title_slot) {
+        Ok(()) => true,
+        Err(fence) if title_slot => {
+            PAGING_CAPTURE.set(Capture::Blocked(fence));
+            false
+        }
+        Err(_) => true,
     }
 }
 
@@ -882,6 +1116,11 @@ impl HostHeap {
             sampler_made: (0..if sampler { count } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            null_kind: Box::default(),
+            paging_id: {
+                static NEXT_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             kept: (0..kept_len).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -903,6 +1142,10 @@ impl HostHeap {
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
+        let mut h = h;
+        if h.mirror.is_some() {
+            h.null_kind = (0..count).map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER)).collect();
+        }
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
@@ -2809,9 +3052,31 @@ impl HostHeap {
         }
     }
 
+    /// Where a write of slot `index` goes (the shadow, published by
+    /// [`HostHeap::publish_slot`]). Every write of a title slot of the heap's
+    /// own comes here, so it forgets the slot's null kind.
     #[inline]
     fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if let Some(kind) = self.null_kind.get(index as usize) {
+            kind.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+        }
         self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
+    }
+
+    /// The null kind title slot `index` holds ([`HostHeap::null_kind`]).
+    #[inline]
+    fn null_kind_of(&self, index: u32) -> u8 {
+        self.null_kind.get(index as usize).map_or(NULL_KIND_OTHER, |k| k.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Forgets the title slots of this heap left for their textures' paging
+    /// (the title heap is going).
+    pub(crate) fn forget_paging_slots(&self) {
+        forget_paging_slots_of(self.paging_id);
+    }
+
+    pub(crate) fn paging_id(&self) -> u64 {
+        self.paging_id
     }
 
     #[inline]
@@ -3084,8 +3349,11 @@ impl HostHeap {
                 }
             }
             // Clear an old stride before a texture replaces the buffer.
-            // Publish a live stride only after installing the new view.
-            let publish_late = self.amd
+            // Publish a live stride only after installing the new view: on
+            // Radeon, and with the mirror (`LARP_OPT_VIEW_MIRROR`), so no
+            // wave reads a texture still in the slot as a buffer (ordering
+            // from larp-more-better v0.6.1, GPL-3.0-or-later).
+            let publish_late = (self.amd || self.mirror.is_some())
                 && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
             if !publish_late {
                 self.note_buffer(index, Some((&view, by)));
@@ -3146,7 +3414,12 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
+            // Before `write_cpu` forgets it: the null the slot reads now.
+            let null_was = self.null_kind_of(index);
+            let prev_made = made.get();
             let at = self.write_cpu(index);
+            // A texture still paging in leaves the slot for later.
+            let capture = PagingCapture::arm();
             // With the bytes a raw buffer view begins early by.
             let kept = if later {
                 None
@@ -3186,12 +3459,32 @@ impl HostHeap {
                     }
                 }
             };
-            let (stand_in, fallback_shape) = if kept.is_none() && !self.sampler {
+            let paging = capture.finish();
+            if paging.is_some()
+                && let Ok(key) = &mut publication
+            {
+                // Not made: the record makes it again once it is resident.
+                *key = 0;
+            }
+            // A buffer view left for a draw over a slot that already reads
+            // the same null: nothing to write (`LARP_OPT_VIEW_MIRROR`).
+            let null_kind = if later && kept.is_none() && !self.sampler { null_kind_for(&view) } else { NULL_KIND_OTHER };
+            let elided = elides_null(null_kind, null_was, prev_made, again);
+            let (stand_in, fallback_shape) = if elided {
+                (None, null_kind_shape(null_kind))
+            } else if kept.is_none() && !self.sampler {
                 neutral_for(&view, at)
             } else {
                 (None, 0)
             };
-            self.publish_slot(index);
+            if !elided {
+                self.publish_slot(index);
+            }
+            if null_kind != NULL_KIND_OTHER
+                && let Some(kind) = self.null_kind.get(index as usize)
+            {
+                kind.store(null_kind, std::sync::atomic::Ordering::Relaxed);
+            }
             // A shader view the title placed at an object's memory, made
             // at its write.
             #[cfg(feature = "diagnostics")]
@@ -3211,12 +3504,21 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             let displaced = self.replace_kept(index, kept.flatten().or(stand_in));
             if publish_late {
-                // CPU ordering only. The slotfree fence protects reuse by
-                // the GPU, including writes to write-combined mappings.
-                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
+                // The descriptor before its stride. The slotfree fence
+                // protects reuse by the GPU, including writes to
+                // write-combined mappings.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 self.note_buffer(index, Some((&view, by)));
             }
             publish_mirror_key(&mut made, ready, &self.changed, index, publication);
+            match paging {
+                Some(Some(fence)) => queue_paging_slot((self.paging_id, index), handle, fence),
+                // Overwritten: an earlier wait for paging is over.
+                None if paging_slots_waiting() => {
+                    remove_paging_slot((self.paging_id, index), None);
+                }
+                _ => {}
+            }
             if let Some(slot) = sampler_slot
                 && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
             {
@@ -4889,7 +5191,9 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                 }
                 // A list already sent may read the slot: the texture must be
                 // resident before its view is there (`crate::residency`).
-                crate::residency::settle(texture);
+                if !settle_view(texture) {
+                    return Ok(None);
+                }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
                     device.CreateShaderResourceView(
@@ -4960,7 +5264,9 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             {
                 return Ok(None);
             }
-            crate::residency::settle(texture);
+            if !settle_view(texture) {
+                return Ok(None);
+            }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
@@ -5083,7 +5389,9 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    crate::residency::settle(texture);
+    if !settle_view(texture) {
+        return None;
+    }
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
@@ -6379,5 +6687,102 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod paging_slot_and_null_kind_tests {
+    use super::{
+        Capture, NULL_KIND_BUF_SRV, NULL_KIND_BUF_UAV, NULL_KIND_CBV, NULL_KIND_OTHER, PAGING_CAPTURE, PagingCapture,
+        PagingSlots, View, elides_null, null_kind_shape, null_kind_with,
+    };
+    use crate::residency::Publication;
+
+    #[test]
+    fn late_paging_slots_retry_once_their_fence_settles() {
+        let mut slots = PagingSlots::<Publication>::default();
+        let first = slots.queue((1, 5), 0x1000, Publication::Waiting);
+        slots.queue((1, 6), 0x1020, Publication::Ready);
+        slots.queue((2, 5), 0x9000, Publication::Lost);
+        let mut settled = slots.settled(|p| *p);
+        settled.sort_by_key(|s| s.0);
+        assert_eq!(settled.len(), 2);
+        assert_eq!((settled[0].0, settled[0].2, settled[0].3), ((1, 6), 0x1020, Publication::Ready));
+        assert_eq!((settled[1].0, settled[1].3), ((2, 5), Publication::Lost));
+        // A slot queued again replaces its earlier wait: the old ticket is stale.
+        let second = slots.queue((1, 5), 0x1000, Publication::Ready);
+        assert_ne!(first, second);
+        assert!(!slots.remove((1, 5), Some(first)));
+        assert!(slots.remove((1, 5), Some(second)));
+        assert!(!slots.remove((1, 5), None));
+    }
+
+    #[test]
+    fn overwritten_or_destroyed_heaps_forget_their_paging_slots() {
+        let mut slots = PagingSlots::<Publication>::default();
+        slots.queue((1, 5), 0x1000, Publication::Waiting);
+        slots.queue((1, 6), 0x1020, Publication::Waiting);
+        slots.queue((2, 5), 0x9000, Publication::Waiting);
+        // Overwritten: any ticket.
+        assert!(slots.remove((1, 6), None));
+        // Destroyed: every slot of that heap.
+        slots.forget(1);
+        assert_eq!(slots.map.len(), 1);
+        assert!(slots.map.contains_key(&(2, 5)));
+    }
+
+    #[test]
+    fn paging_capture_is_armed_only_over_a_title_slot_making() {
+        let off = || PAGING_CAPTURE.with(|c| {
+            let now = c.take();
+            let off = matches!(now, Capture::Off);
+            c.set(now);
+            off
+        });
+        assert!(off());
+        let capture = PagingCapture::arm();
+        assert!(!off());
+        assert!(capture.finish().is_none());
+        assert!(off());
+        // A settle that timed out marks the making blocked (`None`: device lost).
+        let capture = PagingCapture::arm();
+        PAGING_CAPTURE.set(Capture::Blocked(None));
+        assert!(matches!(capture.finish(), Some(None)));
+        assert!(off());
+        // Dropped without finishing (an early return): disarmed all the same.
+        drop(PagingCapture::arm());
+        assert!(off());
+    }
+
+    #[test]
+    fn buffer_nulls_have_fixed_kinds_and_textures_none() {
+        let buffer = |r: &usize| *r == 0xb0;
+        let srv_desc = |dim: u32| Some([0, dim, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(null_kind_with(&View::Constant(0x1000, 256), buffer), NULL_KIND_CBV);
+        assert_eq!(null_kind_with(&View::Shader(0xb0, srv_desc(1)), buffer), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_with(&View::Unordered(0xb0, 0, srv_desc(1)), buffer), NULL_KIND_BUF_UAV);
+        // A texture view (`neutral_for` gives it a neutral texture or a
+        // null of its own dimension): never elided.
+        assert_eq!(null_kind_with(&View::Shader(0x7e, srv_desc(4)), buffer), NULL_KIND_OTHER);
+        assert_eq!(null_kind_with(&View::Shader(0xb0, srv_desc(4)), buffer), NULL_KIND_OTHER);
+        assert_eq!(null_kind_with(&View::Unordered(0x7e, 0, srv_desc(4)), buffer), NULL_KIND_OTHER);
+        assert_eq!(null_kind_with(&View::Sampler([0; 13]), buffer), NULL_KIND_OTHER);
+        let mut placed = [0u32; 14];
+        placed[0] = 1;
+        assert_eq!(null_kind_with(&View::Placed(false, placed, [0; 16]), buffer), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_with(&View::Placed(true, placed, [0; 16]), buffer), NULL_KIND_BUF_UAV);
+        assert_eq!(null_kind_shape(NULL_KIND_BUF_SRV), 11);
+        assert_eq!(null_kind_shape(NULL_KIND_CBV), 0);
+        assert_eq!(null_kind_shape(NULL_KIND_BUF_UAV), 0);
+    }
+
+    #[test]
+    fn a_null_is_elided_only_over_the_same_null() {
+        assert!(elides_null(NULL_KIND_CBV, NULL_KIND_CBV, 0, false));
+        assert!(!elides_null(NULL_KIND_CBV, NULL_KIND_BUF_SRV, 0, false));
+        assert!(!elides_null(NULL_KIND_OTHER, NULL_KIND_OTHER, 0, false));
+        // The slot showed a view since, or is made again on purpose.
+        assert!(!elides_null(NULL_KIND_CBV, NULL_KIND_CBV, 1 << 32 | 3, false));
+        assert!(!elides_null(NULL_KIND_CBV, NULL_KIND_CBV, 0, true));
     }
 }

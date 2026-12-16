@@ -249,6 +249,23 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Makes title slot `index` of the host view heap `paging_id`
+/// (`host::HostHeap::paging_id`) from its record at `handle`, as a drain
+/// does ([`mirror_now`]), now that the texture it waited for is resident
+/// (`host::retry_paging_slots`). Nothing if the slot is in another heap
+/// now: a heap made at the same address is never taken for the old one.
+pub(crate) fn remake_paging_slot(paging_id: u64, index: u32, handle: u64) {
+    let Some((heap, at)) = shader_slot(handle) else { return };
+    if at != index {
+        return;
+    }
+    if let Some(Some(host)) = heap.host.get()
+        && host.paging_id() == paging_id
+    {
+        let _ = host.mirror_by(index, handle, host::By::Drain);
+    }
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
@@ -357,6 +374,9 @@ impl Drop for Heap {
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
+            if host::paging_slots_waiting() {
+                host.forget_paging_slots();
+            }
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
