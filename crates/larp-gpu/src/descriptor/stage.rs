@@ -145,6 +145,13 @@ const IDLE_FRAMES: u64 = 32;
 /// views go as soon as they did before the window grew, so a long window
 /// never sends views to single slots of their lists.
 const PRESSED_IDLE_FRAMES: u64 = 4;
+/// The default idle window on a card with a tight budget
+/// (`crate::cardmem::tight_budget`, under 10 GiB): each idle frame pins dead
+/// resources' views and their objects, which an 8 GB card cannot spare.
+const TIGHT_IDLE_FRAMES: u64 = 8;
+/// Stripes the sweep advances a frame while the card is past its budget, so
+/// dead views give back their memory within a few frames.
+const PRESSED_SWEEP_STRIDE: u64 = 4;
 /// Stripes of the sweep's pages and shards: the striped sweep (the default,
 /// `LARP_STRIPED_SWEEP=0` turns it off) looks at one of them a frame, the
 /// control at all of them every this many frames.
@@ -2628,7 +2635,19 @@ struct Sweep {
 }
 
 impl Sweep {
+    /// [`Sweep::claim_strided`] a stripe a frame, its stripes the frames'.
+    #[cfg(test)]
     fn claim(swept: &AtomicU64, frame: u64, striped: bool) -> Option<Self> {
+        let cursor = AtomicU64::new(swept.load(Relaxed));
+        Self::claim_strided(swept, &cursor, frame, striped, 1)
+    }
+
+    /// Claims the frames since the last sweep: `stride` stripes for each
+    /// (the striped sweep), from just past `cursor` (the stripes swept so
+    /// far, which advances by them). With a stride of 1 the cursor moves as
+    /// the frames do, so a stripe is the frame's; a larger one (the card past
+    /// its budget, [`PRESSED_SWEEP_STRIDE`]) goes round the cycle sooner.
+    fn claim_strided(swept: &AtomicU64, cursor: &AtomicU64, frame: u64, striped: bool, stride: u64) -> Option<Self> {
         let last = swept.load(Relaxed);
         let elapsed = frame.saturating_sub(last);
         let interval = if striped { 1 } else { SWEEP_FRAMES };
@@ -2637,9 +2656,12 @@ impl Sweep {
         }
         // This only assigns work. Entries and maps keep their own synchronization.
         swept.compare_exchange(last, frame, Relaxed, Relaxed).ok()?;
+        let advance = if striped { elapsed.saturating_mul(stride.max(1)) } else { elapsed };
+        // A sum, so two winners of consecutive frames take disjoint stripes.
+        let at = cursor.fetch_add(advance, Relaxed);
         Some(Self {
-            first: ((last + 1) % SWEEP_FRAMES) as usize,
-            count: elapsed.min(SWEEP_FRAMES) as usize,
+            first: (at.wrapping_add(1) % SWEEP_FRAMES) as usize,
+            count: advance.min(SWEEP_FRAMES) as usize,
         })
     }
 
@@ -2687,14 +2709,72 @@ fn striped_from(value: Option<&str>) -> bool {
 
 /// The idle window from `LARP_VIEW_IDLE_FRAMES`: frames, 1 to 1024;
 /// [`IDLE_FRAMES`] if unset or not such a number.
+#[cfg(test)]
 fn idle_from(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=1024).contains(n)).unwrap_or(IDLE_FRAMES)
+    idle_asked(value).unwrap_or(IDLE_FRAMES)
 }
 
-/// The idle window asked for ([`idle_from`]), read once.
+/// The idle window `LARP_VIEW_IDLE_FRAMES` asks for, if a sane one
+/// ([`idle_from`]).
+fn idle_asked(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=1024).contains(n))
+}
+
+/// The idle window of the run: the one asked for, else [`IDLE_FRAMES`], or
+/// [`TIGHT_IDLE_FRAMES`] on a tight card while the card's memory counts.
+fn idle_default(asked: Option<u64>, tight: bool) -> u64 {
+    asked.unwrap_or(if tight { TIGHT_IDLE_FRAMES } else { IDLE_FRAMES })
+}
+
+/// Whether the sweep follows the card's memory ([`card_pressed`],
+/// `crate::cardmem::tight_budget`): on unless `LARP_VIEW_IDLE_VRAM` says
+/// `0`, `off`, `false` or `no`.
+fn vram_aware() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| striped_from(std::env::var("LARP_VIEW_IDLE_VRAM").ok().as_deref()))
+}
+
+/// The idle window asked for ([`idle_asked`], read once), else the default
+/// for the card ([`idle_default`]).
 fn idle_frames() -> u64 {
-    static IDLE: OnceLock<u64> = OnceLock::new();
-    *IDLE.get_or_init(|| idle_from(std::env::var("LARP_VIEW_IDLE_FRAMES").ok().as_deref()))
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| idle_asked(std::env::var("LARP_VIEW_IDLE_FRAMES").ok().as_deref()));
+    if asked.is_some() || !vram_aware() {
+        return idle_default(asked, false);
+    }
+    idle_default(None, crate::cardmem::tight_budget())
+}
+
+/// The card's memory as the sweep goes by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardPressure {
+    /// Past the target (or the streaming pressure is up): views go after
+    /// [`PRESSED_IDLE_FRAMES`].
+    pressed: bool,
+    /// Past the budget itself: the sweep also goes round faster
+    /// ([`PRESSED_SWEEP_STRIDE`]).
+    over: bool,
+}
+
+impl CardPressure {
+    fn of(figures: Option<crate::cardmem::Figures>, level: u32) -> Self {
+        let over = figures.is_some_and(|f| f.over_budget());
+        let near = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+        Self { pressed: over || near || level > 0, over }
+    }
+
+    /// The stripes the sweep advances a frame.
+    fn stride(self) -> u64 {
+        if self.over { PRESSED_SWEEP_STRIDE } else { 1 }
+    }
+}
+
+/// The card's memory now (none looked at when [`vram_aware`] is off).
+fn card_pressed() -> CardPressure {
+    if !vram_aware() {
+        return CardPressure::default();
+    }
+    CardPressure::of(crate::cardmem::figures(), crate::cardmem::pressure_level())
 }
 
 /// Whether a staged region of `slots` slots, `next` of them handed out
@@ -2709,10 +2789,16 @@ fn pressed(slots: u32, next: u32, back: impl FnOnce() -> usize) -> bool {
 }
 
 /// The idle window of this sweep: `configured`, or [`PRESSED_IDLE_FRAMES`]
-/// if shorter while the staged region is nearly full ([`pressed`]).
-fn idle_now(heap: Option<&Heap>, configured: u64) -> u64 {
+/// if shorter while the staged region is nearly full ([`pressed`]) or the
+/// card's memory is near or past its budget (`card`): dead resources' views
+/// held for a long window keep their memory on a card that has none to
+/// spare, and the system pages.
+fn idle_now(heap: Option<&Heap>, configured: u64, card: CardPressure) -> u64 {
     if configured <= PRESSED_IDLE_FRAMES {
         return configured;
+    }
+    if card.pressed {
+        return PRESSED_IDLE_FRAMES;
     }
     match heap {
         Some(h) if pressed(h.slots, h.next.load(Relaxed), || h.free.lock().unwrap_or_else(|e| e.into_inner()).len()) => {
@@ -2728,12 +2814,19 @@ fn idle_now(heap: Option<&Heap>, configured: u64) -> u64 {
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static STRIPES: AtomicU64 = AtomicU64::new(0);
     static STRIPED: OnceLock<bool> = OnceLock::new();
     let striped = *STRIPED.get_or_init(|| striped_from(std::env::var("LARP_STRIPED_SWEEP").ok().as_deref()));
     let frame = crate::frame::current();
-    let Some(sweep) = Sweep::claim(&SWEPT, frame, striped) else { return };
+    // Before the claim, so a frame another submitter claims costs nothing
+    // more than the look (once a frame, `crate::cardmem::figures`).
+    if frame.saturating_sub(SWEPT.load(Relaxed)) < if striped { 1 } else { SWEEP_FRAMES } {
+        return;
+    }
+    let card = card_pressed();
+    let Some(sweep) = Sweep::claim_strided(&SWEPT, &STRIPES, frame, striped, card.stride()) else { return };
     let now = frame + 1;
-    let idle = idle_now(heap(), idle_frames());
+    let idle = idle_now(heap(), idle_frames(), card);
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
@@ -3362,8 +3455,83 @@ mod tests {
         // `next` overshoots the region while a block is refused.
         assert!(pressed(1000, 1256, || 0));
         assert!(!pressed(1000, 1256, || 900));
-        assert_eq!(idle_now(None, IDLE_FRAMES), IDLE_FRAMES);
-        assert_eq!(idle_now(None, 2), 2);
+        let calm = CardPressure::default();
+        assert_eq!(idle_now(None, IDLE_FRAMES, calm), IDLE_FRAMES);
+        assert_eq!(idle_now(None, 2, calm), 2);
+    }
+
+    fn card(budget: u64, used: u64) -> Option<crate::cardmem::Figures> {
+        Some(crate::cardmem::Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn card_memory_pressure_shortens_the_window_and_speeds_the_sweep() {
+        const GIB: u64 = 1 << 30;
+        // No figures, or plenty of room: the configured window, a stripe a frame.
+        for calm in [CardPressure::of(None, 0), CardPressure::of(card(7 * GIB, 4 * GIB), 0), CardPressure::of(card(0, 9 * GIB), 0)] {
+            assert_eq!(calm, CardPressure::default());
+            assert_eq!(idle_now(None, IDLE_FRAMES, calm), IDLE_FRAMES);
+            assert_eq!(calm.stride(), 1);
+        }
+        // Past the target, short of the budget: short window, the usual pace.
+        let near = CardPressure::of(card(7 * GIB, 7 * GIB - (64 << 20)), 0);
+        assert!(near.pressed && !near.over);
+        assert_eq!(idle_now(None, IDLE_FRAMES, near), PRESSED_IDLE_FRAMES);
+        assert_eq!(near.stride(), 1);
+        // The streaming pressure up: short window.
+        let streamed = CardPressure::of(card(7 * GIB, 4 * GIB), 1);
+        assert_eq!(idle_now(None, IDLE_FRAMES, streamed), PRESSED_IDLE_FRAMES);
+        // Past the budget: short window and four stripes a frame.
+        let over = CardPressure::of(card(7 * GIB, 7 * GIB + 1), 0);
+        assert!(over.pressed && over.over);
+        assert_eq!(idle_now(None, IDLE_FRAMES, over), PRESSED_IDLE_FRAMES);
+        assert_eq!(over.stride(), PRESSED_SWEEP_STRIDE);
+        // A window already shorter is kept.
+        assert_eq!(idle_now(None, 2, over), 2);
+    }
+
+    #[test]
+    fn a_tight_card_defaults_to_a_short_window_unless_one_is_asked_for() {
+        assert_eq!(idle_default(None, false), IDLE_FRAMES);
+        assert_eq!(idle_default(None, true), TIGHT_IDLE_FRAMES);
+        assert_eq!(idle_default(Some(64), true), 64);
+        assert_eq!(idle_default(Some(3), false), 3);
+        assert_eq!(idle_asked(Some("0")), None);
+        assert_eq!(idle_asked(Some(" 12 ")), Some(12));
+    }
+
+    #[test]
+    fn a_strided_sweep_goes_round_in_a_quarter_of_the_frames() {
+        let swept = AtomicU64::new(0);
+        let stripes = AtomicU64::new(0);
+        for cycle in 0..3u64 {
+            let mut shards = [0; SHARDS];
+            let frames = SWEEP_FRAMES / PRESSED_SWEEP_STRIDE;
+            for n in 1..=frames {
+                let frame = cycle * frames + n;
+                let sweep = Sweep::claim_strided(&swept, &stripes, frame, true, PRESSED_SWEEP_STRIDE).unwrap();
+                assert_eq!(sweep.count as u64, PRESSED_SWEEP_STRIDE);
+                assert!(Sweep::claim_strided(&swept, &stripes, frame, true, PRESSED_SWEEP_STRIDE).is_none());
+                for (i, count) in shards.iter_mut().enumerate() {
+                    *count += usize::from(sweep.visits(i));
+                }
+            }
+            // Every shard once in a quarter of the cycle.
+            assert_eq!(shards, [1; SHARDS]);
+        }
+        // Back to a stripe a frame: it carries on from where it was, no stripe skipped.
+        let mut shards = [0; SHARDS];
+        let start = 3 * SWEEP_FRAMES / PRESSED_SWEEP_STRIDE;
+        for n in 1..=SWEEP_FRAMES {
+            let sweep = Sweep::claim_strided(&swept, &stripes, start + n, true, 1).unwrap();
+            for (i, count) in shards.iter_mut().enumerate() {
+                *count += usize::from(sweep.visits(i));
+            }
+        }
+        assert_eq!(shards, [1; SHARDS]);
+        // A long gap under pressure is still one full pass.
+        let full = Sweep::claim_strided(&swept, &stripes, 10_000, true, PRESSED_SWEEP_STRIDE).unwrap();
+        assert!((0..PAGES).all(|i| full.visits(i)));
     }
 
     #[test]

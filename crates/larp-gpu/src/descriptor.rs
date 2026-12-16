@@ -585,6 +585,12 @@ const VIEW_PAGE: usize = 1 << VIEW_PAGE_BITS;
 const VIEW_PAGES: usize = 1 << 12;
 /// A reader's spins on a slot being written before it yields.
 const VIEW_READ_SPINS: u32 = 64;
+/// A reader's yields after its spins before it sleeps.
+const VIEW_READ_YIELDS: u32 = 32;
+/// A reader's first sleep after its yields, doubling up to
+/// [`VIEW_READ_SLEEP_MAX_US`].
+const VIEW_READ_SLEEP_MIN_US: u64 = 50;
+const VIEW_READ_SLEEP_MAX_US: u64 = 500;
 
 /// `view` as the words of a [`ViewSlot`] ([`decode_view`] reads them).
 fn encode_view(view: &View) -> [u32; VIEW_WORDS] {
@@ -711,14 +717,54 @@ impl ViewSlot {
                     return decode_view(&words).map(|view| (view, generation));
                 }
             }
-            spins += 1;
+            spins = spins.saturating_add(1);
             if spins < VIEW_READ_SPINS {
                 std::hint::spin_loop();
             } else {
                 // The writer was taken off its processor mid-store.
-                std::thread::yield_now();
+                view_read_backoff(spins);
             }
         }
+    }
+}
+
+/// How a reader of a [`ViewSlot`] waits for a writer, `spins` reads in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewBackoff {
+    Spin,
+    Yield,
+    /// Sleep this many microseconds.
+    Sleep(u64),
+}
+
+/// The reader's backoff after `spins` torn reads: [`VIEW_READ_SPINS`] spins,
+/// then [`VIEW_READ_YIELDS`] yields, then sleeps from
+/// [`VIEW_READ_SLEEP_MIN_US`] doubling to [`VIEW_READ_SLEEP_MAX_US`]. A
+/// writer preempted mid-store (it holds no lock a reader needs, but the slot
+/// stays odd) then costs a sleeping reader nothing instead of a core spinning
+/// in `yield_now` at the writer's priority.
+const fn view_backoff(spins: u32) -> ViewBackoff {
+    if spins < VIEW_READ_SPINS {
+        return ViewBackoff::Spin;
+    }
+    let past = spins - VIEW_READ_SPINS;
+    if past < VIEW_READ_YIELDS {
+        return ViewBackoff::Yield;
+    }
+    let doublings = past - VIEW_READ_YIELDS;
+    let us = if doublings >= 4 { VIEW_READ_SLEEP_MAX_US } else { VIEW_READ_SLEEP_MIN_US << doublings };
+    ViewBackoff::Sleep(if us > VIEW_READ_SLEEP_MAX_US { VIEW_READ_SLEEP_MAX_US } else { us })
+}
+
+/// The slow half of [`ViewSlot::read`]'s wait: kept out of line so the
+/// uncontended read stays as small as before.
+#[cold]
+#[inline(never)]
+fn view_read_backoff(spins: u32) {
+    match view_backoff(spins) {
+        ViewBackoff::Spin => std::hint::spin_loop(),
+        ViewBackoff::Yield => std::thread::yield_now(),
+        ViewBackoff::Sleep(us) => std::thread::sleep(std::time::Duration::from_micros(us)),
     }
 }
 
@@ -2334,6 +2380,46 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod view_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn view_reader_backoff_spins_then_yields_then_sleeps_capped() {
+        assert_eq!(view_backoff(0), ViewBackoff::Spin);
+        assert_eq!(view_backoff(VIEW_READ_SPINS - 1), ViewBackoff::Spin);
+        assert_eq!(view_backoff(VIEW_READ_SPINS), ViewBackoff::Yield);
+        assert_eq!(view_backoff(VIEW_READ_SPINS + VIEW_READ_YIELDS - 1), ViewBackoff::Yield);
+        let first = VIEW_READ_SPINS + VIEW_READ_YIELDS;
+        let sleeps: Vec<_> = (first..first + 8).map(view_backoff).collect();
+        assert_eq!(
+            sleeps,
+            [50, 100, 200, 400, 500, 500, 500, 500].map(ViewBackoff::Sleep).to_vec(),
+            "sleeps start at 50 us and double to the 500 us cap"
+        );
+        assert_eq!(view_backoff(u32::MAX), ViewBackoff::Sleep(VIEW_READ_SLEEP_MAX_US));
+    }
+
+    #[test]
+    fn view_reader_waits_out_a_stalled_writer_without_spinning_forever() {
+        use std::sync::atomic::Ordering;
+        let slot = ViewSlot::new();
+        slot.publish(&View::Sampler([7; 13]), 3);
+        // A writer stalled mid-store: the count odd.
+        let seq = slot.seq.load(Ordering::Relaxed);
+        slot.seq.store(seq + 1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| slot.read(None));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!reader.is_finished(), "a reader never takes a slot mid-write");
+            slot.seq.store(seq + 2, Ordering::Release);
+            let (view, generation) = reader.join().unwrap().expect("the whole view");
+            assert_eq!(generation, 3);
+            assert!(matches!(view, View::Sampler(w) if w == [7; 13]));
+        });
+    }
+}
 
 #[cfg(test)]
 mod placed_view_tests {
