@@ -13,10 +13,8 @@
 // - OSG1: SV_Target0 (xyzw), SV_Target1 (xyzw), SV_Target2 (xy).
 //
 // Optimizations vs translated DXIL (1,762 IR insts, live_quad_kills=2, 31 quadReadLaneAt):
-// - Native HLSL `discard` eliminates software live_quad_kills tracking and lets hardware kill
-//   all-dead foliage quads immediately at Kill #1 before voxel occlusion & normal/spec samples.
-// - `if (!IsHelperLane())` skips the voxel volume loop and 27-tap bitfield reads for helper/killed
-//   lanes while keeping helper lanes alive for valid normal/spec Sample() and ddx/ddy derivatives.
+// - Carry the alpha test through the last quad derivative. Rejected pixels and helper lanes
+//   skip the voxel volume loop and 27-tap bitfield reads, then rejoin for normal/spec samples.
 // - Native `ddx_coarse`/`ddy_coarse` eliminates all 31 manual `quadReadLaneAt` swizzles.
 // - Skips grazing-angle derivative/cross/normalize/pow completely when `grazingExp == 0`.
 // - Hoists voxel volume descriptor handle + `maxDist` out of the volume loop and vectorizes the
@@ -138,34 +136,23 @@ PSOutput main(PSInput inp)
     float2 grazingParams = asfloat(cbC.Load2(min(cbCBase + 160u, RAW_MAX_OFFSET))); // 0xa0: (exp, maxCutoff)
     const float grazingExp = grazingParams.x;
     const float maxCutoff  = grazingParams.y;
+    float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
+    bool alphaRejected = false;
 
     [branch]
     if (grazingExp != 0.0f)
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
         float3 dpdx = ddx_coarse(inp.tc11);
         float3 dpdy = ddy_coarse(inp.tc11);
         float3 faceN = safe_normalize(cross(dpdx, dpdy));
         float3 viewN = safe_normalize(inp.tc11);
         float ndotv = abs(dot(viewN, faceN));
         float thresh = min(maxCutoff, baseCutoff + (1.0f - exp2(grazingExp * log2(ndotv))));
-        if (thresh > saturate(albedo.a))
-        {
-            discard;
-        }
+        alphaRejected = thresh > saturate(albedo.a);
     }
-    else
+    else if (baseCutoff != 0.0f)
     {
-        float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
-        [branch]
-        if (baseCutoff != 0.0f)
-        {
-            float thresh = min(maxCutoff, baseCutoff);
-            if (thresh > saturate(albedo.a))
-            {
-                discard;
-            }
-        }
+        alphaRejected = min(maxCutoff, baseCutoff) > saturate(albedo.a);
     }
 
     // Object metadata lookup: table B + 0x60 -> table A + 0xb20 -> table A + 0x320.
@@ -186,10 +173,10 @@ PSOutput main(PSInput inp)
     ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
     uint objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
 
-    // Voxel occlusion: skipped by helper/killed lanes (does not feed any derivative).
+    // Only the final dither test consumes voxOcc. Its helper value cannot affect a neighbour.
     float voxOcc = 1.0f;
     [branch]
-    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u && !IsHelperLane())
+    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u && !alphaRejected && !IsHelperLane())
     {
         uint camBase;
         ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
@@ -397,6 +384,11 @@ PSOutput main(PSInput inp)
     // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
     float3 dNdx = ddx_coarse(N_ws);
     float3 dNdy = ddy_coarse(N_ws);
+    // Kill #1: all implicit LOD samples and coarse derivatives have consumed the full quad.
+    if (alphaRejected)
+    {
+        discard;
+    }
     float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
 
     uint frmBase;
