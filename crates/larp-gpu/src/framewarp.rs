@@ -114,14 +114,17 @@ fn switch(value: Option<&str>, default: bool) -> bool {
 /// off, no warp is ever recorded.
 static WITH_FG: AtomicBool = AtomicBool::new(true);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
+/// A larger reach is the user's choice (F10 `frame_warp_reach` or
+/// `LARP_FRAME_WARP_MAX_DEG`), within [`REACH_RANGE`] like every other path.
 const DEFAULT_REACH_DEG: f32 = 1.9;
-const MAX_DEG_CEILING: f32 = 1.9;
+/// The reach any source may ask for, in degrees.
+const REACH_RANGE: std::ops::RangeInclusive<f32> = 0.5..=15.0;
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(DEFAULT_REACH_DEG.to_bits());
 
-/// `LARP_FRAME_WARP_MAX_DEG` override, kept inside `[0.5, MAX_DEG_CEILING]`.
-fn max_deg_override(deg: f32) -> Option<f32> {
-    deg.is_finite().then(|| deg.clamp(0.5, MAX_DEG_CEILING))
-}
+/// F10 status line and menu text when `nvngx_latewarp.dll` is not found
+/// (it is not shipped with Tequila): one message for both, at most the
+/// status row's 74 columns.
+const MISSING_DLL: &str = "nvngx_latewarp.dll missing: Launcher -> Get Runtimes (dlss/, streamline/)";
 
 /// Set when `frame_warp = on` was asked for but `nvngx_latewarp.dll` is
 /// missing: Frame Warp then stays Off (no input capture, no warp) and the
@@ -136,7 +139,7 @@ pub fn parse_reach_env(text: &str) -> Option<f32> {
         .parse::<f32>()
         .ok()
         .filter(|d| d.is_finite())
-        .map(|d| d.clamp(0.5, 15.0))
+        .map(|d| d.clamp(*REACH_RANGE.start(), *REACH_RANGE.end()))
 }
 
 /// The most the warp turns a frame (degrees, before the camera's, frame rate's
@@ -146,7 +149,7 @@ fn resolve_reach(env: Option<&str>, setting: Option<f32>) -> f32 {
     env.and_then(parse_reach_env)
         .or(setting.filter(|d| d.is_finite()))
         .unwrap_or(DEFAULT_REACH_DEG)
-        .clamp(0.5, 15.0)
+        .clamp(*REACH_RANGE.start(), *REACH_RANGE.end())
 }
 
 /// `frame_warp_reach` from settings.ini or F10 (`None`: default 1.9 degrees).
@@ -281,15 +284,15 @@ fn camera_tuning() -> &'static CameraTuning {
         TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
         let with_fg = std::env::var("LARP_FRAME_WARP_WITH_FG").ok();
         WITH_FG.store(switch(with_fg.as_deref(), true), Ordering::Relaxed);
+        // The same parse and range as `set_reach` (F10 and settings.ini), so
+        // an environment value of 2.5, 3 or 4 deg is the reach used.
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
-            && let Ok(deg) = v.trim().parse::<f32>()
-            && let Some(limit) = max_deg_override(deg)
+            && let Some(limit) = parse_reach_env(&v)
         {
-            if deg > MAX_DEG_CEILING {
-                tracing::warn!(
-                    asked = deg,
-                    used = limit,
-                    "frame warp: LARP_FRAME_WARP_MAX_DEG above the 1.9 deg ceiling (the latewarp DLL leaves its clean path above 2.0 deg); capped"
+            if limit >= 2.0 {
+                tracing::info!(
+                    max_deg = limit,
+                    "frame warp: LARP_FRAME_WARP_MAX_DEG at 2.0 deg or more; the latewarp DLL leaves its single-pass gather there"
                 );
             }
             MAX_DEG_BITS.store(limit.to_bits(), Ordering::Relaxed);
@@ -324,7 +327,7 @@ pub fn set_mode(mode: Mode) {
         if !REFUSED.swap(true, Ordering::AcqRel) {
             tracing::warn!(
                 searched = %latewarp_search_description(),
-                "frame warp: refused, nvngx_latewarp.dll not found; Frame Warp stays off. The DLL is not shipped with Tequila (NVIDIA does not allow redistributing it): place your own copy in one of the searched locations (see docs/frame-warp.md)"
+                "frame warp: refused, nvngx_latewarp.dll not found; Frame Warp stays off. The DLL is not shipped with Tequila (NVIDIA does not allow redistributing it): get it with Launcher -> Get Runtimes, or place your own copy in dlss/ or streamline/ (see docs/frame-warp.md)"
             );
         }
         Mode::Off
@@ -458,7 +461,7 @@ impl OverlayStats {
     /// The F10 status line.
     fn status(&self) -> String {
         match self.state {
-            WarpState::MissingDll => "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)".to_owned(),
+            WarpState::MissingDll => MISSING_DLL.to_owned(),
             WarpState::NgxFailed => "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)".to_owned(),
             WarpState::BlockedByFg if !self.with_fg => {
                 "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0".to_owned()
@@ -489,7 +492,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
     if REFUSED.load(Ordering::Relaxed) {
-        return "Off: nvngx_latewarp.dll not found (not shipped; put yours in dlss/ or streamline/)".to_owned();
+        return MISSING_DLL.to_owned();
     }
     overlay_stats().map(|s| s.status()).unwrap_or_default()
 }
@@ -2196,16 +2199,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn max_deg_override_never_exceeds_clean_path_ceiling() {
-        assert_eq!(MAX_DEG_CEILING, 1.9);
-        assert_eq!(f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) <= MAX_DEG_CEILING, true);
-        assert_eq!(max_deg_override(1.0), Some(1.0));
-        assert_eq!(max_deg_override(1.9), Some(1.9));
-        assert_eq!(max_deg_override(2.5), Some(1.9));
-        assert_eq!(max_deg_override(15.0), Some(1.9));
-        assert_eq!(max_deg_override(0.1), Some(0.5));
-        assert_eq!(max_deg_override(f32::NAN), None);
-        assert_eq!(max_deg_override(f32::INFINITY), None);
+    fn environment_reach_shares_the_settings_range_with_no_lower_ceiling() {
+        assert_eq!(DEFAULT_REACH_DEG, 1.9);
+        assert!(REACH_RANGE.contains(&f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed))));
+        assert_eq!(parse_reach_env("1.0"), Some(1.0));
+        assert_eq!(parse_reach_env("1.9"), Some(1.9));
+        // Above the old 1.9 deg cap: used as asked, by env and F10 alike.
+        for (text, deg) in [("2.5", 2.5), (" 3.0 ", 3.0), ("4", 4.0), ("15", 15.0)] {
+            assert_eq!(parse_reach_env(text), Some(deg));
+            assert_eq!(resolve_reach(Some(text), None), deg);
+            assert_eq!(resolve_reach(None, Some(deg)), deg);
+        }
+        assert_eq!(parse_reach_env("0.1"), Some(0.5));
+        assert_eq!(parse_reach_env("99"), Some(15.0));
+        assert_eq!(parse_reach_env("NaN"), None);
+        assert_eq!(parse_reach_env("inf"), None);
+        assert_eq!(parse_reach_env("wide"), None);
+    }
+
+    #[test]
+    fn both_missing_dll_messages_point_to_get_runtimes() {
+        // `status()` returns `MISSING_DLL` while refused; the overlay's line
+        // for the same state is the same text.
+        let menu = MISSING_DLL.to_owned();
+        let overlay = OverlayStats { state: WarpState::MissingDll, with_fg: true, gpu_us: 0, age_ms: 0.0, warp_deg: 0.0 }
+            .status();
+        assert_eq!(menu, overlay);
+        for needle in ["nvngx_latewarp.dll", "Launcher -> Get Runtimes", "dlss/", "streamline/"] {
+            assert!(menu.contains(needle), "{menu}");
+        }
+        assert!(menu.chars().count() <= 74, "{menu}");
     }
 
     #[test]

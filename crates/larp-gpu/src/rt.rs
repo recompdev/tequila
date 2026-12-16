@@ -843,7 +843,10 @@ impl PrebuildKept {
     }
 }
 
-static PREBUILD_KEPT: std::sync::LazyLock<Mutex<PrebuildKept>> = std::sync::LazyLock::new(Mutex::default);
+/// Read-mostly: every recorder takes the read lock for a hit, and the write
+/// lock only to insert a miss's answer (after asking the driver unlocked).
+static PREBUILD_KEPT: std::sync::LazyLock<std::sync::RwLock<PrebuildKept>> =
+    std::sync::LazyLock::new(std::sync::RwLock::default);
 /// Prebuilds answered from [`PREBUILD_KEPT`], and those asked of the driver.
 static PREBUILD_HITS: AtomicU64 = AtomicU64::new(0);
 static PREBUILD_ASKED: AtomicU64 = AtomicU64::new(0);
@@ -939,7 +942,7 @@ unsafe fn prebuild_info(
         if !unsafe { prebuild_key(inputs, key) } {
             return ask();
         }
-        let kept = PREBUILD_KEPT.lock().unwrap_or_else(|e| e.into_inner()).sizes.get(&key[..]).copied();
+        let kept = PREBUILD_KEPT.read().unwrap_or_else(|e| e.into_inner()).sizes.get(&key[..]).copied();
         if let Some([result, scratch, update]) = kept {
             PREBUILD_HITS.fetch_add(1, Ordering::Relaxed);
             return D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
@@ -951,7 +954,7 @@ unsafe fn prebuild_info(
         // (asked with no lock held: the driver's call may take a while)
         let info = ask();
         PREBUILD_ASKED.fetch_add(1, Ordering::Relaxed);
-        PREBUILD_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert(key, [
+        PREBUILD_KEPT.write().unwrap_or_else(|e| e.into_inner()).insert(key, [
             info.ResultDataMaxSizeInBytes,
             info.ScratchDataSizeInBytes,
             info.UpdateScratchDataSizeInBytes,
@@ -5600,9 +5603,12 @@ struct BuildMemory {
     size: u64,
 }
 
+/// Builds of one batch that share title scratch run side by side on scratch
+/// of their own from the pooled ring (`LARP_RT_PARALLEL`, default on; `=0`,
+/// `off` or `false` keeps them one after another on the title's scratch).
 fn parallel_builds() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::renderopt::enabled("LARP_RT_PARALLEL"))
+    *ENABLED.get_or_init(|| crate::renderopt::enabled_by_default("LARP_RT_PARALLEL"))
 }
 
 fn ordered_disjoint(memory: &[BuildMemory]) -> bool {
@@ -5771,6 +5777,28 @@ mod prebuild_key_tests {
         let mut key = vec![0xDEAD];
         // SAFETY: `geometries` lives through the call.
         unsafe { prebuild_key(&inputs, &mut key) }.then_some(key)
+    }
+
+    #[test]
+    fn parallel_builds_are_on_unless_switched_off() {
+        if std::env::var_os("LARP_RT_PARALLEL").is_none() {
+            assert!(super::parallel_builds());
+        }
+    }
+
+    #[test]
+    fn prebuild_cache_hits_under_concurrent_read_locks() {
+        let cache = std::sync::RwLock::new(super::PrebuildKept::default());
+        cache.write().unwrap().insert(&[7, 8], [1, 2, 3]);
+        // Two readers at once: a hit never waits for another hit.
+        let a = cache.read().unwrap();
+        let b = cache.try_read().expect("a second reader while the first holds its lock");
+        assert_eq!(a.sizes.get(&[7, 8][..]), Some(&[1, 2, 3]));
+        assert_eq!(b.sizes.get(&[7, 8][..]), Some(&[1, 2, 3]));
+        assert!(cache.try_write().is_err());
+        drop((a, b));
+        cache.write().unwrap().insert(&[9], [4, 5, 6]);
+        assert_eq!(cache.read().unwrap().sizes.len(), 2);
     }
 
     #[test]
