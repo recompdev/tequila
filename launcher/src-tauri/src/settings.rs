@@ -25,7 +25,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("motion_blur", "off"),
     ("reflex", "boost"),
-    ("draw_scale", "100%"),
+    ("draw_scale", "150%"),
     ("bvh_quality", "ultra"),
     ("rt_directional_shadows", "low"),
     ("rt_lod_light_shadows", "on"),
