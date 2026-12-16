@@ -365,6 +365,116 @@ fn request_growth(device: &ID3D12Device) {
     }
 }
 
+/// `LARP_CARD_HEAP_PREFILL` (default on; `0`/`off` makes card heaps only
+/// on a miss, as before): a card heap is made ahead on a thread of its own
+/// when the card pool's room runs low ([`card_needs_room`]) and the card
+/// has room to spare ([`card_prefill_room`]), so a translator or submitter
+/// that crosses into new cells while driving (streamed, texture and
+/// geometry pools grow) finds room instead of waiting on a 128 MiB
+/// `CreateHeap`.
+fn card_prefill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_card_prefill(std::env::var("LARP_CARD_HEAP_PREFILL").ok().as_deref());
+        tracing::info!(
+            on,
+            headroom_mb = CARD_PREFILL_HEADROOM >> 20,
+            "placed buffer heaps: card heaps made ahead in the background while the card has room \
+             (LARP_CARD_HEAP_PREFILL)"
+        );
+        on
+    })
+}
+
+fn parse_card_prefill(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// What the card must keep below its target past a heap made ahead.
+const CARD_PREFILL_HEADROOM: u64 = 2 << 30;
+/// The least time between two card heaps asked for ahead.
+const CARD_PREFILL_EVERY_MS: u64 = 1_000;
+
+/// Whether the card has room for a heap of `heap` bytes made ahead: figures
+/// with a budget, not a card that shares its alias pool for want of
+/// memory (`tight`), and more than [`CARD_PREFILL_HEADROOM`] left under the
+/// target with the heap made. With no figures, no.
+fn card_prefill_room(figures: Option<crate::cardmem::Figures>, heap: u64, tight: bool) -> bool {
+    figures.is_some_and(|f| {
+        !tight && f.budget != 0 && f.target().saturating_sub(f.used) > CARD_PREFILL_HEADROOM.saturating_add(heap)
+    })
+}
+
+/// Whether the card pool's room has run low: it can grow, and its heaps'
+/// free bytes are under one heap of `heap` bytes, or none of them has a
+/// free piece for the largest buffer placed ([`MOST`]).
+fn card_needs_room<H>(growth: Growth, heaps: &[Option<Heap<H>>], heap: u64) -> bool {
+    if growth != Growth::Ready {
+        return false;
+    }
+    let free: u64 = heaps.iter().flatten().map(|h| h.free_bytes).sum();
+    free < heap || !heaps.iter().flatten().any(|h| h.free_bytes >= MOST && h.free.values().any(|&n| n >= MOST))
+}
+
+/// When a card heap was last asked for ahead ([`CARD_PREFILL_EVERY_MS`]).
+static CARD_PREFILL_ASKED: AtomicU64 = AtomicU64::new(0);
+/// Card heaps made ahead.
+static CARD_PREFILLED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a take of the card pool asks for a heap ahead (under the pool
+/// lock: the cheap checks first).
+fn should_prefill_card(one: bool, kind: Kind, pool: &Pool) -> bool {
+    one && kind == Kind::Card
+        && card_prefill_on()
+        && crate::host::now_ms().saturating_sub(CARD_PREFILL_ASKED.load(Ordering::Relaxed)) >= CARD_PREFILL_EVERY_MS
+        && card_needs_room(pool.growth, &pool.heaps, heap_size_of(Kind::Card))
+}
+
+/// Asks the card heaps' thread for a heap ahead. It looks again, with the
+/// card's figures sampled then, under the card pool's growth lock, so a
+/// miss meanwhile waits for its heap instead of making one of its own.
+fn request_card_growth(device: &ID3D12Device) {
+    use std::sync::{OnceLock, mpsc};
+    static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+    let now = crate::host::now_ms();
+    let last = CARD_PREFILL_ASKED.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < CARD_PREFILL_EVERY_MS
+        || CARD_PREFILL_ASKED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let device = device.clone();
+        let work = move || {
+            while rx.recv().is_ok() {
+                let _growth = GROWTH[Kind::Card as usize].lock().unwrap_or_else(|e| e.into_inner());
+                let heap = heap_size_of(Kind::Card);
+                if !card_prefill_room(crate::cardmem::fresh_figures(), heap, crate::cardmem::tight_budget()) {
+                    continue;
+                }
+                let needed = {
+                    let pool = pool(Kind::Card);
+                    card_needs_room(pool.growth, &pool.heaps, heap)
+                };
+                if needed && grow(&device, Kind::Card, 0).is_some() {
+                    let made = CARD_PREFILLED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if made == 1 {
+                        tracing::info!(
+                            heap_mb = heap >> 20,
+                            "placed buffer heaps: a card heap was made ahead of a miss (the first; LARP_CARD_HEAP_PREFILL)"
+                        );
+                    }
+                }
+            }
+        };
+        std::thread::Builder::new().name("larp-card-heaps".into()).spawn(work).ok().map(|_| tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.try_send(());
+    }
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
@@ -529,19 +639,27 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             // Trigger background upload refill for any allocation size so small
             // command-list scratch chunks cannot drain the pool to zero and hit
             // a synchronous 128 MiB CreateHeap stall on a translator thread.
-            let ahead = should_prefill_upload(one, kind, &pool);
+            let ahead = should_prefill_upload(one, kind, &pool) || should_prefill_card(one, kind, &pool);
             return Some(Some((result, ahead)));
         }
         (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
     };
     let make = || {
         let made = grow(device, kind, len)?;
-        let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
+        // A miss on the card pool made its heap here: the next one is made
+        // ahead if the room runs low again (the thread looks).
+        let ahead = one
+            && (kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST
+                || kind == Kind::Card && card_prefill_on());
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
-    if ahead && upload_growth_allowed() {
-        request_growth(device);
+    if ahead {
+        match kind {
+            Kind::Upload if upload_growth_allowed() => request_growth(device),
+            Kind::Card => request_card_growth(device),
+            _ => {}
+        }
     }
     Some(piece)
 }
@@ -768,6 +886,65 @@ mod tests {
             assert!(heap.empty());
             assert_eq!(heap.first_fit(64), Some((0, 64)));
         }
+    }
+
+    fn card_heap(size: u64, pieces: &[(u64, u64)]) -> Option<Heap<()>> {
+        let free: BTreeMap<u64, u64> = pieces.iter().copied().collect();
+        let free_bytes = free.values().sum();
+        Some(Heap { heap: (), size, free, free_bytes, empty_since: None })
+    }
+
+    #[test]
+    fn card_prefill_switch_is_default_on() {
+        assert!(parse_card_prefill(None));
+        assert!(parse_card_prefill(Some("1")));
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_card_prefill(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn card_prefill_needs_two_gib_past_the_heap_under_the_target() {
+        use crate::cardmem::Figures;
+        const GIB: u64 = 1 << 30;
+        let heap = HEAP;
+        // A 16 GB card (RTX 4080) at 9 GiB used: plenty of room.
+        let roomy = Figures { budget: 15 * GIB, system: 15 * GIB, used: 9 * GIB };
+        assert!(card_prefill_room(Some(roomy), heap, false));
+        // Exactly at the edge: the target less the heap leaves 2 GiB, not more.
+        let edge = Figures { used: roomy.target() - CARD_PREFILL_HEADROOM - heap, ..roomy };
+        assert!(!card_prefill_room(Some(edge), heap, false));
+        assert!(card_prefill_room(Some(Figures { used: edge.used - 1, ..edge }), heap, false));
+        // Near or past the target or budget: never.
+        for used in [roomy.target() - GIB, roomy.target(), roomy.budget, roomy.budget + GIB] {
+            assert!(!card_prefill_room(Some(Figures { used, ..roomy }), heap, false), "{used}");
+        }
+        // No figures, no budget, or a card that shares its alias pool: never.
+        assert!(!card_prefill_room(None, heap, false));
+        assert!(!card_prefill_room(Some(Figures { budget: 0, ..roomy }), heap, false));
+        assert!(!card_prefill_room(Some(roomy), heap, true));
+    }
+
+    #[test]
+    fn card_prefill_only_when_the_pool_runs_low() {
+        let heap = HEAP;
+        // An empty spare: room enough.
+        let spare = [card_heap(heap, &[(0, heap)])];
+        assert!(!card_needs_room(Growth::Ready, &spare, heap));
+        // Two heaps with half a heap free each, in pieces that fit MOST.
+        let halves = [card_heap(heap, &[(0, heap / 2)]), card_heap(heap, &[(heap / 2, heap / 2)])];
+        assert!(!card_needs_room(Growth::Ready, &halves, heap));
+        // Under a heap free in all.
+        let low = [card_heap(heap, &[(0, heap / 2)]), card_heap(heap, &[(0, MOST)]), None];
+        assert!(card_needs_room(Growth::Ready, &low, heap));
+        // A heap's worth free, but no piece fits the largest buffer.
+        let pieces: Vec<(u64, u64)> = (0..heap / MOST * 2).map(|i| (i * MOST, MOST / 2)).collect();
+        let scattered = [card_heap(heap, &pieces), card_heap(heap, &pieces)];
+        assert!(card_needs_room(Growth::Ready, &scattered, heap));
+        // No heaps at all, or a pool that cannot grow now.
+        assert!(card_needs_room(Growth::Ready, &[] as &[Option<Heap<()>>], heap));
+        assert!(!card_needs_room(Growth::RetryAfter(5), &low, heap));
+        assert!(!card_needs_room(Growth::Unsupported, &low, heap));
     }
 
     #[test]

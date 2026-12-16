@@ -398,12 +398,16 @@ pub(crate) fn reserved_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 }
 
 /// Mappings to send ahead of the next submission's lists ([`send`]): each
-/// resource, its heap, the heap's tile ranges (first, count) its tiles go
-/// to in order, and its tiles.
+/// resource, its heap, the heap's tile ranges its tiles go to in order (as
+/// the call takes them: their first tiles and their counts, split when the
+/// mapping is made, [`split`], so the submission that sends a frame
+/// reset's hundreds of them under its lock only makes the calls), and its
+/// tiles.
 struct Mapping {
     resource: ID3D12Resource,
     heap: ID3D12Heap,
-    ranges: Vec<(u32, u32)>,
+    starts: Vec<u32>,
+    counts: Vec<u32>,
     tiles: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -411,6 +415,12 @@ unsafe impl Send for Mapping {}
 
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
+
+/// `ranges` (first, count) as `UpdateTileMappings` takes them: the first
+/// tiles, and the counts.
+fn split(ranges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+    ranges.iter().copied().unzip()
+}
 
 /// The heap tiles `tiles` names, as ranges of tiles next to each other.
 fn ranges(tiles: &[u32]) -> Vec<(u32, u32)> {
@@ -439,7 +449,8 @@ pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), ranges: ranges(&tiles[..count as usize]), tiles: count };
+    let (starts, counts) = split(&ranges(&tiles[..count as usize]));
+    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), starts, counts, tiles: count };
     MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
     MAPPINGS_DUE.store(true, Release);
     true
@@ -460,8 +471,6 @@ pub(crate) fn send(host: &crate::host::Host) {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];
-            let starts: Vec<u32> = m.ranges.iter().map(|r| r.0).collect();
-            let counts: Vec<u32> = m.ranges.iter().map(|r| r.1).collect();
             // SAFETY: our queue, a live reserved resource and heap; one
             // region of every tile of the resource, from its first, in the
             // resource's tile order; ranges as many as their arrays, inside
@@ -473,10 +482,10 @@ pub(crate) fn send(host: &crate::host::Host) {
                     Some(first.as_ptr()),
                     Some(size.as_ptr()),
                     &m.heap,
-                    starts.len() as u32,
+                    m.starts.len() as u32,
                     None,
-                    Some(starts.as_ptr()),
-                    Some(counts.as_ptr()),
+                    Some(m.starts.as_ptr()),
+                    Some(m.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
             }
@@ -1663,6 +1672,15 @@ mod tiled_layout_tests {
         assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]), vec![(4, 3), (0, 2), (9, 1)]);
         assert_eq!(ranges(&[]), vec![]);
         assert_eq!(ranges(&[7, 7]), vec![(7, 1), (7, 1)]);
+    }
+
+    #[test]
+    fn a_mappings_ranges_are_split_as_the_call_takes_them() {
+        let (starts, counts) = split(&ranges(&[4, 5, 6, 0, 1, 9]));
+        assert_eq!(starts, vec![4, 0, 9]);
+        assert_eq!(counts, vec![3, 2, 1]);
+        assert_eq!(counts.iter().sum::<u32>(), 6);
+        assert_eq!(split(&[]), (vec![], vec![]));
     }
 
     #[test]
