@@ -2335,6 +2335,11 @@ function drawSettingsTabContent(): void {
             </div>
           </div>
         </div>
+      </div>
+      <div class="adv-section about-section" id="about-tequila">
+        <h3 class="adv-section-title">About</h3>
+        <p class="about-line">Tequila v${esc(boot?.appVersion || '0.3.0')}</p>
+        <p class="about-credit">Fork of VODKA (skuza-oss/vodka). Includes ports from larp-more-better and LarpCity. Licensed under GPL-3.0-or-later.</p>
       </div>`
     updateChrome()
     return
@@ -4298,7 +4303,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
  * ============================================================================ */
 
 function drawUpdateUi(): void {
-  const version = boot?.appVersion || '0.2.0'
+  const version = boot?.appVersion || '0.3.0'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4895,7 +4900,6 @@ function mountShell(): void {
             <img class="brand-logo-img" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
             <span class="brand-logo-fallback">Tequila</span>
           </button>
-          <span class="brand-pill" data-tauri-drag-region>VODKA FORK</span>
         </div>
 
         <nav class="top-tabs" role="tablist" aria-orientation="horizontal" aria-label="Primary views">
@@ -4919,7 +4923,7 @@ function mountShell(): void {
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
-            <span class="rail-update-ver">v0.3.0-pre</span>
+            <span class="rail-update-ver">v0.3.0</span>
           </button>
           <div class="win-controls" aria-label="Window controls">
             <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>

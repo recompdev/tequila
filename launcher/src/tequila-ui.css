@@ -1001,3 +1001,16 @@
     display: none;
   }
 }
+
+/* About (Settings > Game): discreet attribution, moved from the top bar */
+.about-section .about-line {
+  margin: 0 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.about-section .about-credit {
+  margin: 0;
+  font-size: 11px;
+  color: var(--fg-muted, color-mix(in srgb, var(--fg) 60%, transparent));
+}

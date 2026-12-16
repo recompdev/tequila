@@ -510,8 +510,8 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
 // NVIDIA variant have distinct manifests. Refresh both pins when shipping
 // changed replacements. A mismatch disables automatic repairs.
 const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-const PACK_SHA256: &str = "066d392387da48f0d2174bd504563bc7320a403db9da968a02c2ee3e95726352";
-const PACK_OD_SHA256: &str = "96ae9d3bb973345c9f81d09a0efa88e1f7fe1f2a860a07b03b48e2e0ead6eb1d";
+const PACK_SHA256: &str = "1ea71fef27460787c59a395b916424996d566b4ca5cd22f41f0f958625871abb";
+const PACK_OD_SHA256: &str = "1518bbdd7e70978fb724866666252bcb8319d73c6280adc91680917c3f11ee7a";
 
 macro_rules! bundled_sidecars {
     ($($name:literal),+ $(,)?) => {

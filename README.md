@@ -1,9 +1,9 @@
 # Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
-**Tequila pre-0.3.0 (`v0.3.0-pre`)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, built on the **VODKA** engine, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
+**Tequila 0.3.0 (`v0.3.0`)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
 
 > **Honest Hardware Expectations**  
-> Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (every compiled pipeline kept in RAM by default behind a 4 GiB free-RAM guard, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
+> Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (every pipeline the game draws kept made for the whole run, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
 > Direct A/B benchmarks were measured on an **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** system; other tiers below are honest engineering recommendations based on measured memory footprints and hardware checks.
 
 > **License & Upstream Attribution (GPL-3.0)**  
@@ -12,17 +12,24 @@
 
 ---
 
-## What's New in Tequila pre-0.3.0 (`v0.3.0-pre`)
+## What's New in Tequila 0.3.0 (`v0.3.0`)
 
+- **DLSS Frame Generation no longer capped at 60 fps:** the Reflex frame limit now stands down while DLSS FG is active, and Reflex marker-based pacing is not used under FG. Before this fix, FG ×4 showed 60 fps (15 fps rendered) and ×3 showed 60 fps (20 fps rendered).
+- **Smoother frame times:** five waves of work on submission, streaming, memory and pacing. On the reference test (RTX 4080 16 GB, i9-12900K, native 4K, hardware RT, 150 % draw distance, no upscaler or FG), stutters went from 220 to 109 in the driving route and from 185 to 103 in the gunfight route, and gunfight frame-time jitter (p95) went from 13.97 ms to 5.64 ms. Some numbers got worse (see [CHANGELOG.md](CHANGELOG.md)); other hardware was not measured.
+- **Lower memory and VRAM use:** pipelines that are never drawn are released after compiling (`LARP_KEEP_GRAPHICS_PIPELINES=drawn` is the new default), idle heaps are trimmed and compacted, and tiled pool heaps no longer hold a minimum reserve. About 485 MiB less VRAM in the steady scene on the reference test.
+- **Visual fixes:** foliage, split lighting, water, shadow atlas and several shader fixes; blue artifacts from pool heaps fixed.
+- **Faster `prepare-shaders`:** about 92–114 s instead of about 612 s on the reference machine, with a driver-keyed shader cache that is rebuilt when the GPU driver changes.
+- **Input:** DualSense lag fix (16–32 ms less) and 250 Hz polling.
+- **Launcher:** DLSS 5 Ray Reconstruction (NR) options, Reflex 2 Frame Warp options, mip bias modes, and an About section with credits.
 - **Tequila 0.2 fixes recovered:** many fixes first shipped in Tequila 0.2 were adopted by VODKA upstream, and this version brings them back in, together with upstream improvements: RTX 40 dark 16×16 tile fix, promoted-binding cache fixes, faster BCPack/detile streaming, audio and `shader-replace/` hardening. Promoted tables are on again, as upstream.
 - **Rain fix:** card-side padded SRV/CBV copies are synchronized with enhanced barriers.
-- **New defaults, nothing to set:** draw distance **150 %** (`draw_scale`, 100 % is the title's own), every compiled pipeline kept in RAM (with a 4 GiB free-RAM guard), quad variants waited for, texture address cache on, indirect headroom 1, thin quantum 1. Variables that no code reads any more are listed in [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
+- **New defaults, nothing to set:** draw distance **150 %** (`draw_scale`, 100 % is the title's own), quad variants waited for (bounded), texture address cache on, indirect headroom 1, thin quantum 1. Variables that no code reads any more are listed in [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 - **Mods manager:** `Mods` tab in the launcher and a `tequila-mods` command line ([docs/mods.md](docs/mods.md)).
 - **Frame Warp (experimental, off by default):** needs NVIDIA's `nvngx_latewarp.dll`, which Tequila does not ship ([docs/frame-warp.md](docs/frame-warp.md)).
 - **Mip streaming:** VRAM policy, adaptive mip limits and texture headroom respected.
 - Kept from 0.2.0: sun tile pack, hair shadows, RT batch copies, DirectStorage prefetch, mip heap index, automatic mip cache, frame pacing and the launcher. Full list: [CHANGELOG.md](CHANGELOG.md).
 
-> **Pre-release:** some issues are expected on this build, and the next patches are already in active work. No clean A/B measurement against 0.2.0 on this exact build yet.
+> **Measured, and not measured:** the numbers above come from one machine and four routes, without upscaling or frame generation. 8–10 GB cards, ultrawide with DLSS/FG, DLSS 5 NR, Frame Warp and a physical DualSense were covered by unit tests only.
 
 ---
 
@@ -112,7 +119,7 @@ Tequila `v0.3.0` ships these engine choices **out of the box** (all remain overr
 
 ## Quick Usage & Updating from `v0.2.0`
 
-- **Updating from Tequila `v0.2.0`:** open **`tequila-launcher.exe`** and click the **version button at the top** (it turns into **Update v0.3.0-pre**): the update installs in one click. Your saves, `settings.ini` and runtime DLLs are not touched. You can also download **`tequila-win64.zip`** from the Release page and extract it over your Tequila folder.
+- **Updating from Tequila `v0.2.0`:** open **`tequila-launcher.exe`** and click the **version button at the top** (it turns into **Update v0.3.0**): the update installs in one click. Your saves, `settings.ini` and runtime DLLs are not touched. You can also download **`tequila-win64.zip`** from the Release page and extract it over your Tequila folder.
 - **Fresh install:** Download **`tequila-win64.zip`** from **Releases**, extract everything into one folder, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes (`D3D12`, `DLSS`, `Streamline`, `SDL3`) from the **Runtimes** tab.
 - **Recommended maxed-out visual config:** See [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 
