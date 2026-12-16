@@ -330,7 +330,8 @@ fn submit_cut(this: This, lists: &[This]) {
 pub(crate) struct Ahead {
     queue: usize,
     to: usize,
-    head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
+    head: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+    counts: Vec<usize>,
     tail: crate::list::Parts,
     lists: usize,
 }
@@ -342,12 +343,14 @@ unsafe impl Send for Ahead {}
 impl Ahead {
     fn take(this: This, lists: &[This]) -> Ahead {
         let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
+        let counts = crate::host::sendprep::ahead_counts(&lists[..cut]);
+        let head = (cut > 0).then(|| crate::list::detach(&lists[..cut]));
         let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
         Ahead {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
             head,
+            counts,
             tail,
             lists: lists.len(),
         }
@@ -362,28 +365,23 @@ impl Ahead {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (now, behind) = if lock(&queue(this).held).is_empty() {
-            (self.head, Vec::new())
-        } else {
-            (Vec::new(), self.head)
-        };
-        for (taken, order) in now {
-            host.execute_late(taken, order, self.to, [0; 2]);
+        // Only the immediate prefix can split. A held run must retain its
+        // wait dependencies and will be submitted by release_held.
+        let mut behind = self.head;
+        let immediate = behind.is_some() && lock(&queue(this).held).is_empty();
+        if immediate && let Some((taken, order)) = behind.take() {
+            crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to);
         }
-        let mut pushed = false;
-        {
+        if behind.is_some() || !self.tail.is_empty() {
             let mut held = lock(&queue(this).held);
-            for (taken, order) in behind {
+            if let Some((taken, order)) = behind {
                 held.push_back(Held::Run(taken, order, [0; 2]));
-                pushed = true;
             }
             for (waits, taken, order) in self.tail {
                 held.extend(waits.into_iter().map(Held::Value));
                 held.push_back(Held::Run(taken, order, [0; 2]));
-                pushed = true;
             }
-        }
-        if pushed {
+            drop(held);
             mark_waiting(this);
         }
         release_held(false, Releaser::Queue);
