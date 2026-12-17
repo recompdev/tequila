@@ -545,8 +545,21 @@ pub const SETTINGS: &[Setting] = &[
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply.
+        // Above 60 the title still asks for a 60 Hz device clock; the layer's
+        // frame clock runs at the cap instead (larp-gpu frame.rs
+        // effective_interval_us), as for 40.
         target: field(0x660, Kind::U32),
-        choices: &[c("20", 20.0), c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("20", 20.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("240", 240.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },

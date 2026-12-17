@@ -539,6 +539,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '80', label: '80' },
+    { value: '100', label: '100' },
+    { value: '120', label: '120' },
+    { value: '144', label: '144' },
+    { value: '240', label: '240' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },

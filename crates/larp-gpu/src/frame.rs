@@ -244,8 +244,14 @@ impl FrameClock {
         }
         // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
         // configured 40 FPS at boot and on later display commits (#1023).
+        // The title asks for 60 Hz whatever its cap, so a cap above 60 (80 to
+        // 240) only takes effect here, as in clancy-larp's frame clock. Longer
+        // requests (a 30 Hz sequence) are kept.
         match asked_us {
             16_667 if self.configured_fps == Some(40) => Duration::from_micros(25_000),
+            16_667 if let Some(fps @ 61..=1000) = self.configured_fps => {
+                Duration::from_micros((1_000_000 + u64::from(fps) / 2) / u64::from(fps))
+            }
             0 => SIXTIETH,
             us => Duration::from_micros(u64::from(us)),
         }
@@ -808,6 +814,21 @@ mod tests {
             let clock = FrameClock { configured_fps, ..Default::default() };
             assert_eq!(clock.effective_interval_us(16_667, 0), SIXTIETH);
         }
+    }
+
+    #[test]
+    fn caps_above_60_replace_the_titles_60_hz_request_only() {
+        for (fps, us) in [(80, 12_500), (100, 10_000), (120, 8_333), (144, 6_944), (240, 4_167)] {
+            let clock = FrameClock { configured_fps: Some(fps), ..Default::default() };
+            assert_eq!(clock.effective_interval_us(16_667, 0), Duration::from_micros(us));
+            assert_eq!(clock.effective_interval_us(33_333, 0), Duration::from_micros(33_333));
+            assert_eq!(clock.effective_interval_us(0, 0), SIXTIETH);
+        }
+        let mut clock = FrameClock::default();
+        clock.apply(Some(144), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 200), Duration::from_micros(6_944));
+        clock.apply(None, Some(60), 201);
+        assert_eq!(clock.effective_interval_us(16_667, 300), SIXTIETH);
     }
 
     #[test]
