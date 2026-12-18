@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
@@ -810,6 +810,11 @@ impl Runner {
             };
             output.note(&message);
             output.message(message);
+            output
+                .app
+                .state::<crate::Launcher>()
+                .discord
+                .set_process_state(None, None);
             *active = Active::default();
         });
         Ok(())
@@ -880,10 +885,17 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting tequila.exe")?;
+        let child_pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
         drop(active);
+
+        output
+            .app
+            .state::<crate::Launcher>()
+            .discord
+            .set_process_state(Some(output.status.kind), Some(child_pid));
 
         if output.status.kind == Kind::Play {
             output.message("Game running");

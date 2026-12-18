@@ -77,10 +77,34 @@ export interface Theme {
   colors: Values
 }
 
+export interface DiscordRpcConfig {
+  enabled: boolean
+  clientId: string
+  configUrl?: string
+  showActivity: boolean
+}
+
+export interface DiscordRpcStatus {
+  state: 'starting' | 'disabled' | 'needs-app-id' | 'waiting' | 'connected'
+  message: string
+  appIdSource: 'custom' | 'built-in' | 'server' | null
+  details: string | null
+  activityState: string | null
+  startedAt: number | null
+  gameRunning: boolean
+  telemetryAvailable: boolean
+  onMission: boolean
+  coords: [number, number, number] | null
+  region: string | null
+  travel: string | null
+  regionsFile: string
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  discord?: DiscordRpcConfig
 }
 
 export interface Definition {

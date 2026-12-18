@@ -58,6 +58,8 @@ import type {
   Bootstrap as BaseBootstrap,
   Config as BaseConfig,
   Definition,
+  DiscordRpcConfig,
+  DiscordRpcStatus,
   Hardware,
   LiveTelemetry,
   LogFilter,
@@ -208,6 +210,7 @@ let lookKeysOpen = false
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
 let shaderPipelineSum = 0
+let discordStatus: DiscordRpcStatus | undefined
 
 /* ============================================================================
  * Utilities
@@ -1975,6 +1978,98 @@ function commitCapturedKey(token: string): void {
   void persistBindings('Keybind saved')
 }
 
+function getDiscordConfig(): DiscordRpcConfig {
+  if (!config.discord) {
+    config.discord = { enabled: true, clientId: '', showActivity: true }
+  }
+  return config.discord
+}
+
+function renderDiscordRpcStatusText(status?: DiscordRpcStatus): string {
+  if (!status) return 'Starting…'
+  const parts: string[] = [status.message]
+  if (status.details) {
+    parts.push(status.activityState ? `${status.details} — ${status.activityState}` : status.details)
+  }
+  if (status.gameRunning && status.telemetryAvailable) {
+    const bits: string[] = []
+    if (status.onMission) bits.push('Mission active')
+    if (status.region) bits.push(status.region)
+    if (status.coords) bits.push(`(${status.coords[0]}, ${status.coords[1]}, ${status.coords[2]})`)
+    if (bits.length) parts.push(`Live: ${bits.join(' · ')}`)
+  }
+  return parts.join(' • ')
+}
+
+function renderDiscordRpcSection(): string {
+  const dc = getDiscordConfig()
+  const st = discordStatus
+  return `
+      <div class="adv-section" id="discord-rpc-section">
+        <h3 class="adv-section-title">Discord Rich Presence</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Enable Discord Rich Presence</span>
+              </div>
+              <p class="setting-desc" id="discord-rpc-status-line">${esc(renderDiscordRpcStatusText(st))}</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="dc-enabled" type="checkbox" data-discord="enabled"${dc.enabled ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Show Activity &amp; Map Area</span>
+              </div>
+              <p class="setting-desc">Reads live game state (read-only) to show mission status, driving/flying/boating, and sub-areas from <code>discord-regions.json</code>.</p>
+            </div>
+            <div class="setting-control-cell">
+              <label class="switch">
+                <input id="dc-show-activity" type="checkbox" data-discord="showActivity"${dc.showActivity ? ' checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Discord Application ID (optional override)</span>
+              </div>
+              <p class="setting-desc">Automatically fetched from the server config (<code>discord-rpc.json</code>) or build-time default. Leave blank unless you want to use your own Discord Developer app.</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;">
+              <input id="dc-client-id" class="input" type="text" data-discord="clientId" value="${esc(dc.clientId)}" placeholder="Server default" spellcheck="false" style="width:200px;">
+              <button type="button" class="btn sm" data-action="open-link" data-link="discord-dev">Portal</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Map Sub-Areas File</span>
+              </div>
+              <p class="setting-desc">Customize <code>rect</code> or <code>polygon</code> zones for neighborhoods and districts in <code>discord-regions.json</code> (auto-reloads live).</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="open-discord-regions">Edit Zones</button>
+            </div>
+          </div>
+        </div>
+      </div>`
+}
+
+function updateDiscordStatusLine(): void {
+  const line = el('discord-rpc-status-line')
+  if (line) {
+    line.textContent = renderDiscordRpcStatusText(discordStatus)
+  }
+}
+
 function renderAppearanceSection(): string {
   const active = detectActivePreset(config.theme)
   const custom = hasCustomTokenOverrides(config.theme)
@@ -2365,6 +2460,7 @@ function drawSettingsTabContent(): void {
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       ${renderAppearanceSection()}
+      ${renderDiscordRpcSection()}
       <div class="adv-section">
         <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
         <div class="flat-rows">
@@ -4381,6 +4477,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         el('vodka-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
       }, 60)
       break
+    case 'open-discord-regions':
+      try {
+        await invoke('open_discord_regions')
+      } catch (err) {
+        setNotice(String(err), true)
+      }
+      break
     case 'vodka-rescan':
       vodkaError = null
       vodkaReport = null
@@ -4711,6 +4814,15 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.discord) {
+      const key = target.dataset.discord as keyof DiscordRpcConfig
+      const dc = getDiscordConfig()
+      if (key === 'clientId' || key === 'configUrl') {
+        dc[key] = target.value.trim()
+      } else {
+        dc[key] = (target as HTMLInputElement).checked
+      }
+      void saveConfig('Discord RPC').catch(err => setNotice(String(err), true))
     } else if (target.dataset.vodkaOpt) {
       const key = target.dataset.vodkaOpt as keyof VodkaImportOptions
       vodkaOptions = { ...vodkaOptions, [key]: (target as HTMLInputElement).checked }
@@ -5202,7 +5314,18 @@ async function main(): Promise<void> {
       updateProgress = payload
       drawUpdateUi()
     }),
+    listen<DiscordRpcStatus>('discord-rpc-status', ({ payload }) => {
+      discordStatus = payload
+      updateDiscordStatusLine()
+    }),
   ])
+
+  void invoke<DiscordRpcStatus>('discord_rpc_status')
+    .then(status => {
+      discordStatus = status
+      updateDiscordStatusLine()
+    })
+    .catch(() => undefined)
 
   applyThemeToDocument(config.theme)
   wireEvents()
