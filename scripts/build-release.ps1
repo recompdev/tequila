@@ -221,12 +221,15 @@ if ($SkipBuild) {
     } { cargo build --release --locked -p larp --target $targetTriple }
 
     # Embed the web UI built above.
-    Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
+    $launcherEnv = @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         TEQUILA_BUILD_ID = $buildId
-    } { cargo build --release --locked }
+    }
+    if ($env:TEQUILA_DISCORD_APP_ID) { $launcherEnv['TEQUILA_DISCORD_APP_ID'] = $env:TEQUILA_DISCORD_APP_ID }
+    if ($env:TEQUILA_DISCORD_CONFIG_URL) { $launcherEnv['TEQUILA_DISCORD_CONFIG_URL'] = $env:TEQUILA_DISCORD_CONFIG_URL }
+    Invoke-Build (Join-Path $launcherDir 'src-tauri') $launcherEnv { cargo build --release --locked }
 }
 
 Assert-BuildId 'tequila.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
