@@ -3,6 +3,8 @@
 mod bindings;
 mod config;
 mod cpu_profile;
+mod discord_rpc;
+mod game_state;
 mod hardware;
 mod migrate;
 mod mods;
@@ -31,6 +33,7 @@ struct Launcher {
     operations: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<()>>,
     runner: process::Runner,
+    discord: discord_rpc::DiscordRpcService,
 }
 
 type Reply<T> = std::result::Result<T, String>;
@@ -79,7 +82,34 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 #[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config.save(&state.base))
+    reply(config.save(&state.base))?;
+    state.discord.update_config(config.discord);
+    Ok(())
+}
+
+#[tauri::command]
+fn discord_rpc_status(state: State<'_, Launcher>) -> discord_rpc::RpcStatus {
+    state.discord.status()
+}
+
+#[tauri::command]
+fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
+    reply((|| {
+        let path = state.base.join("discord-regions.json");
+        if !path.is_file() {
+            let template = "[\n  {\n    \"name\": \"Example District\",\n    \"parent\": \"Vice City\",\n    \"rect\": [-500.0, -500.0, 500.0, 500.0]\n  }\n]\n";
+            fs::write(&path, template).context("Creating discord-regions.json")?;
+        }
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .context("Opening discord-regions.json")?;
+        Ok(())
+    })())
 }
 
 #[tauri::command]
@@ -269,6 +299,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
+    ("discord-dev", "https://discord.com/developers/applications"),
 ];
 
 /// The folder `tequila.exe` runs from (its runtimes, the MFG ini), or the
@@ -414,11 +445,20 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            let initial_discord = Config::load(&base)
+                .map(|c| c.discord)
+                .unwrap_or_default();
+            let discord = discord_rpc::DiscordRpcService::start(
+                app.handle().clone(),
+                base.clone(),
+                initial_discord,
+            );
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
                 settings_io: Arc::default(),
                 runner: process::Runner::default(),
+                discord,
             });
             let window = &app.config().app.windows[0];
             let win = tauri::WebviewWindowBuilder::from_config(app, window)?
@@ -430,7 +470,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                let state = window.state::<Launcher>();
+                state.discord.shutdown();
+                let _ = state.runner.stop();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -456,6 +498,8 @@ fn main() {
             open_logs,
             support_bundle,
             open_link,
+            discord_rpc_status,
+            open_discord_regions,
             pc_checks,
             pc_fix,
             find_saves,
