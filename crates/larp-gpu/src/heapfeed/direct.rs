@@ -419,7 +419,19 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    finish_writes(&WRITING[(epoch & 1) as usize], n as u64);
+}
+
+// Reserve the high bit for a waiter. Even one outstanding write per byte
+// of the entire title address space fits in the remaining 63 bits.
+const PARKED: u64 = 1 << 63;
+
+#[inline]
+fn finish_writes(writing: &AtomicU64, n: u64) {
+    let before = writing.fetch_sub(n, Release);
+    if before == (PARKED | n) {
+        crate::fence::wake_address(writing.as_ptr().cast());
+    }
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -462,13 +474,13 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
     WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `wait_written`'s busy budget before it falls back to 1 ms sleeps.
+/// `wait_written`'s busy budget before parking on the writer count.
 const WAIT_SPINS: u32 = 256;
 const WAIT_YIELDS: u32 = 16;
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
+/// their bytes in the card buffer. Spin briefly, then yield and finally wait
+/// for the last writer to wake us. The feed's lock is
 /// not held. The spin and yield budgets stay short (a write in place is a
 /// small memcpy) so a submit cut does not burn a P-core while a preempted
 /// writer waits to get back on a core.
@@ -486,7 +498,38 @@ pub(super) fn wait_written(epoch: u64) {
             yields += 1;
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            park_until_written(writing);
+            return;
+        }
+    }
+}
+
+#[cold]
+fn park_until_written(writing: &AtomicU64) {
+    loop {
+        let count = writing.load(Acquire);
+        if count == 0 {
+            return;
+        }
+        if count == PARKED {
+            // The last writer has published its bytes. Only clear the flag
+            // while the count is still zero, including on epoch reuse.
+            if writing.compare_exchange(PARKED, 0, Acquire, Relaxed).is_ok() {
+                return;
+            }
+            continue;
+        }
+        if count & PARKED == 0 {
+            // Arm the wake on the same atomic as the writer's decrement.
+            // If the writer won the race, observe its new count instead.
+            let _ = writing.compare_exchange(count, count | PARKED, Relaxed, Relaxed);
+            continue;
+        }
+        // SAFETY: both values are aligned, live u64s. A completion before
+        // parking changes the comparison value. Recheck on every return,
+        // including timeout (also bounds the fallback on older systems).
+        unsafe {
+            crate::fence::wait_on_address(writing.as_ptr().cast(), (&raw const count).cast(), 8, 1);
         }
     }
 }
@@ -515,6 +558,38 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{COPY_SPAN, Held, Marks, PAGE, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn parked_submit_waits_for_every_writer_and_reuses_the_counter() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
+
+        let writing = AtomicU64::new(3);
+        let payload = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                super::park_until_written(&writing);
+                assert_eq!(payload.load(Relaxed), 42);
+            });
+            let limit = Instant::now() + Duration::from_secs(5);
+            while writing.load(Relaxed) & super::PARKED == 0 && Instant::now() < limit {
+                std::thread::yield_now();
+            }
+            let armed = writing.load(Relaxed);
+            super::finish_writes(&writing, 2);
+            let partial = writing.load(Relaxed);
+            payload.store(42, Relaxed);
+            super::finish_writes(&writing, 1);
+            waiter.join().unwrap();
+            assert_eq!(armed, super::PARKED | 3);
+            assert_eq!(partial, super::PARKED | 1);
+        });
+        assert_eq!(writing.load(Relaxed), 0);
+        writing.fetch_add(1, Relaxed);
+        super::finish_writes(&writing, 1);
+        super::park_until_written(&writing);
+        assert_eq!(writing.load(Relaxed), 0);
+    }
 
     #[test]
     fn held_stripes_cover_every_stripe_a_scratch_write_touches() {
