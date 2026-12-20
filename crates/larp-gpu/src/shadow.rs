@@ -825,8 +825,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -863,6 +863,46 @@ impl std::ops::Deref for Pending {
     fn deref(&self) -> &[(usize, usize)] {
         &self.list
     }
+}
+
+#[test]
+fn pending_ranges_preserve_exact_membership_and_declaration_order() {
+    let mut pending = Pending::default();
+    let mut reference = std::collections::HashSet::new();
+    let mut order = Vec::new();
+    let ranges = (0..256usize).map(|i| {
+        let start = 0x2_0000_0000usize + i * 256;
+        (start, start + 512)
+    });
+    for range in ranges.clone().chain(ranges.clone().rev()) {
+        pending.push(range);
+        if reference.insert(range) {
+            order.push(range);
+            pending.closed.insert(range);
+        }
+    }
+    assert_eq!(pending.list, order);
+    // An exact closed range becomes writable without removing its neighbours.
+    let written = order[1];
+    assert!(pending.closed.remove(&written));
+    pending.push(written);
+    assert!(pending.contains(&written));
+    assert!(!pending.closed(&written));
+    assert!(pending.closed(&order[2]));
+
+    let keep = |r: &(usize, usize)| r.0 & 256 != 0;
+    pending.retain(keep);
+    reference.retain(keep);
+    order.retain(keep);
+    for range in ranges {
+        assert_eq!(pending.contains(&range), reference.contains(&range));
+        assert_eq!(pending.closed(&range), reference.contains(&range) && range != written);
+        pending.push(range);
+        if reference.insert(range) {
+            order.push(range);
+        }
+    }
+    assert_eq!(pending.list, order);
 }
 
 #[derive(Default)]
