@@ -19485,7 +19485,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
-    submit_ahead_frames: u64,
+    report_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -19547,7 +19547,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
-            submit_ahead_frames: 0,
+            report_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -19660,7 +19660,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        self.submit_ahead_frames += 1;
+        self.report_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -19904,7 +19904,10 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(std::mem::take(&mut self.submit_ahead_frames) as f64);
+            // These counters accumulate across the entire log interval. The
+            // one-second frame count above only covers its last sample.
+            let report_frames = std::mem::take(&mut self.report_frames) as f64;
+            crate::submitahead::line(report_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -20047,8 +20050,8 @@ impl Meter {
             );
             crate::cardzones::report();
             #[cfg(not(feature = "diagnostics"))]
-            crate::rt::completeness(frames);
-            crate::queue::forced_report(frames);
+            crate::rt::completeness(report_frames);
+            crate::queue::forced_report(report_frames);
             crate::mip_bias::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
