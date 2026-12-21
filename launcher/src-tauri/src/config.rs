@@ -225,12 +225,37 @@ impl Default for Theme {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DiscordRpc {
+    pub enabled: bool,
+    /// Optional local override for the Discord Application ID (blank uses the
+    /// build-time or server-provided ID).
+    pub client_id: String,
+    /// Optional HTTPS URL returning `{ "clientId": "...", "largeImage": "...", "largeText": "..." }`.
+    /// When blank, uses `TEQUILA_DISCORD_CONFIG_URL` or the repository's `discord-rpc.json`.
+    pub config_url: String,
+    pub show_activity: bool,
+}
+
+impl Default for DiscordRpc {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_id: String::new(),
+            config_url: String::new(),
+            show_activity: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    pub discord: DiscordRpc,
 }
 
 impl Config {
@@ -490,6 +515,18 @@ impl Config {
                 "Invalid theme color {key}"
             );
         }
+        let client_id = self.discord.client_id.trim();
+        ensure!(
+            client_id.is_empty()
+                || ((10..=24).contains(&client_id.len())
+                    && client_id.bytes().all(|b| b.is_ascii_digit())),
+            "Discord Application ID must be digits only (10–24 characters) or blank"
+        );
+        let config_url = self.discord.config_url.trim();
+        ensure!(
+            config_url.is_empty() || config_url.starts_with("https://"),
+            "Discord RPC config URL must use https:// or be blank"
+        );
         Ok(())
     }
 }
@@ -1034,5 +1071,30 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn discord_rpc_defaults_and_validates_client_id() {
+        let mut config: Config = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(config.discord.enabled);
+        assert!(config.discord.show_activity);
+        assert_eq!(config.discord.client_id, "");
+        config.validate().unwrap();
+
+        config.discord.client_id = "123456789012345678".into();
+        config.validate().unwrap();
+
+        config.discord.client_id = "not-a-snowflake".into();
+        assert!(config.validate().is_err());
+
+        config.discord.client_id = "12345".into();
+        assert!(config.validate().is_err());
+
+        config.discord.client_id.clear();
+        config.discord.config_url = "http://insecure.example/discord-rpc.json".into();
+        assert!(config.validate().is_err());
+
+        config.discord.config_url = "https://example.com/discord-rpc.json".into();
+        config.validate().unwrap();
     }
 }
