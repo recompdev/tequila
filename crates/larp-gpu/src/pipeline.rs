@@ -1619,6 +1619,7 @@ mod manifest;
 pub(crate) mod replaced;
 #[allow(dead_code)]
 pub(crate) mod roots;
+mod stage_cache;
 
 pub use host::compiler_guard::with_offline_shader;
 

@@ -706,6 +706,7 @@ impl Pending {
         }
         let is_compute = self.computes();
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        super::stage_cache::observe_stages(&self.shaders);
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
@@ -2932,6 +2933,7 @@ fn progress() {
                     end_startup();
                     sync_driver_compiler_priority(false);
                     super::blobs::startup_drained();
+                    super::stage_cache::log_bulk_summary(made, waiting);
                     tracing::info!(
                         made,
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),

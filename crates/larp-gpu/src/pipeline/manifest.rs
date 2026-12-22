@@ -177,6 +177,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    // Opt-in stage-hash DXIL deduplication & telemetry prototype.
+    "LARP_STAGE_CACHE",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_TITLE_WATCHDOG",
