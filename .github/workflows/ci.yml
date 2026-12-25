@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  launcher:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build launcher frontend
+        working-directory: launcher
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run frontend recommendedPreset mirror test
+        working-directory: launcher
+        run: node --test tests/recommended-preset.test.mjs
+
+      - name: Run Rust pcsetup unit tests
+        working-directory: launcher/src-tauri
+        run: cargo test pcsetup::tests

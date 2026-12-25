@@ -60,19 +60,80 @@ impl Check {
     }
 }
 
+/// Maximum pixel count considered "light" (1080p 16:9) for 7–10 GB cards.
+const MAX_LIGHT_PIXELS: u64 = 1920 * 1080;
+
+/// Parse `(width, height)` from strings like `"1920x1080"` or `"2560×1440"`.
+/// Returns `None` for `"default"`, `"auto"`, empty, or malformed values.
+fn parse_resolution(resolution: &str) -> Option<(u32, u32)> {
+    let (w, h) = resolution.trim().split_once(['x', 'X', '×'])?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn is_upscaler_name(upscaler: &str) -> bool {
+    matches!(
+        upscaler.trim().to_ascii_lowercase().as_str(),
+        "dlss" | "fsr" | "xess" | "auto" | "default"
+    )
+}
+
+/// Whether `upscaler` with `upscaler_mode` actively reduces internal render
+/// resolution (DLAA / Native AA does not save VRAM).
+fn is_upscaler_active(upscaler: &str, upscaler_mode: &str) -> bool {
+    if upscaler_mode.trim().eq_ignore_ascii_case("native") {
+        return false;
+    }
+    is_upscaler_name(upscaler)
+}
+
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
-pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+/// `vram_gb` GB, target `resolution` `(width, height)`, `upscaler`, and
+/// `upscaler_mode`:
+/// - `< 7 GB`: Series S, textures two levels down.
+/// - `7..11 GB`: Series S above 1920×1080 pixels (or unknown resolution)
+///   without active upscaling (native AA counts as unscaled); no forced
+///   warning at `<= 1920×1080` pixels or with downscaling upscaler active.
+/// - `>= 11 GB`: no restriction.
+/// (Suggested, never forced: the Setup tab applies it on request.)
+pub fn recommended_preset_for_ex(
+    vram_gb: f64,
+    resolution: Option<(u32, u32)>,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
     } else if vram_gb < 7.0 {
         Some(("series-s", "2 levels down"))
     } else if vram_gb < 11.0 {
-        Some(("series-s", "default"))
+        let light_res = resolution.is_some_and(|(w, h)| (w as u64) * (h as u64) <= MAX_LIGHT_PIXELS);
+        if light_res || is_upscaler_active(upscaler, upscaler_mode) {
+            None
+        } else {
+            Some(("series-s", "default"))
+        }
     } else {
         None
     }
+}
+
+/// Backward-compatible wrapper around [`recommended_preset_for_ex`] that assumes
+/// standard 16:9 width from `height` and a non-native upscaler mode.
+#[allow(dead_code)]
+pub fn recommended_preset_for(
+    vram_gb: f64,
+    height: Option<u32>,
+    upscaler: &str,
+) -> Option<(&'static str, &'static str)> {
+    recommended_preset_for_ex(vram_gb, height.map(|h| (1920, h)), upscaler, "")
+}
+
+/// Backward-compatible VRAM-only wrapper around [`recommended_preset_for_ex`].
+#[allow(dead_code)]
+pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+    recommended_preset_for_ex(vram_gb, None, "off", "")
 }
 
 // ---------------------------------------------------------------------------
@@ -408,8 +469,17 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
-fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
-    let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
+fn check_preset(
+    facts: &Facts,
+    console: &str,
+    texture: &str,
+    resolution: &str,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Option<Check> {
+    let parsed = parse_resolution(resolution);
+    let (want_console, want_texture) =
+        recommended_preset_for_ex(facts.vram_gb, parsed, upscaler, upscaler_mode)?;
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
     let wanted = if want_texture == "default" {
@@ -417,10 +487,29 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
-    Some(if ok {
-        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
+    let reason = if want_texture == "default" {
+        let res = parsed
+            .map(|(w, h)| {
+                if (w as u64) * 9 == (h as u64) * 16 {
+                    format!(" at {h}p")
+                } else {
+                    format!(" at {w}×{h}")
+                }
+            })
+            .unwrap_or_default();
+        let up = if is_upscaler_name(upscaler) && upscaler_mode.trim().eq_ignore_ascii_case("native") {
+            " with native AA"
+        } else {
+            " without upscaling"
+        };
+        format!("{:.0} GB{res}{up}", facts.vram_gb)
     } else {
-        Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
+        format!("{:.0} GB", facts.vram_gb)
+    };
+    Some(if ok {
+        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {reason}: {wanted}."))
+    } else {
+        Check::new("preset", title, Status::Warn, format!("Recommended for {reason}: {wanted}."))
             .fix("Apply recommended", false, false)
     })
 }
@@ -1311,13 +1400,27 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 }
 
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+pub fn run_checks(
+    config: &Config,
+    root: &Path,
+    console: &str,
+    texture: &str,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_preset(
+        &facts,
+        console,
+        texture,
+        &config.launch.resolution,
+        upscaler,
+        upscaler_mode,
+    ));
     checks.push(check_pagefile(&facts));
     checks.extend(check_nvprofile(&facts, exe, root));
     checks.extend(check_gpu_preference(&facts, exe));
@@ -1517,11 +1620,222 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
+        // Backward-compatible wrapper matches recommended_preset_for(_, None, "off").
+        for vram in [0.0, -4.0, 5.9, 6.99, 7.0, 8.0, 10.0, 10.99, 11.0, 12.0, 16.0] {
+            assert_eq!(recommended_preset(vram), recommended_preset_for(vram, None, "off"), "vram={vram}");
+        }
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+
+        // Non-positive, NaN, and sentinel values return None.
+        for vram in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), None, "vram={vram}");
+            assert_eq!(recommended_preset_for(vram, None, "dlss"), None, "vram={vram}");
+        }
+
+        // < 7 GB always recommends Series S + 2 levels down regardless of resolution/upscaler.
+        for vram in [0.1, 4.0, 6.0, 6.99] {
+            assert_eq!(recommended_preset_for(vram, Some(720), "dlss"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, Some(1080), "dlss"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, None, "auto"), Some(("series-s", "2 levels down")));
+        }
+
+        // 7..11 GB: no warning at <= 1080p or when an upscaler is active.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for(vram, Some(720), "off"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1080), "off"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "dlss"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), " FSR "), None);
+            assert_eq!(recommended_preset_for(vram, Some(2160), "XeSS"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "auto"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "default"), None);
+            assert_eq!(recommended_preset_for(vram, None, "dlss"), None);
+        }
+
+        // 7..11 GB: recommend Series S at 1440p+ or unknown resolution without upscaling.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for(vram, Some(1081), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, None, "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, None, ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "unknown"), Some(("series-s", "default")));
+        }
+
+        // 7..11 GB: ultrawide > 1920x1080 pixels counts as heavy; native AA counts as unscaled.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for_ex(vram, Some((1920, 1080)), "off", ""), None);
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "off", ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((3440, 1080)), "off", ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "dlss", "quality"), None);
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "native"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "fsr", " Native "), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "xess", "NATIVE"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "quality"), None);
+        }
+
+        // >= 11 GB: no restriction.
+        for vram in [11.0, 12.0, 16.0, 24.0, f64::INFINITY] {
+            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), None);
+            assert_eq!(recommended_preset_for(vram, None, "off"), None);
+        }
+    }
+
+    #[test]
+    fn parse_resolution_handles_valid_and_edge_cases() {
+        assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_resolution("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_resolution("2560×1080"), Some((2560, 1080)));
+        assert_eq!(parse_resolution("2560×1440"), Some((2560, 1440)));
+        assert_eq!(parse_resolution("3840X2160"), Some((3840, 2160)));
+        assert_eq!(parse_resolution(" 1920 x 1080 "), Some((1920, 1080)));
+        for bad in [
+            "default",
+            "auto",
+            "Auto",
+            "",
+            "   ",
+            "0x1080",
+            "1920x0",
+            "0x0",
+            "-1920x1080",
+            "1920x-1080",
+            "1920",
+            "1920x1080x60",
+            "99999999999x1080",
+            "bad",
+        ] {
+            assert_eq!(parse_resolution(bad), None, "input={bad:?}");
+        }
+    }
+
+    #[test]
+    fn is_upscaler_active_normalizes_case_and_whitespace() {
+        for active in ["dlss", "DLSS", " dlss ", "fsr", " FSR ", "xess", "XeSS", "auto", "AUTO", "default", "Default"] {
+            assert!(is_upscaler_active(active, ""), "expected active for {active:?}");
+            assert!(is_upscaler_active(active, "quality"), "expected active for {active:?} quality");
+            assert!(!is_upscaler_active(active, "native"), "expected inactive for {active:?} native");
+            assert!(!is_upscaler_active(active, " Native "), "expected inactive for {active:?} Native");
+        }
+        for inactive in ["off", "OFF", " off ", "", "   ", "none", "taa", "unknown"] {
+            assert!(!is_upscaler_active(inactive, ""), "expected inactive for {inactive:?}");
+            assert!(!is_upscaler_active(inactive, "quality"), "expected inactive for {inactive:?} quality");
+        }
+    }
+
+    #[test]
+    fn check_preset_reports_status_fix_and_reason() {
+        // 6 GB: warn when console or texture detail does not match.
+        let f6 = Facts { vram_gb: 6.0, ..Facts::default() };
+        let warn6 = check_preset(&f6, "series-x", "default", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(warn6.status, Status::Warn);
+        assert_eq!(warn6.fix, Some("Apply recommended"));
+        assert!(warn6.detail.contains("6 GB"), "got: {}", warn6.detail);
+
+        let warn6_tex = check_preset(&f6, "series-s", "default", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(warn6_tex.status, Status::Warn);
+        assert_eq!(warn6_tex.fix, Some("Apply recommended"));
+
+        let ok6 = check_preset(&f6, "series-s", "2 levels down", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(ok6.status, Status::Ok);
+        assert_eq!(ok6.fix, None);
+
+        // 8 GB at 1440p without upscaling: warn with explicit reason.
+        let f8 = Facts { vram_gb: 8.0, ..Facts::default() };
+        let warn8 = check_preset(&f8, "series-x", "default", "2560x1440", "off", "").unwrap();
+        assert_eq!(warn8.status, Status::Warn);
+        assert_eq!(warn8.fix, Some("Apply recommended"));
+        assert!(warn8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", warn8.detail);
+
+        let ok8 = check_preset(&f8, "series-s", "default", "2560x1440", "off", "").unwrap();
+        assert_eq!(ok8.status, Status::Ok);
+        assert_eq!(ok8.fix, None);
+        assert!(ok8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", ok8.detail);
+
+        // 8 GB at ultrawide 2560x1080 without upscaling: warns with W×H format.
+        let warn8_uw = check_preset(&f8, "series-x", "default", "2560x1080", "off", "").unwrap();
+        assert_eq!(warn8_uw.status, Status::Warn);
+        assert!(warn8_uw.detail.contains("8 GB at 2560×1080 without upscaling"), "got: {}", warn8_uw.detail);
+
+        // 8 GB at 1440p with DLSS Native (DLAA): warns with explicit native AA reason.
+        let warn8_native = check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "native").unwrap();
+        assert_eq!(warn8_native.status, Status::Warn);
+        assert!(warn8_native.detail.contains("8 GB at 1440p with native AA"), "got: {}", warn8_native.detail);
+
+        // 8 GB with unknown resolution and no upscaler: omits resolution in reason.
+        let warn8_auto = check_preset(&f8, "series-x", "default", "default", "off", "").unwrap();
+        assert_eq!(warn8_auto.status, Status::Warn);
+        assert!(warn8_auto.detail.contains("8 GB without upscaling"), "got: {}", warn8_auto.detail);
+
+        // 8 GB at 1080p or with downscaling upscaler active: no check emitted.
+        assert!(check_preset(&f8, "series-x", "default", "1920x1080", "off", "").is_none());
+        assert!(check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "quality").is_none());
+
+        // 0 GB and >= 11 GB: no check emitted.
+        assert!(check_preset(&Facts { vram_gb: 0.0, ..Facts::default() }, "series-x", "default", "2560x1440", "off", "").is_none());
+        assert!(check_preset(&Facts { vram_gb: 11.0, ..Facts::default() }, "series-x", "default", "3840x2160", "off", "").is_none());
+    }
+
+    #[test]
+    fn ipc_pc_checks_deserializes_without_upscaler() {
+        #[derive(serde::Deserialize)]
+        struct PcChecksArgs {
+            console: String,
+            texture: String,
+            upscaler: Option<String>,
+            upscaler_mode: Option<String>,
+        }
+
+        let legacy: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default"}"#).unwrap();
+        assert_eq!(legacy.console, "series-x");
+        assert_eq!(legacy.texture, "default");
+        assert_eq!(legacy.upscaler, None);
+        assert_eq!(legacy.upscaler_mode, None);
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                legacy.upscaler.as_deref().unwrap_or(""),
+                legacy.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            Some(("series-s", "default"))
+        );
+
+        let null_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":null,"upscaler_mode":null}"#).unwrap();
+        assert_eq!(null_up.upscaler, None);
+        assert_eq!(null_up.upscaler_mode, None);
+
+        let with_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"quality"}"#).unwrap();
+        assert_eq!(with_up.upscaler.as_deref(), Some("dlss"));
+        assert_eq!(with_up.upscaler_mode.as_deref(), Some("quality"));
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                with_up.upscaler.as_deref().unwrap_or(""),
+                with_up.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            None
+        );
+
+        let native_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"native"}"#).unwrap();
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                native_up.upscaler.as_deref().unwrap_or(""),
+                native_up.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            Some(("series-s", "default"))
+        );
     }
 
     #[test]
