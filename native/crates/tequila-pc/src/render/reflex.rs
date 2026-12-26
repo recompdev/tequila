@@ -14,10 +14,11 @@
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
-//! frame generation goes by them. The pictures it makes it also shows, and paces them by the driver's sleep: that comes before every tick then, for one
-//! picture to a frame too, unless `LARP_SL_REFLEX_SLEEP` says `hold` or `0`. The driver itself is asked for nothing but what Streamline has no word for
-//! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
-//! there.
+//! frame generation goes by them. For one native generated picture to a frame (`2x`), we hold the ticks as in Tequila's `crates/larp-gpu/src/reflex.rs`
+//! and leave the driver's own low latency mode off behind Streamline (`LARP_SL_REFLEX_SLEEP=1` gives those ticks back to the driver). Where more than one
+//! picture is generated (`3x`/`4x`) or an unlocker is at work, Streamline paces the ticks with the driver's sleep unless `LARP_SL_REFLEX_SLEEP` says
+//! `hold` or `0`. The driver itself is asked for nothing but what Streamline has no word for (the card's clocks without the mode; the mode left off behind
+//! Streamline while we hold the ticks of a game with generated pictures), and need not be there.
 //!
 //! Where the driver has them and generates nothing, `LARP_REFLEX_CPU_SLEEP` says whether it holds them while the processor is the limit
 //! ([`super::cpubound`]): `auto` (without it) not, `always`, `never` at any time.
@@ -145,10 +146,10 @@ fn held_by(value: &str) -> Holder {
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
-/// presents; `paced`: Streamline shows those pictures, each at its time, and goes by the driver's sleep (two who hold one tick were in each other's way).
-fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool, paced: bool) -> bool {
+/// presents; `unlocked`: generated pictures are produced via an unlocker or INT8 FG package beyond what the driver natively offers.
+fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool, unlocked: bool) -> bool {
     let wanted = match holder {
-        Holder::Auto => each == 0 || each == 1 && useful && !paced,
+        Holder::Auto => each == 0 || each == 1 && useful && !unlocked,
         Holder::Hold => true,
         Holder::Driver | Holder::Nobody => false,
     };
@@ -269,10 +270,11 @@ fn meant() -> (u8, u32) {
     let mode = effective(WANTED.load(Relaxed), intel, dlss);
     let least = least(mode != OFF, each, dlss);
     let streamline = super::streamline::active();
+    let unlocked = dlss && super::generate::unlocked();
     let refresh = each == 0 && super::refresh::holds();
     let who = if mode == OFF {
         0
-    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), refresh, super::tickhold::given_up(), streamline && dlss) {
+    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), refresh, super::tickhold::given_up(), unlocked) {
         OWN
     } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
         PAUSED
@@ -761,10 +763,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_ticks_of_what_streamline_shows_are_the_drivers() {
-        let of = |holder, each| own_hold(holder, each, true, false, false, true);
-        assert!((1..=3).all(|each| !of(Holder::Auto, each) && !of(Holder::Driver, each) && !of(Holder::Nobody, each) && of(Holder::Hold, each)));
-        // (Its sleep is left out by nobody then.)
+    fn native_two_x_stays_held_while_mfg_and_unlocked_go_to_the_driver() {
+        let of = |holder, each, unlocked| own_hold(holder, each, true, false, false, unlocked);
+        // Native 2x (including through Streamline) uses our hold in Auto; 1/0 opt out.
+        assert!(of(Holder::Auto, 1, false) && of(Holder::Hold, 1, false));
+        assert!(!of(Holder::Driver, 1, false) && !of(Holder::Nobody, 1, false));
+        assert!(!own_hold(Holder::Auto, 1, false, false, false, false));
+        // Multi-frame generation (3x/4x) and unlocked DLSS-G stay with the driver in Auto.
+        assert!((2..=3).all(|each| !of(Holder::Auto, each, false) && !of(Holder::Driver, each, false) && !of(Holder::Nobody, each, false) && of(Holder::Hold, each, false)));
+        assert!(!of(Holder::Auto, 1, true) && of(Holder::Hold, 1, true));
+        // (Its sleep is left out by nobody when the driver paces generated frames.)
         assert!([Sleeps::Auto, Sleeps::Always, Sleeps::Never].into_iter().all(|s| !pauses(s, true, 1)));
     }
 
