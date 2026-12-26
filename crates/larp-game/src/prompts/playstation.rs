@@ -4,13 +4,14 @@
 //!
 //! A, B, X and Y keep their disc and the colour of their letters, which
 //! become cross, circle, square and triangle outlines about two thirds of
-//! the disc across. The shoulders and triggers become near-square tags in
-//! the frame's colour reading L1, R1, L2 and R2 in the host's font, in the
-//! colour of the title's letters, outlined in that colour where the icon
-//! has a shape to spare for it. The stick clicks read L3 and R3 in a
-//! plain disc. View becomes the touchpad, outlined in the colour of View's
-//! lines, and Menu the Options button, both silhouettes in the frame's
-//! colour with no disc, and the direction pad
+//! the disc across. The bumpers become wide caps with a flat top and large
+//! rounded bottom corners reading L1 and R1, and the triggers become arched
+//! domes with a flat bottom reading L2 and R2, in the host's semibold font,
+//! in the colour of the title's letters, outlined in that colour where the
+//! icon has a shape to spare for it. The stick clicks read L3 and R3 in an
+//! outlined disc. View becomes the touchpad, outlined in the colour of
+//! View's lines, and Menu the tilted DualSense Options button, both
+//! silhouettes in the frame's colour with no disc, and the direction pad
 //! four separate arrows, the pressed ones bright and the others dim. The
 //! sticks' directions keep their pictures.
 
@@ -46,32 +47,48 @@ const TRIANGLE_HEIGHT: f64 = 0.9;
 /// about 4% of the disc low.
 const TRIANGLE_RAISE: f64 = 0.11;
 /// The room of a stick click's L3 or R3, its width and height as shares of
-/// its plain disc.
-const STICK_LETTERING: [f64; 2] = [0.71, 0.46];
+/// its disc, and the band along the disc's inside edge when a spare shape
+/// is available to outline it.
+const STICK_LETTERING: [f64; 2] = [0.66, 0.46];
+const STICK_RING: f64 = 0.065;
 /// The touchpad, as shares of the frame: its top edge's width, its bottom
 /// edge's, its height, and how far its bottom edge bows down.
 const TOUCHPAD_TOP: f64 = 1.2;
 const TOUCHPAD_BOTTOM: f64 = 1.0;
 const TOUCHPAD_HEIGHT: f64 = 0.5;
 const TOUCHPAD_BOW: f64 = 0.06;
-/// The Options button, as shares of the frame: a pill (its width and
-/// height) under three short lines (their width, thickness and the gap
-/// between them, and the gap above the pill), all about a capital letter
-/// of the title's text tall.
-const OPTIONS_PILL: [f64; 2] = [0.32, 0.544];
-const OPTIONS_LINES: [f64; 3] = [0.48, 0.096, 0.08];
-const OPTIONS_GAP: f64 = 0.112;
-/// A shoulder's tag: its height as a multiple of the title's lettering's
-/// (the lettering is 56% of the tag), its width as a share of its height,
-/// its corners' radius as a share of its height, and the room of its
-/// lettering as shares of its width and height.
-const TAG_HEIGHT: f64 = 1.0 / 0.56;
-const TAG_WIDTH: f64 = 1.2;
-const TAG_CORNER: f64 = 0.2;
-const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
-/// How much larger a bumper's tag is than a trigger's: as tall as a
-/// capital letter of the title's text beside it.
+/// The DualSense Options button, as shares of the frame: a tilted pill
+/// (its width and height) under three short lines (their width, thickness
+/// and the gap between them, and the gap above the pill), plus the pill's
+/// clockwise tilt angle.
+const OPTIONS_PILL: [f64; 2] = [0.30, 0.58];
+const OPTIONS_LINES: [f64; 3] = [0.38, 0.08, 0.065];
+const OPTIONS_GAP: f64 = 0.085;
+const OPTIONS_TILT: f64 = 15.0_f64.to_radians();
+/// A bumper's cap (L1/R1): a flat top edge and large rounded bottom corners.
+/// Its height scales from the title's lettering and [`BUMPER_TAG`] to match
+/// the height of a capital letter of the title's text beside it; its width
+/// and corner radii are shares of its height, and its lettering is lifted
+/// slightly into the wide upper half above the curved bottom.
+const BUMPER_HEIGHT: f64 = 1.0 / 0.56;
 const BUMPER_TAG: f64 = 1.5;
+const BUMPER_WIDTH: f64 = 1.30;
+const BUMPER_TOP_CORNER: f64 = 0.08;
+const BUMPER_BOTTOM_CORNER: f64 = 0.42;
+const BUMPER_RING: f64 = 0.06;
+const BUMPER_LETTERING: [f64; 2] = [0.68, 0.52];
+const BUMPER_LETTER_LIFT: f64 = 0.03;
+/// A trigger's dome (L2/R2): a large smooth rounded top arch and a flat
+/// bottom edge with small bottom corners, sized to fill the hold ring like
+/// the PS5 prompts. Its lettering is shifted slightly down into the wide
+/// lower belly below the top arch.
+const TRIGGER_HEIGHT: f64 = 1.0 / 0.50;
+const TRIGGER_WIDTH: f64 = 1.04;
+const TRIGGER_TOP_CORNER: f64 = 0.42;
+const TRIGGER_BOTTOM_CORNER: f64 = 0.08;
+const TRIGGER_RING: f64 = 0.06;
+const TRIGGER_LETTERING: [f64; 2] = [0.66, 0.46];
+const TRIGGER_LETTER_DROP: f64 = 0.04;
 /// The direction pad's arrows, as shares of the icon's cell: how far each
 /// reaches from the middle (each 40% of the cell long), its width, and the
 /// gap from the middle to its point; the pressed arrows' colour and the
@@ -361,36 +378,102 @@ fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>>
     vec![outline, reversed(shrunk)]
 }
 
-/// The width of the band along the edge of a tag or the touchpad, drawn in
-/// a shape the icon no longer needs, as the title's own pictures have a
-/// thin edge: as a share of the tag's height and of the frame.
-const TAG_RING: f64 = 0.09;
+/// The width of the band along the edge of the touchpad, drawn in a shape
+/// the icon no longer needs, as the title's own pictures have a thin edge:
+/// as a share of the frame.
 const TOUCHPAD_RING: f64 = 0.06;
+
+/// A filled box around `middle`, `half` its width and height, with
+/// independent circular corner radii `top_radius` and `bottom_radius`;
+/// clockwise. Each non-zero 90° corner uses two 45° quadratic Bézier curves
+/// so large arch radii remain smooth circular arcs.
+fn asymmetric_box(
+    middle: Twips,
+    half: [f64; 2],
+    top_radius: f64,
+    bottom_radius: f64,
+) -> Contour<Twips> {
+    let [x, y] = middle;
+    let [hw, hh] = [half[0].max(0.0), half[1].max(0.0)];
+    let (left, right, top, bottom) = (x - hw, x + hw, y - hh, y + hh);
+    let mut tr = top_radius.max(0.0).min(hw).min(hh * 2.0);
+    let mut br = bottom_radius.max(0.0).min(hw).min(hh * 2.0);
+    if tr + br > hh * 2.0 && tr + br > 0.0 {
+        let fit = (hh * 2.0) / (tr + br);
+        tr *= fit;
+        br *= fit;
+    }
+    let k = (TAU / 16.0).tan();
+    let s = FRAC_1_SQRT_2;
+    let start = [left + tr, top];
+    let mut edges = Vec::with_capacity(12);
+    if right - tr > left + tr {
+        edges.push(Edge::Line([right - tr, top]));
+    }
+    if tr > 0.0 {
+        let (cx, cy) = (right - tr, top + tr);
+        edges.push(Edge::Curve {
+            control: [cx + tr * k, top],
+            to: [cx + tr * s, cy - tr * s],
+        });
+        edges.push(Edge::Curve {
+            control: [right, cy - tr * k],
+            to: [right, cy],
+        });
+    }
+    if bottom - br > top + tr {
+        edges.push(Edge::Line([right, bottom - br]));
+    }
+    if br > 0.0 {
+        let (cx, cy) = (right - br, bottom - br);
+        edges.push(Edge::Curve {
+            control: [right, cy + br * k],
+            to: [cx + br * s, cy + br * s],
+        });
+        edges.push(Edge::Curve {
+            control: [cx + br * k, bottom],
+            to: [cx, bottom],
+        });
+    }
+    if left + br < right - br {
+        edges.push(Edge::Line([left + br, bottom]));
+    }
+    if br > 0.0 {
+        let (cx, cy) = (left + br, bottom - br);
+        edges.push(Edge::Curve {
+            control: [cx - br * k, bottom],
+            to: [cx - br * s, cy + br * s],
+        });
+        edges.push(Edge::Curve {
+            control: [left, cy + br * k],
+            to: [left, cy],
+        });
+    }
+    if top + tr < bottom - br {
+        edges.push(Edge::Line([left, top + tr]));
+    }
+    if tr > 0.0 {
+        let (cx, cy) = (left + tr, top + tr);
+        edges.push(Edge::Curve {
+            control: [left, cy - tr * k],
+            to: [cx - tr * s, cy - tr * s],
+        });
+        edges.push(Edge::Curve {
+            control: [cx - tr * k, top],
+            to: start,
+        });
+    }
+    Contour { start, edges }
+}
 
 /// A filled box around `middle`, `half` its width and height, its corners
 /// rounded by `radius`; clockwise.
 fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
-    let [x, y] = middle;
-    let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
-    let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
-    let start = [left + radius, top];
-    Contour {
-        start,
-        edges: vec![
-            Edge::Line([right - radius, top]),
-            corner([right, top], [right, top + radius]),
-            Edge::Line([right, bottom - radius]),
-            corner([right, bottom], [right - radius, bottom]),
-            Edge::Line([left + radius, bottom]),
-            corner([left, bottom], [left, bottom - radius]),
-            Edge::Line([left, top + radius]),
-            corner([left, top], start),
-        ],
-    }
+    asymmetric_box(middle, half, radius, radius)
 }
 
-/// The Options button around `middle`, in a frame `frame` across: three
-/// short lines over a small upright pill.
+/// The DualSense Options button around `middle`, in a frame `frame` across:
+/// three short lines over a small upright pill tilted clockwise.
 fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
     let [x, y] = middle;
     let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
@@ -412,11 +495,18 @@ fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
         })
         .collect();
     let pill_middle = [x, top + lines + OPTIONS_GAP * frame + pill_height / 2.0];
-    contours.push(rounded_box(
+    let (sin, cos) = OPTIONS_TILT.sin_cos();
+    let [mx, my] = pill_middle;
+    let pill = rounded_box(
         pill_middle,
         [pill_width / 2.0, pill_height / 2.0],
         pill_width / 2.0,
-    ));
+    )
+    .map(|[px, py]| {
+        let (dx, dy) = (px - mx, py - my);
+        [mx + dx * cos - dy * sin, my + dx * sin + dy * cos]
+    });
+    contours.push(pill);
     contours
 }
 
@@ -516,28 +606,57 @@ fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
         .collect()
 }
 
-/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall
-/// and no larger than the frame, then `scale` times that; and the room of
-/// the lettering on it; and the tag drawn in by [`TAG_RING`] of its height,
-/// for a band along its edge.
-fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
-    let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
-    let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
-    let [width, height] = [width * scale, height * scale];
+/// A bumper's cap (flat top, large rounded bottom corners) in the middle of
+/// `frame`, for lettering `letters` tall and no larger than the frame, then
+/// scaled by [`BUMPER_TAG`]; the room of the lettering on it (shifted up
+/// slightly); and the cap drawn in by [`BUMPER_RING`] of its height.
+fn bumper_cap(frame: Room, letters: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
+    let height = (letters * BUMPER_HEIGHT).min(frame[3] - frame[1]);
+    let width = (height * BUMPER_WIDTH).min(frame[2] - frame[0]);
+    let [width, height] = [width * BUMPER_TAG, height * BUMPER_TAG];
     let [x, y] = middle(frame);
-    let corner = height * TAG_CORNER;
-    let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], corner);
-    let band = height * TAG_RING;
-    let shrunk = rounded_box(
+    let top_corner = height * BUMPER_TOP_CORNER;
+    let bottom_corner = height * BUMPER_BOTTOM_CORNER;
+    let box_ = asymmetric_box([x, y], [width / 2.0, height / 2.0], top_corner, bottom_corner);
+    let band = height * BUMPER_RING;
+    let shrunk = asymmetric_box(
         [x, y],
         [width / 2.0 - band, height / 2.0 - band],
-        (corner - band).max(0.0),
+        (top_corner - band).max(0.0),
+        (bottom_corner - band).max(0.0),
     );
     let [w, h] = [
-        width * TAG_LETTERING[0] / 2.0,
-        height * TAG_LETTERING[1] / 2.0,
+        width * BUMPER_LETTERING[0] / 2.0,
+        height * BUMPER_LETTERING[1] / 2.0,
     ];
-    (box_, [x - w, y - h, x + w, y + h], shrunk)
+    let cy = y - height * BUMPER_LETTER_LIFT;
+    (box_, [x - w, cy - h, x + w, cy + h], shrunk)
+}
+
+/// A trigger's dome (large rounded top arch, flat bottom) in the middle of
+/// `frame`, for lettering `letters` tall and no larger than the frame; the
+/// room of the lettering on it (shifted down slightly); and the dome drawn
+/// in by [`TRIGGER_RING`] of its height.
+fn trigger_cap(frame: Room, letters: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
+    let height = (letters * TRIGGER_HEIGHT).min(frame[3] - frame[1]);
+    let width = (height * TRIGGER_WIDTH).min(frame[2] - frame[0]);
+    let [x, y] = middle(frame);
+    let top_corner = height * TRIGGER_TOP_CORNER;
+    let bottom_corner = height * TRIGGER_BOTTOM_CORNER;
+    let box_ = asymmetric_box([x, y], [width / 2.0, height / 2.0], top_corner, bottom_corner);
+    let band = height * TRIGGER_RING;
+    let shrunk = asymmetric_box(
+        [x, y],
+        [width / 2.0 - band, height / 2.0 - band],
+        (top_corner - band).max(0.0),
+        (bottom_corner - band).max(0.0),
+    );
+    let [w, h] = [
+        width * TRIGGER_LETTERING[0] / 2.0,
+        height * TRIGGER_LETTERING[1] / 2.0,
+    ];
+    let cy = y + height * TRIGGER_LETTER_DROP;
+    (box_, [x - w, cy - h, x + w, cy + h], shrunk)
 }
 
 /// How light a colour looks, 0 to 255 (the sRGB weights, alpha left out).
@@ -611,15 +730,22 @@ fn redrawn(
             let disc = stick_disc.unwrap_or(across);
             let [width, height] = STICK_LETTERING.map(|share| share * disc / 2.0);
             let room = [x - width, y - height, x + width, y + height];
+            let outer = circle([x, y], disc / 2.0, true);
+            let inner = circle([x, y], (disc / 2.0 - disc * STICK_RING).max(0.0), true);
+            let outline = ring(outer.clone(), &inner);
             let mut bodies = vec![
-                gfx::shape(
-                    back,
-                    frame_rgba,
-                    &rounded(&[circle([x, y], disc / 2.0, true)]),
-                )?,
+                gfx::shape(back, frame_rgba, &rounded(&[outer]))?,
                 drawn(&lettering(text, glyphs, room)?.concat())?,
             ];
-            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            let mut spare = shapes[1..shapes.len() - 1].iter();
+            if let Some(&shape) = spare.next() {
+                bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
+            }
+            bodies.extend(
+                spare
+                    .map(|&shape| gfx::shape(shape, rgba, &[]))
+                    .collect::<Option<Vec<_>>>()?,
+            );
             bodies
         }
         Redraw::Touchpad => {
@@ -661,7 +787,7 @@ fn redrawn(
             bodies
         }
         Redraw::Bumper(text) => {
-            let (tag, room, shrunk) = tag(frame, room[3] - room[1], BUMPER_TAG);
+            let (tag, room, shrunk) = bumper_cap(frame, room[3] - room[1]);
             let outline = ring(tag.clone(), &shrunk);
             let mut bodies = vec![
                 gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
@@ -685,7 +811,7 @@ fn redrawn(
             let mut pair = [(next, other, other_rgba), (front, room, rgba)];
             pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
             let letters = other[3].max(room[3]) - other[1].min(room[1]);
-            let (tag, room, shrunk) = tag(frame, letters, 1.0);
+            let (tag, room, shrunk) = trigger_cap(frame, letters);
             let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
             let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
             // The title's trigger is a black outline (the back shape), a white body (the
@@ -788,8 +914,9 @@ pub(crate) mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
-        rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        Redraw, Symbol, Twips, arrow, bumper_cap, inset, options, playstation, polygon, redraw,
+        ring, rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, trigger_cap,
+        turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -1003,19 +1130,63 @@ pub(crate) mod tests {
 
         let disc = look(&redrawn, click - 2).unwrap();
         let label = look(&redrawn, click).unwrap();
-        // The frame becomes a plain disc as large as the sticks' own icons'
+        // The frame becomes an outlined disc as large as the sticks' own icons'
         // (its curves stay inside), in the frame's colour, around the
         // title's letter.
         let point = |x, y| Point { x, y };
         assert_eq!((disc.low, disc.high), (point(0, 0), point(1280, 1280)));
         assert_eq!(disc.rgba, Some(WHITE));
-        // "L3", two half-em squares 1.1 ems wide, fill the 909 twips (71%
+        // "L3", two half-em squares 1.1 ems wide, fill the 845 twips (66%
         // of the disc) of its room, around the disc's middle.
-        assert_eq!((label.low.x, label.high.x), (186, 1094));
+        assert_eq!((label.low.x, label.high.x), (218, 1062));
         assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        // The shape between (the click's arrow tabs) goes.
-        let tabs = look(&redrawn, click - 1).unwrap();
-        assert_eq!((tabs.low, tabs.high), (point(0, 0), point(0, 0)));
+        // The first shape between outlines the disc in the letters' colour,
+        // along its inside edge.
+        let outline = look(&redrawn, click - 1).unwrap();
+        assert_eq!(outline.rgba, Some(LETTERS));
+        assert_eq!((outline.low, outline.high), (disc.low, disc.high));
+    }
+
+    #[test]
+    fn a_five_shape_stick_click_outlines_the_disc_and_clears_extra_shapes() {
+        use PadControl as C;
+        let mut icons = known_icons();
+        let stick = icons
+            .iter_mut()
+            .find(|(number, _)| controls(*number) == Some(&[C::LeftStick][..]))
+            .unwrap();
+        let first = stick.1[0];
+        stick.1 = vec![first, first + 1, first + 2, first + 3, first + 4];
+        let fixture = icon_movie(&icons);
+        let bodies: Vec<_> = icons
+            .iter()
+            .flat_map(|(_, shapes)| {
+                let last = shapes.len() - 1;
+                shapes.iter().enumerate().map(move |(at, &shape)| match at {
+                    0 => solid(shape, WHITE, [0, 0, 1280, 1280]),
+                    _ if at == last => solid(shape, LETTERS, [440, 320, 840, 960]),
+                    _ => solid(shape, LETTERS, [100, 100, 1180, 1180]),
+                })
+            })
+            .collect();
+        let original = Movie::parse(&fixture)
+            .unwrap()
+            .replace_shapes(&bodies)
+            .unwrap();
+
+        let redrawn = playstation(&original, &square).unwrap();
+
+        let disc = look(&redrawn, first).unwrap();
+        let outline = look(&redrawn, first + 1).unwrap();
+        assert_eq!(outline.rgba, Some(LETTERS));
+        assert_eq!((outline.low, outline.high), (disc.low, disc.high));
+        for extra in [first + 2, first + 3] {
+            let gone = look(&redrawn, extra).unwrap();
+            assert_eq!(
+                (gone.low, gone.high),
+                (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
+            );
+        }
     }
 
     #[test]
@@ -1026,15 +1197,15 @@ pub(crate) mod tests {
         let tag = look(&redrawn, bumper - 2).unwrap();
         let label = look(&redrawn, bumper).unwrap();
 
-        // The letter was 640 twips tall, so a trigger's tag would be 1143
-        // tall and 1280 wide (the frame's width). A bumper's is half as large
-        // again, in the frame's colour, with the lettering inside it in the
-        // letters' colour.
+        // The letter was 640 twips tall, so the bumper height is 1143 * 1.5
+        // (1714) and its width is 1.30 of that (min-clamped to frame width 1280
+        // before scaling, giving 1920 wide).
         assert_eq!((tag.low.x, tag.high.x), (-320, 1600));
         assert_eq!((tag.low.y, tag.high.y), (-217, 1497));
         assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
         assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
-        assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
+        // Lifted slightly above the cap's middle (y = 640).
+        assert!(label.low.y + label.high.y < 2 * 640);
         // The shape between outlines the tag in the letters' colour, along
         // its inside edge, so no larger than the tag.
         let outline = look(&redrawn, bumper - 1).unwrap();
@@ -1149,12 +1320,65 @@ pub(crate) mod tests {
         let right = look(&redrawn, trigger).unwrap();
 
         // "L" in the left letter's shape and "2" in the right one's, both
-        // on the tag and around its middle.
+        // on the tag and shifted slightly below its middle.
         assert!(tag.low.x <= left.low.x && left.high.x < right.low.x);
         assert!(right.high.x <= tag.high.x);
         for drawn in [left, right] {
-            assert!((drawn.low.y + drawn.high.y - 2 * 640).abs() <= 1);
+            assert!(drawn.low.y + drawn.high.y > 2 * 640);
+            assert!(drawn.low.y > tag.low.y && drawn.high.y < tag.high.y);
         }
+    }
+
+    #[test]
+    fn trigger_dome_is_arched_at_top_and_flat_at_bottom() {
+        let (dome, room, _) = trigger_cap([0.0, 0.0, 1280.0, 1280.0], 500.0);
+        let pts = through(&dome);
+        let (min_y, max_y) = extent(std::slice::from_ref(&dome));
+        let top_band: Vec<f64> = pts
+            .iter()
+            .filter(|p| p[1] <= min_y + 1.0)
+            .map(|p| p[0])
+            .collect();
+        let bot_band: Vec<f64> = pts
+            .iter()
+            .filter(|p| p[1] >= max_y - 1.0)
+            .map(|p| p[0])
+            .collect();
+        let top_span = top_band.iter().copied().fold(f64::MIN, f64::max)
+            - top_band.iter().copied().fold(f64::MAX, f64::min);
+        let bot_span = bot_band.iter().copied().fold(f64::MIN, f64::max)
+            - bot_band.iter().copied().fold(f64::MAX, f64::min);
+        assert!(top_span < bot_span * 0.4, "top={top_span} bot={bot_span}");
+        // Lettering sits slightly below the dome's vertical centre.
+        assert!((room[1] + room[3]) / 2.0 > 640.0);
+        assert!(turning(&through(&dome)) > 0.0);
+        assert!(gfx::shape(1, WHITE, &rounded(&[dome])).is_some());
+    }
+
+    #[test]
+    fn bumper_cap_is_flat_at_top_and_rounded_at_bottom() {
+        let (cap, room, _) = bumper_cap([0.0, 0.0, 1280.0, 1280.0], 500.0);
+        let pts = through(&cap);
+        let (min_y, max_y) = extent(std::slice::from_ref(&cap));
+        let top_band: Vec<f64> = pts
+            .iter()
+            .filter(|p| p[1] <= min_y + 1.0)
+            .map(|p| p[0])
+            .collect();
+        let bot_band: Vec<f64> = pts
+            .iter()
+            .filter(|p| p[1] >= max_y - 1.0)
+            .map(|p| p[0])
+            .collect();
+        let top_span = top_band.iter().copied().fold(f64::MIN, f64::max)
+            - top_band.iter().copied().fold(f64::MAX, f64::min);
+        let bot_span = bot_band.iter().copied().fold(f64::MIN, f64::max)
+            - bot_band.iter().copied().fold(f64::MAX, f64::min);
+        assert!(bot_span < top_span * 0.6, "top={top_span} bot={bot_span}");
+        // Lettering sits slightly above the cap's vertical centre.
+        assert!((room[1] + room[3]) / 2.0 < 640.0);
+        assert!(turning(&through(&cap)) > 0.0);
+        assert!(gfx::shape(1, WHITE, &rounded(&[cap])).is_some());
     }
 
     #[test]
@@ -1216,11 +1440,11 @@ pub(crate) mod tests {
 
         let button = look(&redrawn, menu - 2).unwrap();
 
-        // Three lines 48% of the frame wide over a pill 32% wide, all 110%
-        // of the frame tall around its middle, in the frame's colour.
+        // Three lines 38% of the frame wide over a tilted pill 30% wide and
+        // 58% tall, centred around the frame's middle, in the frame's colour.
         assert_eq!(button.rgba, Some(WHITE));
-        assert_eq!((button.low.x, button.high.x), (333, 947));
-        assert_eq!((button.low.y, button.high.y), (-67, 1347));
+        assert!(button.low.x > 360 && button.high.x < 920);
+        assert!(button.low.y > -40 && button.high.y < 1320);
         for gone in [menu - 1, menu] {
             let gone = look(&redrawn, gone).unwrap();
             assert_eq!(
@@ -1228,7 +1452,24 @@ pub(crate) mod tests {
                 (Point { x: 0, y: 0 }, Point { x: 0, y: 0 })
             );
         }
-        assert_eq!(options([0.0; 2], 1000.0).len(), 4);
+        let contours = options([0.0; 2], 1000.0);
+        assert_eq!(contours.len(), 4);
+        let pill = &contours[3];
+        assert!(turning(&through(pill)) > 0.0);
+        assert!(gfx::shape(1, WHITE, &rounded(std::slice::from_ref(pill))).is_some());
+        let pill_pts: Vec<Twips> = pill.points().collect();
+        let top_pt = pill_pts
+            .iter()
+            .copied()
+            .min_by(|a, b| a[1].total_cmp(&b[1]))
+            .unwrap();
+        let bot_pt = pill_pts
+            .iter()
+            .copied()
+            .max_by(|a, b| a[1].total_cmp(&b[1]))
+            .unwrap();
+        assert!(top_pt[0] > 0.0, "top should lean right: {top_pt:?}");
+        assert!(bot_pt[0] < 0.0, "bottom should lean left: {bot_pt:?}");
     }
 
     #[test]

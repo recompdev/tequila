@@ -425,7 +425,10 @@ fn redrawn(
             return Ok(None);
         }
     }
-    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+    let glyph = |character| match style {
+        Style::KeyCaps => fonts.get_or_init(Fonts::open).glyph(character),
+        Style::PlayStation => fonts.get_or_init(Fonts::open).playstation_glyph(character),
+    };
     let warning = match style.redraw(original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
