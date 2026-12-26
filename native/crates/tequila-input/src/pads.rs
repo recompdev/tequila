@@ -131,6 +131,16 @@ pub(crate) fn read(xbox: &mut [Option<PadState>; PADS]) -> [Option<PadState>; PA
     places
 }
 
+/// Clears any held SDL3/XInput rumble on `place`, bypassing `impulse::grip` so
+/// SDL3's resend loop stops fighting `Windows.Gaming.Input` after takeover.
+pub(crate) fn clear_host_rumble(place: usize) {
+    if sdl::active() {
+        sdl::rumble(place, Motors::NONE);
+    } else {
+        xinput::rumble(place, Motors::NONE);
+    }
+}
+
 /// Turns the motors of the pad in a place. This can take a while.
 pub(crate) fn rumble(place: usize, motors: Motors) {
     if impulse::grip(place, motors) {

@@ -71,6 +71,27 @@ pub(super) struct Guard {
     _renamed: Option<imp::Renamed>,
 }
 
+/// Temporarily shows the main module at `target_path` (both `FullDllName` and
+/// `BaseDllName`) until the returned [`Guard`] is dropped. Used so classic
+/// mods loaded from `<tequila_root>` resolve sibling `plugins/`, `scripts/`,
+/// and `mods/` folders via `GetModuleFileNameW(NULL)` instead of `native\`.
+pub(super) fn apply_path(target_path: &std::path::Path) -> Guard {
+    #[cfg(windows)]
+    {
+        let base_name = target_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if base_name.is_empty() {
+            return Guard { _renamed: None };
+        }
+        let renamed = imp::rename_main_module_path(target_path, &base_name);
+        Guard { _renamed: renamed }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_path;
+        Guard {}
+    }
+}
+
 /// Shows the main module as `LARP_HOST_NAME` when that is set and usable.
 ///
 /// (A proxy reads its host's name once, when it loads.)
@@ -206,6 +227,27 @@ mod imp {
         base: UnicodeString,
     }
 
+    /// Shows the main module at `full_path` with base name `base_name`, until
+    /// this is dropped.
+    pub fn rename_main_module_path(full_path: &std::path::Path, base_name: &str) -> Option<Renamed> {
+        use std::os::windows::ffi::OsStrExt;
+        let _lock = LoaderLock::take()?;
+        let full_wide: Vec<u16> = full_path.as_os_str().encode_wide().collect();
+        let base_wide: Vec<u16> = base_name.encode_utf16().collect();
+        // SAFETY: the loader lock is held; the entry's strings are its own
+        // UNICODE_STRINGs. The new buffers are leaked so readers never see freed memory.
+        unsafe {
+            let entry = main_entry()?;
+            let full_at = entry.add(ENTRY_FULL_NAME) as *mut UnicodeString;
+            let base_at = entry.add(ENTRY_BASE_NAME) as *mut UnicodeString;
+            let full = *full_at;
+            let base = *base_at;
+            full_at.write(leaked(full_wide));
+            base_at.write(leaked(base_wide));
+            Some(Renamed { entry, full, base })
+        }
+    }
+
     /// Shows the main module as `name` (same folder). `None` when its loader
     /// entry is not found.
     pub fn rename_main_module(name: &str) -> Option<Renamed> {
@@ -285,15 +327,35 @@ mod tests {
         String::from_utf16_lossy(&buf[..n as usize])
     }
 
+    #[cfg(windows)]
+    fn peb_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// What a mod reads in `DllMain`, while renamed and after.
     #[cfg(windows)]
     #[test]
     fn module_file_name_follows_and_comes_back() {
+        let _guard = peb_test_lock();
         let before = module_file_name();
         let folder = &before[..before.rfind('\\').map_or(0, |i| i + 1)];
         {
             let _renamed = rename_main_module("tequila-host-test.exe").expect("main module entry");
             assert_eq!(module_file_name(), format!("{folder}tequila-host-test.exe"));
+        }
+        assert_eq!(module_file_name(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_path_redirects_full_path_and_restores() {
+        let _lock = peb_test_lock();
+        let before = module_file_name();
+        let fake = std::path::Path::new(r"C:\tequila-compat-test\tequila.exe");
+        {
+            let _guard = apply_path(fake);
+            assert_eq!(module_file_name(), r"C:\tequila-compat-test\tequila.exe");
         }
         assert_eq!(module_file_name(), before);
     }

@@ -4,10 +4,20 @@
 //! The folder is managed with `larp-modman` (`tequila-mods`, the launcher): `load-order.txt` in a mods folder sets the order, the mods in `disabled\`
 //! are reported and never loaded, and `all-off.txt` turns mods off.
 //!
-//! A `winmm.dll` proxy beside `tequila.exe`, one folder up from this program,
-//! is loaded by its full path before them ([`load_winmm`]).
+//! A classic drop-in proxy beside `tequila.exe` (`xinput1_4.dll`, `winmm.dll`, `dinput8.dll`, `version.dll`), one folder up from this program,
+//! is loaded by its full path before them ([`load_root_proxies`]).
 //! `LARP_HOST_NAME=<file name>` ([`host_name`]): the main module goes by that
 //! name while all of this loads.
+//!
+//! Classic-to-Native mod compatibility:
+//! - Registered DLL search directories include `<tequila_root>` and every active mods folder via `AddDllDirectory`.
+//! - When loading mods from `<tequila_root>` (not `native\`), `PEB.Ldr` `FullDllName` is temporarily redirected to `<tequila_root>\tequila.exe`
+//!   (`LARP_MOD_COMPAT_PATH=0` disables; `LARP_HOST_NAME` always takes precedence).
+//! - If VISE (`vise_core.dll`) is loaded or present beside `<tequila_root>\tequila.exe`, hands it the mapped HUSTLER2 `(base, mapped_size_of_image)`
+//!   via `vise_core_set_game_image` (and calls `vise_core_bootstrap` when loaded directly without `xinput1_4.dll`).
+//! - When VISE is NOT present and non-VISE classic mods are about to load, `LARP_MOD_PE_COMPAT` (default `auto`) restores the
+//!   original title `OptionalHeader.SizeOfImage` and `AddressOfEntryPoint` in memory so classic 1.0.2.1 scanners match the native process.
+//!   (`LARP_MOD_PE_COMPAT=1` forces; `LARP_MOD_PE_COMPAT=0` disables.)
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
@@ -32,6 +42,9 @@ static LOADED: OnceLock<Vec<String>> = OnceLock::new();
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// Classic drop-in proxy DLLs beside root `tequila.exe` (one folder above `native\`).
+const ROOT_PROXIES: &[&str] = &["xinput1_4.dll", "winmm.dll", "dinput8.dll", "version.dll"];
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -51,28 +64,329 @@ enum ModEvent {
     Summary { loaded: usize, failed: usize, disabled: usize },
 }
 
+/// Case-insensitive path comparison helper on Windows/other OS.
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+
+impl PathEqIgnoreCase for Path {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.as_os_str().to_string_lossy().eq_ignore_ascii_case(&other.as_os_str().to_string_lossy())
+    }
+}
+
+fn compat_path_enabled() -> bool {
+    !std::env::var("LARP_MOD_COMPAT_PATH").is_ok_and(|v| asks_off(&v))
+}
+
+fn should_patch_pe_compat(env_val: Option<&str>, vise_present: bool) -> bool {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !vise_present,
+    }
+}
+
 #[cfg(windows)]
-fn load_library(path: &Path) -> Result<(), u32> {
+fn process_base() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: returns the process's own main module handle without adding a reference.
+    unsafe { GetModuleHandleW(std::ptr::null()) as usize }
+}
+
+#[cfg(not(windows))]
+fn process_base() -> usize {
+    0
+}
+
+#[cfg(windows)]
+fn without_load_dialogs<T>(load: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
+    const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+    const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+        fn GetThreadErrorMode() -> u32;
+        fn SetThreadErrorMode(new_mode: u32, old_mode: *mut u32) -> i32;
+    }
+
+    struct RestoreErrorMode(u32);
+    impl Drop for RestoreErrorMode {
+        fn drop(&mut self) {
+            // SAFETY: restores the mode saved on this thread.
+            unsafe {
+                let _ = SetThreadErrorMode(self.0, std::ptr::null_mut());
+            }
+        }
+    }
+
+    let mut previous = 0u32;
+    // SAFETY: valid thread error-mode flags and live out pointer.
+    unsafe {
+        let mode = GetThreadErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX;
+        if SetThreadErrorMode(mode, &mut previous) == 0 {
+            return Err(GetLastError());
+        }
+    }
+    let _restore = RestoreErrorMode(previous);
+    load()
+}
+
+#[cfg(windows)]
+fn add_dll_dir(dir: &Path) {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
-        fn GetLastError() -> u32;
+        fn AddDllDirectory(new_directory: *const u16) -> *mut std::ffi::c_void;
     }
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: a NUL-terminated UTF-16 path; the module stays loaded for the process.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if handle.is_null() {
-        // SAFETY: plain query of this thread's last error.
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(())
+    if !dir.is_dir() {
+        return;
+    }
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 directory path; cookie is intentionally leaked for process lifetime.
+    let cookie = unsafe { AddDllDirectory(wide.as_ptr()) };
+    if !cookie.is_null() {
+        tracing::debug!(dir = %dir.display(), "mods: registered DLL search directory");
     }
 }
 
 #[cfg(not(windows))]
-fn load_library(_path: &Path) -> Result<(), u32> {
+fn add_dll_dir(_dir: &Path) {}
+
+#[cfg(windows)]
+fn load_library_ex(path: &Path) -> Result<(), u32> {
+    use std::os::windows::ffi::OsStrExt;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+    const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    without_load_dialogs(|| {
+        // First try modern search dirs (DLL dir + AddDllDirectory folders + System32).
+        // SAFETY: NUL-terminated UTF-16 path; module stays loaded for the process.
+        let handle = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        };
+        if !handle.is_null() {
+            return Ok(());
+        }
+        // Fallback to LOAD_WITH_ALTERED_SEARCH_PATH for legacy DLLs expecting standard search order.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+        if handle.is_null() {
+            // SAFETY: plain query of this thread's last error.
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn load_library_ex(_path: &Path) -> Result<(), u32> {
     Err(0)
+}
+
+/// Reads the mapped PE header's `OptionalHeader.SizeOfImage` from `base`.
+fn mapped_image_size(base: usize) -> Option<u64> {
+    // SAFETY: `base` is the mapped PE module image of this process.
+    unsafe {
+        let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
+        let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let size_of_image = u32::from_le_bytes(head.get(e_lfanew + 0x50..e_lfanew + 0x54)?.try_into().ok()?);
+        Some(u64::from(size_of_image))
+    }
+}
+
+/// Patches the in-memory PE optional header's `SizeOfImage` and `AddressOfEntryPoint`
+/// in `head` (at least 0x400 bytes) to match the original title PE.
+fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_entry_rva: u32) -> Result<(), String> {
+    let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+    let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+    if sig != b"PE\0\0" {
+        return Err("missing PE signature".into());
+    }
+    let entry_off = e_lfanew + 0x28;
+    let size_off = e_lfanew + 0x50;
+    if size_off + 4 > head.len() {
+        return Err("OptionalHeader out of bounds".into());
+    }
+    head[entry_off..entry_off + 4].copy_from_slice(&original_entry_rva.to_le_bytes());
+    head[size_off..size_off + 4].copy_from_slice(&original_size_of_image.to_le_bytes());
+    Ok(())
+}
+
+/// Patches only the in-memory PE optional header's `SizeOfImage` in `head`
+/// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
+/// advertised image bounds after mod loaders finish scanning.
+fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
+    let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+    let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+    if sig != b"PE\0\0" {
+        return Err("missing PE signature".into());
+    }
+    let size_off = e_lfanew + 0x50;
+    if size_off + 4 > head.len() {
+        return Err("OptionalHeader out of bounds".into());
+    }
+    head[size_off..size_off + 4].copy_from_slice(&size_of_image.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn patch_pe_header_compat(base: usize, original_size_of_image: u32, original_entry_rva: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0u32;
+    // SAFETY: first page of the mapped main module image; restored immediately after editing two u32 fields.
+    unsafe {
+        if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
+        }
+        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+        let res = patch_pe_header_bytes(head, original_size_of_image, original_entry_rva);
+        let _ = VirtualProtect(base as *const _, 0x1000, old, &mut old);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn patch_pe_header_compat(_base: usize, _original_size_of_image: u32, _original_entry_rva: u32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0u32;
+    // SAFETY: first page of the mapped main module image; restored immediately after editing one u32 field.
+    unsafe {
+        if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
+            return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
+        }
+        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
+        let res = patch_pe_size_of_image_bytes(head, size_of_image);
+        let _ = VirtualProtect(base as *const _, 0x1000, old, &mut old);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+fn patch_pe_size_of_image(_base: usize, _size_of_image: u32) -> Result<(), String> {
+    Ok(())
+}
+
+struct PeSizeRestore {
+    base: usize,
+    mapped_size: u32,
+}
+
+impl Drop for PeSizeRestore {
+    fn drop(&mut self) {
+        match patch_pe_size_of_image(self.base, self.mapped_size) {
+            Ok(()) => tracing::info!(
+                size_of_image = format_args!("{:#x}", self.mapped_size),
+                "mods: restored PE SizeOfImage after mod load so .pcdata import directory stays readable"
+            ),
+            Err(why) => tracing::warn!(
+                error = %why,
+                size_of_image = format_args!("{:#x}", self.mapped_size),
+                "mods: failed to restore PE SizeOfImage after mod load"
+            ),
+        }
+    }
+}
+
+/// Checks if VISE (`vise_core.dll`) is already loaded (via `xinput1_4.dll`) or exists beside root
+/// `tequila.exe`, hands it the mapped `(base, mapped_size_of_image)` via `vise_core_set_game_image`,
+/// and calls `vise_core_bootstrap(root_dir)` if it was loaded directly without the proxy.
+/// Returns `true` if VISE is active in the process.
+#[cfg(windows)]
+fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    type SetGameImageFn = unsafe extern "C" fn(*const c_void, u64);
+    type BootstrapFn = unsafe extern "C" fn(*const u16) -> i32;
+
+    let core_name: Vec<u16> = "vise_core.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated ASCII module name.
+    let mut core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
+    let mut loaded_directly = false;
+
+    if core.is_null()
+        && let Some(root) = root_dir
+    {
+        let candidate = root.join("vise_core.dll");
+        if candidate.is_file() {
+            let _path_guard = if compat_path_enabled() && host_name::configured().is_none() {
+                Some(host_name::apply_path(&root.join("tequila.exe")))
+            } else {
+                None
+            };
+            match load_library_ex(&candidate) {
+                Ok(()) => {
+                    core = unsafe { GetModuleHandleW(core_name.as_ptr()) };
+                    loaded_directly = !core.is_null();
+                    tracing::info!(path = %candidate.display(), "mods: loaded vise_core.dll directly from tequila root");
+                }
+                Err(code) => {
+                    tracing::warn!(path = %candidate.display(), error = code, "mods: failed to load vise_core.dll from tequila root");
+                }
+            }
+        }
+    }
+
+    if core.is_null() {
+        return vise_proxy_loaded;
+    }
+
+    let Some(mapped_size) = (base != 0).then(|| mapped_image_size(base)).flatten() else {
+        tracing::warn!("mods: VISE detected but mapped SizeOfImage could not be read");
+        return true;
+    };
+
+    // SAFETY: VISE ABI exports with exact C signatures (see VISE core/src/core_dll.cpp).
+    unsafe {
+        let set_img = GetProcAddress(core, c"vise_core_set_game_image".as_ptr().cast());
+        if !set_img.is_null() {
+            let set_img: SetGameImageFn = std::mem::transmute(set_img);
+            set_img(base as *const c_void, mapped_size);
+            tracing::info!(base = format_args!("{base:#x}"), mapped_size = format_args!("{mapped_size:#x}"), "mods: handed HUSTLER2 image to vise_core_set_game_image");
+        }
+        if loaded_directly
+            && let Some(root) = root_dir
+        {
+            let bootstrap = GetProcAddress(core, c"vise_core_bootstrap".as_ptr().cast());
+            if !bootstrap.is_null() {
+                let bootstrap: BootstrapFn = std::mem::transmute(bootstrap);
+                let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let rc = bootstrap(root_wide.as_ptr());
+                tracing::info!(root = %root.display(), rc, "mods: called vise_core_bootstrap");
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn vise_handoff(_base: usize, _root_dir: Option<&Path>, vise_proxy_loaded: bool) -> bool {
+    vise_proxy_loaded
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -211,35 +525,105 @@ fn dirs_of(named: Option<PathBuf>, program: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Loads a `winmm.dll` that lies beside `tequila.exe`, if this program runs from the folder below it. (One beside this program is Windows' to load.)
-fn load_winmm(program: &Path) {
-    let Some(proxy) = tequilas(program).filter(|&dir| dir != program).map(|dir| dir.join("winmm.dll")) else { return };
-    if !proxy.is_file() || program.join("winmm.dll").is_file() {
-        return;
+/// Loads classic drop-in proxy DLLs (`xinput1_4.dll`, `winmm.dll`, `dinput8.dll`, `version.dll`)
+/// that lie beside root `tequila.exe` (one folder above `native\`), skipping any that also exist
+/// inside `native\` (which Windows loads directly). Returns `(loaded_names, xinput_loaded)`.
+fn load_root_proxies(program: &Path, compat_path: bool) -> (Vec<String>, bool) {
+    let Some(root) = tequilas(program).filter(|&dir| dir != program) else {
+        return (Vec::new(), false);
+    };
+    let mut loaded = Vec::new();
+    let mut xinput_loaded = false;
+    let root_exe = root.join("tequila.exe");
+    for name in ROOT_PROXIES {
+        let proxy = root.join(name);
+        if !proxy.is_file() || program.join(name).is_file() {
+            continue;
+        }
+        let _path_guard = if compat_path { Some(host_name::apply_path(&root_exe)) } else { None };
+        match load_library_ex(&proxy) {
+            Ok(()) => {
+                tracing::info!(path = %proxy.display(), "mods: classic root proxy beside tequila.exe loaded");
+                loaded.push((*name).to_owned());
+                if name.eq_ignore_ascii_case("xinput1_4.dll") {
+                    xinput_loaded = true;
+                }
+            }
+            Err(code) => {
+                tracing::warn!(path = %proxy.display(), error = code, "mods: classic root proxy beside tequila.exe failed to load");
+            }
+        }
     }
-    match load_library(&proxy) {
-        Ok(()) => tracing::info!(path = %proxy.display(), "mods: the winmm.dll beside tequila.exe is loaded"),
-        Err(code) => tracing::warn!(path = %proxy.display(), error = code, "mods: the winmm.dll beside tequila.exe did not load"),
-    }
+    (loaded, xinput_loaded)
 }
 
-/// Loads a `winmm.dll` proxy, then the `.dll` and `.asi` mods ([`dirs_of`], [`load_folders`]), the mods unless `LARP_NO_MODS=1`.
-pub fn load_mods() {
+/// Loads classic root proxies beside `tequila.exe`, hands off to VISE if present (or enables
+/// classic PE header compat otherwise), and loads the `.dll` and `.asi` mods ([`dirs_of`],
+/// [`load_folders`]) unless `LARP_NO_MODS=1`.
+pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
+    let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
     let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
     let _name = host_name::apply();
-    if let Some(program) = &program {
-        load_winmm(program);
-    }
+    let compat_path = compat_path_enabled() && host_name::configured().is_none();
+    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
+    if let Some(root) = &root_dir {
+        add_dll_dir(root);
+    }
+    for dir in &dirs {
+        add_dll_dir(dir);
+    }
+    let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
+        Some(prog) => load_root_proxies(prog, compat_path),
+        None => (Vec::new(), false),
+    };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
-    let mut loaded = Vec::new();
-    load_from(&dirs, load_library, |event| {
+
+    let all_off = dirs.iter().any(|dir| larp_modman::is_all_off(dir));
+    let has_mod_files = !all_off && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
+    let base = process_base();
+    let vise_present = if !all_off && base != 0 {
+        vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
+    } else {
+        vise_proxy_loaded
+    };
+    let mut _pe_size_guard = None;
+    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), vise_present) {
+        let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
+        match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
+            Ok(()) => {
+                if let Some(mapped_size) = mapped_size.filter(|&s| s > original_size_of_image) {
+                    _pe_size_guard = Some(PeSizeRestore { base, mapped_size });
+                }
+                tracing::info!(
+                    size_of_image = format_args!("{original_size_of_image:#x}"),
+                    entry_rva = format_args!("{original_entry_rva:#x}"),
+                    "mods: classic PE header compat active (SizeOfImage & AddressOfEntryPoint restored for mod scanners; LARP_MOD_PE_COMPAT=0 disables)"
+                );
+            }
+            Err(why) => tracing::warn!(error = %why, "mods: classic PE header compat skipped"),
+        }
+    }
+
+    let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
+    let load_one = |path: &Path| -> Result<(), u32> {
+        let outside_native = match (program.as_deref(), path.parent()) {
+            (Some(prog), Some(parent)) => !parent.eq_ignore_ascii_case(prog),
+            _ => false,
+        };
+        let _path_guard = if compat_path && outside_native {
+            root_exe.as_deref().map(host_name::apply_path)
+        } else {
+            None
+        };
+        load_library_ex(path)
+    };
+    load_from(&dirs, load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
             loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
         }
@@ -250,6 +634,7 @@ pub fn load_mods() {
         }
         report(event);
     });
+    drop(_pe_size_guard);
     if !loaded.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
         for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
@@ -534,5 +919,49 @@ mod tests {
             assert!(error_meaning(code).is_some());
         }
         assert_eq!(error_meaning(5), None);
+    }
+
+    #[test]
+    fn root_proxies_include_vise_xinput_and_classic_loaders() {
+        for expected in ["xinput1_4.dll", "winmm.dll", "dinput8.dll", "version.dll"] {
+            assert!(super::ROOT_PROXIES.contains(&expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn pe_compat_policy_skips_when_vise_present_unless_forced() {
+        assert!(super::should_patch_pe_compat(None, false));
+        assert!(!super::should_patch_pe_compat(None, true));
+        assert!(super::should_patch_pe_compat(Some("auto"), false));
+        assert!(!super::should_patch_pe_compat(Some("auto"), true));
+        assert!(super::should_patch_pe_compat(Some("1"), true));
+        assert!(!super::should_patch_pe_compat(Some("0"), false));
+    }
+
+    #[test]
+    fn patch_pe_header_bytes_updates_entry_and_size_of_image() {
+        let mut head = vec![0u8; 0x400];
+        let e_lfanew: u32 = 0x100;
+        head[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        head[0x100..0x104].copy_from_slice(b"PE\0\0");
+        super::patch_pe_header_bytes(&mut head, 0x1234_5000, 0x00ab_cdef).unwrap();
+        assert_eq!(u32::from_le_bytes(head[0x128..0x12c].try_into().unwrap()), 0x00ab_cdef);
+        assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x1234_5000);
+        head[0x100..0x104].copy_from_slice(b"NOPE");
+        assert!(super::patch_pe_header_bytes(&mut head, 1, 2).is_err());
+    }
+
+    #[test]
+    fn patch_pe_size_of_image_restores_size_without_touching_entry_point() {
+        let mut head = vec![0u8; 0x400];
+        let e_lfanew: u32 = 0x100;
+        head[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        head[0x100..0x104].copy_from_slice(b"PE\0\0");
+        super::patch_pe_header_bytes(&mut head, 0x0b06_d000, 0x00ab_cdef).unwrap();
+        super::patch_pe_size_of_image_bytes(&mut head, 0x0b07_3000).unwrap();
+        assert_eq!(u32::from_le_bytes(head[0x128..0x12c].try_into().unwrap()), 0x00ab_cdef);
+        assert_eq!(u32::from_le_bytes(head[0x150..0x154].try_into().unwrap()), 0x0b07_3000);
+        head[0x100..0x104].copy_from_slice(b"NOPE");
+        assert!(super::patch_pe_size_of_image_bytes(&mut head, 0x0b07_3000).is_err());
     }
 }

@@ -180,6 +180,36 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Chains `before` in front of an entry that has already been hooked with a
+/// jump by an earlier proxy or mod (supports both 5-byte `E9 rel32` and
+/// 14-byte `FF 25 00 00 00 00 <abs64>` used by VISE / MinHook).
+///
+/// # Safety
+/// `entry` is mapped executable code that no thread runs yet, and holds a
+/// complete jump instruction in one of the two supported forms.
+pub unsafe fn hook_existing_jmp(entry: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code (14 bytes for the RIP-relative indirect jmp form).
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, 14) };
+    if found[0] == 0xE9 {
+        let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
+        let existing_target = (entry + 5).wrapping_add_signed(rel as isize);
+        let thunk = place(entry, &before_thunk(before as usize, &[], existing_target))?;
+        let mut jump = vec![0xE9];
+        jump.extend(rel32(entry + 5, thunk)?);
+        // SAFETY: the caller's promise.
+        unsafe { write_code(entry, &jump) }
+    } else if found[..6] == [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00] {
+        let existing_target = u64::from_le_bytes(found[6..14].try_into().unwrap()) as usize;
+        let thunk = place(entry, &before_thunk(before as usize, &[], existing_target))?;
+        let target_bytes = (thunk as u64).to_le_bytes();
+        // Overwrite only the 8-byte pointer operand at entry + 6, preserving FF 25 00 00 00 00.
+        // SAFETY: the caller's promise.
+        unsafe { write_code(entry + 6, &target_bytes) }
+    } else {
+        bail!("bytes at {entry:#x} are {:02x?}, not a chainable jmp (E9 rel32 or FF 25 abs64)", &found[..14]);
+    }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -213,4 +243,72 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static ORDER: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn first_before(_regs: *mut Regs) {
+        ORDER.fetch_add(10, Ordering::SeqCst);
+    }
+
+    unsafe extern "C" fn existing_target() -> u64 {
+        ORDER.fetch_add(1, Ordering::SeqCst);
+        42
+    }
+
+    #[test]
+    fn hook_existing_jmp_chains_e9_rel32_and_ff25_abs64() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree, MEM_RELEASE};
+        // SAFETY: allocate a small RWX buffer to simulate a patched entry.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(buf, 0);
+        let cleanup = || unsafe {
+            let _ = VirtualFree(buf as _, 0, MEM_RELEASE);
+        };
+
+        // Case 1: FF 25 00 00 00 00 <abs64> (VISE / MinHook style).
+        let entry_abs = buf;
+        let target_addr = existing_target as *const () as usize as u64;
+        unsafe {
+            let p = entry_abs as *mut u8;
+            p.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            p.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            hook_existing_jmp(entry_abs, first_before).unwrap();
+            ORDER.store(0, Ordering::SeqCst);
+            let f: extern "system" fn() -> u64 = std::mem::transmute(entry_abs);
+            assert_eq!(f(), 42);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 11);
+        }
+
+        // Case 2: E9 rel32 (relative jump to a nearby relay holding FF 25 abs64).
+        let entry_rel = buf + 64;
+        let relay = buf + 128;
+        unsafe {
+            let r = relay as *mut u8;
+            r.copy_from_nonoverlapping([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00].as_ptr(), 6);
+            r.add(6).copy_from_nonoverlapping(target_addr.to_le_bytes().as_ptr(), 8);
+            let p = entry_rel as *mut u8;
+            let rel = (relay as i64 - (entry_rel + 5) as i64) as i32;
+            p.write(0xE9);
+            p.add(1).copy_from_nonoverlapping(rel.to_le_bytes().as_ptr(), 4);
+            hook_existing_jmp(entry_rel, first_before).unwrap();
+            ORDER.store(0, Ordering::SeqCst);
+            let f: extern "system" fn() -> u64 = std::mem::transmute(entry_rel);
+            assert_eq!(f(), 42);
+            assert_eq!(ORDER.load(Ordering::SeqCst), 11);
+        }
+
+        // Case 3: unrecognized bytes are refused cleanly.
+        let entry_bad = buf + 256;
+        unsafe {
+            (entry_bad as *mut u8).write_bytes(0x90, 16);
+            assert!(hook_existing_jmp(entry_bad, first_before).is_err());
+        }
+        cleanup();
+    }
 }

@@ -25,8 +25,10 @@ use crate::{frame, pads};
 
 mod wheels;
 
-/// The output period (about 80 Hz) and how often the pad is looked for.
-const OUTPUT: Duration = Duration::from_millis(12);
+/// The output period (50 Hz) and how often the pad is looked for.
+const OUTPUT: Duration = Duration::from_millis(20);
+const KEEPALIVE: Duration = Duration::from_millis(250);
+const CHANGE_EPS: f64 = 0.005;
 const LOOK_FOR_PAD: Duration = Duration::from_secs(2);
 /// The vehicle's levels end when none came for so long: the game's scripts stand still.
 const STALE_MS: u64 = 250;
@@ -161,18 +163,45 @@ pub(crate) fn start() {
     }
 }
 
+fn should_send(last: Option<(GamepadVibration, Instant)>, next: GamepadVibration, now: Instant) -> bool {
+    let Some((prev, sent_at)) = last else {
+        return true;
+    };
+    let pairs = [
+        (prev.LeftMotor, next.LeftMotor),
+        (prev.RightMotor, next.RightMotor),
+        (prev.LeftTrigger, next.LeftTrigger),
+        (prev.RightTrigger, next.RightTrigger),
+    ];
+    let changed = pairs
+        .iter()
+        .any(|&(a, b)| (a == 0.0) != (b == 0.0) || (a - b).abs() > CHANGE_EPS);
+    if changed {
+        return true;
+    }
+    let any_nonzero = pairs.iter().any(|&(_, b)| b > 0.0);
+    any_nonzero && now.saturating_duration_since(sent_at) >= KEEPALIVE
+}
+
 fn output() {
     let mut pad: Option<Gamepad> = None;
     let mut looked: Option<Instant> = None;
+    let mut last_sent: Option<(GamepadVibration, Instant)> = None;
     while !OVER.load(Ordering::Acquire) {
         std::thread::sleep(if pad.is_some() { OUTPUT } else { LOOK_FOR_PAD / 4 });
         if looked.is_none_or(|at| at.elapsed() >= LOOK_FOR_PAD) {
             looked = Some(Instant::now());
             let found = find_pad();
             match (&pad, &found) {
-                (None, Some(_)) => tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)"),
+                (None, Some(_)) => {
+                    // Stop any held SDL3/XInput rumble so its resend loop never fights WGI.
+                    pads::clear_host_rumble(0);
+                    last_sent = None;
+                    tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)");
+                }
                 (Some(old), None) => {
                     let _ = old.SetVibration(GamepadVibration::default());
+                    last_sent = None;
                     tracing::info!("impulse triggers: no single Xbox pad any more");
                 }
                 _ => {}
@@ -181,7 +210,12 @@ fn output() {
             DRIVING.store(pad.is_some(), Ordering::Release);
         }
         if let Some(pad) = &pad {
-            let _ = pad.SetVibration(levels(now_ms()));
+            let next = levels(now_ms());
+            let now = Instant::now();
+            if should_send(last_sent, next, now) {
+                let _ = pad.SetVibration(next);
+                last_sent = Some((next, now));
+            }
         }
     }
     // The end: this thread told the pad last, so it says the last word.
@@ -191,14 +225,16 @@ fn output() {
     DRIVING.store(false, Ordering::Release);
 }
 
-/// The motors now. The triggers rest while another window is in front, and with the game's own strength at zero, as the grips do.
+/// The motors now. The triggers rest while another window is in front, and scale with the game's
+/// Vibration & Haptics Strength slider (0..=10) just as the game's own rumble does.
 fn levels(now: u64) -> GamepadVibration {
     let (low, high, lt, rt) = if test_mode() {
         test_levels(now)
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
         let heard = frame::is_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
-        let (lt, rt) = if heard { (load(&VEHICLE_LT), load(&VEHICLE_RT)) } else { (0.0, 0.0) };
+        let scale = crate::feedback::scale();
+        let (lt, rt) = if heard { (load(&VEHICLE_LT) * scale, load(&VEHICLE_RT) * scale) } else { (0.0, 0.0) };
         (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)
     };
     let [low, high, lt, rt] = [low, high, lt, rt].map(|level| f64::from(level.clamp(0.0, 1.0)));
@@ -277,30 +313,30 @@ impl Config {
     fn with_gain(gain: f32) -> Self {
         Self {
             gain,
-            brake_gain: 0.14,
+            brake_gain: 0.08,
             abs_freq_hz: 15.0,
             abs_min_brake: 0.55,
-            abs_gain: 0.25,
+            abs_gain: 0.16,
             abs_min_decel: 3.0,
             abs_min_slip_deg: 6.0,
             launch_min_throttle: 0.75,
-            launch_gain: 0.45,
+            launch_gain: 0.25,
             launch_min_speed: 1.0,
             launch_max_speed: 22.0,
             drift_min_angle: 8.0,
-            drift_gain: 0.55,
+            drift_gain: 0.30,
             // About 29 km/h: below it a slow vehicle that steers by its rear
             // wheels (a forklift) slides sideways at its centre in every turn.
             drift_min_speed: 8.0,
-            wheel_drive_gain: 0.55,
-            wheel_side_gain: 0.35,
-            wheel_abs_gain: 0.35,
-            shift_gain: 0.28,
-            damage_gain: 0.22,
-            impact_gain: 0.60,
-            landing_gain: 0.55,
-            motor_floor: 0.08,
-            max_trigger: 1.0,
+            wheel_drive_gain: 0.30,
+            wheel_side_gain: 0.22,
+            wheel_abs_gain: 0.22,
+            shift_gain: 0.16,
+            damage_gain: 0.14,
+            impact_gain: 0.35,
+            landing_gain: 0.32,
+            motor_floor: 0.05,
+            max_trigger: 0.65,
         }
     }
 
@@ -609,8 +645,8 @@ mod tests {
     fn light_braking_hums_the_left_trigger_only() {
         let s: Vec<_> = (0..10).map(|i| car(i * 16, 20.0, 20.0, 0.0, 0.0, 0.4)).collect();
         let last = *run(&s).last().unwrap();
-        // 0.14 x 0.4 is below the floor the motor is felt at, so the floor.
-        assert_eq!(last, (0.08, 0.0));
+        // 0.08 x 0.4 is below the floor the motor is felt at, so the floor.
+        assert_eq!(last, (0.05, 0.0));
     }
 
     #[test]
@@ -620,7 +656,7 @@ mod tests {
             (0..40).map(|i| car(i * 16, 30.0 - i as f32, 30.0 - i as f32, 0.0, 0.0, 1.0)).collect();
         let left: Vec<f32> = run(&s).iter().skip(5).map(|m| m.0).collect();
         let (lo, hi) = left.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
-        assert!(hi > 0.2 && hi - lo > 0.05, "ABS should pulse: {left:?}");
+        assert!(hi > 0.14 && hi - lo > 0.04, "ABS should pulse: {left:?}");
     }
 
     #[test]
@@ -646,7 +682,7 @@ mod tests {
         s.push(car(400, 5.0, 5.0, 0.0, 0.0, 0.0));
         let out = run(&s);
         let hit = out[5];
-        assert!(hit.0 > 0.5 && hit.1 > 0.5, "{hit:?}");
+        assert!(hit.0 > 0.3 && hit.1 > 0.3, "{hit:?}");
         assert_eq!(out[6], (0.0, 0.0), "faded after 250 ms");
     }
 
@@ -656,8 +692,8 @@ mod tests {
         assert_eq!(shape(0.5, &c), 0.0);
         let c = Config::with_gain(1.0);
         assert_eq!(shape(0.01, &c), 0.0);
-        assert_eq!(shape(0.03, &c), 0.08, "raised to the floor");
-        assert_eq!(shape(2.0, &c), 1.0);
+        assert_eq!(shape(0.03, &c), 0.05, "raised to the floor");
+        assert_eq!(shape(2.0, &c), 0.65);
     }
 
     fn car_in_air(ms: u64, speed: f32, vertical: f32) -> Sample {
@@ -731,7 +767,7 @@ mod tests {
         let lock = with(wheels::Slip { brake: 1.0, ..grip }, 0.0, 1.0);
         for (samples, right) in [(&spin, true), (&slide, true), (&lock, false)] {
             let (l, r) = peak_without(None, samples);
-            assert!(if right { r > 0.15 && l == 0.0 } else { l > 0.25 && r == 0.0 }, "{l} {r}");
+            assert!(if right { r > 0.12 && l == 0.0 } else { l > 0.18 && r == 0.0 }, "{l} {r}");
         }
         assert_eq!(peak_without(Some(Source::Traction), &spin), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Traction), &slide), (0.0, 0.0));
@@ -744,5 +780,22 @@ mod tests {
         assert_eq!(test_levels(2_500), (0.0, 0.0, 0.0, 1.0));
         assert_eq!(test_levels(9_000), (1.0, 1.0, 1.0, 1.0));
         assert_eq!(test_levels(11_000), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn vibration_reports_deduplicate_idle_and_tiny_deltas() {
+        let t0 = Instant::now();
+        let zero = GamepadVibration::default();
+        let active = GamepadVibration { LeftMotor: 0.2, ..zero };
+        let tiny = GamepadVibration { LeftMotor: 0.203, ..zero };
+        let bigger = GamepadVibration { LeftMotor: 0.25, ..zero };
+
+        assert!(should_send(None, zero, t0));
+        assert!(!should_send(Some((zero, t0)), zero, t0 + Duration::from_secs(5)));
+        assert!(should_send(Some((zero, t0)), active, t0 + OUTPUT));
+        assert!(!should_send(Some((active, t0)), tiny, t0 + OUTPUT));
+        assert!(should_send(Some((active, t0)), active, t0 + KEEPALIVE));
+        assert!(should_send(Some((active, t0)), bigger, t0 + OUTPUT));
+        assert!(should_send(Some((active, t0)), zero, t0 + OUTPUT));
     }
 }

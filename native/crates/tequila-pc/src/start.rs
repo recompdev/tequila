@@ -197,7 +197,7 @@ fn set_up() -> Result<Option<usize>, String> {
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
     // (Others' changes go into the program as it is, before ours.)
-    mods::load_mods();
+    mods::load_mods(own.info.size_of_image, own.info.entry_rva);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));

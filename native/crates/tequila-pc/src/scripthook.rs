@@ -79,13 +79,23 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
+    // SAFETY: the caller's promise; `hook_entry` compares the prologue first,
+    // and if an early proxy/mod (e.g. VISE) already jumped from the entry we
+    // chain in front of its jump so trainer and Xbox impulse triggers still run.
     match unsafe { callhook::hook_entry(base + UPDATE_ALL, &UPDATE_ALL_PROLOGUE, updating) } {
         Ok(()) => {
             HOOKED.store(true, Ordering::Release);
             tracing::info!("script update: hooked");
         }
-        Err(e) => tracing::warn!(error = %e, "script update: not hooked"),
+        Err(first_err) => match unsafe { callhook::hook_existing_jmp(base + UPDATE_ALL, updating) } {
+            Ok(()) => {
+                HOOKED.store(true, Ordering::Release);
+                tracing::info!(first = %first_err, "script update: hooked (chained onto existing mod hook)");
+            }
+            Err(chain_err) => {
+                tracing::warn!(error = %first_err, chain_error = %chain_err, "script update: not hooked");
+            }
+        },
     }
 }
 

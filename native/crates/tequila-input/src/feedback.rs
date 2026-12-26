@@ -11,6 +11,10 @@ use crate::{haptics, playstation, rumble};
 // Even generations are audible. Invalidate requests on each edge so even
 // a mute/unmute between worker ticks cannot replay a held effect.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The in-game "Vibration & Haptics Strength" slider (0..=10, default 10).
+/// Used only to scale synthetic feedback (`impulse` triggers); the game
+/// already scales its own grip rumble requests.
+static LEVEL: AtomicU32 = AtomicU32::new(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Feedback(u32);
@@ -51,6 +55,9 @@ impl Feedback {
 /// The strength is `strength` now, 0 to 10. The pads are told on the threads
 /// that tell them everything, also when the game asks for nothing more.
 pub(crate) fn set_strength(strength: u32) {
+    if strength <= 10 {
+        LEVEL.store(strength, Ordering::Relaxed);
+    }
     let previous = Feedback::current();
     let next = previous.with_strength(strength);
     if previous != next {
@@ -66,6 +73,13 @@ pub(crate) fn set_strength(strength: u32) {
             "pads: the game's Vibration & Haptics Strength was set"
         );
     }
+}
+
+/// Normalized in-game "Vibration & Haptics Strength" slider (0.0..=1.0) for
+/// synthetic feedback that the game itself does not scale (e.g. Xbox impulse
+/// triggers). Do NOT apply this to `Feedback::motors()`.
+pub(crate) fn scale() -> f32 {
+    (LEVEL.load(Ordering::Relaxed).min(10) as f32) / 10.0
 }
 
 /// The motors' levels as the game asked for them. A request from before the strength
@@ -120,5 +134,20 @@ mod tests {
         assert_eq!(request.at(resumed), (0, 0));
         assert_eq!(muted.motors(1, 1).at(resumed), (0, 0));
         assert_eq!(resumed.motors(1, 2).at(resumed), (1, 2));
+    }
+
+    #[test]
+    fn scale_tracks_valid_slider_levels_only() {
+        let saved = LEVEL.load(Ordering::Relaxed);
+        LEVEL.store(10, Ordering::Relaxed);
+        set_strength(4);
+        assert!((scale() - 0.4).abs() < 1e-6);
+        set_strength(11);
+        assert!((scale() - 0.4).abs() < 1e-6);
+        set_strength(0);
+        assert_eq!(scale(), 0.0);
+        set_strength(10);
+        assert_eq!(scale(), 1.0);
+        LEVEL.store(saved, Ordering::Relaxed);
     }
 }
