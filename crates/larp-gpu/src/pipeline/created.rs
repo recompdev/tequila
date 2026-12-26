@@ -81,6 +81,13 @@ const DRAWN_TRIM_CARD: u64 = 12 << 30;
 /// Entries of [`DRAWN_RUNS_FILE`] older than this many runs are left out
 /// when it is rewritten ([`runs_and_this_run`]): they are trimmed either way.
 const DRAWN_RUNS_FORGET: u32 = 64;
+/// Opt-in import bounds for external `drawn-pipelines.txt` files
+/// (`LARP_DRAWN_IMPORT`). Caps both byte volume and line count so malformed or
+/// oversized files cannot exhaust memory or stall startup.
+const DRAWN_IMPORT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const DRAWN_IMPORT_MAX_LINES: usize = 250_000;
+const DRAWN_IMPORT_MAX_LINE_BYTES: usize = 128;
+const DRAWN_IMPORT_WARN_LIMIT: usize = 3;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -999,6 +1006,7 @@ pub(crate) fn quads() -> HashSet<String> {
 /// preparation, or no card yet) every one.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    import_drawn_from_env(dir);
     let keys = read_keys(&dir.join(DRAWN_FILE));
     let asked = std::env::var("LARP_DRAWN_KEEP_RUNS").ok();
     let Some(keep) = keep_runs(crate::cardmem::figures().map(|f| f.budget), asked.as_deref()) else {
@@ -1020,6 +1028,234 @@ pub(crate) fn drawn() -> HashSet<String> {
         );
     }
     kept
+}
+
+/// Summary of an opt-in [`DRAWN_FILE`] import operation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrawnImportReport {
+    pub(crate) imported: usize,
+    pub(crate) duplicates: usize,
+    pub(crate) invalid: usize,
+    pub(crate) truncated: bool,
+}
+
+fn import_drawn_from_env(dir: &Path) {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        let Some(raw) = std::env::var_os("LARP_DRAWN_IMPORT") else { return };
+        let path = raw.to_string_lossy();
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Do not log the full source path (may contain personal directories/usernames).
+        if let Err(e) = import_drawn_file(dir, Path::new(trimmed)) {
+            tracing::warn!(kind = ?e.kind(), "pipelines: drawn import skipped due to I/O error");
+        }
+    });
+}
+
+/// Parses a single imported line into a canonical lowercase 32-hex [`Key`].
+/// Returns `Ok(None)` for empty lines and `#` comments, `Ok(Some(key))` for
+/// valid 32-digit hex keys (whitespace trimmed, case normalized), and
+/// `Err(())` for anything malformed.
+fn parse_imported_drawn_line(raw: &[u8]) -> Result<Option<Key>, ()> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || trimmed.starts_with(b"#") {
+        return Ok(None);
+    }
+    if trimmed.len() != 32 || !trimmed.iter().all(u8::is_ascii_hexdigit) {
+        return Err(());
+    }
+    let mut normalized = [0u8; 32];
+    for (dst, &src) in normalized.iter_mut().zip(trimmed.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let s = std::str::from_utf8(&normalized).expect("ASCII hex");
+    Ok(Some(Key::of(s)))
+}
+
+fn read_and_merge_imported_drawn(
+    mut reader: impl BufRead,
+    existing: &mut HashSet<Key>,
+    max_bytes: u64,
+    max_lines: usize,
+) -> (Vec<Key>, DrawnImportReport) {
+    let mut report = DrawnImportReport::default();
+    let mut added = Vec::new();
+    let mut buf = Vec::with_capacity(DRAWN_IMPORT_MAX_LINE_BYTES + 2);
+    let mut bytes_read = 0u64;
+    let mut lines_read = 0usize;
+    let mut warnings_logged = 0usize;
+    let mut first_line = true;
+
+    loop {
+        if lines_read >= max_lines || bytes_read >= max_bytes {
+            if reader.fill_buf().is_ok_and(|b| !b.is_empty()) {
+                report.truncated = true;
+            }
+            break;
+        }
+        buf.clear();
+        let remaining = max_bytes - bytes_read;
+        let line_cap = remaining.min(DRAWN_IMPORT_MAX_LINE_BYTES as u64 + 1);
+        let n = match (&mut reader).take(line_cap).read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "pipelines: drawn import stopped on read error");
+                break;
+            }
+        };
+        bytes_read = bytes_read.saturating_add(n as u64);
+
+        let hit_line_cap = buf.len() > DRAWN_IMPORT_MAX_LINE_BYTES && !buf.ends_with(b"\n");
+        if hit_line_cap {
+            // Discard remainder of the overlong line while respecting max_bytes.
+            while bytes_read < max_bytes {
+                let to_read = (max_bytes - bytes_read).min(256) as usize;
+                match reader.fill_buf() {
+                    Ok([]) => break,
+                    Ok(avail) => {
+                        let slice = &avail[..avail.len().min(to_read)];
+                        if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                            let consumed = pos + 1;
+                            reader.consume(consumed);
+                            bytes_read = bytes_read.saturating_add(consumed as u64);
+                            break;
+                        }
+                        let consumed = slice.len();
+                        reader.consume(consumed);
+                        bytes_read = bytes_read.saturating_add(consumed as u64);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if bytes_read >= max_bytes && reader.fill_buf().is_ok_and(|b| !b.is_empty()) {
+                report.truncated = true;
+            }
+            report.invalid += 1;
+            if warnings_logged < DRAWN_IMPORT_WARN_LIMIT {
+                warnings_logged += 1;
+                tracing::warn!(line = lines_read + 1, "pipelines: drawn import skipped overlong line");
+            }
+            lines_read += 1;
+            first_line = false;
+            continue;
+        }
+
+        // If we hit the byte limit before reaching a newline and more bytes remain,
+        // drop the truncated trailing fragment instead of miscounting/accepting it.
+        if !buf.ends_with(b"\n") && bytes_read >= max_bytes && reader.fill_buf().is_ok_and(|b| !b.is_empty()) {
+            report.truncated = true;
+            break;
+        }
+
+        let mut line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if first_line {
+            line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+            first_line = false;
+        }
+        lines_read += 1;
+
+        match parse_imported_drawn_line(line) {
+            Ok(None) => {}
+            Ok(Some(key)) => {
+                if existing.insert(key) {
+                    added.push(key);
+                    report.imported += 1;
+                } else {
+                    report.duplicates += 1;
+                }
+            }
+            Err(()) => {
+                report.invalid += 1;
+                if warnings_logged < DRAWN_IMPORT_WARN_LIMIT {
+                    warnings_logged += 1;
+                    tracing::warn!(line = lines_read, "pipelines: drawn import skipped malformed line");
+                }
+            }
+        }
+    }
+
+    (added, report)
+}
+
+fn read_existing_drawn_strict(path: &Path) -> io::Result<(Vec<Key>, HashSet<Key>)> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), HashSet::new())),
+        Err(e) => return Err(e),
+    };
+    let seen = read_key_lines_as(BufReader::new(file), Key::of);
+    let order = seen.iter().copied().collect();
+    Ok((order, seen))
+}
+
+fn write_keys_atomic(target: &Path, existing: &[Key], added: &[Key]) -> io::Result<()> {
+    let parent = target.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))?;
+    std::fs::create_dir_all(parent)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(DRAWN_FILE);
+    let tmp = parent.join(format!("{file_name}.import.{}.{nonce}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut out = BufWriter::new(std::fs::File::create(&tmp)?);
+        for key in existing.iter().chain(added.iter()) {
+            writeln!(out, "{key}")?;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn import_drawn_file_with_limits(
+    dir: &Path,
+    source: &Path,
+    max_bytes: u64,
+    max_lines: usize,
+) -> io::Result<DrawnImportReport> {
+    let source_file = std::fs::File::open(source)?;
+    let target = dir.join(DRAWN_FILE);
+    let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    let (existing_order, mut existing_set) = read_existing_drawn_strict(&target)?;
+    let (added, report) =
+        read_and_merge_imported_drawn(BufReader::new(source_file), &mut existing_set, max_bytes, max_lines);
+    if !added.is_empty() {
+        write_keys_atomic(&target, &existing_order, &added)?;
+        if let Some(disk) = disk.as_mut() {
+            disk.drawn.extend(added.iter().copied());
+        }
+    }
+    tracing::info!(
+        imported = report.imported,
+        duplicates = report.duplicates,
+        invalid = report.invalid,
+        truncated = report.truncated,
+        "pipelines: drawn import complete (imported={}, duplicates={}, invalid={}, truncated={})",
+        report.imported,
+        report.duplicates,
+        report.invalid,
+        report.truncated,
+    );
+    Ok(report)
+}
+
+/// Secure, opt-in additive import of an external [`DRAWN_FILE`] into `dir`.
+/// Does not modify `drawn-runs.txt`, preserves all local keys, and writes
+/// atomically via a temporary file + sync + rename in the same directory.
+#[allow(dead_code)]
+pub(crate) fn import_drawn_file(dir: &Path, source: &Path) -> io::Result<DrawnImportReport> {
+    import_drawn_file_with_limits(dir, source, DRAWN_IMPORT_MAX_BYTES, DRAWN_IMPORT_MAX_LINES)
 }
 
 /// How many runs [`drawn`] keeps for a card of `budget` (`None`: every key):
@@ -2250,5 +2486,181 @@ mod tests {
         assert_eq!(after_us_from(Some(" 240 "), false), 240_000_000);
         assert_eq!(after_us_from(Some("5"), false), LEAST_AFTER_S * 1_000_000);
         assert_eq!(after_us_from(Some("soon"), false), COLD_AFTER_S * 1_000_000);
+    }
+
+    fn temp_test_dir(label: &str) -> io::Result<std::path::PathBuf> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-import-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn has_import_tmp(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".import."))
+    }
+
+    #[test]
+    fn drawn_import_accepts_valid_keys_normalizes_case_and_ignores_comments() -> io::Result<()> {
+        let dir = temp_test_dir("valid")?;
+        let src = dir.join("import.txt");
+        let k1 = hex_key(0xabc1);
+        let k2 = hex_key(0xdef2);
+        let k3 = hex_key(0x3456);
+        let content = format!(
+            "\u{feff}# header comment\n\n   {}   \r\n  # indented comment\n{}\n{}",
+            k1.to_ascii_uppercase(),
+            k2,
+            k3.to_ascii_uppercase(),
+        );
+        std::fs::write(&src, content)?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 3, duplicates: 0, invalid: 0, truncated: false });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([k1, k2, k3]));
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_deduplicates_against_existing_and_internal_duplicates() -> io::Result<()> {
+        let dir = temp_test_dir("dedup")?;
+        let target = dir.join(DRAWN_FILE);
+        let src = dir.join("import.txt");
+        let (k1, k2, k3) = (hex_key(1), hex_key(2), hex_key(3));
+        std::fs::write(&target, format!("{k1}\n{k2}\n"))?;
+        std::fs::write(&src, format!("{}\n{k3}\n{k3}\n{k1}\n", k2.to_ascii_uppercase()))?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 1, duplicates: 3, invalid: 0, truncated: false });
+        assert_eq!(read_keys(&target), HashSet::from([k1.clone(), k2.clone(), k3.clone()]));
+
+        // Second import adds nothing and does not duplicate entries.
+        let report2 = import_drawn_file(&dir, &src)?;
+        assert_eq!(report2, DrawnImportReport { imported: 0, duplicates: 4, invalid: 0, truncated: false });
+        let line_count = std::fs::read_to_string(&target)?.lines().count();
+        assert_eq!(line_count, 3);
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_skips_corrupt_lines_and_invalid_utf8_without_panicking() -> io::Result<()> {
+        let dir = temp_test_dir("corrupt")?;
+        let src = dir.join("import.txt");
+        let (k1, k2) = (hex_key(10), hex_key(20));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"# valid comment with symbols !@#$%\n");
+        bytes.extend_from_slice(format!("{k1}\n").as_bytes());
+        bytes.extend_from_slice(b"too-short\n");
+        bytes.extend_from_slice(b"0123456789abcdef0123456789abcdeg\n");
+        bytes.extend_from_slice(b"\xff\xfe\x80\n");
+        bytes.extend_from_slice(&vec![b'a'; DRAWN_IMPORT_MAX_LINE_BYTES + 64]);
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(format!("{k2}\n").as_bytes());
+        std::fs::write(&src, bytes)?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 2, duplicates: 0, invalid: 4, truncated: false });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([k1, k2]));
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_enforces_byte_and_line_bounds() -> io::Result<()> {
+        let dir = temp_test_dir("bounds")?;
+        let src = dir.join("import.txt");
+        let keys: Vec<String> = (1..=5).map(hex_key).collect();
+        let body = keys.iter().map(|k| format!("{k}\n")).collect::<String>();
+        std::fs::write(&src, &body)?;
+
+        // Line cap: only first 2 lines imported, truncated flagged.
+        let report_lines = import_drawn_file_with_limits(&dir, &src, DRAWN_IMPORT_MAX_BYTES, 2)?;
+        assert_eq!(report_lines, DrawnImportReport { imported: 2, duplicates: 0, invalid: 0, truncated: true });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([keys[0].clone(), keys[1].clone()]));
+
+        // Byte cap: cuts mid-line 3; only first 2 complete lines fit inside cap.
+        let dir2 = temp_test_dir("bounds-bytes")?;
+        let src2 = dir2.join("import.txt");
+        std::fs::write(&src2, &body)?;
+        let cap = (2 * 33 + 10) as u64;
+        let report_bytes = import_drawn_file_with_limits(&dir2, &src2, cap, DRAWN_IMPORT_MAX_LINES)?;
+        assert_eq!(report_bytes, DrawnImportReport { imported: 2, duplicates: 0, invalid: 0, truncated: true });
+        assert_eq!(read_keys(&dir2.join(DRAWN_FILE)), HashSet::from([keys[0].clone(), keys[1].clone()]));
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_preserves_drawn_runs_and_allows_obsolete_keys() -> io::Result<()> {
+        let dir = temp_test_dir("runs")?;
+        let runs_path = dir.join(DRAWN_RUNS_FILE);
+        let local = hex_key(100);
+        let obsolete = hex_key(999);
+        let runs_before = format!("{local} 12\n");
+        std::fs::write(&dir.join(DRAWN_FILE), format!("{local}\n"))?;
+        std::fs::write(&runs_path, &runs_before)?;
+
+        let src = dir.join("import.txt");
+        std::fs::write(&src, format!("{local}\n{obsolete}\n"))?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 1, duplicates: 1, invalid: 0, truncated: false });
+        // Session counters in drawn-runs.txt are never reset or modified.
+        assert_eq!(std::fs::read_to_string(&runs_path)?, runs_before);
+        // Both keys are stored, and tight-card eviction still trims the un-drawn obsolete key once run > keep.
+        let stored = read_keys(&dir.join(DRAWN_FILE));
+        assert_eq!(stored, HashSet::from([local.clone(), obsolete]));
+        let (runs, _) = read_runs(&runs_path);
+        let (kept, trimmed) = trim_drawn(stored, &runs, 13, DRAWN_KEEP_RUNS);
+        assert_eq!((kept, trimmed), (HashSet::from([local]), 1));
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_rolls_back_on_write_or_rename_failure() -> io::Result<()> {
+        let dir = temp_test_dir("rollback")?;
+        let target = dir.join(DRAWN_FILE);
+        let local = hex_key(77);
+        std::fs::write(&target, format!("{local}\n"))?;
+
+        // Missing import source leaves existing local file intact.
+        assert!(import_drawn_file(&dir, &dir.join("missing.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(&target)?, format!("{local}\n"));
+        assert!(!has_import_tmp(&dir));
+
+        // Renaming onto an existing directory fails cleanly and cleans up the temp file.
+        let dir_target = dir.join("target-is-dir");
+        std::fs::create_dir(&dir_target)?;
+        assert!(write_keys_atomic(&dir_target, &[], &[Key::of(&hex_key(88))]).is_err());
+        assert!(!has_import_tmp(&dir));
+
+        // On Windows, an exclusively locked local file must fail instead of overwriting history.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let src = dir.join("import.txt");
+            std::fs::write(&src, format!("{}\n", hex_key(89)))?;
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&target)?;
+            assert!(import_drawn_file(&dir, &src).is_err());
+            drop(lock);
+            assert_eq!(std::fs::read_to_string(&target)?, format!("{local}\n"));
+            assert!(!has_import_tmp(&dir));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }
