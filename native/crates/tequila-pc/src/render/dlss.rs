@@ -788,6 +788,13 @@ fn plain_ones() -> (u32, bool) {
 const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
+/// Shorter debounce when card memory is short, avoiding instant teardown on transient flips.
+const UNWANTED_SHORT: u32 = 30;
+
+fn should_release_rr(unwanted: u32, short: bool) -> bool {
+    let unwanted_limit = if short { UNWANTED_SHORT } else { UNWANTED };
+    unwanted >= unwanted_limit
+}
 
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
 fn rays_guides(
@@ -959,7 +966,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    if should_release_rr(asked.unwanted, super::card::short()) || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
@@ -1368,6 +1375,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rr_release_debounces_under_short_memory() {
+        assert!(!should_release_rr(1, true));
+        assert!(!should_release_rr(UNWANTED_SHORT - 1, true));
+        assert!(should_release_rr(UNWANTED_SHORT, true));
+        assert!(!should_release_rr(UNWANTED_SHORT, false));
+        assert!(!should_release_rr(UNWANTED - 1, false));
+        assert!(should_release_rr(UNWANTED, false));
     }
 
     #[test]

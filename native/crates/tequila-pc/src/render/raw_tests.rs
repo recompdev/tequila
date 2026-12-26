@@ -27,6 +27,17 @@ fn every_program_has_its_form_and_one_two() {
     assert_eq!(all.iter().filter(|(hash, _)| *hash == MATERIAL).map(|(_, form)| *form).collect::<Vec<_>>(), [REFLECTIONS, TITLES]);
 }
 
+#[test]
+fn raw_ray_tracing_requires_enough_card_memory_unless_forced() {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    assert!(!rr::enough_card_for_raw(6767 * MIB, false));
+    assert!(!rr::enough_card_for_raw(8 * GIB, false));
+    assert!(rr::enough_card_for_raw(6767 * MIB, true));
+    assert!(rr::enough_card_for_raw(10 * GIB, false));
+    assert!(rr::enough_card_for_raw(0, false));
+}
+
 /// (`TEQUILA_TEST_PACK`.)
 #[test]
 fn the_pack_has_every_form() {

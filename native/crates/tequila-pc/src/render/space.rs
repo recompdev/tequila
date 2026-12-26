@@ -70,8 +70,14 @@ const HEAP: u64 = 4 << 20;
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
+/// ... tighter when VRAM is short (2 heaps = 8 MiB, below `spare_limit(true)` = 4 heaps = 16 MiB).
+const LOW_SHORT: usize = (8 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good.
 const SPARE: usize = 12;
+
+fn low_limit(short: bool) -> usize {
+    if short { LOW_SHORT } else { LOW }
+}
 /// The first buffers use about 892 MiB here, over 400 MiB in one frame. Count heaps already taken towards that, too.
 const FIRST_HEAPS: u64 = (832 << 20) / HEAP;
 
@@ -440,6 +446,11 @@ impl Second {
         }
         gone
     }
+}
+
+/// Empty heaps kept around even after idle trimming: tighter when VRAM is short.
+fn spare_limit(short: bool) -> usize {
+    if short { 4 } else { SPARE }
 }
 
 impl Space {
@@ -1086,7 +1097,7 @@ impl Space {
         }
         self.heaps_go(&mut b, now);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = b.free.len() < low_limit(card::short()) || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1138,7 +1149,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let (gone, more) = (self.past(&mut b), b.free.len() < low_limit(card::short()));
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1187,7 +1198,8 @@ impl Space {
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && (since + KEPT <= now
+                || (card::is_done_with(at) && (at.elapsed() >= std::time::Duration::from_secs(2) || since + 60 <= now)))
         {
             b.empty.pop_front();
             let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
@@ -1195,7 +1207,7 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare_limit(card::short()) {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1277,7 +1289,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if b.free.len() < low_limit(card::short()) && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -2407,5 +2419,17 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    #[test]
+    fn spare_limit_always_exceeds_low_limit() {
+        for short in [false, true] {
+            let spare_granules = spare_limit(short) * (HEAP / GRANULE) as usize;
+            let low = low_limit(short);
+            assert!(
+                spare_granules > low,
+                "short={short}: spare_limit ({spare_granules} granules) must exceed low_limit ({low} granules)"
+            );
+        }
     }
 }

@@ -228,7 +228,7 @@ fn small_card(bytes: u64, given: u64, wine: bool) -> Option<u64> {
         10.. => return None,
         ..7 => third,
         _ if given == 0 => third,
-        _ => (there * 3 / 5).min(4000 * MIB).max((2880 * MIB).min(given / 2)).min(given - given.div_ceil(3)),
+        _ => (there / 2).min(3328 * MIB).max((2400 * MIB).min(given / 2)).min(given - given.div_ceil(3)),
     };
     Some(target & !0xFFFF)
 }
@@ -297,8 +297,9 @@ mod tests {
         let some = |bytes: u64| Some(bytes & !0xFFFF);
         assert_eq!([small_card(0, 8 * GIB, false), small_card(10 * GIB, 10 * GIB, false), small_card(16 * GIB, 4 * GIB, false)], [None; 3]);
         assert_eq!([small_card(6 * GIB, 6 * GIB, false), small_card(6 * GIB, 4 * GIB, false)], [some(2 * GIB), some(4 * GIB / 3)]);
-        assert_eq!([small_card(8 * GIB, 8 * GIB, false), small_card(9 * GIB, 9 * GIB, false)], [some(4000 * MIB); 2]);
-        assert_eq!([small_card(8 * GIB, 6 * GIB, false), small_card(8 * GIB, 4 * GIB, false)], [some(6 * GIB * 3 / 5), some(4 * GIB * 3 / 5)]);
+        assert_eq!([small_card(8 * GIB, 8 * GIB, false), small_card(9 * GIB, 9 * GIB, false)], [some(3328 * MIB); 2]);
+        assert_eq!([small_card(8 * GIB, 6 * GIB, false), small_card(8 * GIB, 4 * GIB, false)], [some(6 * GIB / 2), some(4 * GIB / 2)]);
+        assert!(small_card(8 * GIB, 6767 * MIB, false).unwrap() < 3977 * MIB, "must stay below Series S native pool on 8 GB cards");
         for given in (1..=8 * 4).map(|n| n * GIB / 4) {
             let target = small_card(8 * GIB, given, false).unwrap();
             assert!(target <= given - given / 3 && target >= (given / 3) & !0xFFFF, "{given:#x}: {target:#x}");
