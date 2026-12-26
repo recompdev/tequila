@@ -14,7 +14,13 @@ const TEXELS: u64 = 1 << 27;
 const INTEGER: u32 = 1 << 31;
 const SIGNED: u32 = 1 << 30;
 /// Bytes a typed view shows past its last element, as on the console (whose buffers end on whole pages; the sky's tile lists read there).
+/// Only one that is read: here another buffer may lie behind it, and what a program writes there is lost to that one.
 const SLACK: u64 = 4096;
+
+/// [`SLACK`] in texels of a view.
+fn slack(unordered: bool, texel: u32) -> u64 {
+    if unordered { 0 } else { SLACK / u64::from(texel) }
+}
 
 /// Bytes of a texel, for the formats buffers are read in (0: none of them).
 pub(crate) fn texel_bytes(format: u32) -> u32 {
@@ -143,11 +149,11 @@ pub(crate) struct BufferView {
 }
 
 impl BufferView {
-    /// The bytes of them that are the title's view (a typed one shows some more).
+    /// The bytes of them that are the title's view (a typed one that is only read shows some more).
     pub(crate) fn own_bytes(&self) -> u64 {
         match self.form {
             Form::Raw => self.bytes(),
-            Form::Typed { texel, .. } => self.bytes().saturating_sub(SLACK / u64::from(texel) * u64::from(texel)).max(u64::from(texel)),
+            Form::Typed { texel, .. } => self.bytes().saturating_sub(slack(self.unordered, texel) * u64::from(texel)).max(u64::from(texel)),
         }
     }
     /// The bytes the card may read or write through it.
@@ -225,7 +231,7 @@ pub(crate) fn buffer(words: &[u32; 10], unordered: bool, memory: u64) -> Result<
         unordered,
         form: Form::Typed { format, texel },
         address: start,
-        count: (count + SLACK / u64::from(texel)).min(TEXELS) as u32,
+        count: (count + slack(unordered, texel)).min(TEXELS) as u32,
         shift: 0,
         stride: texel | number_kind(format),
     })
@@ -341,6 +347,23 @@ mod tests {
         // Typeless texels of 32-bit channels are read as decimals (the bits are the same).
         assert_eq!(buffer(&srv(1, 0, 1, 0, 0), false, 0x1000).unwrap().form, Form::Typed { format: 2, texel: 16 });
         assert_eq!(buffer(&srv(71, 0, 1, 0, 0), false, 0x1000), Err(Why::Format));
+    }
+
+    /// The buffer that empties the tiles' lists (a7eeed0646be1ab7) has 11960 words. It asks for more to be emptied, and on Series S the constants of
+    /// the light probes lie 1568 bytes behind them.
+    #[test]
+    fn what_a_program_writes_ends_with_the_titles_view() {
+        const LIST: u64 = 0x15e_ff3_c00;
+        const PROBES: u64 = 0x15e_fff_d00;
+        for (format, texel) in [(42, 4u64), (57, 2), (2, 16)] {
+            let count = 0xbae0 / texel as u32;
+            let v = buffer(&uav(format, 0, count, 0, 0), true, LIST).unwrap();
+            assert_eq!((v.count, v.bytes(), v.own_bytes()), (count, 0xbae0, 0xbae0), "format {format}");
+            assert!(v.address + v.bytes() <= PROBES);
+            // One that is only read shows what lies behind it, as before.
+            let v = buffer(&srv(format, 0, count, 0, 0), false, LIST).unwrap();
+            assert_eq!((v.bytes(), v.own_bytes()), (0xbae0 + SLACK, 0xbae0), "format {format}");
+        }
     }
 
     #[test]
