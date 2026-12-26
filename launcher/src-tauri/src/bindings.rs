@@ -96,8 +96,11 @@ pub struct Bindings {
     pub wheel_weapon_switch: bool,
     pub sprint_mode: String,
     pub keys: BTreeMap<String, Vec<String>>,
-    /// The lines of [`GAMES_OWN`], kept as they are.
+    /// Lines the game's own menus write (`Walk`, `Horn`, ...), plus unrecognized third-party `Key = Value` lines (e.g. TrueKeys).
     pub others: Vec<(String, String)>,
+    /// Non-`Key = Value` lines (e.g. `[Section]` headers, `;` comments) preserved so third-party `bindings.ini` files load safely.
+    #[serde(default)]
+    pub extra_lines: Vec<String>,
 }
 
 impl Default for Bindings {
@@ -161,6 +164,7 @@ impl Default for Bindings {
             sprint_mode: "tap".to_owned(),
             keys,
             others: Vec::new(),
+            extra_lines: Vec::new(),
         }
     }
 }
@@ -311,95 +315,115 @@ pub fn parse(text: &str) -> Result<Bindings> {
             .map(|&k| (k.to_owned(), Vec::new()))
             .collect(),
         others: Vec::new(),
+        extra_lines: Vec::new(),
     };
     let mut seen_actions = std::collections::HashSet::<&'static str>::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+    for raw_line in text.lines() {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.is_empty() || trimmed_raw.starts_with('#') {
+            continue;
+        }
+        if trimmed_raw.starts_with(';') || (trimmed_raw.starts_with('[') && trimmed_raw.ends_with(']')) {
+            b.extra_lines.push(trimmed_raw.to_owned());
+            continue;
+        }
+        let line = trimmed_raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let line_no = idx + 1;
         let Some((lhs, rhs)) = line.split_once('=') else {
-            bail!("bindings.ini line {line_no}: expected Key = Value");
+            b.extra_lines.push(trimmed_raw.to_owned());
+            continue;
         };
         let key = lhs.trim();
-        let val = rhs.trim();
+        let val = rhs.split(';').next().unwrap_or("").trim();
         if key.eq_ignore_ascii_case("Enabled") {
             let _ = parse_flag(val);
             continue;
         }
         if key.eq_ignore_ascii_case("Sensitivity") {
-            let parsed: f32 = val
-                .parse()
+            if let Some(parsed) = val
+                .parse::<f32>()
                 .ok()
                 .filter(|v: &f32| v.is_finite() && *v > 0.0)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid Sensitivity"))?;
-            b.sensitivity = parsed;
+            {
+                b.sensitivity = parsed;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("AimSensitivity") {
-            let parsed: f32 = val
-                .parse()
+            if let Some(parsed) = val
+                .parse::<f32>()
                 .ok()
                 .filter(|v: &f32| v.is_finite() && *v > 0.0)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid AimSensitivity"))?;
-            b.aim_sensitivity = parsed;
+            {
+                b.aim_sensitivity = parsed;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("NativeAim") {
-            b.native_aim = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid NativeAim"))?;
+            if let Some(v) = parse_flag(val) {
+                b.native_aim = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("InvertY") {
-            b.invert_y = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid InvertY"))?;
+            if let Some(v) = parse_flag(val) {
+                b.invert_y = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("MenuMouse") {
-            b.menu_mouse = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid MenuMouse"))?;
+            if let Some(v) = parse_flag(val) {
+                b.menu_mouse = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("Prompts") {
-            b.prompts = normalize_prompts(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid Prompts"))?
-                .to_owned();
+            if let Some(v) = normalize_prompts(val) {
+                b.prompts = v.to_owned();
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("KeyboardDriving") {
-            b.keyboard_driving = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid KeyboardDriving"))?;
+            if let Some(v) = parse_flag(val) {
+                b.keyboard_driving = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("VehicleAutoCenter") {
-            b.vehicle_auto_center = normalize_auto_center(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid VehicleAutoCenter"))?
-                .to_owned();
+            if let Some(v) = normalize_auto_center(val) {
+                b.vehicle_auto_center = v.to_owned();
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("NativeActions") {
-            b.native_actions = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid NativeActions"))?;
+            if let Some(v) = parse_flag(val) {
+                b.native_actions = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("WheelWeaponSwitch") {
-            b.wheel_weapon_switch = parse_flag(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid WheelWeaponSwitch"))?;
+            if let Some(v) = parse_flag(val) {
+                b.wheel_weapon_switch = v;
+            }
             continue;
         }
         if key.eq_ignore_ascii_case("SprintMode") {
-            b.sprint_mode = normalize_sprint_mode(val)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid SprintMode"))?
-                .to_owned();
+            if let Some(v) = normalize_sprint_mode(val) {
+                b.sprint_mode = v.to_owned();
+            }
             continue;
         }
         if let Some(name) = GAMES_OWN.iter().find(|name| name.eq_ignore_ascii_case(key)) {
-            b.others.push(((*name).to_owned(), val.trim().to_owned()));
+            b.others.push(((*name).to_owned(), val.to_owned()));
             continue;
         }
         let Some(action) = canonical_action(key) else {
-            bail!("bindings.ini line {line_no}: unknown binding '{key}'");
+            if !key.is_empty() {
+                b.others.push((key.to_owned(), val.to_owned()));
+            }
+            continue;
         };
         seen_actions.insert(action);
         let entry = b.keys.entry(action.to_owned()).or_default();
@@ -411,8 +435,9 @@ pub fn parse(text: &str) -> Result<Bindings> {
             if is_unbound(part) {
                 continue;
             }
-            let norm = normalize_key(part)
-                .with_context(|| format!("bindings.ini line {line_no}: invalid key"))?;
+            let Ok(norm) = normalize_key(part) else {
+                continue;
+            };
             if !entry.iter().any(|k| k.eq_ignore_ascii_case(&norm)) {
                 entry.push(norm);
             }
@@ -474,8 +499,11 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
     }
     b.keys = normalized_keys;
     b.others.retain(|(name, value)| {
-        GAMES_OWN.contains(&name.as_str()) && !value.contains(['\n', '\r', '#'])
+        !name.trim().is_empty()
+            && !name.contains(['\n', '\r', '#', '='])
+            && !value.contains(['\n', '\r', '#'])
     });
+    b.extra_lines.retain(|line| !line.contains(['\n', '\r']));
     Ok(b)
 }
 
@@ -499,6 +527,9 @@ pub fn format_ini(b: &Bindings) -> String {
 
     for (name, value) in &b.others {
         out.push_str(&format!("{name} = {value}\n"));
+    }
+    for line in &b.extra_lines {
+        out.push_str(&format!("{line}\n"));
     }
 
     let write_action = |out: &mut String, action: &str, write_none: bool| {
@@ -614,11 +645,54 @@ mod tests {
         }
         assert_eq!(parse(&saved).unwrap().others, parsed.others);
         assert!(!parsed.keys.contains_key("Walk"));
-        assert!(parse("Wlak = G\n").is_err());
-        // Nothing but such lines comes in from the page.
+        // Unknown keys (e.g. TrueKeys / third-party entries) are preserved instead of failing.
+        let unknown = parse("Wlak = G\n").unwrap();
+        assert_eq!(unknown.others, vec![("Wlak".into(), "G".into())]);
+        // Lines containing newlines or `#` are sanitized by validate_and_normalize.
         let mut odd = parsed;
-        odd.others = vec![("Walk".into(), "G\nA = F1".into()), ("Nonsense".into(), "1".into())];
+        odd.others = vec![
+            ("Walk".into(), "G\nA = F1".into()),
+            ("Bad#Key".into(), "1".into()),
+            ("Bad=Key".into(), "1".into()),
+        ];
         assert!(validate_and_normalize(odd).unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn truekeys_and_third_party_bindings_parse_without_error() {
+        let mut lines = vec![
+            "# comment",
+            "Sensitivity = 0.14",
+            "MoveUp = W",
+            "A = Space, Enter",
+            "; semicolon comment",
+            "[TrueKeys]",
+        ];
+        while lines.len() < 31 {
+            lines.push("");
+        }
+        lines.push("Focus CapsLock Mouse4");
+        lines.push("INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP");
+        lines.push("INPUT_VEH_ACCELERATE = none, W");
+        lines.push("BadTokenLine = W, WheelDown @ INPUT_JUMP");
+        lines.push("MoveDown = S, UnknownToken");
+        let text = lines.join("\n");
+        let parsed = parse(&text).expect("TrueKeys-style bindings.ini must parse");
+        assert_eq!(parsed.keys["MoveUp"], vec!["W"]);
+        assert_eq!(parsed.keys["MoveDown"], vec!["S"]);
+        assert!(parsed.extra_lines.contains(&"; semicolon comment".to_owned()));
+        assert!(parsed.extra_lines.contains(&"[TrueKeys]".to_owned()));
+        assert!(parsed.extra_lines.contains(&"Focus CapsLock Mouse4".to_owned()));
+        assert!(
+            parsed
+                .others
+                .iter()
+                .any(|(k, v)| k == "INPUT_SELECT_NEXT_WEAPON" && v == "WheelDown @ INPUT_JUMP")
+        );
+        let saved = format_ini(&validate_and_normalize(parsed).unwrap());
+        assert!(saved.contains("[TrueKeys]\n"));
+        assert!(saved.contains("Focus CapsLock Mouse4\n"));
+        assert!(saved.contains("INPUT_SELECT_NEXT_WEAPON = WheelDown @ INPUT_JUMP\n"));
     }
 
     #[test]

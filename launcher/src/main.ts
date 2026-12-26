@@ -2516,9 +2516,20 @@ function renderKeybindsTab(): string {
     return `<div class="empty-state">Loading bindings.ini…</div>`
   }
   if (!bindingsState) {
-    return `<div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
-      <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
-    </div>`
+    return `
+      <div class="adv-section">
+        <h3 class="adv-section-title">General</h3>
+        <div class="flat-rows">${renderFieldByKey('keyboardMouse')}</div>
+      </div>
+
+      <div class="adv-section">
+        <h3 class="adv-section-title">DualSense Controller</h3>
+        <div class="flat-rows">${dualsenseFields.map(renderFieldByKey).join('')}</div>
+      </div>
+
+      <div class="empty-state">${esc(bindingsError || 'Could not load bindings.ini.')}
+        <div style="margin-top:10px"><button type="button" class="btn sm" data-action="reload-bindings">${icons.refresh}<span>Retry</span></button></div>
+      </div>`
   }
   const b = bindingsState
   const aimSliderPct = Math.max(0, Math.min(100, ((b.aimSensitivity - 0.0001) / (0.01 - 0.0001)) * 100))
