@@ -192,11 +192,23 @@ impl Reader {
         Pads { all: joined_input(mode, &pads, hid), used }
     }
 
+    fn gyro(&self, input: bool) {
+        if !focused() {
+            if crate::gyro::mode() != 0 {
+                let s = crate::gyro::settings();
+                crate::gyro::poll(&s, None, None, false);
+            }
+        } else {
+            gyro_from_reports(&self.reports, input && self.script.is_none());
+        }
+    }
+
     /// Reads the pads between two frames, so that a press that begins and ends there is in the next frame.
     fn between(&mut self) {
         self.pads = pads::read(&mut self.xbox);
         let now = self.began.elapsed().as_micros() as u64;
         let Pads { all, used } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
+        self.gyro(crate::gyro::host_allows());
         self.used = used.or(self.used);
         self.taps.poll(all, true, now);
     }
@@ -232,6 +244,21 @@ fn playstation_pads(out: &mut Vec<(u64, PadState)>) {
     }
 }
 
+/// Sample the exact physical owner even while the settings panel has input.
+fn gyro_from_reports(reports: &[(u64, PadState)], input: bool) {
+    use crate::gyro::{self, PadConnection};
+    if gyro::mode() == 0 && !gyro::sensor_wanted() { return; }
+    let s = gyro::settings();
+    let (owner, sample) = if pads::left_out() {
+        (None, None)
+    } else if let Some(&(id, _)) = reports.first() {
+        (Some(PadConnection::Hid(id)), playstation::motion(id))
+    } else if let Some((id, sample)) = crate::sdl::motion() {
+        (Some(PadConnection::Sdl(id)), sample)
+    } else { (None, None) };
+    gyro::poll(&s, owner, sample, input);
+}
+
 static READER: Mutex<Option<Reader>> = Mutex::new(None);
 
 /// The script to play, if there is one. Before the first frame.
@@ -243,14 +270,30 @@ pub(crate) fn begin(script: Option<Scripted>) {
 pub(crate) fn watch() {
     const EVERY: Duration = Duration::from_millis(4);
     let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
+        let mut panel_reports = Vec::new();
         loop {
             std::thread::sleep(EVERY);
             // (The frame reads for itself what it needs; it is not waited for.)
-            if is_the_games()
+            if (is_the_games() || crate::gyro::mode() != 0)
                 && let Ok(mut reader) = READER.try_lock()
                 && let Some(reader) = reader.as_mut()
             {
-                reader.between();
+                if is_the_games() {
+                    reader.between();
+                } else if crate::gyro::mode() != 0 {
+                    // The overlay can pause the engine's input frames. Poll only
+                    // controller motion, never buttons, tap buffers or routing.
+                    panel_reports.clear();
+                    if keys::window().is_some() {
+                        if playstation::mode() != playstation::Mode::Off {
+                            playstation_pads(&mut panel_reports);
+                        }
+                        gyro_from_reports(&panel_reports, false);
+                    } else {
+                        let s = crate::gyro::settings();
+                        crate::gyro::poll(&s, None, None, false);
+                    }
+                }
             }
         }
     });
@@ -265,6 +308,7 @@ pub(crate) fn next() -> Keys {
     let focused = window.is_some();
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
+    if !focused || out { crate::gyro::focus_lost(); }
     THE_GAMES.store(focused && !out, Relaxed);
 
     let mut guard = lock(&READER);
@@ -277,6 +321,7 @@ pub(crate) fn next() -> Keys {
     let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
     let games = focused && !out;
+    reader.gyro(games);
     let used = used.or(reader.used.take().filter(|_| games));
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);

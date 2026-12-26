@@ -18,7 +18,7 @@ use larp_game::settings::{
 use larp_gpu::dlss;
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
-use crate::modules::gameinput::{PadControl, mnk};
+use crate::modules::gameinput::{PadControl, mnk,gyro};
 use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, QUEUED, State, file, save_choice, state};
@@ -93,6 +93,8 @@ enum ControlRow {
     AutoPadLayout,
     PromptStyle,
     Pad(PadControl),
+    Gyro(usize),
+    GyroCalibrate,
     Bind(usize),
     ResetDefaults,
 }
@@ -111,6 +113,9 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::PromptStyle,
     ];
     rows.extend(PadControl::ALL.map(ControlRow::Pad));
+    rows.push(ControlRow::Gyro(0));
+    if gyro::settings().mode!=0 {rows.extend((1..7).map(ControlRow::Gyro));rows.push(ControlRow::GyroCalibrate);}
+
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
@@ -227,6 +232,7 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
+    gyro_status_seen: u8,
     /// Left and right mouse buttons at the last poll (clicks on rows and tabs).
     mouse_held: [bool; 2],
 }
@@ -254,6 +260,7 @@ impl Default for Menu {
             swallow: None,
             note: None,
             limiter_seen: 0,
+            gyro_status_seen: 0,
             mouse_held: [false; 2],
         }
     }
@@ -898,7 +905,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if click::click(s) || fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
+    } else if click::click(s) || fov::mouse(s) || s.menu.limiter_seen != advisor::generation() || (s.menu.page==CONTROLS_PAGE && s.menu.gyro_status_seen!=gyro::calibration_status()) {
         // The `Limiter:` row follows the advisor's samples (twice a
         // second at most, only when its text changed).
         show(s);
@@ -927,8 +934,60 @@ fn close_with(s: &mut State, sources: u32) {
     overlay::hide();
 }
 
+const GYRO_LABELS:[&str;7]=["Gyro activation","Gyro space","Gyro sensitivity X","Gyro sensitivity Y","Gyro deadzone","Gyro tightening","Gyro touch pause"];
+pub(super) const GYRO_KEYS:[&str;7]=["gyro_activation","gyro_space","gyro_sensitivity_x","gyro_sensitivity_y","gyro_deadzone","gyro_tightening","gyro_touch_pause"];
+const GYRO_MODES:[&str;4]=["Off","Always","Only while aiming","Only while on foot"];
+const GYRO_MODE_KEYS:[&str;4]=["off","always","aiming","on_foot"];
+const GYRO_SPACES:[&str;6]=["Player","World","Local yaw","Local roll","Local yaw+roll","Laser pointer"];
+const GYRO_SPACE_KEYS:[&str;6]=["player","world","local_yaw","local_roll","local_yaw_roll","laser_pointer"];
+fn gyro_choices(n:usize)->usize{match n{0=>4,1=>6,2..=5=>101,6=>2,_=>0}}
+fn gyro_index(n:usize)->usize{
+    let g=gyro::settings();
+    match n{0=>g.mode as usize,1=>g.space as usize,2=>(g.sensitivity*10.).round() as usize,3=>(g.sensitivity_y*10.).round() as usize,4=>(g.deadzone*10.).round() as usize,5=>(g.tighten*10.).round() as usize,6=>usize::from(g.touch_pause),_=>0}
+}
+fn gyro_label(n:usize,i:usize)->String{
+    match n{0=>GYRO_MODES[i].into(),1=>GYRO_SPACES[i].into(),2..=5=>format!("{:.1}",i as f32/10.),6=>["Off","On"][i].into(),_=>String::new()}
+}
+fn gyro_token(n:usize,i:usize)->String{
+    match n{0=>GYRO_MODE_KEYS[i].into(),1=>GYRO_SPACE_KEYS[i].into(),6=>["off","on"][i].into(),_=>gyro_label(n,i)}
+}
+fn gyro_save(s:&mut State,n:usize,i:usize)->std::io::Result<()>{
+    let previous=super::read_settings(&s.path)?;
+    let text=previous.as_deref().unwrap_or("");
+    let nl=if text.contains("\r\n"){"\r\n"}else{"\n"};
+    let mut lines:Vec<String>=text.lines().map(str::to_owned).collect();
+    let mut controller=false;
+    let mut seen=false;
+    let mut insert=lines.len();
+    let mut found=false;
+    for idx in 0..lines.len(){
+        let line=lines[idx].trim_start_matches('\u{feff}');
+        if line.trim().starts_with('['){
+            if controller{insert=idx;}
+            controller=line.trim().eq_ignore_ascii_case("[controller]");
+            if controller{insert=lines.len();}
+            seen|=controller;
+        }else if controller && line.split_once('=').is_some_and(|(key,_)|key.trim()==GYRO_KEYS[n]){
+            let comment=line.split(['#',';']).nth(1).map(|c|format!(" ;{}",c)).unwrap_or_default();
+            lines[idx]=format!("{} = {}{}",GYRO_KEYS[n],gyro_token(n,i),comment);
+            found=true;
+        }
+    }
+    if !found {
+        if !seen{lines.push("[controller]".into());insert=lines.len();}
+        lines.insert(insert,format!("{} = {}",GYRO_KEYS[n],gyro_token(n,i)));
+    }
+    let next=lines.join(nl)+nl;
+    super::save(&s.path,previous.as_deref(),&next)?;
+    s.file=file::File::parse(&next);
+    gyro::reload(&next);
+    Ok(())
+}
+
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
+        ControlRow::Gyro(n)=>gyro_choices(n),
+        ControlRow::GyroCalibrate=>0,
         ControlRow::Pad(control) => control.choices().len(),
         ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
         ControlRow::StickSensitivity => STICK_SENS_STEPS.len(),
@@ -946,6 +1005,8 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::Gyro(n)=>gyro_index(n),
+        ControlRow::GyroCalibrate=>0,
         ControlRow::Pad(control) => control.current(),
         ControlRow::AimSensitivity => nearest_idx(AIM_SENS_STEPS, mnk::aim_sensitivity()),
         ControlRow::StickSensitivity => nearest_idx(STICK_SENS_STEPS, mnk::stick_sensitivity()),
@@ -973,6 +1034,8 @@ fn control_current_idx(row: ControlRow) -> usize {
 
 fn control_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::Gyro(n)=>gyro_label(n,idx),
+        ControlRow::GyroCalibrate=>gyro::calibration_text().into(),
         ControlRow::Pad(control) => control.choices()[idx].to_owned(),
         ControlRow::AimSensitivity => {
             format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)])
@@ -1017,6 +1080,11 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             .to_owned()
     };
     let res = match row {
+        ControlRow::Gyro(n)=>{
+          s.menu.note=Some(match gyro_save(s,n,idx){Ok(())=>"Gyro setting saved".into(),Err(e)=>format!("Could not save gyro setting: {e}")});
+          return;
+        }
+        ControlRow::GyroCalibrate=>return,
         ControlRow::Pad(control) => {
             control.apply(idx);
             s.menu.note = Some("Applied for this session.".into());
@@ -1122,11 +1190,12 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        if !matches!(row, ControlRow::Pad(_)) && !mnk::enabled() {
+        if !matches!(row, ControlRow::Pad(_)|ControlRow::Gyro(_)|ControlRow::GyroCalibrate) && !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
             return;
         }
         match row {
+            ControlRow::GyroCalibrate=>{gyro::calibrate();}
             ControlRow::Bind(i) => {
                 s.menu.rebind = Some(Rebind { control_idx: i, wait_release: true, ignored: Vec::new() });
                 return;
@@ -1432,6 +1501,8 @@ fn limiter_row() -> Row {
 
 fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     match r {
+        ControlRow::Gyro(n)=>(GYRO_LABELS[n],gyro_label(n,gyro_index(n)),"now","Optional gyro camera controls."),
+        ControlRow::GyroCalibrate=>("Calibrate gyro",gyro::calibration_text().into(),"now","Hold the same controller motionless, away from vibrating surfaces."),
         ControlRow::Pad(control) => {
             let (label, help) = match control {
                 PadControl::XboxLed => (
@@ -1589,6 +1660,10 @@ fn show_controls(s: &State) {
 
     let effect_text = if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+    } else if matches!(list.get(at),Some(ControlRow::Gyro(_))) {
+        "Applies immediately and saves to settings.ini.".to_owned()
+    } else if matches!(list.get(at),Some(ControlRow::GyroCalibrate)) {
+        "Hold the controller still until calibration completes.".to_owned()
     } else if matches!(list.get(at), Some(ControlRow::Pad(_))) {
         "Confirm to apply for this session. Launch settings are unchanged.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
@@ -1606,7 +1681,7 @@ fn show_controls(s: &State) {
     }
 
     let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
-        _ if matches!(list.get(at), Some(ControlRow::Pad(_))) => String::new(),
+        _ if matches!(list.get(at), Some(ControlRow::Pad(_)|ControlRow::Gyro(_)|ControlRow::GyroCalibrate)) => String::new(),
         Some(p) => format!("File: {}", p.display()),
         None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
     });
@@ -1717,6 +1792,7 @@ impl Visual {
 fn show(s: &mut State) {
     let page = s.menu.page;
     s.menu.limiter_seen = advisor::generation();
+    s.menu.gyro_status_seen=gyro::calibration_status();
     let mut previous = s.menu.slider.take();
     if page == CONTROLS_PAGE {
         show_controls(s);

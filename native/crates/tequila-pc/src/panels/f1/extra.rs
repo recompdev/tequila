@@ -141,8 +141,77 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// `LARP_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
+const GYRO_TENTHS: &[(&str, &str)] = &[("0.0", "0.0"), ("0.1", "0.1"), ("0.2", "0.2"), ("0.3", "0.3"), ("0.4", "0.4"), ("0.5", "0.5"), ("0.6", "0.6"), ("0.7", "0.7"), ("0.8", "0.8"), ("0.9", "0.9"), ("1.0", "1.0"), ("1.1", "1.1"), ("1.2", "1.2"), ("1.3", "1.3"), ("1.4", "1.4"), ("1.5", "1.5"), ("1.6", "1.6"), ("1.7", "1.7"), ("1.8", "1.8"), ("1.9", "1.9"), ("2.0", "2.0"), ("2.1", "2.1"), ("2.2", "2.2"), ("2.3", "2.3"), ("2.4", "2.4"), ("2.5", "2.5"), ("2.6", "2.6"), ("2.7", "2.7"), ("2.8", "2.8"), ("2.9", "2.9"), ("3.0", "3.0"), ("3.1", "3.1"), ("3.2", "3.2"), ("3.3", "3.3"), ("3.4", "3.4"), ("3.5", "3.5"), ("3.6", "3.6"), ("3.7", "3.7"), ("3.8", "3.8"), ("3.9", "3.9"), ("4.0", "4.0"), ("4.1", "4.1"), ("4.2", "4.2"), ("4.3", "4.3"), ("4.4", "4.4"), ("4.5", "4.5"), ("4.6", "4.6"), ("4.7", "4.7"), ("4.8", "4.8"), ("4.9", "4.9"), ("5.0", "5.0"), ("5.1", "5.1"), ("5.2", "5.2"), ("5.3", "5.3"), ("5.4", "5.4"), ("5.5", "5.5"), ("5.6", "5.6"), ("5.7", "5.7"), ("5.8", "5.8"), ("5.9", "5.9"), ("6.0", "6.0"), ("6.1", "6.1"), ("6.2", "6.2"), ("6.3", "6.3"), ("6.4", "6.4"), ("6.5", "6.5"), ("6.6", "6.6"), ("6.7", "6.7"), ("6.8", "6.8"), ("6.9", "6.9"), ("7.0", "7.0"), ("7.1", "7.1"), ("7.2", "7.2"), ("7.3", "7.3"), ("7.4", "7.4"), ("7.5", "7.5"), ("7.6", "7.6"), ("7.7", "7.7"), ("7.8", "7.8"), ("7.9", "7.9"), ("8.0", "8.0"), ("8.1", "8.1"), ("8.2", "8.2"), ("8.3", "8.3"), ("8.4", "8.4"), ("8.5", "8.5"), ("8.6", "8.6"), ("8.7", "8.7"), ("8.8", "8.8"), ("8.9", "8.9"), ("9.0", "9.0"), ("9.1", "9.1"), ("9.2", "9.2"), ("9.3", "9.3"), ("9.4", "9.4"), ("9.5", "9.5"), ("9.6", "9.6"), ("9.7", "9.7"), ("9.8", "9.8"), ("9.9", "9.9"), ("10.0", "10.0")];
+
+fn gyro_current(key: &str, values: &[(&str, &str)]) -> usize {
+    let g = tequila_input::gyro::settings();
+    match key {
+        "gyro_activation" => usize::from(g.mode.min(3)),
+        "gyro_space" => usize::from(g.space.min(5)),
+        "gyro_touch_pause" => usize::from(!g.touch_pause),
+        "gyro_calibrate" => 0,
+        _ => {
+            let val = match key {
+                "gyro_sensitivity_x" => g.sensitivity,
+                "gyro_sensitivity_y" => g.sensitivity_y,
+                "gyro_deadzone" => g.deadzone,
+                "gyro_tightening" => g.tighten,
+                _ => 0.0,
+            };
+            values.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let d = |v: &str| (v.parse::<f32>().unwrap_or(0.0) - val).abs();
+                d(a.0).total_cmp(&d(b.0))
+            }).map_or(0, |(i,_)| i)
+        }
+    }
+}
+
+fn set_gyro(s: &mut State, key: &str, value: &str, to: usize) {
+    use tequila_input::gyro;
+    if key == "gyro_calibrate" {
+        if to == 1 { gyro::request_calibration(); s.menu.note = Some("Place your controller still on a flat surface.".to_owned()); }
+        return;
+    }
+    let mut g = gyro::settings();
+    match key {
+        "gyro_activation" => g.mode = to as u8,
+        "gyro_space" => g.space = to as u8,
+        "gyro_touch_pause" => g.touch_pause = to == 0,
+        "gyro_sensitivity_x" => g.sensitivity = value.parse().unwrap_or(2.0),
+        "gyro_sensitivity_y" => g.sensitivity_y = value.parse().unwrap_or(2.0),
+        "gyro_deadzone" => g.deadzone = value.parse().unwrap_or(0.0),
+        "gyro_tightening" => g.tighten = value.parse().unwrap_or(1.5),
+        _ => return,
+    }
+    if let Err(e) = crate::settings::keep_gyro(key, value) {
+        s.menu.note = Some(format!("Gyro setting was not saved: {e}"));
+        return;
+    }
+    gyro::set_settings(g);
+}
+
+pub(super) fn gyro_status() -> &'static str {
+    match tequila_input::gyro::calibration_status() {
+        1 => "Calibrating...",
+        2 => "Calibrated",
+        3 => "Controller changed or disconnected",
+        4 => "No motion sensor",
+        5 => "Controller moved - try again",
+        _ => "Ready",
+    }
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
+    Start { key: "gyro_activation", store: Store::Controls, values: &[("off", "Off"), ("always", "Always"), ("aiming", "Only while aiming"), ("on_foot", "Only while on foot")], first: None },
+    Start { key: "gyro_space", store: Store::Controls, values: &[("player", "Player"), ("world", "World"), ("local_yaw", "Local yaw"), ("local_roll", "Local roll"), ("local_yaw_roll", "Local yaw + roll"), ("laser_pointer", "Laser pointer")], first: None },
+    Start { key: "gyro_sensitivity_x", store: Store::Controls, values: GYRO_TENTHS, first: None },
+    Start { key: "gyro_sensitivity_y", store: Store::Controls, values: GYRO_TENTHS, first: None },
+    Start { key: "gyro_deadzone", store: Store::Controls, values: GYRO_TENTHS, first: None },
+    Start { key: "gyro_tightening", store: Store::Controls, values: GYRO_TENTHS, first: None },
+    Start { key: "gyro_touch_pause", store: Store::Controls, values: &[("on", "On"), ("off", "Off")], first: None },
+    Start { key: "gyro_calibrate", store: Store::Controls, values: &[("ready", "Ready"), ("calibrate", "Recalibrate")], first: None },
+
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,
@@ -734,6 +803,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return crate::panels::f1::base::gpu::overlay::perf::size() as usize;
     }
+    if o.key.starts_with("gyro_") { return gyro_current(o.key, o.values); }
     if let Some(now) = ours::now(o.key, o.values) {
         return now;
     }
@@ -809,7 +879,7 @@ fn nearest(o: &Start, now: f32) -> usize {
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
 fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+    match o.key { "gyro_sensitivity_x" | "gyro_sensitivity_y" => 20, "gyro_tightening" => 15, "panel_scale" => o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0), _ => 0 }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -1059,6 +1129,7 @@ pub(super) fn follows_controller(i: usize) -> bool {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     let value = o.values[to].0;
+    if o.key.starts_with("gyro_") { set_gyro(s, o.key, value, to); return; }
     if o.key == "panel_shown" {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         crate::panels::f1::base::gpu::overlay::perf::set_size(crate::panels::f1::base::gpu::overlay::perf::Size::of(to as u32));

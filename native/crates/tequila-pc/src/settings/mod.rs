@@ -13,7 +13,7 @@ mod held;
 mod late;
 mod shape;
 
-pub use controller::{bind_pad, keep_macro};
+pub use controller::{bind_pad, keep_macro, keep_gyro};
 #[allow(unused_imports)]
 pub(crate) use held::{begins_async, trees_mended};
 
@@ -224,6 +224,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if e.key.starts_with("gyro_") {
+                continue;
+            }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
             } else {

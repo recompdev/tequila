@@ -64,5 +64,5 @@ pub(in crate::panels::f1) fn not_ready(s: &State, item: Item) -> Option<&'static
 
 /// The same for a row of the menu's own file.
 pub(in crate::panels::f1) fn start(row: &str) -> bool {
-    !lighting::locked(row) && (WORKS.contains(&row) || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
+    !lighting::locked(row) && (WORKS.contains(&row) || row.starts_with("gyro_") || row.starts_with("vibration_") || super::at_once::is(row) || super::begin::has(row) || super::ours::is(row))
 }

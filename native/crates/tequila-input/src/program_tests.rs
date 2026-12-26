@@ -235,7 +235,7 @@ fn everything_finds_its_place_in_the_program() {
             engine::install(base).unwrap();
             playstation::install_hook(base, size);
             haptics::install(base, size);
-            mouselook::install_asked(base);
+            mouselook::install_asked(base, size);
             vehicle::install(base);
             native_actions::install(base);
         }
@@ -254,6 +254,33 @@ fn everything_finds_its_place_in_the_program() {
     // A second time nothing is as expected, so nothing is changed.
     // SAFETY: as above.
     assert!(unsafe { engine::install(base) }.unwrap_err().contains("other code"));
+}
+
+/// The gyro-only hook must find the live title's aim state with mouse support disabled,
+/// and leave the mouse routes alone. Uses only a private in-memory map of the player's executable.
+#[test]
+#[ignore = "needs the game's program"]
+fn gyro_only_hook_recognizes_the_real_title_without_enabling_mouse_look() {
+    if !alone(concat!(module_path!(), "::gyro_only_hook_recognizes_the_real_title_without_enabling_mouse_look"),
+              &[("LARP_MNK", &"0")]) { return; }
+    let program = Program::read();
+    let (base, size) = map(&program);
+    // SAFETY: this private process owns the mapped image; the game is not running here.
+    unsafe { mouselook::install_asked(base, size) };
+    assert!(!mouselook::installed(), "gyro improperly enabled direct mouse capture");
+    let changes = changed(&program, base);
+    assert!(changes.len() == 1 && changes[0].0 == 0xe4e3d0 && changes[0].1 <= 0xe4e3d0 + 8,
+        "gyro-only mode must touch just the existing shared look hook: {changes:x?}");
+    let (rva, check) = larp_game::hooks::hooks(crate::BUILD).unwrap().aim_vignette.unwrap().guards[0];
+    assert_eq!(program.at(rva,9), check, "registered spot-meter operand no longer matches this build");
+    let field = (rva + 7).checked_add_signed(i32::from_le_bytes(check[2..6].try_into().unwrap()) as isize).unwrap();
+    assert!(field < size);
+    // SAFETY: this is our private map's writable arena. No file or running game is modified.
+    for byte in [0u8, 1, 2, 0] {
+        unsafe { ((base + field) as *mut u8).write_volatile(byte) };
+        assert_eq!(mouselook::gyro_aiming(), byte == 1);
+    }
+    assert!(!vehicle::gyro_on_foot(base), "missing local-player state must not mean on foot");
 }
 
 /// What the engine's functions below need of the rest of the engine.

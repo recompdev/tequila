@@ -46,6 +46,8 @@ pub mod playstation;
 mod ps5_trigger;
 mod taps;
 mod touchpad;
+pub(crate) mod gyro;
+mod gyro_math;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
@@ -440,6 +442,7 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The host's input.
 trait Source: Send {
+    fn motion(&self,_id:u32)->Option<gyro::Sample>{None}
     /// State and connection ID from the same sample. XInput only identifies the slot.
     fn pad(&mut self, slot: usize) -> Option<(PadState, u32)>;
     /// Whether the pad in host slot `slot` is a PlayStation controller.
@@ -2494,7 +2497,8 @@ impl Hub {
     ) {
         stats::poll_begins();
         let mode = playstation::mode();
-        let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
+        let gs=gyro::settings();
+        let (mut pads, host_ids, ps_slots, keys, scripted, script_b, sdl_motion) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
@@ -2507,7 +2511,8 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, host_ids, ps_slots, keys, scripted, script_b)
+            let motion=if gs.mode!=0 {samples.iter().flatten().next().map(|(_,id)|(*id,source.motion(*id)))} else {None};
+            (pads, host_ids, ps_slots, keys, scripted, script_b,motion)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
         {
@@ -2540,6 +2545,13 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let chord = chords.is_some_and(|c| c.poll(&mut pads, host_ids, hid.as_mut(), sampled));
+        let (owner,motion)=if gs.mode==0 {(None,None)}
+          else if let Some((id,sample))=sdl_motion.filter(|_| pads.iter().any(Option::is_some)){
+            (Some(gyro::PadConnection::Sdl(id)),sample)
+          } else if let Some((id,_))=hid {
+            (Some(gyro::PadConnection::Hid(id)),playstation::motion(id))
+          }else{(None,None)};
+        gyro::poll(&gs,owner,motion,gs.mode!=0 && gyro::host_allows());
         let host_pad = joined_input(mode, &pads, hid.map(|(_, pad)| pad));
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
@@ -3023,7 +3035,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Âµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
