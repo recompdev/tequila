@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -346,8 +346,43 @@ unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
 
+/// `LARP_PC_RAYS_SCOPED_BARRIER=0`: restore legacy SYNC_ALL/ACCESS_COMMON global barrier.
+fn scoped_barrier_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_RAYS_SCOPED_BARRIER").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// What reads and writes structures, and what builds them, waits for what did before.
-pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
+pub(super) fn barrier(list: &ID3D12GraphicsCommandList7, compute_queue: bool) {
+    if scoped_barrier_on() {
+        let shading = if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+        let rw = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE
+            | D3D12_BARRIER_ACCESS_COPY_DEST;
+        let all = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                | D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
+                | shading
+                | D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: rw,
+            AccessAfter: rw,
+        }];
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: all.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+        };
+        // SAFETY: a list of the caller's; the barriers live for the call.
+        unsafe { list.Barrier(&[group]) };
+        return;
+    }
     let structures = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,

@@ -95,6 +95,62 @@ impl Wait {
     /// Behind a copy, for whatever comes.
     pub(crate) const COPIED: Wait = Wait { sync: [COPY, ALL], access: [COPIES, COMMON] };
 
+    /// Before copying depth textures to/from their UAV twins (texture barriers handle DSV layout transitions).
+    pub(crate) fn twin_before(compute_queue: bool) -> Wait {
+        let before = if compute_queue {
+            COMPUTE | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+        } else {
+            SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+        };
+        Wait { sync: [before, COPY], access: [WRITTEN | READ, COPIES] }
+    }
+
+    /// After copying depth textures to/from their UAV twins (texture barriers handle DSV layout transitions).
+    pub(crate) fn twin_after(compute_queue: bool) -> Wait {
+        let after = if compute_queue { COMPUTE } else { SHADING };
+        Wait { sync: [COPY, after], access: [COPIES, WRITTEN | READ] }
+    }
+
+    /// Masks a wait down to sync/access bits legal on a compute-only command queue.
+    /// Returns `None` if neither side has any compute-valid stage left.
+    pub(crate) fn for_compute(self) -> Option<Wait> {
+        let compute_sync = COMPUTE
+            | COPY
+            | INDIRECT
+            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32
+            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let compute_access = WRITTEN
+            | READ
+            | NUMBERS
+            | COPIES
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32;
+        let mut w = self;
+        for i in 0..2 {
+            if w.sync[i] != ALL {
+                if w.sync[i] & SHADING != 0 {
+                    w.sync[i] |= COMPUTE;
+                }
+                w.sync[i] &= compute_sync;
+                if w.sync[i] == 0 {
+                    return None;
+                }
+            }
+            if w.access[i] != COMMON && w.access[i] != NO_ACCESS {
+                w.access[i] &= compute_access;
+                if w.access[i] == 0 {
+                    w.access[i] = COMMON;
+                }
+            }
+        }
+        if !w.goes_together() {
+            w.access = [COMMON; 2];
+        }
+        Some(w)
+    }
+
     /// A barrier of the engine's. `None`: it waits for nothing, or nothing waits.
     pub(crate) fn of(sync: [u32; 2], access: [u32; 2]) -> Option<Wait> {
         let known = sync.iter().all(|s| s & !STAGES == 0) && access.iter().all(|&a| a == NO_ACCESS || a & !ACCESSES == 0);

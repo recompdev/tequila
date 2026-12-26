@@ -8,9 +8,74 @@
 //! After a picture that came late, though, the next one is not due at the old tick, which may be a moment away: a long frame would have a very short one
 //! behind it, and that is a second jolt. Its ticks are counted from the late one on (`LARP_FLIP_REBASE`; 0: from the start for good). From Tequila's
 //! `crates/larp-gpu/src/frame.rs` (GPL-3.0-or-later), as is how long a thread stays awake at the end of a wait (`LARP_ADAPTIVE_SPIN`).
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: unnamed auto-reset high-resolution waitable timer owned by this thread.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn wait(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let Ok(ticks) = i64::try_from(dur.as_nanos() / 100) else { return false };
+        if ticks <= 0 {
+            return true;
+        }
+        let due = -ticks;
+        // SAFETY: `self.0` is a live waitable timer owned by this thread.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is non-null and owned by this value.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static WAIT_TIMER: RefCell<Option<Option<HighResTimer>>> = const { RefCell::new(None) };
+}
+
+/// Sleeps about `dur` on a thread-local high-resolution waitable timer, falling back to `std::thread::sleep`.
+pub(super) fn sleep_coarse(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let waited = WAIT_TIMER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(HighResTimer::open).as_ref().is_some_and(|t| t.wait(dur))
+    });
+    if !waited {
+        std::thread::sleep(dur);
+    }
+}
 
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
@@ -214,17 +279,19 @@ fn sleep(time: Duration, event: usize) {
     let awake = Duration::from_micros(AWAKES[event].load(Relaxed));
     let began = Instant::now();
     if let Some(most) = until.saturating_duration_since(began).checked_sub(awake).filter(|m| !m.is_zero()) {
-        std::thread::sleep(most);
+        sleep_coarse(most);
         AWAKES[event].store(awake_next(awake, began.elapsed().saturating_sub(most)).as_micros() as u64, Relaxed);
     }
-    sleep_to(until, MOST);
+    while Instant::now() < until {
+        std::hint::spin_loop();
+    }
 }
 
 /// Sleeps until then; the last `awake` of it the thread does not sleep.
 pub(super) fn sleep_to(until: Instant, awake: Duration) {
     let time = until.saturating_duration_since(Instant::now());
     if let Some(most) = time.checked_sub(awake) {
-        std::thread::sleep(most);
+        sleep_coarse(most);
     }
     while Instant::now() < until {
         std::hint::spin_loop();

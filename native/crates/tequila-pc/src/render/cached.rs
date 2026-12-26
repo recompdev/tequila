@@ -22,7 +22,7 @@
 //! it meanwhile, and copies that block again.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -37,14 +37,27 @@ const LARGE: usize = 64 << 10;
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
 
+const SENT_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct AlignedU64(AtomicU64);
+
+fn sent_shard() -> usize {
+    static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT: usize = NEXT_SLOT.fetch_add(1, Relaxed) % SENT_SHARDS;
+    }
+    SLOT.with(|&s| s)
+}
+
 pub(crate) struct Cached {
     /// Where the processor has it, and where it finds the card's copy.
     own: usize,
     card: usize,
     len: usize,
-    /// Since the last line: how many stretches ([`ONE`] each) and bytes, in one word, for threads say so thousands of times a frame; and the
+    /// Since the last line: how many stretches ([`ONE`] each) and bytes, sharded across threads to avoid cache-line bouncing; and the
     /// bytes and the nanoseconds of the large ones.
-    sent: AtomicU64,
+    sent: [AlignedU64; SENT_SHARDS],
     large: AtomicU64,
     ns: AtomicU64,
     /// Of each block how often somebody was done with a piece of it; and how many blocks were copied again since the last line.
@@ -90,7 +103,8 @@ impl Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let pieces = (0..len.div_ceil(BLOCK)).map(|_| AtomicU32::new(0)).collect();
-        Cached { own, card, len, sent: none(), large: none(), ns: none(), pieces, again: none(), watch: checked().then(|| Watch::new(len)) }
+        let sent = std::array::from_fn(|_| AlignedU64(none()));
+        Cached { own, card, len, sent, large: none(), ns: none(), pieces, again: none(), watch: checked().then(|| Watch::new(len)) }
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -161,7 +175,7 @@ impl Cached {
     }
 
     fn said(&self, n: usize, began: Option<Instant>) {
-        self.sent.fetch_add(ONE + n as u64, Relaxed);
+        self.sent[sent_shard()].0.fetch_add(ONE + n as u64, Relaxed);
         if let Some(began) = began {
             self.large.fetch_add(n as u64, Relaxed);
             self.ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
@@ -254,7 +268,8 @@ impl Cached {
 
     /// For the log.
     pub(crate) fn line(&self) -> String {
-        let [sent, large, ns, again] = [&self.sent, &self.large, &self.ns, &self.again].map(|c| c.swap(0, Relaxed));
+        let sent = self.sent.iter().map(|s| s.0.swap(0, Relaxed)).fold(0u64, u64::wrapping_add);
+        let [large, ns, again] = [&self.large, &self.ns, &self.again].map(|c| c.swap(0, Relaxed));
         format!(
             "{} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
              again because somebody was at work there",
@@ -279,7 +294,9 @@ unsafe fn send(from: *const u8, to: *mut u8, bytes: usize) {
         std::ptr::copy_nonoverlapping(from, to, head);
         lines_of(from.add(head), to.add(head), lines);
         std::ptr::copy_nonoverlapping(from.add(head + lines), to.add(head + lines), bytes - head - lines);
-        std::arch::x86_64::_mm_sfence();
+        if lines > 0 {
+            std::arch::x86_64::_mm_sfence();
+        }
     }
 }
 

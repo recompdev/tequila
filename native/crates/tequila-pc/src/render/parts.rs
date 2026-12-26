@@ -52,6 +52,17 @@ const BY_CONTENT: &[u64] = &[
     0xc078_2359_1d4c_66c0, 0xdbdb_f362_9872_7135, 0xe6ac_855a_4cdd_b16d, 0xeb9a_057a_81d1_8c42,
 ];
 
+/// Max parts override for `BY_CONTENT` dispatches (`LARP_BY_CONTENT_MAX_PARTS`, default `MOST` = 6).
+fn by_content_max() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_BY_CONTENT_MAX_PARTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(MOST, |n| n.clamp(1, MOST))
+    })
+}
+
 /// How many parts a program's list may need for a picture so large (none: it is not known). Of every other program no list comes near a part's groups:
 /// it runs as the engine says it, without a dispatch of ours in front and a wait for that (as in Tequila's classic renderer).
 fn needed(hash: u64, picture: Option<[u32; 2]>) -> u32 {
@@ -60,7 +71,7 @@ fn needed(hash: u64, picture: Option<[u32; 2]>) -> u32 {
         () if has(BY_32) => 32,
         () if has(BY_64) => 64,
         () if has(BY_128) => 128,
-        () if has(BY_CONTENT) => return MOST,
+        () if has(BY_CONTENT) => return by_content_max(),
         () => return 1,
     };
     let Some([width, height]) = picture.filter(|_| fits()) else { return MOST };

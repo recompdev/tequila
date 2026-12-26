@@ -31,20 +31,37 @@ impl Is {
 
 /// All of a texture goes from one to the other.
 pub(super) fn turn(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, from: Is, to: Is) {
-    let ((sync, access, layout), after) = (from.uses(), to.uses());
-    let barrier = D3D12_TEXTURE_BARRIER {
-        SyncBefore: sync,
-        SyncAfter: after.0,
-        AccessBefore: access,
-        AccessAfter: after.1,
-        LayoutBefore: layout,
-        LayoutAfter: after.2,
-        // SAFETY: the texture is there for the call; nobody counts it.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
-        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+    turn_all(list, &[(texture, from, to)]);
+}
+
+/// Transitions multiple textures in a single Barrier() call.
+pub(super) fn turn_all(list: &ID3D12GraphicsCommandList7, items: &[(&ID3D12Resource, Is, Is)]) {
+    if items.is_empty() {
+        return;
+    }
+    let barriers: Vec<D3D12_TEXTURE_BARRIER> = items
+        .iter()
+        .map(|&(texture, from, to)| {
+            let ((sync, access, layout), after) = (from.uses(), to.uses());
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: sync,
+                SyncAfter: after.0,
+                AccessBefore: access,
+                AccessAfter: after.1,
+                LayoutBefore: layout,
+                LayoutAfter: after.2,
+                // SAFETY: the texture is there for the call; nobody counts it.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            }
+        })
+        .collect();
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
     };
-    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_TEXTURE, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier } };
     // SAFETY: an open list of ours; everything named is there for the call.
     unsafe { list.Barrier(&[group]) };
 }
@@ -86,7 +103,7 @@ pub(super) fn texture(device: &ID3D12Device, [width, height]: [u32; 2], format: 
     let device: ID3D12Device10 = device.cast().map_err(err("the device is no ID3D12Device10"))?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation.
-    unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut made) }
+    unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut made) }
         .map_err(err("a texture of ours"))?;
     made.ok_or_else(|| "no texture of ours".into())
 }

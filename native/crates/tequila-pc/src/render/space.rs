@@ -278,6 +278,18 @@ struct Part {
     second: Box<[AtomicU32]>,
 }
 
+/// `LARP_PC_SPACE_OFFLOCK_HEAP=0`: create backing heaps under the `Backing` lock.
+fn offlock_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SPACE_OFFLOCK_HEAP").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// `LARP_PC_SPACE_EVICT_SHOWN=0`: keep opened title-memory blocks permanently resident.
+fn evict_shown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SPACE_EVICT_SHOWN").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// A buffer over a block of the title's own memory.
 struct Shown {
     resource: ID3D12Resource,
@@ -288,6 +300,9 @@ struct Shown {
     later: [OnceLock<ID3D12Resource>; 2],
     heap: ID3D12Heap,
     flags: D3D12_RESOURCE_FLAGS,
+    resident: AtomicBool,
+    detached_frame: AtomicU64,
+    last_used_frame: AtomicU64,
 }
 
 /// See the module.
@@ -813,8 +828,12 @@ impl Space {
         // (All of it is, and whoever needs it for good has said so.)
         let there = |(g, _)| self.shown_at(g) != 0 && (wants == Wants::Perhaps || self.shown_at(g) & LOOSE == 0);
         let end = address + len.max(1);
-        let in_one = || self.shown(address).is_some_and(|s| address + len <= s.to);
-        if wants != Wants::Buffer && in_one() && Self::touched(address, len).all(there) {
+        if wants != Wants::Buffer
+            && let Some(s) = self.shown(address)
+            && address + len <= s.to
+            && Self::touched(address, len).all(there)
+        {
+            s.last_used_frame.store(self.frame.load(Relaxed), Relaxed);
             return Ok(true);
         }
         let mut b = self.lock();
@@ -888,6 +907,17 @@ impl Space {
         let blocks = self.counts.shows.load(Relaxed) as usize;
         // (Opened already, while the card had memory of its own for these bytes.)
         if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+            if let Some(s) = self.shown[n].get() {
+                if !s.resident.load(Acquire) {
+                    let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
+                    let its = s.heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
+                    // SAFETY: a live heap over title memory.
+                    unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
+                    s.resident.store(true, Release);
+                }
+                s.detached_frame.store(0, Release);
+                s.last_used_frame.store(self.frame.load(Relaxed), Relaxed);
+            }
             self.lies_in(n, address, end);
             return Ok(());
         }
@@ -946,7 +976,19 @@ impl Space {
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags })
+        let now = self.frame.load(Relaxed);
+        Ok(Shown {
+            resource,
+            va,
+            from,
+            to,
+            later: Default::default(),
+            heap,
+            flags,
+            resident: AtomicBool::new(true),
+            detached_frame: AtomicU64::new(0),
+            last_used_frame: AtomicU64::new(now),
+        })
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
@@ -980,7 +1022,7 @@ impl Space {
         if self.backed(address, len) {
             return Ok(());
         }
-        self.back_locked(&mut self.lock(), address, len, false)
+        self.back_locked(self.lock(), address, len, false).map(|_| ())
     }
 
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
@@ -1024,7 +1066,7 @@ impl Space {
                 b.meant.remove(&g);
             }
         }
-        self.back_locked(&mut b, address, len, shown && !needed)?;
+        let mut b = self.back_locked(b, address, len, shown && !needed)?;
         for (g, _) in Self::touched(address, len) {
             *b.held.entry(g).or_default() += 1;
         }
@@ -1085,6 +1127,7 @@ impl Space {
             }
         }
         self.heaps_go(&mut b, now);
+        self.evict_shown(&mut b, now);
         if self.worker.load(Acquire) {
             let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
@@ -1150,9 +1193,16 @@ impl Space {
         };
         self.let_heaps_go(gone);
         if more {
-            let heap = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
-            self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+            let count = if self.lock().free.len() < LOW / 2 { 2 } else { 1 };
+            for _ in 0..count {
+                let heap = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+                self.counts.ahead.fetch_add(1, Relaxed);
+                let mut b = self.lock();
+                Self::deal(&mut b, heap);
+                if b.free.len() >= LOW {
+                    break;
+                }
+            }
         }
         Ok(true)
     }
@@ -1185,6 +1235,7 @@ impl Space {
 
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
+        let spare = if card::short() { 3 } else { SPARE };
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || card::is_done_with(at))
@@ -1195,7 +1246,7 @@ impl Space {
             if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
+            if b.heaps.iter().filter(|t| idle(t)).count() <= spare {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1205,6 +1256,54 @@ impl Space {
         if !going.is_empty() {
             let after = self.mapper.sent();
             b.gone.extend(going.into_iter().map(|h| (after, h)));
+        }
+    }
+
+    /// Detaches and (after `KEPT` frames) evicts `Shown` blocks that have no active `meant` references.
+    fn evict_shown(&self, b: &mut Backing, now: u64) {
+        if !evict_shown_on() {
+            return;
+        }
+        let blocks = self.counts.shows.load(Relaxed) as usize;
+        for n in 0..blocks {
+            let Some(s) = self.shown[n].get() else { continue };
+            if !s.resident.load(Relaxed) {
+                continue;
+            }
+            let first = s.from / GRANULE;
+            let last = s.to.div_ceil(GRANULE);
+            let active = (first..last).any(|g| b.meant.contains_key(&g));
+            if active {
+                if s.detached_frame.load(Relaxed) != 0 {
+                    s.detached_frame.store(0, Release);
+                }
+                continue;
+            }
+            let detached = s.detached_frame.load(Relaxed);
+            if detached == 0 {
+                let last_used = s.last_used_frame.load(Relaxed);
+                if now < last_used.saturating_add(KEPT) {
+                    continue;
+                }
+                let tag = n as u16 + 1;
+                for g in first..last {
+                    let slot = &self.part_of(g / PER).shown_at[(g % PER) as usize];
+                    let cur = slot.load(Acquire);
+                    if cur != 0 && (cur & BLOCK) == tag {
+                        let _ = slot.compare_exchange(cur, 0, Release, Relaxed);
+                    }
+                }
+                s.detached_frame.store(now.max(1), Release);
+            } else if now >= detached.saturating_add(KEPT) {
+                if let Ok(device) = self.device.cast::<ID3D12Device13>()
+                    && let Ok(its) = s.heap.cast::<ID3D12Pageable>()
+                {
+                    // SAFETY: detached for KEPT frames so no in-flight list references `s.va`.
+                    if unsafe { device.Evict(&[Some(its)]) }.is_ok() {
+                        s.resident.store(false, Release);
+                    }
+                }
+            }
         }
     }
 
@@ -1229,13 +1328,34 @@ impl Space {
     }
 
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
-    fn back_locked(&self, b: &mut Backing, address: u64, len: u64, instead: bool) -> Result<(), String> {
+    fn back_locked<'a>(&'a self, mut b: MutexGuard<'a, Backing>, address: u64, len: u64, instead: bool) -> Result<MutexGuard<'a, Backing>, String> {
         if !Self::holds(address, len) || len > STEP {
             self.counts.outside.fetch_add(1, Relaxed);
             return Err(format!("{address:#x} and {len} bytes behind it have no window"));
         }
         if !instead && self.backed(address, len) {
-            return Ok(());
+            return Ok(b);
+        }
+        // Pre-allocate any missing backing heaps outside `self.backing` lock.
+        if offlock_heap() {
+            loop {
+                let needed = Self::touched(address, len)
+                    .filter(|&(g, _)| (instead || self.shown_at(g) == 0) && self.granule(g) == 0 && !b.places.contains_key(&g))
+                    .count();
+                if b.free.len() >= needed {
+                    break;
+                }
+                drop(b);
+                let hurry = std::time::Instant::now();
+                let heap = self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?;
+                self.counts.at_once.fetch_add(1, Relaxed);
+                slow::spent(On::Heaps, hurry.elapsed());
+                b = self.lock();
+                Self::deal(&mut b, heap);
+            }
+        }
+        if !instead && self.backed(address, len) {
+            return Ok(b);
         }
         let began = std::time::Instant::now();
         let (mut fresh, mut over_seam): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
@@ -1250,7 +1370,7 @@ impl Space {
                 if !b.places.contains_key(&g) {
                     if b.free.is_empty() {
                         let hurry = std::time::Instant::now();
-                        Self::deal(b, self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?);
+                        Self::deal(&mut b, self.heap_of(HEAP, UPLOAD, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)?);
                         self.counts.at_once.fetch_add(1, Relaxed);
                         slow::spent(On::Heaps, hurry.elapsed());
                     }
@@ -1276,7 +1396,7 @@ impl Space {
                 over_seam.push(g);
             }
         }
-        self.map(b, runs.0)?;
+        self.map(&mut b, runs.0)?;
         if b.free.len() < LOW && self.worker.load(Acquire) {
             self.called.notify_one();
         }
@@ -1299,7 +1419,7 @@ impl Space {
         }
         self.counts.mapping_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Mapping, began.elapsed());
-        Ok(())
+        Ok(b)
     }
 
     /// Shows the runs' tiles in their windows. Queues that run lists wait for it ([`Mapper::before`]); nobody does here.

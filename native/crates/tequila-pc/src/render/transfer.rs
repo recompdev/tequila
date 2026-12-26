@@ -473,7 +473,7 @@ impl Recorder {
         if let Some(late) = &mut late {
             late.name = listing::number();
             work::begins(late);
-            super::super::rays::barrier(&late.list);
+            super::super::rays::barrier(&late.list, false);
             mark(late);
         }
         for t in wanted {

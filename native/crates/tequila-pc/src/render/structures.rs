@@ -140,7 +140,7 @@ impl Recorder {
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
-            rays::barrier(&list);
+            rays::barrier(&list, self.compute_queue);
             self.tracker.memory();
             self.worked = true;
         }
@@ -504,7 +504,7 @@ impl Recorder {
     unsafe fn build_here(&mut self) {
         let groups = std::mem::take(&mut self.apart);
         if !groups.is_empty() && self.open.is_some() {
-            rays::barrier(&self.list());
+            rays::barrier(&self.list(), self.compute_queue);
             // SAFETY: the caller's.
             unsafe { self.builds(&groups) };
             self.tracker.memory();
@@ -527,7 +527,7 @@ impl Recorder {
         work::begins(&open);
         self.open = Some(open);
         // (What the builds before these wrote.)
-        rays::barrier(&self.list());
+        rays::barrier(&self.list(), true);
         // SAFETY: the caller's.
         unsafe { self.builds(&groups) };
         let Some(mut open) = self.open.take() else { return };
@@ -599,7 +599,7 @@ impl Recorder {
             }
             run(&batch.unpacking);
             if !batch.unpacking.is_empty() || !batch.taken.is_empty() {
-                rays::barrier(&list);
+                rays::barrier(&list, self.compute_queue);
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
@@ -647,7 +647,7 @@ impl Recorder {
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
-            rays::barrier(list);
+            rays::barrier(list, self.compute_queue);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
             for (at, object) in builds.iter().filter_map(|b| b.size) {
@@ -665,19 +665,18 @@ impl Recorder {
                 copied = true;
             }
             if copied {
-                rays::barrier(list);
+                rays::barrier(list, self.compute_queue);
             }
         }
     }
 }
 
-/// Whether builds may run on a queue of their own beside the graphics queue: `LARP_T4_P78_BUILDS=1`. (Not of itself until it is measured in play.)
+/// Whether builds may run on a queue of their own beside the graphics queue: `LARP_T4_P78_BUILDS` (default ON; `0`/`off`/`false`/`no` disables).
 /// The idea and its switch are the classic version's (`crates/larp-gpu/src/t4.rs`).
 pub(super) fn beside_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // (The tests are of builds that run there.)
-        let on = cfg!(test) || matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(str::trim), Ok("1" | "on" | "true" | "yes"));
+        let on = cfg!(test) || !matches!(std::env::var("LARP_T4_P78_BUILDS").as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(), Ok("0" | "off" | "false" | "no"));
         tracing::info!("PC renderer: structures for rays are built {}", if on { "beside the graphics queue" } else { "in the engine's order" });
         on
     })

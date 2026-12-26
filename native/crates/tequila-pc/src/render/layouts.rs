@@ -35,6 +35,18 @@ pub(crate) enum Layout {
     DepthRead,
 }
 
+/// `LARP_PC_SCOPED_HOME=0`: restore legacy SYNC_ALL/ACCESS_COMMON on `Layout::Home`.
+fn scoped_home_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SCOPED_HOME").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+/// `LARP_PC_SCOPED_TWIN_BARRIERS=0`: restore legacy Wait::FULL around depth-twin copies.
+fn scoped_twin_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_SCOPED_TWIN_BARRIERS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 impl Layout {
     fn api(self) -> D3D12_BARRIER_LAYOUT {
         match self {
@@ -47,12 +59,17 @@ impl Layout {
     }
 
     /// Who does something with a texture in this layout, and what.
-    fn uses(self) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+    fn uses(self, compute_queue: bool) -> (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) {
+        let shading = if compute_queue { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
         match self {
-            // (Read by anybody, and copied from and into.)
+            // (Read by shaders, and copied from and into; no ResolveSubresource exists in tequila-pc.)
+            Layout::Home if scoped_home_on() => (
+                shading | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST,
+            ),
             Layout::Home => (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON),
             Layout::Written => (
-                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
+                D3D12_BARRIER_SYNC(shading.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0),
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             ),
             Layout::Target => (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET),
@@ -254,8 +271,8 @@ impl Pending {
 }
 
 /// One texture barrier.
-fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
-    let ((before, wrote), (after, does)) = (from.uses(), to.uses());
+fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>, compute_queue: bool) -> D3D12_TEXTURE_BARRIER {
+    let ((before, wrote), (after, does)) = (from.uses(compute_queue), to.uses(compute_queue));
     D3D12_TEXTURE_BARRIER {
         SyncBefore: before,
         SyncAfter: after,
@@ -341,10 +358,10 @@ impl Change {
     }
 
     /// The barriers of the twins for its part.
-    fn of_twins(&self, from: Layout, to: Layout) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
+    fn of_twins(&self, from: Layout, to: Layout, compute_queue: bool) -> impl Iterator<Item = D3D12_TEXTURE_BARRIER> {
         let (twins, of, parts) = (self.twins, self.range, self.parts());
         (parts.planes[0]..parts.planes[0] + parts.planes[1])
-            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r })))
+            .map(move |plane| barrier(twins[plane as usize], from, to, of.map(|r| Range { planes: [0, 1], ..r }), compute_queue))
     }
 
     /// Whether the two have a subresource in common (of the same texture).
@@ -405,10 +422,16 @@ pub(crate) struct Tracker {
     emitted: bool,
     /// Textures with a plane that is not where the title said, because the dispatch before did nothing to it ([`Self::does`]).
     behind: Vec<u32>,
+    /// True when recording on a compute-only command queue.
+    pub(crate) compute_queue: bool,
     pub(crate) counts: Counts,
 }
 
 impl Tracker {
+    pub(crate) fn for_queue(compute_queue: bool) -> Tracker {
+        Tracker { compute_queue, ..Tracker::default() }
+    }
+
     /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
     fn turn(pending: &mut Pending, waits: &mut Waits, state: &mut State, range: Range, to: impl Fn(usize) -> Layout) {
         let [mips, slices, _] = shape(&state.tex);
@@ -715,27 +738,30 @@ impl Tracker {
             let (mut before, mut after) = (Vec::with_capacity(of.len()), Vec::new());
             for c in of {
                 if !c.hands_over() {
-                    before.push(barrier(c.resource, c.from, c.to, c.range));
+                    before.push(barrier(c.resource, c.from, c.to, c.range, self.compute_queue));
                     continue;
                 }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
-                        before.extend(c.of_twins(Layout::Written, Layout::Home));
+                        before.extend(c.of_twins(Layout::Written, Layout::Home, self.compute_queue));
                         if to != Layout::Home {
-                            after.push(barrier(c.resource, Layout::Home, to, c.range));
+                            after.push(barrier(c.resource, Layout::Home, to, c.range, self.compute_queue));
                         }
                     }
                     (from, _) => {
                         if from != Layout::Home {
-                            before.push(barrier(c.resource, from, Layout::Home, c.range));
+                            before.push(barrier(c.resource, from, Layout::Home, c.range, self.compute_queue));
                         }
-                        after.extend(c.of_twins(Layout::Home, Layout::Written));
+                        after.extend(c.of_twins(Layout::Home, Layout::Written, self.compute_queue));
                     }
                 }
             }
             let hands = of.iter().filter(|c| c.copies()).count() as u64;
+            let twin_scoped = scoped_twin_barriers_on();
             if hands == 0 {
                 before.append(&mut after);
+            } else if twin_scoped {
+                self.waits.add(Wait::twin_before(self.compute_queue));
             } else {
                 self.waits.all();
             }
@@ -744,7 +770,11 @@ impl Tracker {
             if hands != 0 {
                 of.iter().filter(|c| c.copies()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
-                self.waits.all();
+                if twin_scoped {
+                    self.waits.add(Wait::twin_after(self.compute_queue));
+                } else {
+                    self.waits.all();
+                }
                 self.counts.emitted += u64::from(put(list, &self.waits, &after));
                 self.waits.clear();
             }

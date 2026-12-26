@@ -99,6 +99,12 @@ fn lean() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_LEAN_LISTS").as_deref() != Ok("0"))
 }
 
+/// `LARP_PC_COMPUTE_SCOPED_BARRIERS=0`: widen compute-queue waits to SYNC_ALL and disable lean splits.
+fn compute_scoped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_COMPUTE_SCOPED_BARRIERS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// Adds up how many pixels are how bright, for the exposure.
 const EXPOSURE_SUMS: u64 = 0x214c_ae4f_6e1e_f745;
 
@@ -749,7 +755,7 @@ impl Recorder {
             calls: 0,
             inbox,
             worked: false,
-            tracker: Tracker::default(),
+            tracker: Tracker::for_queue(compute_queue),
             tally: Tally::default(),
             sets: Default::default(),
             tables: Default::default(),
@@ -914,7 +920,7 @@ impl Recorder {
             self.copies.clear();
         }
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
-        self.tracker.enter(!self.compute_queue && lean());
+        self.tracker.enter((!self.compute_queue || compute_scoped_on()) && lean());
         true
     }
 
@@ -934,7 +940,7 @@ impl Recorder {
     pub(crate) fn split(&mut self) {
         // (Lists that are written down are whole by themselves; so are those that may go in front of others.)
         let alone = overlap::live() && self.is_all(false);
-        self.close(!alone && lean() && !self.compute_queue && !listing::on() && (self.worked || self.tracker.carried()));
+        self.close(!alone && lean() && (!self.compute_queue || compute_scoped_on()) && !listing::on() && (self.worked || self.tracker.carried()));
     }
 
     fn close(&mut self, split: bool) {
@@ -1281,8 +1287,19 @@ impl Recorder {
 
     /// What comes waits for what was before it.
     fn wait(&mut self, w: Wait) {
-        // (What a compute queue knows no word for is not worth telling apart.)
-        if self.compute_queue || !waits::exact() { self.tracker.memory() } else { self.tracker.wait(w) }
+        if !waits::exact() {
+            self.tracker.memory();
+        } else if self.compute_queue {
+            if compute_scoped_on() {
+                if let Some(cw) = w.for_compute() {
+                    self.tracker.wait(cw);
+                }
+            } else {
+                self.tracker.memory();
+            }
+        } else {
+            self.tracker.wait(w);
+        }
     }
 
     /// One texture barrier of the engine's: its layouts before and after, the texture, the part.
@@ -1544,7 +1561,29 @@ impl Recorder {
                     for part in 0..parts {
                         self.first_group = part * PART | pairs;
                         if part > 0 {
-                            self.arguments(&list, pipe, made, 0);
+                            let fast = if made.plan.stages.len() == 1
+                                && let Some(w) = &made.plan.stages[0].words
+                                && let super::plan::WordsAt::Constants { param } = w.at
+                            {
+                                let hits: Vec<u32> = w.from.iter().filter(|&&(_, from)| matches!(from, super::plan::Source::FirstGroupX)).map(|&(i, _)| i).collect();
+                                if hits.len() == 1 {
+                                    let idx = hits[0];
+                                    list.SetComputeRoot32BitConstant(param, self.first_group, idx);
+                                    if let Some(n) = self.sets[1].blocks.iter().position(|b| b.0 == param)
+                                        && (idx as usize) < 64
+                                    {
+                                        self.sets[1].words[n][idx as usize] = self.first_group;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !fast {
+                                self.arguments(&list, pipe, made, 0);
+                            }
                         }
                         match cut {
                             Some(at) => list.ExecuteIndirect(&r.signatures[2], 1, &r.parts.numbers, Parts::place(at, part), None, 0),

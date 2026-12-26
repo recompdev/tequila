@@ -67,7 +67,7 @@ fn which(kind: Kind, hdr: bool, tile: bool) -> usize {
 
 fn tiled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_SHARPEN_RCAS_TILE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")))
+    *ON.get_or_init(|| !std::env::var("LARP_SHARPEN_RCAS_TILE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
 /// What the programs take: the size and the strength, NIS a good deal more ([`of_nis`]).

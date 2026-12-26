@@ -241,10 +241,33 @@ pub(crate) fn begin(script: Option<Scripted>) {
 
 /// Reads the pads between the frames too, while the game has them: in a busy scene a frame takes longer than a finger.
 pub(crate) fn watch() {
-    const EVERY: Duration = Duration::from_millis(4);
-    let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(|| {
+    let hz = std::env::var("LARP_INPUT_POLL_HZ")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+        .clamp(125, 1000);
+    let every = Duration::from_micros(1_000_000 / hz);
+    let watching = std::thread::Builder::new().name("input: between frames".into()).spawn(move || {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+            TIMER_ALL_ACCESS, WaitForSingleObject,
+        };
+        // SAFETY: unnamed auto-reset high-resolution waitable timer owned by this thread.
+        let timer = unsafe {
+            CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+        };
+        let due = -i64::try_from(every.as_nanos() / 100).unwrap_or(20_000).max(1);
         loop {
-            std::thread::sleep(EVERY);
+            let waited = if !timer.is_null() {
+                // SAFETY: `timer` is live and owned by this thread.
+                unsafe { SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0 && WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0 }
+            } else {
+                false
+            };
+            if !waited {
+                std::thread::sleep(every);
+            }
             // (The frame reads for itself what it needs; it is not waited for.)
             if is_the_games()
                 && let Ok(mut reader) = READER.try_lock()
@@ -252,6 +275,10 @@ pub(crate) fn watch() {
             {
                 reader.between();
             }
+        }
+        #[allow(unreachable_code)]
+        if !timer.is_null() {
+            unsafe { CloseHandle(timer) };
         }
     });
     if let Err(why) = watching {

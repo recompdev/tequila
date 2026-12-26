@@ -694,9 +694,9 @@ impl Light {
                 }
             };
             let small = &mut self.lists[i];
-            super::rays::barrier(&small.list);
+            super::rays::barrier(&small.list, false);
             small.list.CopyBufferRegion(&latest.0, latest.1, &own, 0, MEASURE);
-            super::rays::barrier(&small.list);
+            super::rays::barrier(&small.list, false);
             small.list.Close().map_err(err("the list's end"))?;
             queue.ExecuteCommandLists(&[Some(small.list.cast().map_err(err("the list"))?)]);
             small.n += 1;

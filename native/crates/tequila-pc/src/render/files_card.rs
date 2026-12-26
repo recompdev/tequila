@@ -6,10 +6,10 @@
 //! others. A stretch is looked for from the first heap on, so that the last ones run empty and can go. When much of the heaps is free and none is
 //! empty, the textures of the emptiest move into the others ([`Card::choose`]): a texture is the same one wherever it lies ([`Tex`], [`Made`]).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -17,7 +17,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
 use super::card;
@@ -66,16 +66,25 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_PC_FILES_CARD_OPT=0`: disables copy-list coalescing in `Worker::turn`.
+fn files_card_opt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_FILES_CARD_OPT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+type AllocInfoKey = (i32, u64, u32, u16, u16, i32, u64);
+
 /// What nobody has of a heap, in stretches that do not touch.
 #[derive(Default)]
 struct Stretches {
     free: BTreeMap<u64, u64>,
+    by_len: BTreeSet<(u64, u64)>,
     longest: u64,
 }
 
 impl Stretches {
     fn of(bytes: u64) -> Stretches {
-        Stretches { free: BTreeMap::from([(0, bytes)]), longest: bytes }
+        Stretches { free: BTreeMap::from([(0, bytes)]), by_len: BTreeSet::from([(bytes, 0)]), longest: bytes }
     }
 
     /// The shortest one that is long enough, or its beginning.
@@ -83,13 +92,15 @@ impl Stretches {
         if self.longest < bytes {
             return None;
         }
-        let (&at, &len) = self.free.iter().filter(|(_, len)| **len >= bytes).min_by_key(|(at, len)| (**len, **at))?;
+        let &(len, at) = self.by_len.range((bytes, 0)..).next()?;
+        self.by_len.remove(&(len, at));
         self.free.remove(&at);
         if len > bytes {
             self.free.insert(at + bytes, len - bytes);
+            self.by_len.insert((len - bytes, at + bytes));
         }
         if len == self.longest {
-            self.longest = self.free.values().copied().max().unwrap_or(0);
+            self.longest = self.by_len.last().map_or(0, |&(l, _)| l);
         }
         Some(at)
     }
@@ -100,12 +111,15 @@ impl Stretches {
             && before + its == at
         {
             self.free.remove(&before);
+            self.by_len.remove(&(its, before));
             (at, len) = (before, its + len);
         }
         if let Some(its) = self.free.remove(&(at + len)) {
+            self.by_len.remove(&(its, at + len));
             len += its;
         }
         self.free.insert(at, len);
+        self.by_len.insert((len, at));
         self.longest = self.longest.max(len);
     }
 }
@@ -256,8 +270,16 @@ impl Tex {
         let device = &self.card.device;
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
+            let key: AllocInfoKey = (desc.Dimension.0, desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0, desc.Alignment);
+            if let Some(&cached) = self.card.alloc_info.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                return (cached, desc);
+            }
             // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
+            let info = unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) };
+            if info.SizeInBytes != u64::MAX {
+                self.card.alloc_info.write().unwrap_or_else(|e| e.into_inner()).insert(key, info);
+            }
+            (info, desc)
         };
         let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
         let kind = usize::from(small.is_none());
@@ -419,6 +441,7 @@ pub(super) struct Card {
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
+    alloc_info: RwLock<HashMap<AllocInfoKey, D3D12_RESOURCE_ALLOCATION_INFO>>,
     graves: Mutex<Vec<(ID3D12Resource, Place)>>,
     /// Textures that are to lie elsewhere.
     moves: Mutex<VecDeque<Weak<Tex>>>,
@@ -464,6 +487,7 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 heaps: Mutex::default(),
+                alloc_info: RwLock::default(),
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
@@ -497,23 +521,26 @@ impl Card {
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>) -> Result<(ID3D12Heap, Place), String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let size = HEAP[kind].max(bytes);
-        let mut heaps = lock(&self.heaps);
-        // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
-        let full = limit::beside() && self.left.load(Relaxed) < size as i64;
-        for beside in [false, true].into_iter().take(1 + usize::from(full)) {
-            for (n, h) in heaps[kind].iter_mut().enumerate() {
-                if let Some(h) = h
-                    && h.beside == beside
-                    && h.closing.is_none()
-                    && let Some(at) = h.stretches.take(bytes)
-                {
-                    h.empty = None;
-                    h.used += bytes;
-                    h.of.insert(at, of.clone());
-                    return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+        let full = {
+            let mut heaps = lock(&self.heaps);
+            // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
+            let full = limit::beside() && self.left.load(Relaxed) < size as i64;
+            for beside in [false, true].into_iter().take(1 + usize::from(full)) {
+                for (n, h) in heaps[kind].iter_mut().enumerate() {
+                    if let Some(h) = h
+                        && h.beside == beside
+                        && h.closing.is_none()
+                        && let Some(at) = h.stretches.take(bytes)
+                    {
+                        h.empty = None;
+                        h.used += bytes;
+                        h.of.insert(at, of.clone());
+                        return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+                    }
                 }
             }
-        }
+            full
+        };
         let make = |properties: D3D12_HEAP_PROPERTIES| {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: size,
@@ -522,7 +549,7 @@ impl Card {
                 ..Default::default()
             };
             let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: a plain creation.
+            // SAFETY: a plain creation (performed outside self.heaps lock).
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
         };
         let ordinary = (full && limit::ordinary_has(size)).then(|| make(limit::ordinary()).ok().flatten()).flatten();
@@ -531,9 +558,7 @@ impl Card {
             Some(heap) => Some(heap),
             None => {
                 let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
-                let heap = card::again(of_the_card, || {
-                    heaps.iter_mut().flatten().filter(|h| h.as_ref().is_some_and(|h| h.empty.is_some())).for_each(|h| *h = None);
-                });
+                let heap = card::again(of_the_card, || self.empties());
                 let heap = heap.map_err(err("a heap for textures"))?;
                 self.left.fetch_sub(size as i64, Relaxed);
                 heap
@@ -542,8 +567,9 @@ impl Card {
         let heap = heap.ok_or("no heap for textures")?;
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
-        let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside });
+        let of_map = BTreeMap::from([(at, of.clone())]);
+        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of: of_map, empty: None, closing: None, rests: None, beside });
+        let mut heaps = lock(&self.heaps);
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -786,6 +812,11 @@ impl Card {
         }
         pace.turn(self.frames.load(Relaxed), Instant::now());
         pace.hurried.clone_from(&lock(&self.hurried));
+        if !pace.hurried.is_empty() {
+            let (urgent, rest): (Vec<_>, Vec<_>) = jobs.drain(..).partition(|j| pace.hurried.contains(&j.handle));
+            jobs.extend(urgent);
+            jobs.extend(rest);
+        }
         let goes = pace.picks(jobs.iter().map(|j| (j.handle, j.kept.is_some(), j.uploads.iter().map(|u| u.bytes).sum::<u64>())));
         let (go, wait): (Vec<_>, Vec<_>) = jobs.drain(..).zip(goes).partition(|(_, goes)| *goes);
         jobs.extend(wait.into_iter().map(|(j, _)| j));
@@ -940,6 +971,7 @@ type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
+    let mut filled_in_list: HashSet<usize> = HashSet::new();
     for job in jobs {
         let Some(into) = job.into.there() else { continue };
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
@@ -947,18 +979,22 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
             if let Some((old, parts)) = &job.kept
                 && let Some(old) = old.there()
             {
-                // (The older one may have been filled a moment ago, in this list.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                list.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-                }]);
+                let old_ptr = old.resource.as_raw() as usize;
+                // Only emit a COPY->COPY barrier when reading a resource written earlier in this same command list.
+                if filled_in_list.contains(&old_ptr) {
+                    let b = [D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    }];
+                    list.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+                    }]);
+                    filled_in_list.clear();
+                }
                 for &(from, to) in parts {
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
@@ -973,6 +1009,7 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 c.uploaded.fetch_add(u.bytes, Relaxed);
             }
         }
+        filled_in_list.insert(into.resource.as_raw() as usize);
         held.push(into);
     }
 }
@@ -1040,7 +1077,26 @@ pub(super) struct Worker {
 impl Worker {
     /// Sends what is to be sent, and gives `done` every job the card is through with, in their order. Whether it tidied up.
     pub(super) fn turn(&mut self, card: &Card, done: &mut dyn FnMut(Done)) -> bool {
+        let mut coalesced = false;
         loop {
+            if !coalesced && files_card_opt_on() && let Some(front) = self.flights.front() {
+                let should_wait = {
+                    let hurried = lock(&card.hurried);
+                    let jobs = lock(&card.jobs);
+                    !jobs.is_empty()
+                        && jobs.len() < 8
+                        && jobs.iter().map(|j| j.uploads.iter().map(|u| u.bytes).sum::<u64>()).sum::<u64>() < (2 << 20)
+                        && !jobs.iter().any(|j| hurried.contains(&j.handle))
+                };
+                if should_wait {
+                    coalesced = true;
+                    // SAFETY: our fence and event.
+                    unsafe {
+                        let _ = card.fence.SetEventOnCompletion(front.value, card.woken[1].0);
+                        WaitForSingleObject(card.woken[1].0, 1);
+                    }
+                }
+            }
             let jobs = card.next(&mut self.pace);
             if jobs.is_empty() {
                 break;

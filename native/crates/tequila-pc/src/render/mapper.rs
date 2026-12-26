@@ -44,6 +44,16 @@ struct Pending {
     asleep: bool,
 }
 
+/// Reusable scratch arrays for `Mapper::tell` / `Mapper::call`.
+#[derive(Default)]
+struct Scratch {
+    rows_in: Vec<(usize, usize, Row)>,
+    starts: Vec<D3D12_TILED_RESOURCE_COORDINATE>,
+    sizes: Vec<D3D12_TILE_REGION_SIZE>,
+    from: Vec<u32>,
+    tiles: Vec<u32>,
+}
+
 /// See the module.
 pub(crate) struct Mapper {
     queue: ID3D12CommandQueue,
@@ -52,7 +62,7 @@ pub(crate) struct Mapper {
     /// There is something for the thread.
     some: Condvar,
     /// (One batch after the other, and the fence's values go up.)
-    telling: Mutex<()>,
+    telling: Mutex<Scratch>,
     /// The last value the queue was asked for.
     told: AtomicU64,
     calls: AtomicU64,
@@ -98,7 +108,7 @@ impl Mapper {
             fence,
             pending: Mutex::new(Pending { rows: Vec::new(), value: 1, asleep: false }),
             some: Condvar::new(),
-            telling: Mutex::new(()),
+            telling: Mutex::new(Scratch::default()),
             told: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             asked: AtomicU64::new(0),
@@ -137,7 +147,7 @@ impl Mapper {
 
     /// Tells the queue of what it does not know yet.
     pub(super) fn tell(&self) -> Result<(), String> {
-        let _one = self.telling.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scratch = self.telling.lock().unwrap_or_else(|e| e.into_inner());
         let (asked, value) = {
             let mut p = self.pending();
             if p.rows.is_empty() {
@@ -147,9 +157,11 @@ impl Mapper {
             (std::mem::take(&mut p.rows), p.value - 1)
         };
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
-        let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
-        for (n, rows) in calls(&rows) {
-            self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows);
+        scratch.rows_in.clear();
+        scratch.rows_in.extend(asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)));
+        let batches = calls(&scratch.rows_in);
+        for (n, rows) in batches {
+            self.call(&asked[n].buffer, asked[n].heap.as_ref(), &rows, &mut scratch);
         }
         // SAFETY: our queue and fence.
         let done = unsafe { self.queue.Signal(&self.fence, value) }.map_err(err("the mapping's signal"));
@@ -157,13 +169,21 @@ impl Mapper {
         done
     }
 
-    fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
-        let starts: Vec<_> = rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }).collect();
-        let sizes: Vec<_> = rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }).collect();
-        let (from, tiles): (Vec<u32>, Vec<u32>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
-        let (nothing, all) = (D3D12_TILE_RANGE_FLAG_NULL, tiles.iter().sum::<u32>());
+    fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row], scratch: &mut Scratch) {
+        scratch.starts.clear();
+        scratch.starts.extend(rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }));
+        scratch.sizes.clear();
+        scratch.sizes.extend(rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }));
+        scratch.from.clear();
+        scratch.tiles.clear();
+        for r in rows {
+            scratch.from.push(r.from);
+            scratch.tiles.push(r.tiles);
+        }
+        let nothing = D3D12_TILE_RANGE_FLAG_NULL;
+        let all = scratch.tiles.iter().sum::<u32>();
         let (ranges, flags, from, tiles) = match heap {
-            Some(_) => (rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
+            Some(_) => (rows.len() as u32, None, Some(scratch.from.as_ptr()), scratch.tiles.as_ptr()),
             None => (1, Some(&raw const nothing), None, &raw const all),
         };
         // SAFETY: tiles inside the caller's buffer and heap; the arrays live for the call and are as long as it is told.
@@ -171,8 +191,8 @@ impl Mapper {
             self.queue.UpdateTileMappings(
                 buffer,
                 rows.len() as u32,
-                Some(starts.as_ptr()),
-                Some(sizes.as_ptr()),
+                Some(scratch.starts.as_ptr()),
+                Some(scratch.sizes.as_ptr()),
                 heap,
                 ranges,
                 flags,
@@ -195,7 +215,7 @@ impl Mapper {
             }
             p.asleep = false;
             drop(p);
-            std::thread::sleep(GATHER);
+            super::pace::sleep_coarse(GATHER);
             if let Err(why) = self.tell() {
                 // (The device is gone. Whoever submits lists says so.)
                 tracing::warn!(why, "PC renderer: no memory is put behind the card's addresses");

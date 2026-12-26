@@ -22,6 +22,12 @@ use super::super::streamline::{Constants, Extent, Recovery, Tag, Tags};
 use super::generated::copy_all;
 use super::*;
 
+/// `LARP_PC_DLSSG_DIRECT_HUDLESS=0`: always render into `bare` before tagging `BUFFER_HUDLESS`.
+fn direct_hudless_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_DLSSG_DIRECT_HUDLESS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// Refusals one after the other until Streamline is left alone.
 const ENOUGH: u32 = 8;
 /// So many presents behind the last one with DLSS's pictures the card is through with all of them.
@@ -354,32 +360,58 @@ impl Through {
             warp.before_generated(device, list, turned, inputs, view, reset, apart, keeps)
         });
         let picture = Part { texture: own.as_ref().unwrap_or(picture.texture), ..picture };
-        let told: Result<(), String> = self.bare(device, canvas.size, format).and_then(|bare| {
+        let within = part(canvas.at, canvas.picture);
+        let direct = direct_hudless_on()
+            && apart
+            && canvas.picture == canvas.size
+            && canvas.at == [0, 0]
+            && size == canvas.size
+            && picture.format == format
+            && matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+        let told: Result<(), String> = if direct {
             if !streamline::set_constants(turn.number, &Constants::of(&inputs.said, view, turn.earlier.as_ref().filter(|_| !reset))) {
-                return Err("the camera".into());
-            }
-            // SAFETY: as above.
-            unsafe {
-                // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
-                barrier(list, &bare, Use::Home, Use::Target);
-                let laid = Laid { under: picture, over: None, white, shines: None };
-                let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
-                barrier(list, &bare, Use::Target, Use::Home);
-                drawn?;
+                Err("the camera".into())
+            } else {
                 let copies = &inputs.copies;
-                let within = part(canvas.at, canvas.picture);
                 let tags = Tags {
                     depth: Tag { texture: &copies.depth, extent: part([0; 2], inputs.said.render) },
                     vectors: Tag { texture: &copies.vectors, extent: part([0; 2], inputs.said.vectors_size) },
-                    hudless: Some(Tag { texture: &bare, extent: within }),
+                    hudless: Some(Tag { texture: picture.texture, extent: within }),
                     distortion: field.as_ref().map(|field| Tag { texture: &field.texture, extent: part([0; 2], field.size) }),
-                    window: (canvas.picture != canvas.size).then_some(within),
+                    window: Some(within),
                 };
-                let told = streamline::tag(turn.number, list, &tags);
-                keeps.push(Box::new((copies.clone(), bare.clone())));
+                // SAFETY: caller's list; resources live in `keeps`.
+                let told = unsafe { streamline::tag(turn.number, list, &tags) };
+                keeps.push(Box::new((copies.clone(), picture.texture.clone())));
                 if told { Ok(()) } else { Err("what the pictures are made of".into()) }
             }
-        });
+        } else {
+            self.bare(device, canvas.size, format).and_then(|bare| {
+                if !streamline::set_constants(turn.number, &Constants::of(&inputs.said, view, turn.earlier.as_ref().filter(|_| !reset))) {
+                    return Err("the camera".into());
+                }
+                // SAFETY: as above.
+                unsafe {
+                    // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
+                    barrier(list, &bare, Use::Home, Use::Target);
+                    let laid = Laid { under: picture, over: None, white, shines: None };
+                    let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
+                    barrier(list, &bare, Use::Target, Use::Home);
+                    drawn?;
+                    let copies = &inputs.copies;
+                    let tags = Tags {
+                        depth: Tag { texture: &copies.depth, extent: part([0; 2], inputs.said.render) },
+                        vectors: Tag { texture: &copies.vectors, extent: part([0; 2], inputs.said.vectors_size) },
+                        hudless: Some(Tag { texture: &bare, extent: within }),
+                        distortion: field.as_ref().map(|field| Tag { texture: &field.texture, extent: part([0; 2], field.size) }),
+                        window: Some(within),
+                    };
+                    let told = streamline::tag(turn.number, list, &tags);
+                    keeps.push(Box::new((copies.clone(), bare.clone())));
+                    if told { Ok(()) } else { Err("what the pictures are made of".into()) }
+                }
+            })
+        };
         keeps.push(Box::new(own.clone()));
         if let Err(what) = told {
             tracing::debug!("frame generation: Streamline does not take {what} of frame {}", turn.number);

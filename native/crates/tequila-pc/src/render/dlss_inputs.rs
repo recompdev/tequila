@@ -205,7 +205,8 @@ fn clean_with(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&A
         Some((once("a clean copy", made.texture(device, i, (size, format)))?, format))
     });
     let Some(pass) = &mut made.clean else { return [None, None] };
-    copies.iter().flatten().for_each(|(copy, _)| turn(list, copy, Is::Home, Is::Written));
+    let to_written: Vec<_> = copies.iter().flatten().map(|(copy, _)| (copy, Is::Home, Is::Written)).collect();
+    super::passes::turn_all(list, &to_written);
     for (i, copy) in copies.iter().enumerate() {
         let Some((copy, format)) = copy else { continue };
         let (tex, area) = of[i];
@@ -213,7 +214,8 @@ fn clean_with(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&A
         let area = [area[0].min(tex.title.width as u32), area[1].min(tex.title.height)];
         pass.run(device, list, &[area[0], area[1], flags], &[Some((&tex.resource, *format))], &[(copy, *format)], area.map(|s| s.div_ceil(8)));
     }
-    copies.iter().flatten().for_each(|(copy, _)| turn(list, copy, Is::Written, Is::Home));
+    let to_home: Vec<_> = copies.iter().flatten().map(|(copy, _)| (copy, Is::Written, Is::Home)).collect();
+    super::passes::turn_all(list, &to_home);
     copies.map(|c| c.map(|c| c.0))
 }
 

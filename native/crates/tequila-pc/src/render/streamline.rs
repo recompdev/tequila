@@ -899,8 +899,7 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
     if !active() {
         return ngx;
     }
-    // (It is asked here for how many it makes, which counts from then on.)
-    dlssg_state();
+    // Avoid calling slDLSSGGetState from the startup thread; dlssg() queries it on the present thread.
     Ok(most(ngx.unwrap_or(1)))
 }
 
@@ -918,6 +917,9 @@ fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
 ///
 /// Only the thread that presents may call this.
 pub(super) fn dlssg(on: bool, count: u32) -> Option<u32> {
+    if SAID_MOST.load(Relaxed) == 0 {
+        dlssg_state();
+    }
     options(api()?, on, count)
 }
 

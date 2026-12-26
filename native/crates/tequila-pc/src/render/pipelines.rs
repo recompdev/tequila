@@ -120,7 +120,7 @@ struct State {
 }
 
 /// So many threads make things ahead while somebody plays.
-const AHEAD_BESIDE: usize = 6;
+const AHEAD_BESIDE: usize = 2;
 
 /// How many threads the player wants to make pipelines, on a processor of so many (`LARP_PIPELINE_WORKERS`, or by its older names: low, medium, high,
 /// max or a number to 32). From Tequila's `crates/larp-gpu/src/pipeline/make.rs` (GPL-3.0-or-later).
@@ -1423,7 +1423,7 @@ pub(crate) mod tests {
         assert_eq!(["low", "Medium", "high", "max", "3", "99", "0", "x"].map(|v| super::threads_by(v, 24)), [Some(6), Some(12), Some(18), Some(24), Some(3), Some(32), Some(1), None]);
         assert_eq!(["low", "med", "high", "full"].map(|v| super::threads_by(v, 2)), [Some(1), Some(2), Some(2), Some(2)]);
         // One stays for what a draw waits for.
-        assert_eq!([(18, None), (18, Some(3)), (4, Some(9)), (3, None)].map(|(all, asked)| super::most_ahead(all, asked)), [[6, 17], [3, 17], [3, 3], [1, 2]]);
+        assert_eq!([(18, None), (18, Some(3)), (4, Some(9)), (3, None)].map(|(all, asked)| super::most_ahead(all, asked)), [[2, 17], [3, 17], [3, 3], [1, 2]]);
         assert_eq!([(1, None), (2, Some(1))].map(|(all, asked)| super::most_ahead(all, asked)), [[usize::MAX; 2], [1, usize::MAX]]);
     }
 

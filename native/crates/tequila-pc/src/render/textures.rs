@@ -6,12 +6,12 @@
 //! that; until then the views of it show nothing (`views.rs`). Between lists every one of them lies in the layout COMMON: shaders read it and copies take it
 //! there without a barrier, on any queue (`barriers.rs` moves it out and home within a list).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -488,10 +488,77 @@ struct Gone {
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
 
+/// Maximum bytes kept in the retired render/UAV target reuse pool.
+const TARGET_POOL_CAP: u64 = 192 << 20;
+
+/// `LARP_PC_TARGET_POOL=0`: disables retired target recycling and reverts to `D3D12_HEAP_FLAG_NONE`.
+fn target_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_TARGET_POOL").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    dimension: u32,
+    width: u64,
+    height: u32,
+    depth: u32,
+    mips: u32,
+    format: u32,
+    samples: u32,
+    flags: u32,
+    casts: Vec<u32>,
+    has_twins: bool,
+}
+
+struct PooledTex {
+    resource: ID3D12Resource,
+    twins: [Option<ID3D12Resource>; 2],
+    mips: u32,
+    planes: u32,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct TargetPool {
+    by_key: HashMap<PoolKey, Vec<PooledTex>>,
+    total_bytes: u64,
+}
+
+impl TargetPool {
+    fn take(&mut self, key: &PoolKey) -> Option<PooledTex> {
+        let list = self.by_key.get_mut(key)?;
+        let item = list.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(item.bytes);
+        if list.is_empty() {
+            self.by_key.remove(key);
+        }
+        Some(item)
+    }
+
+    fn put(&mut self, key: PoolKey, item: PooledTex) -> bool {
+        if self.total_bytes.saturating_add(item.bytes) > TARGET_POOL_CAP {
+            return false;
+        }
+        self.total_bytes += item.bytes;
+        self.by_key.entry(key).or_default().push(item);
+        true
+    }
+
+    fn drain(&mut self) -> Vec<PooledTex> {
+        self.total_bytes = 0;
+        self.by_key.drain().flat_map(|(_, v)| v).collect()
+    }
+}
+
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
     by_object: RwLock<Map<usize, Arc<Tex>>>,
+    /// In-flight lazy target creations keyed by object address to deduplicate concurrent builders.
+    building: Mutex<HashMap<usize, (std::thread::ThreadId, Arc<(Mutex<bool>, Condvar)>)>>,
+    /// Recycled retired RT/DS/UAV textures keyed by shape/format/flags/casts.
+    pool: Mutex<TargetPool>,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
@@ -560,6 +627,8 @@ impl Textures {
         Ok(Textures {
             cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
             by_object: RwLock::default(),
+            building: Mutex::default(),
+            pool: Mutex::default(),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
@@ -626,6 +695,43 @@ impl Textures {
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
+        let pool_on = target_pool_on();
+        let has_twins = title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(format, 19 | 39 | 53) && title.samples == 1;
+        let pool_key = pool_on.then(|| PoolKey {
+            dimension: title.dimension,
+            width: title.width,
+            height: title.height,
+            depth: title.depth.max(1),
+            mips: title.mips,
+            format,
+            samples: title.samples,
+            flags,
+            casts: casts.clone(),
+            has_twins,
+        });
+        if let Some(key) = &pool_key
+            && let Some(pooled) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take(key)
+        {
+            self.counts.bytes.fetch_add(pooled.bytes, Relaxed);
+            if has_twins {
+                self.counts.twins.fetch_add(1, Relaxed);
+            }
+            let id = self.next.fetch_add(1, Relaxed);
+            super::listing::made(id, title.width, title.height, format);
+            return Ok(Tex {
+                resource: pooled.resource,
+                id,
+                title: Shape { mips: pooled.mips, ..title },
+                format,
+                casts,
+                flags,
+                planes: pooled.planes,
+                twins: pooled.twins,
+                bytes: pooled.bytes,
+                in_place: None,
+                laid: 0,
+            });
+        }
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -638,6 +744,7 @@ impl Textures {
             Flags: D3D12_RESOURCE_FLAGS(flags as i32),
             ..Default::default()
         };
+        let heap_flags = if pool_on { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE };
         let create = |format: u32, flags: u32, casts: &[u32]| -> windows::core::Result<Option<ID3D12Resource>> {
             let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
             let mut r: Option<ID3D12Resource> = None;
@@ -645,7 +752,7 @@ impl Textures {
             unsafe {
                 self.cards.device.CreateCommittedResource3(
                     &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE,
+                    heap_flags,
                     &desc(format, flags),
                     D3D12_BARRIER_LAYOUT_COMMON,
                     None,
@@ -657,7 +764,14 @@ impl Textures {
             Ok(r)
         };
         let mut used = format;
-        let mut made = card::again(|| create(format, flags, &casts), super::files_card::empties);
+        let mut made = card::again(
+            || create(format, flags, &casts),
+            || {
+                let drained = self.pool.lock().unwrap_or_else(|e| e.into_inner()).drain();
+                drop(drained);
+                super::files_card::empties();
+            },
+        );
         if !matches!(made, Ok(Some(_))) && !casts.is_empty() {
             // Typeless shows as all of its family; only what other families read is lost.
             casts.clear();
@@ -748,9 +862,56 @@ impl Textures {
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
-        if known.is_some() {
-            return known;
+        if let Some(known) = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner())) {
+            return Some(known);
+        }
+        // Deduplicate concurrent first-use builds for the same object (allow re-entrant calls on the same thread).
+        let me = std::thread::current().id();
+        let gate = loop {
+            let existing = {
+                let mut building = self.building.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((owner, waiter)) = building.get(&object) {
+                    if *owner == me {
+                        break None;
+                    }
+                    Err(waiter.clone())
+                } else {
+                    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+                    building.insert(object, (me, gate.clone()));
+                    Ok(gate)
+                }
+            };
+            match existing {
+                Ok(gate) => break Some(gate),
+                Err(waiter) => {
+                    let mut done = waiter.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = waiter.1.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                    drop(done);
+                    if let Some(known) = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner())) {
+                        return Some(known);
+                    }
+                }
+            }
+        };
+        struct InFlight<'a> {
+            textures: &'a Textures,
+            object: usize,
+            gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        }
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                if let Some(gate) = self.gate.take() {
+                    self.textures.building.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.object);
+                    *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    gate.1.notify_all();
+                }
+            }
+        }
+        let _flight = InFlight { textures: self, object, gate };
+        if let Some(known) = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner())) {
+            return Some(known);
         }
         let began = Instant::now();
         let made = self.make(shape);
@@ -1047,10 +1208,43 @@ impl Textures {
                 done.extend(gone.pop_front());
             }
         }
+        let freed: u64 = done.iter().map(|g| g.tex.bytes).sum();
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
-        self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
-        // (Freed outside the lock.)
-        drop(done);
+        self.tell_of_many(freed);
+        // Recycle exclusively-owned targets back into the pool when not under VRAM pressure.
+        let pool_on = target_pool_on();
+        let short = card::short();
+        if short || !pool_on {
+            let drained = self.pool.lock().unwrap_or_else(|e| e.into_inner()).drain();
+            drop(drained);
+        }
+        if pool_on && !short && !done.is_empty() {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for g in done {
+                if let Ok(t) = Arc::try_unwrap(g.tex) {
+                    let key = PoolKey {
+                        dimension: t.title.dimension,
+                        width: t.title.width,
+                        height: t.title.height,
+                        depth: t.title.depth.max(1),
+                        mips: t.title.mips,
+                        format: t.format,
+                        samples: t.title.samples,
+                        flags: t.flags,
+                        casts: t.casts,
+                        has_twins: t.twins[0].is_some(),
+                    };
+                    let item = PooledTex { resource: t.resource, twins: t.twins, mips: t.title.mips, planes: t.planes, bytes: t.bytes };
+                    if !pool.put(key, item) {
+                        drop(pool);
+                        return;
+                    }
+                }
+            }
+        } else {
+            // (Freed outside the lock.)
+            drop(done);
+        }
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take

@@ -38,6 +38,9 @@ pub(crate) use super::handles::is_handle;
 const FRAMES: u64 = 6;
 /// Of the card's memory, what textures nobody shows leave to everybody else.
 const RESERVE: u64 = 1 << 30;
+/// Reserve floor on <=10 GiB GPUs so configured keptMipsMb isn't crushed to 0.
+const KEPT_RESERVE_SMALL: u64 = 384 << 20;
+const KEPT_RESERVE_SMALL_MAX: u64 = 512 << 20;
 /// Maximum reserve left for driver, RT, FG and desktop when trimming unused textures.
 const KEPT_RESERVE_MAX: u64 = 2 << 30;
 /// Default caps on unused textures kept for reuse (`LARP_KEPT_MIPS_MB` overrides).
@@ -47,8 +50,20 @@ const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
 
+fn kept_reserve_asked() -> Option<u64> {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("LARP_KEPT_RESERVE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()))
+}
+
 fn kept_reserve(budget: u64) -> u64 {
-    (budget / 7).clamp(RESERVE, KEPT_RESERVE_MAX)
+    if let Some(mb) = kept_reserve_asked() {
+        return mb.saturating_mul(1 << 20);
+    }
+    if budget < (10 << 30) {
+        (budget / 16).clamp(KEPT_RESERVE_SMALL, KEPT_RESERVE_SMALL_MAX)
+    } else {
+        (budget / 7).clamp(RESERVE, KEPT_RESERVE_MAX)
+    }
 }
 
 fn kept_ceiling(budget: Option<u64>, manual_mb: Option<&str>) -> u64 {

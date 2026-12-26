@@ -100,7 +100,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
 // results and retry failures through the original decoder for its exact
 // errors and control-prefix writes. Bound retained scratch per worker.
 fn decode_stream(bc: u8, src: &[u8], dst: &mut [u8], tables: &stream::Tables) -> bool {
-    const MAX_RETAINED: usize = 4 << 20;
+    const MAX_RETAINED: usize = 16 << 20;
     thread_local! {
         static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }

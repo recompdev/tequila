@@ -78,11 +78,28 @@ fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
     part.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Spare evicted buffers kept for reuse without zero-filling.
+const SPARES_MAX: usize = 64;
+
+static SPARES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn recycle(buf: Arc<Vec<u8>>) {
+    if let Ok(mut v) = Arc::try_unwrap(buf)
+        && v.capacity() <= MOST
+    {
+        v.clear();
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < SPARES_MAX {
+            spares.push(v);
+        }
+    }
+}
+
 /// MiB by how many GiB of memory the PC has.
 fn mib(gib: Option<u64>) -> usize {
     match gib {
         Some(48..) => 768,
-        Some(24..) => 256,
+        Some(24..) => 512,
         Some(15..) => 192,
         _ => 0,
     }
@@ -139,10 +156,27 @@ impl Warm {
         Some(room)
     }
 
+    /// Uninitialized storage for zlib_uninit, reusing an evicted spare buffer when available.
+    pub(super) fn room_uninit(bytes: usize) -> Option<Vec<u8>> {
+        if bytes <= MOST {
+            let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = spares.iter().position(|b| b.capacity() >= bytes) {
+                let mut v = spares.swap_remove(pos);
+                v.clear();
+                return Some(v);
+            }
+        }
+        let mut room = Vec::new();
+        room.try_reserve_exact(bytes).ok()?;
+        Some(room)
+    }
+
     pub(super) fn put(&self, key: Key, bytes: Vec<u8>) {
         if self.takes(bytes.len()) {
             let gone = lock(self.part(&key)).put(key, Arc::new(bytes), self.most);
-            drop(gone);
+            for old in gone {
+                recycle(old);
+            }
         }
     }
 
@@ -152,6 +186,7 @@ impl Warm {
             let gone = std::mem::take(&mut *lock(part));
             drop(gone);
         }
+        SPARES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// How often one was there, and how many bytes there are.
@@ -171,7 +206,7 @@ mod tests {
 
     #[test]
     fn as_much_as_the_pc_has_room_for() {
-        assert_eq!([None, Some(8), Some(15), Some(23), Some(31), Some(47), Some(63)].map(mib), [0, 0, 192, 192, 256, 256, 768]);
+        assert_eq!([None, Some(8), Some(15), Some(23), Some(31), Some(47), Some(63)].map(mib), [0, 0, 192, 192, 512, 512, 768]);
         assert!(!Warm::new(0).takes(LEAST), "switched off");
         let warm = Warm::new(PARTS << 20);
         assert!(warm.takes(1 << 20) && !warm.takes((1 << 20) + 1) && !warm.takes(LEAST - 1));
