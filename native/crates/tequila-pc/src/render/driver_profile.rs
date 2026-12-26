@@ -7,8 +7,8 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::core::{s, w};
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::core::w;
 
 pub(super) const NVIDIA: u32 = 0x10de;
 
@@ -98,7 +98,8 @@ impl Driver {
         // SAFETY: the driver's library from Windows' folder, for good; its one export has this signature.
         unsafe {
             let library = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(|e| format!("nvapi64.dll: {e}"))?;
-            let query = GetProcAddress(library, s!("nvapi_QueryInterface")).ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
+            let (get_proc_address, _) = super::streamline::proc_address_fn();
+            let query = get_proc_address(library.0 as _, c"nvapi_QueryInterface".as_ptr().cast()).ok_or("nvapi64.dll has no nvapi_QueryInterface")?;
             let driver = Driver(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn(u32) -> *const c_void>(query));
             let begin: unsafe extern "C" fn() -> i32 = driver.get(0x0150_e828)?;
             good(begin(), "NvAPI_Initialize")?;

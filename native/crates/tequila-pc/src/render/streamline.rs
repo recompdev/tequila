@@ -496,8 +496,190 @@ fn support_error(result: i32) -> String {
     format!("slIsFeatureSupported says {result}: {advice}")
 }
 
+pub(super) type GetProcAddressFn = unsafe extern "system" fn(windows_sys::Win32::Foundation::HMODULE, *const u8) -> windows_sys::Win32::Foundation::FARPROC;
+
+/// Returns the end RVA across all PE sections in `head`, or `None` if headers
+/// are malformed or truncated. Keeps `.pcdata` import tables reachable even if
+/// `OptionalHeader.SizeOfImage` was temporarily shrunk for a mod scanner.
+fn pe_sections_end(head: &[u8]) -> Option<usize> {
+    if head.len() < 0x40 || &head[..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let file = pe.checked_add(4)?;
+    let num_sections = usize::from(u16::from_le_bytes(head.get(file + 2..file + 4)?.try_into().ok()?));
+    let opt_size = usize::from(u16::from_le_bytes(head.get(file + 16..file + 18)?.try_into().ok()?));
+    let table = file.checked_add(20)?.checked_add(opt_size)?;
+    let mut end = 0usize;
+    for i in 0..num_sections {
+        let entry = table.checked_add(i.checked_mul(40)?)?;
+        let sec = head.get(entry..entry + 40)?;
+        let vsize = u32::from_le_bytes(sec[8..12].try_into().ok()?) as usize;
+        let va = u32::from_le_bytes(sec[12..16].try_into().ok()?) as usize;
+        let rsize = u32::from_le_bytes(sec[16..20].try_into().ok()?) as usize;
+        if let Some(sec_end) = va.checked_add(vsize.max(rsize)) {
+            end = end.max(sec_end);
+        }
+    }
+    (end > 0).then_some(end)
+}
+
+/// Walks a mapped PE32+ image's import directory looking for `symbol` imported
+/// from `kernel32.dll` or `api-ms-win-core-libraryloader-*.dll`, returning the
+/// current function pointer stored in its IAT slot.
+///
+/// # Safety
+/// `base` must point to at least `max_size` readable bytes of a mapped PE image.
+unsafe fn find_iat_import(base: usize, max_size: usize, symbol: &str) -> Option<usize> {
+    let read_at = |rva: usize, len: usize| -> Option<&[u8]> {
+        let end = rva.checked_add(len)?;
+        (end <= max_size).then(|| {
+            // SAFETY: caller guarantees `base..base + max_size` is readable.
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
+        })
+    };
+    let u16_at = |rva: usize| read_at(rva, 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |rva: usize| read_at(rva, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u64_at = |rva: usize| read_at(rva, 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    let cstr_at = |rva: usize| -> Option<&str> {
+        let mut len = 0usize;
+        while len < 260 {
+            let byte = read_at(rva.checked_add(len)?, 1)?[0];
+            if byte == 0 {
+                return std::str::from_utf8(read_at(rva, len)?).ok();
+            }
+            len += 1;
+        }
+        None
+    };
+
+    if read_at(0, 2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32_at(0x3c)? as usize;
+    if read_at(pe, 4)? != b"PE\0\0" {
+        return None;
+    }
+    let file = pe.checked_add(4)?;
+    let opt = file.checked_add(20)?;
+    let opt_size = usize::from(u16_at(file + 16)?);
+    if opt_size < 128 || u16_at(opt)? != 0x020B {
+        // Not PE32+ or missing data directories.
+        return None;
+    }
+    let image_size = u32_at(opt + 56)? as usize;
+    let sections_end = read_at(0, max_size.min(0x1000)).and_then(pe_sections_end).unwrap_or(image_size);
+    let limit = max_size.min(image_size.max(sections_end));
+    let num_dirs = u32_at(opt + 108)? as usize;
+    if num_dirs <= 1 {
+        return None;
+    }
+    let import_rva = u32_at(opt + 112 + 8)? as usize;
+    let import_size = u32_at(opt + 112 + 12)? as usize;
+    if import_rva == 0 || import_size < 20 || import_rva.checked_add(import_size)? > limit {
+        return None;
+    }
+    for off in (0..=import_size - 20).step_by(20) {
+        let desc = import_rva + off;
+        let orig_thunk = u32_at(desc)? as usize;
+        let name_rva = u32_at(desc + 12)? as usize;
+        let first_thunk = u32_at(desc + 16)? as usize;
+        if name_rva == 0 {
+            break;
+        }
+        if name_rva >= limit || orig_thunk == 0 || first_thunk == 0 {
+            continue;
+        }
+        let Some(dll) = cstr_at(name_rva) else { continue };
+        let dll_lower = dll.to_ascii_lowercase();
+        let is_loader_dll = dll_lower == "kernel32.dll" || dll_lower.starts_with("api-ms-win-core-libraryloader-");
+        if !is_loader_dll {
+            continue;
+        }
+        for idx in 0usize.. {
+            let ilt_rva = orig_thunk.checked_add(idx.checked_mul(8)?)?;
+            let iat_rva = first_thunk.checked_add(idx.checked_mul(8)?)?;
+            if ilt_rva.checked_add(8)? > limit || iat_rva.checked_add(8)? > limit {
+                break;
+            }
+            let entry = u64_at(ilt_rva)?;
+            if entry == 0 {
+                break;
+            }
+            if entry & (1u64 << 63) != 0 {
+                continue;
+            }
+            let hint_name_rva = (entry & 0x7FFF_FFFF) as usize;
+            let Some(fn_rva) = hint_name_rva.checked_add(2) else { continue };
+            if fn_rva >= limit {
+                continue;
+            }
+            if cstr_at(fn_rva) == Some(symbol) {
+                let target = u64_at(iat_rva)? as usize;
+                return (target != 0).then_some(target);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `GetProcAddress` through the main executable's IAT so mods like
+/// MFG Unlocker that patch the main exe's `GetProcAddress` slot intercept
+/// `tequila_native.dll`'s Streamline export lookups (`slInit`,
+/// `slGetFeatureFunction`, `slSetTagForFrame`, etc.).
+pub(super) fn main_exe_get_proc_address() -> Option<(GetProcAddressFn, bool)> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: handle of the process's own main executable; not freed.
+    let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+    if base == 0 {
+        return None;
+    }
+    // Read SizeOfImage from the PE header safely.
+    // SAFETY: a mapped main executable starts with at least one readable header page.
+    let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+    if head.len() < 0x40 || &head[..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(head[0x3c..0x40].try_into().ok()?) as usize;
+    let opt = pe.checked_add(24)?;
+    let size_of_image = u32::from_le_bytes(head.get(opt + 56..opt + 60)?.try_into().ok()?) as usize;
+    let mapped_size = size_of_image.max(pe_sections_end(head).unwrap_or(size_of_image));
+    if mapped_size < 0x1000 {
+        return None;
+    }
+    // SAFETY: valid mapped main executable with `mapped_size` bytes.
+    let target = unsafe { find_iat_import(base, mapped_size, "GetProcAddress") }?;
+    // Sanity-check that the resolved pointer resides in committed memory.
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: querying memory state for `target`.
+    let queried = unsafe { VirtualQuery(target as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if queried == 0 || info.State != MEM_COMMIT {
+        return None;
+    }
+    let direct = GetProcAddress as *const () as usize;
+    // SAFETY: the IAT slot for `kernel32!GetProcAddress` holds a function with the same signature.
+    let func: GetProcAddressFn = unsafe { std::mem::transmute(target) };
+    Some((func, target != direct))
+}
+
+/// Returns the main executable's `GetProcAddress` IAT slot when available (so
+/// mods like MFG Unlocker that hook it intercept Streamline, NGX, and NVAPI
+/// export lookups from `tequila_native.dll`), falling back to direct
+/// `GetProcAddress`.
+pub(super) fn proc_address_fn() -> (GetProcAddressFn, Option<bool>) {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    match main_exe_get_proc_address() {
+        Some((func, hooked)) => (func, Some(hooked)),
+        None => (GetProcAddress as GetProcAddressFn, None),
+    }
+}
+
 fn load(device: &ID3D12Device) -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let own = folder()?;
     let library = own.join(LIBRARY);
     if !super::nvidia_files::signed(&library) {
@@ -514,18 +696,56 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
     if module.is_null() {
         return Err(format!("{}: {}", library.display(), std::io::Error::last_os_error()));
     }
+    let (get_proc_address, routed_hooked) = proc_address_fn();
+    if super::unlock::loaded() {
+        match routed_hooked {
+            Some(true) => tracing::info!("Streamline: resolving exports through main executable's hooked GetProcAddress IAT"),
+            Some(false) => tracing::info!("Streamline: resolving exports through main executable's GetProcAddress IAT (unhooked)"),
+            None => tracing::info!("Streamline: main executable GetProcAddress IAT not found; using direct GetProcAddress"),
+        }
+    }
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as *mut c_void).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
+        unsafe { get_proc_address(module, name.as_ptr().cast()) }.map(|f| f as *mut c_void).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
     };
+    // Resolve all interposer exports before `slInit` (matching Classic) so hooks
+    // like MFG Unlocker's `GetProcAddress` install `slGetFeatureFunction` and
+    // `slSetTagForFrame` dynamic gateways prior to initialization.
     // SAFETY: the exports by their header, `sl_core_api.h`.
-    let (begin, shutdown, supported, set_device, feature_function): (Init, Shutdown, Supported, SetDevice, FeatureFunction) = unsafe {
+    let (
+        begin,
+        shutdown,
+        supported,
+        set_device,
+        feature_function,
+        upgrade_interface,
+        new_frame_token,
+        set_constants,
+        set_tag_for_frame,
+        free_resources,
+    ): (
+        Init,
+        Shutdown,
+        Supported,
+        SetDevice,
+        FeatureFunction,
+        unsafe extern "C" fn(*mut *mut c_void) -> i32,
+        unsafe extern "C" fn(*mut Token, *const u32) -> i32,
+        unsafe extern "C" fn(*const Constants, Token, *const Viewport) -> i32,
+        unsafe extern "C" fn(Token, *const Viewport, *const ResourceTag, u32, *mut c_void) -> i32,
+        unsafe extern "C" fn(u32, *const Viewport) -> i32,
+    ) = unsafe {
         (
             function_at(export(c"slInit")?),
             function_at(export(c"slShutdown")?),
             function_at(export(c"slIsFeatureSupported")?),
             function_at(export(c"slSetD3DDevice")?),
             function_at(export(c"slGetFeatureFunction")?),
+            function_at(export(c"slUpgradeInterface")?),
+            function_at(export(c"slGetNewFrameToken")?),
+            function_at(export(c"slSetConstants")?),
+            function_at(export(c"slSetTagForFrame")?),
+            function_at(export(c"slFreeResources")?),
         )
     };
     let folders = searched(own, super::nvidia_files::folders());
@@ -584,14 +804,14 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
             let result = unsafe { feature_function(feature, name.as_ptr(), &mut at) };
             if result == RESULT_OK && !at.is_null() { Ok(at) } else { Err(format!("no {} ({result}): is its plugin in the folder?", name.to_string_lossy())) }
         };
-        // SAFETY: the exports and the features' functions by their headers: `sl_core_api.h`, `sl_dlss_g.h`, `sl_reflex.h`, `sl_pcl.h`.
+        // SAFETY: the features' functions by their headers: `sl_dlss_g.h`, `sl_reflex.h`, `sl_pcl.h`.
         unsafe {
             Ok(Api {
-                upgrade_interface: function_at(export(c"slUpgradeInterface")?),
-                new_frame_token: function_at(export(c"slGetNewFrameToken")?),
-                set_constants: function_at(export(c"slSetConstants")?),
-                set_tag_for_frame: function_at(export(c"slSetTagForFrame")?),
-                free_resources: function_at(export(c"slFreeResources")?),
+                upgrade_interface,
+                new_frame_token,
+                set_constants,
+                set_tag_for_frame,
+                free_resources,
                 dlssg_set_options: function_at(of(FEATURE_DLSS_G, c"slDLSSGSetOptions")?),
                 dlssg_get_state: function_at(of(FEATURE_DLSS_G, c"slDLSSGGetState")?),
                 reflex_set_options: function_at(of(FEATURE_REFLEX, c"slReflexSetOptions")?),
@@ -899,8 +1119,15 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
     if !active() {
         return ngx;
     }
-    // (It is asked here for how many it makes, which counts from then on.)
-    dlssg_state();
+    // Skip querying `slDLSSGGetState` at init before the swapchain exists when
+    // MFG Unlocker is loaded (matching Classic): calling it early triggers
+    // Streamline's unsynchronized warning and latches the DLSS-G wrapper before
+    // `slUpgradeInterface`.
+    let held = std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref().map(str::trim) == Some("1");
+    if !(super::unlock::loaded() && !held) {
+        // (It is asked here for how many it makes, which counts from then on.)
+        dlssg_state();
+    }
     Ok(most(ngx.unwrap_or(1)))
 }
 
@@ -1325,5 +1552,92 @@ mod tests {
         assert!((0..59).all(|_| !r.stalled(1, 0, later)));
         assert!(!r.stalled(2, 0, later + Duration::from_secs(2)), "they are back");
         assert_eq!((r.stalls, r.tries), (0, 0));
+    }
+
+    #[test]
+    fn finds_get_proc_address_in_main_exe_iat_and_rejects_bad_headers() {
+        let mut pe = vec![0u8; 0x1000];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let file = 0x84usize;
+        let opt = file + 20;
+        pe[file + 16..file + 18].copy_from_slice(&240u16.to_le_bytes());
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&2u32.to_le_bytes());
+        // Import directory at RVA 0x200, size 40 (1 descriptor + null terminator)
+        pe[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+        // Descriptor: ILT=0x240, Name=0x280, IAT=0x260
+        pe[0x200..0x204].copy_from_slice(&0x240u32.to_le_bytes());
+        pe[0x20c..0x210].copy_from_slice(&0x280u32.to_le_bytes());
+        pe[0x210..0x214].copy_from_slice(&0x260u32.to_le_bytes());
+        // DLL name: api-ms-win-core-libraryloader-l1-2-0.dll
+        let dll = b"api-ms-win-core-libraryloader-l1-2-0.dll\0";
+        pe[0x280..0x280 + dll.len()].copy_from_slice(dll);
+        // Hint/Name at 0x2C0
+        let sym = b"\0\0GetProcAddress\0";
+        pe[0x2c0..0x2c0 + sym.len()].copy_from_slice(sym);
+        // ILT entry points to 0x2C0
+        pe[0x240..0x248].copy_from_slice(&0x2C0u64.to_le_bytes());
+        // Hooked IAT slot value
+        let hooked_ptr = 0x1234_5678_9ABC_DEF0u64;
+        pe[0x260..0x268].copy_from_slice(&hooked_ptr.to_le_bytes());
+
+        // SAFETY: self-contained buffer with valid length.
+        let found = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") };
+        assert_eq!(found, Some(hooked_ptr as usize));
+
+        // Missing symbol returns None.
+        let missing = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "NoSuchFunc") };
+        assert_eq!(missing, None);
+
+        // Truncated / malformed buffer returns None safely.
+        assert_eq!(unsafe { find_iat_import(pe.as_ptr() as usize, 16, "GetProcAddress") }, None);
+        pe[0] = b'X';
+        assert_eq!(unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") }, None);
+    }
+
+    #[test]
+    fn finds_get_proc_address_when_size_of_image_shrunk_below_pcdata() {
+        let mut pe = vec![0u8; 0x2000];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let file = 0x84usize;
+        let opt = file + 20;
+        // 1 section (.pcdata) covering 0x1000..0x2000.
+        pe[file + 2..file + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[file + 16..file + 18].copy_from_slice(&240u16.to_le_bytes());
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        // Simulate shrunk OptionalHeader.SizeOfImage below .pcdata VA.
+        pe[opt + 56..opt + 60].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[opt + 108..opt + 112].copy_from_slice(&2u32.to_le_bytes());
+        // Import directory inside .pcdata at RVA 0x1200.
+        pe[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&0x1200u32.to_le_bytes());
+        pe[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+        // Section header table right after optional header (opt + 240).
+        let sec = opt + 240;
+        pe[sec..sec + 8].copy_from_slice(b".pcdata\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        // Descriptor: ILT=0x1240, Name=0x1280, IAT=0x1260
+        pe[0x1200..0x1204].copy_from_slice(&0x1240u32.to_le_bytes());
+        pe[0x120c..0x1210].copy_from_slice(&0x1280u32.to_le_bytes());
+        pe[0x1210..0x1214].copy_from_slice(&0x1260u32.to_le_bytes());
+        let dll = b"api-ms-win-core-libraryloader-l1-2-0.dll\0";
+        pe[0x1280..0x1280 + dll.len()].copy_from_slice(dll);
+        let sym = b"\0\0GetProcAddress\0";
+        pe[0x12c0..0x12c0 + sym.len()].copy_from_slice(sym);
+        pe[0x1240..0x1248].copy_from_slice(&0x12c0u64.to_le_bytes());
+        let hooked_ptr = 0x0000_7FF8_1234_5678u64;
+        pe[0x1260..0x1268].copy_from_slice(&hooked_ptr.to_le_bytes());
+
+        assert_eq!(pe_sections_end(&pe[..0x1000]), Some(0x2000));
+        // SAFETY: self-contained buffer with valid length.
+        let found = unsafe { find_iat_import(pe.as_ptr() as usize, pe.len(), "GetProcAddress") };
+        assert_eq!(found, Some(hooked_ptr as usize));
     }
 }
