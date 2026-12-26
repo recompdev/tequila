@@ -16,7 +16,9 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
+//! shared mode. Route 6 (`Pad` speaker: phone calls, UI cues, chimes; and
+//! optionally police radio) is off by default so those sounds stay on the
+//! main output (TV/PC headphones) unless `LARP_DS_SPEAKER=1` enables it. When the
 //! group has nothing to play the title skips it, and the endpoint plays
 //! silence.
 //!
@@ -135,7 +137,7 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
-static SPEAKER: AtomicBool = AtomicBool::new(true);
+static SPEAKER: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static BT_SPEAKER_LIVE: AtomicBool = AtomicBool::new(false);
@@ -320,6 +322,10 @@ fn gain_from_env(ps5_gain: bool) -> f32 {
         std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref(),
         default_gain_db(ps5_gain),
     )
+}
+
+fn speaker_enabled(text: Option<&str>) -> bool {
+    parse_haptics_setting(text) == HapticsSetting::ForceOn
 }
 
 #[cfg(windows)]
@@ -1019,8 +1025,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         gain_from_env(feel.gain).to_bits(),
         Ordering::Relaxed,
     );
-    let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
-    SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
+    let speaker = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    SPEAKER.store(speaker, Ordering::Relaxed);
     let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
     BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
@@ -1048,7 +1054,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    if should_hook_pad_speaker(speaker != HapticsSetting::Off) {
+    if should_hook_pad_speaker(speaker) {
         if !unsafe { hook_pad_speaker(base, size) } {
             tracing::warn!(
                 "haptics: the pad speaker is not hooked (another build?); its sounds stay on the TV"
@@ -1056,7 +1062,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         }
     } else {
         tracing::info!(
-            "haptics: pad speaker disabled (LARP_DS_SPEAKER=0); controller-speaker and police-radio audio stay on main output"
+            "haptics: pad speaker off by default (LARP_DS_SPEAKER=1 enables); controller-speaker and police-radio audio stay on main output"
         );
     }
     HOOKED.store(true, Ordering::Release);
@@ -2761,6 +2767,16 @@ mod tests {
                 assert_eq!(p.send_rsp + 8, p.rsp_in - 5 * 8 - 0x48);
             }
             unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn pad_speaker_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
+            assert!(!speaker_enabled(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(speaker_enabled(on), "{on:?}");
         }
     }
 

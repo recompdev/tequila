@@ -580,9 +580,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
     }
-    if !launch.ds_speaker {
-        child.env("LARP_DS_SPEAKER", "0");
-    }
+    child.env("LARP_DS_SPEAKER", if launch.ds_speaker { "1" } else { "0" });
     if !launch.ds_police_radio {
         child.env("LARP_DS_POLICE_RADIO", "0");
     }
@@ -1622,7 +1620,7 @@ mod tests {
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.xbox_led = "dynamic".into();
-        launch.ds_speaker = false;
+        launch.ds_speaker = true;
         launch.ds_police_radio = false;
         launch.ds_ps5_feel = "on".into();
         launch.ds_haptics_gain_db = Some(-6);
@@ -1674,5 +1672,38 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+    }
+
+    #[test]
+    fn ds_speaker_sets_explicit_env_on_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let speaker_env = |cfg: &Config| {
+            let child = prepare_command(cfg, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("LARP_DS_SPEAKER"))
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+
+        assert!(!config.launch.ds_speaker);
+        assert_eq!(speaker_env(&config).as_deref(), Some("0"));
+
+        config.launch.ds_speaker = true;
+        assert_eq!(speaker_env(&config).as_deref(), Some("1"));
     }
 }
