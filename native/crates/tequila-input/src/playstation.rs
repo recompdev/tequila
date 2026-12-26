@@ -26,6 +26,9 @@ use crate::pad::{
 };
 use crate::hotkeys::{CREATE, GUIDE, MISC, PADDLE_L1, PADDLE_L2, PADDLE_R1, PADDLE_R2, TOUCHPAD, create_is_select};
 
+#[path = "gyro_report.rs"]
+mod motion_report;
+
 const SONY: u16 = 0x054C;
 /// The DualShock 4 wireless adapter: a USB device that sends the USB
 /// reports of the pad paired with it, and reports while no pad is.
@@ -1118,7 +1121,7 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
     report.get(at).is_some_and(|status| status & 0x01 != 0)
 }
 
-pub(super) use host::{BluetoothHaptics, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{BluetoothHaptics, dualsense_transport, hid_paths, motion, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1222,6 +1225,8 @@ mod host {
         should_send_audio_path, sync_active_hooks, triggers, with_audio_path,
     };
 
+    use super::motion_report::{Calibration, Latest, Raw};
+
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
 
@@ -1248,6 +1253,8 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        imu: Latest,
+        imu_cal: Calibration,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
         touch_pulse: Option<(u32, Instant)>,
@@ -1316,6 +1323,12 @@ mod host {
     /// its address: not opened again on every scan (two feature reports
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
+
+    pub(in super::super) fn motion(id: u64) -> Option<crate::gyro::Sample> {
+        let pads = lock();
+        let pad = pads.iter().find(|pad| pad.id == id && pad.state.is_some() && !pad.releasing)?;
+        pad.imu.sample(Instant::now(), &pad.imu_cal)
+    }
 
     fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
         out.clear();
@@ -1449,6 +1462,8 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            imu: Latest::default(),
+            imu_cal: Calibration::default(),
             touch_pulse: None,
             rumble: Motors::default(),
             releasing: false,
@@ -1467,6 +1482,8 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            imu: Latest::default(),
+            imu_cal: Calibration::default(),
             touch_pulse: None,
             rumble: crate::Feedback::current().motors(0x8000, 0x4000),
             releasing,
@@ -1491,6 +1508,8 @@ mod host {
             path: Vec::new(),
             mac: None,
             state,
+            imu: Latest::default(),
+            imu_cal: Calibration::default(),
             touch_pulse,
             rumble: Motors::default(),
             releasing: false,
@@ -1977,6 +1996,9 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            let imu_cal = if pad == Sony::DualSense {
+                Calibration::from_feature(&reports.feature)
+            } else { Calibration::default() };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let raw = handle as usize;
@@ -1994,6 +2016,8 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            imu: Latest::default(),
+                            imu_cal,
                             touch_pulse: None,
                             rumble: Motors::default(),
                             releasing: false,
@@ -2070,9 +2094,10 @@ mod host {
         } = link;
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
-        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
+        let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>, motion: Option<Raw>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
+                pad.imu.update(Instant::now(), motion);
                 if let Some(pulse) = pulse {
                     pad.touch_pulse = pulse;
                 }
@@ -2282,7 +2307,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 touchpad.reset();
-                set(None, Some(None));
+                set(None, Some(None), None);
                 if !full_reports(handle, kind, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
@@ -2333,10 +2358,16 @@ mod host {
                     Some(state)
                 })
             };
-            if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
-            {
-                request = asked;
+            if let Some(state) = state {
+                // Capacitive pause is independent of the game's swipe/click behavior.
+                let motion = if kind == Sony::DualSense && crate::gyro::sensor_wanted() {
+                    let packets = crate::touchpad::parse_report(kind, report, bluetooth);
+                    let touched = packets.as_slice().iter().any(|frame| frame.points.iter().any(Option::is_some));
+                    Raw::read(report, bluetooth, touched)
+                } else { None };
+                if let Some(asked) = set(state, pulse_update, motion) {
+                    request = asked;
+                }
             }
         };
         // Before the reports below, which use its event, and before the

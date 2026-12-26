@@ -2950,6 +2950,7 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
         super::xbox_led::on_focus_regained();
     }
+    if message==wm::WM_KILLFOCUS || message==wm::WM_NCDESTROY || (message==wm::WM_ACTIVATE && wparam & 0xffff==0){ super::gyro::focus_lost(); }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         super::menumouse::cancel();

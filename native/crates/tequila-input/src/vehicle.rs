@@ -433,6 +433,29 @@ pub fn seat() -> Seat {
     seat
 }
 
+/// These queries don't depend on MnK controls being enabled. Unknown seat state must
+/// not be mistaken for standing on foot, especially while boarding or as a passenger.
+pub(crate) fn gyro_on_foot(base: usize) -> bool {
+    if base == 0 || !in_play(base) { return false; }
+    // SAFETY: same checked title image, player and component tables as seat().
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED { return false; }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let Some((primary,len)) = ped_comp_with_size(base,handle,PED_COMP_VEHICLE) else { return false; };
+        if len < 0x14 || ((primary + 0x10) as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT != 0 { return false; }
+        if let Some((alt,len)) = ped_comp_with_size(base,handle,PED_COMP_VEH_ALT) {
+            if len <= 0xdb2 || ((alt + 0xdb2) as *const u8).read() & 1 != 0 { return false; }
+        }
+        true
+    }
+}
+
+pub(crate) fn gyro_cinematic(base: usize) -> bool {
+    // SAFETY: same image and timing as the live LookInputBlock on the gameplay camera thread.
+    base == 0 || !in_play(base) || unsafe { cinematic_camera_active_in(base).0 }
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;
@@ -547,6 +570,11 @@ unsafe fn ecs_slot_ptr(
 }
 
 unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+    // SAFETY: caller has validated the title build and current player.
+    unsafe { ped_comp_with_size(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
+}
+
+unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
@@ -555,7 +583,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
         let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr(
+        ecs_slot_with_size(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
             map,

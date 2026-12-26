@@ -142,13 +142,40 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .map(|choice| choice.text)
 }
 
+const GYRO_KEYS: &[&str] = &["gyro_activation", "gyro_space", "gyro_sensitivity_x", "gyro_sensitivity_y", "gyro_deadzone", "gyro_tightening", "gyro_touch_pause"];
+
+fn gyro_value(key: &str, value: &str) -> Option<String> {
+    if value.eq_ignore_ascii_case(DEFAULT) { return Some(DEFAULT.into()); }
+    let choices: &[&str] = match key {
+        "gyro_activation" => &["off", "always", "aiming", "on_foot"],
+        "gyro_space" => &["player", "world", "local_yaw", "local_roll", "local_yaw_roll", "laser_pointer"],
+        "gyro_touch_pause" => &["off", "on"],
+        "gyro_sensitivity_x" | "gyro_sensitivity_y" | "gyro_deadzone" | "gyro_tightening" => {
+            let v: f64 = value.parse().ok()?;
+            return (v.is_finite() && (0.0..=10.0).contains(&v) && ((v * 10.0).round() - v * 10.0).abs() < 1e-6)
+                .then(|| format!("{v:.1}"));
+        }
+        _ => return None,
+    };
+    choices.iter().find(|v| v.eq_ignore_ascii_case(value)).map(|v| (*v).to_owned())
+}
+
 fn parse(text: &str) -> Values {
     let mut values = Values::new();
-    for (key, value) in text
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .filter_map(entry)
-    {
+    let mut controller = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        if line.trim_start().starts_with('[') {
+            controller = line.trim().eq_ignore_ascii_case("[controller]");
+        }
+        let Some((key, value)) = entry(line) else { continue; };
+        if GYRO_KEYS.contains(&key) {
+            if controller {
+                if let Some(value) = gyro_value(key, value) {
+                    if value == DEFAULT { values.remove(key); } else { values.insert(key.into(), value); }
+                }
+            }
+            continue;
+        }
         if let Some(def) = SETTINGS
             .iter()
             .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
@@ -535,6 +562,10 @@ fn comment_only(line: &str) -> Option<String> {
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
     for (key, value) in changes {
+        if GYRO_KEYS.contains(&key.as_str()) {
+            ensure!(gyro_value(key, value).is_some(), "Invalid gyro value for {key}");
+            continue;
+        }
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
@@ -555,11 +586,13 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         "\n"
     };
     let lines: Vec<_> = source.lines().collect();
-    let last: HashMap<_, _> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, line)| entry(line).map(|(key, _)| (key, i)))
-        .collect();
+    let mut controller = false;
+    let last: HashMap<_, _> = lines.iter().enumerate().filter_map(|(i, line)| {
+        if line.trim_start().starts_with('[') {
+            controller = line.trim().eq_ignore_ascii_case("[controller]");
+        }
+        entry(line).filter(|(key, _)| !GYRO_KEYS.contains(key) || controller).map(|(key, _)| (key, i))
+    }).collect();
     let mut explicit_defaults = HashSet::new();
     for (key, value) in lines.iter().filter_map(|line| entry(line)) {
         if let Some(def) = defs.get(key)
@@ -574,15 +607,19 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
     }
     let mut written = HashSet::new();
     let mut out = Vec::with_capacity(lines.len() + changes.len());
+    controller = false;
     for (i, line) in lines.into_iter().enumerate() {
+        if line.trim_start().starts_with('[') { controller = line.trim().eq_ignore_ascii_case("[controller]"); }
         let Some((key, value)) = entry(line) else {
             out.push(line.to_owned());
             continue;
         };
-        let Some(def) = defs.get(key) else {
+        if GYRO_KEYS.contains(&key) && !controller { out.push(line.to_owned()); continue; }
+        let def = defs.get(key);
+        if def.is_none() && !GYRO_KEYS.contains(&key) {
             out.push(line.to_owned());
             continue;
-        };
+        }
 
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
@@ -603,7 +640,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if def.is_some_and(|def| def.at_launch())
             || explicit_defaults.contains(key)
             || value.eq_ignore_ascii_case(DEFAULT)
         {
@@ -615,15 +652,21 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         }
     }
 
-    for (page, section) in [(Page::Picture, "picture"), (Page::Untested, "untested")] {
-        let additions: Vec<_> = SETTINGS
+    for (page, section) in [(Some(Page::Picture), "picture"), (Some(Page::Untested), "untested"), (None, "controller")] {
+        let mut additions: Vec<_> = SETTINGS
             .iter()
             .filter_map(|def| {
                 let value = changes.get(def.key)?;
-                (def.page == page && value != DEFAULT && !written.contains(def.key))
+                (Some(def.page) == page && value != DEFAULT && !written.contains(def.key))
                     .then(|| format!("{} = {value}", def.key))
             })
             .collect();
+        if page.is_none() {
+            additions.extend(GYRO_KEYS.iter().filter_map(|&key| {
+                let value = changes.get(key)?;
+                (value != DEFAULT && !written.contains(key)).then(|| format!("{key} = {value}"))
+            }));
+        }
         if additions.is_empty() {
             continue;
         }
@@ -668,6 +711,25 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gyro_values_round_trip_without_touching_bindings() {
+        let before = "[picture]\r\nhdr = on\r\n[controller]\r\nbind_a = pad:b\r\n";
+        let changes = Values::from([("gyro_activation".into(), "aiming".into()), ("gyro_sensitivity_x".into(), "2.1".into())]);
+        let after = rewrite(before, &changes).unwrap();
+        assert!(after.contains("[controller]\r\nbind_a = pad:b\r\ngyro_activation = aiming\r\ngyro_sensitivity_x = 2.1"));
+        let got = parse(&after);
+        assert_eq!(got["gyro_sensitivity_x"], "2.1");
+        assert_eq!(got["gyro_activation"], "aiming");
+        assert_eq!(got["hdr"], "on");
+        assert_eq!(parse("[picture]\ngyro_activation = always\n[controller]\ngyro_space = world\n").get("gyro_activation"), None);
+        assert!(rewrite(&after, &Values::from([("gyro_sensitivity_x".into(), "2.15".into())])).is_err());
+        assert!(rewrite(&after, &Values::from([("gyro_activation".into(), "bad".into())])).is_err());
+        let off = rewrite(&after, &Values::from([("gyro_activation".into(), "off".into())])).unwrap();
+        assert_eq!(parse(&off)["gyro_activation"], "off");
+        assert_eq!(parse(&off)["gyro_sensitivity_x"], "2.1");
+        assert!(off.contains("bind_a = pad:b"));
+    }
+
     #[test]
     fn console_presets_reset_quality_and_keep_display_choices() {
         let values = console_values("series-s");

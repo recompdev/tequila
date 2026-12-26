@@ -141,6 +141,8 @@ impl LookMotion {
     }
 }
 
+static DIRECT_MOUSE: AtomicBool=AtomicBool::new(false);
+static AIM_STATE: AtomicUsize=AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -192,24 +194,27 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    DIRECT_MOUSE.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
-pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
+pub fn install_for(blake3_hex:&str,base:usize){
+    use crate::modules::gameinput::aim_settings;
+    let aim=aim_settings();
+    let direct=aim.as_ref().is_some_and(|aim|aim.native);
+    if blake3_hex!=BUILD {return;}
+    if let Some(h)=larp_game::hooks::hooks(blake3_hex).and_then(|h|h.aim_vignette) {
+        let (rva,code)=h.guards[0];
+        let mapped=unsafe{std::slice::from_raw_parts((base+rva)as *const u8,code.len())};
+        if mapped.len()==9 && mapped[..7]==code[..7] && matches!(mapped[7],0x75|0xeb) && mapped[8]==code[8]{
+            let disp=i32::from_le_bytes(mapped[2..6].try_into().unwrap());
+            if let Some(field)=rva.checked_add(7).and_then(|p|p.checked_add_signed(disp as isize)){AIM_STATE.store(base+field,Ordering::Release);}
+        }
     }
-    if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
-        return;
-    }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    DIRECT_MOUSE.store(direct,Ordering::Release);
+    unsafe{install(base,aim.as_ref().and_then(|a|a.sensitivity),aim.as_ref().is_some_and(|a|a.invert_y),aim.as_ref().is_some_and(|a|a.menus))};
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -240,7 +245,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 invert_y,
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
-            start_raw_input_thread();
+            if DIRECT_MOUSE.load(Ordering::Acquire){start_raw_input_thread();}
             // SAFETY: as this function.
             if menus {
                 unsafe { install_menus(base) };
@@ -270,6 +275,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+    if !installed() && crate::modules::gameinput::gyro::settings().mode==0{return;}
     // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
@@ -302,6 +308,38 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
+    let gs=crate::modules::gameinput::gyro::settings();
+    if gs.mode!=0 {
+        let aiming= AIM_STATE.load(Ordering::Acquire);
+        let allow_camera= crate::modules::gameinput::gyro::host_allows()
+         && menu_or_paused().is_none() && !radial_wheel_active()
+         && crate::vehicle::in_world() && !crate::vehicle::is_cinematic_camera_active()
+         && !block_locked
+         && match gs.mode {
+             1=>true,
+             2=>aiming!=0 && unsafe{(aiming as *const u8).read_volatile()}==1,
+             3=>crate::vehicle::gyro_on_foot(),
+             _=>false,
+         };
+        let [right,up]=crate::modules::gameinput::gyro::camera(gs.mode,allow_camera,block as usize,now_ms);
+        if right!=0. || up!=0. {
+          unsafe {
+            for (off,zoom,delta) in [(0,0x30,-right),(4,0x34,up)] {
+                let b=block as *mut u8;
+                let z=b.add(zoom).cast::<f32>().read_unaligned();
+                let z=if z.is_finite() && (0.02..=2.).contains(&z) {z}else{1.};
+                let dst=b.add(off).cast::<f32>();
+                let current=dst.read_unaligned();
+                if current.is_finite() && delta.is_finite(){dst.write_unaligned(current+delta*z);}
+            }
+            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.);
+            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+            (block as *mut u8).add(0x94).write(1);
+          }
+          crate::vehicle::note_mouse_motion();
+        }
+    }
+    if !installed(){return;}
     if block_locked {
         if locked {
             discard_raw();

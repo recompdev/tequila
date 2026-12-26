@@ -455,6 +455,29 @@ pub fn seat() -> Seat {
     seat
 }
 
+pub(crate) fn gyro_on_foot()->bool {
+    let base=BASE.load(Ordering::Acquire);
+    if base==0 || !in_play(base){return false;}
+    unsafe{
+      let player=((base+LOCAL_PLAYER) as *const u64).read_unaligned();
+      if !ptr_ok(player) || ((player+0x30) as *const u8).read()!=ENTITY_TYPE_PED {return false;}
+      let handle=((player+0x9c)as *const u32).read_unaligned();
+      let read_comp=|comp| {
+        if (handle & 0x003e_0000)!=0x0006_0000 {return None;}
+        let stride=((base+PED_COMP_STRIDE)as *const u32).read_unaligned() as usize;
+        let map=((base+PED_COMP_MAP)as *const u64).read_unaligned();
+        let pools=((base+PED_COMP_POOLS)as *const u64).read_unaligned();
+        ecs_slot_with_size((handle & INVALID_HANDLE_IDX)as usize,stride,map,pools,comp)
+      };
+      let Some((primary,len))=read_comp(PED_COMP_VEHICLE)else{return false};
+      if len<0x14 || ((primary+0x10)as *const u32).read_unaligned() & PED_IN_VEHICLE_BIT !=0{return false;}
+      if let Some((alt,len))=read_comp(PED_COMP_VEH_ALT) {
+         if len<=0xdb2 || ((alt+0xdb2) as *const u8).read() & 1!=0 {return false;}
+      }
+      true
+    }
+}
+
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if !ptr_ok(dir) {
         return false;

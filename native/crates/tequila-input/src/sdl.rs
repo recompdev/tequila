@@ -159,6 +159,7 @@ type Export = unsafe extern "system" fn() -> isize;
 macro_rules! api {
     ($($field:ident: $name:literal => $ty:ty,)*) => {
         struct Api {
+            sensor: Option<SensorApi>,
             set_led: Option<SetLed>,
             properties: Option<Properties>,
             boolean: Option<BooleanProperty>,
@@ -168,6 +169,7 @@ macro_rules! api {
         impl Api {
             fn bind(find: impl Fn(&CStr) -> Result<Export, String>) -> Result<Api, String> {
                 Ok(Api {
+                    sensor: SensorApi::bind(&find),
                     // SAFETY: optional SDL3 exports, with SDL_gamepad.h and SDL_properties.h signatures.
                     set_led: find(c"SDL_SetGamepadLED").ok().map(|f| unsafe { std::mem::transmute::<Export, SetLed>(f) }),
                     properties: find(c"SDL_GetGamepadProperties").ok().map(|f| unsafe { std::mem::transmute::<Export, Properties>(f) }),
@@ -299,16 +301,60 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+// SDL 3.2+ public ABI. Optional as a group: an older/incomplete library
+// must never knock out buttons, sticks or rumble just because gyro is absent.
+#[derive(Clone, Copy)]
+struct SensorApi {
+    set: unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    event: unsafe extern "C" fn(u32, bool),
+    peep: unsafe extern "C" fn(*mut Event, c_int, c_int, u32, u32) -> c_int,
+    ticks: unsafe extern "C" fn() -> u64,
+    touch: Option<unsafe extern "C" fn(Gamepad,c_int,c_int,*mut bool,*mut f32,*mut f32,*mut f32)->bool>,
+}
+
+impl SensorApi {
+    fn bind(find: &impl Fn(&CStr) -> Result<Export, String>) -> Option<Self> {
+        // SAFETY: these are the signatures of the named SDL exports.
+        unsafe { Some(Self {
+            set: std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad,c_int,bool)->bool>(find(c"SDL_SetGamepadSensorEnabled").ok()?),
+            event: std::mem::transmute::<Export, unsafe extern "C" fn(u32,bool)>(find(c"SDL_SetEventEnabled").ok()?),
+            peep: std::mem::transmute::<Export, unsafe extern "C" fn(*mut Event,c_int,c_int,u32,u32)->c_int>(find(c"SDL_PeepEvents").ok()?),
+            ticks: std::mem::transmute::<Export, unsafe extern "C" fn()->u64>(find(c"SDL_GetTicksNS").ok()?),
+            touch: find(c"SDL_GetGamepadTouchpadFinger").ok().map(|f| std::mem::transmute::<Export, unsafe extern "C" fn(Gamepad,c_int,c_int,*mut bool,*mut f32,*mut f32,*mut f32)->bool>(f)),
+        }) }
+    }
+}
+
+const SENSOR_EVENT: u32 = 0x659;
+const ACCEL: c_int = 1;
+const GYRO: c_int = 2;
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct Event([u8; 128]); // SDL_Event, not merely SDL_GamepadSensorEvent
+
+impl Event {
+    fn parse(&self, now: Instant, ticks: u64) -> Option<(u32, c_int, Instant, [f32;3])> {
+        let u32_at = |i| u32::from_ne_bytes(self.0[i..i+4].try_into().unwrap());
+        let timestamp = u64::from_ne_bytes(self.0[8..16].try_into().unwrap());
+        if u32_at(0) != SENSOR_EVENT || timestamp == 0 { return None; }
+        let age = Duration::from_nanos(ticks.checked_sub(timestamp)?);
+        if age > Duration::from_millis(50) { return None; }
+        Some((u32_at(16), u32_at(20) as c_int, now.checked_sub(age)?,
+            std::array::from_fn(|i| f32::from_bits(u32_at(24 + 4*i)))))
+    }
+}
+
 /// Between SDL's thread and the others.
 struct Shared {
     pads: Mutex<[Option<PadState>; PADS]>,
+    sensor: Mutex<Option<(u64, Option<crate::gyro::Sample>)>>,
     /// The motors asked for last, by place, until the thread has told the pad.
     rumble: Mutex<[Option<Motors>; PADS]>,
     /// SDL runs: the pads are its.
     active: AtomicBool,
 }
 
-static SHARED: Shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]), active: AtomicBool::new(false) };
+static SHARED: Shared = Shared { sensor: Mutex::new(None), pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]), active: AtomicBool::new(false) };
 
 /// Whether the pads are read here.
 pub(crate) fn active() -> bool {
@@ -318,6 +364,11 @@ pub(crate) fn active() -> bool {
 /// What the pads read now, by their places.
 pub(crate) fn pads() -> [Option<PadState>; PADS] {
     *lock(&SHARED.pads)
+}
+
+/// This identity comes from the running SDL pad connection, not its slot number.
+pub(crate) fn motion() -> Option<(u64, Option<crate::gyro::Sample>)> {
+    *lock(&SHARED.sensor)
 }
 
 /// Leaves the motors of a place for the thread, which owns SDL.
@@ -494,6 +545,8 @@ struct Thread {
     decided_at: u64,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    sensor_owner: Option<(u32,bool)>,
+    accel: Option<(Instant, [f32; 3])>,
 }
 
 /// Starts SDL and, if that goes well, serves its pads on this thread for as long as the program runs. Else why not.
@@ -509,6 +562,8 @@ pub(crate) fn run() -> String {
         refused: Vec::new(),
         decided_at: pads::generation(),
         rumble_refused: false,
+        sensor_owner: None,
+        accel: None,
     };
     // The first frame that asks sees the pads there are.
     thread.tick();
@@ -527,6 +582,7 @@ impl Thread {
         unsafe { (self.api.update_gamepads)() };
         self.plug();
         self.read();
+        self.motion();
         self.rumble();
         for pad in self.pads.iter_mut().flatten() {
             pad.update_led();
@@ -647,6 +703,76 @@ impl Thread {
         }
     }
 
+    // Only the first occupied SDL slot is the owner. Native HID selection in
+    // frame.rs takes precedence and never reuses the SDL device's samples.
+    fn motion(&mut self) {
+        let want = crate::gyro::sensor_wanted();
+        if !want && self.sensor_owner.is_none() { return; }
+        let primary = self.pads.iter().flatten().next();
+        let identity = primary.map(|pad| pad.id);
+        let next = identity.filter(|_| want);
+        let Some(api) = self.api.sensor else {
+            *lock(&self.shared.sensor) = identity.map(|id| (u64::from(id), None));
+            return;
+        };
+        if self.sensor_owner.map(|(id,_)|id) != next {
+            if let Some((old,true)) = self.sensor_owner
+                && let Some(p) = self.pads.iter().flatten().find(|p|p.id==old) {
+                unsafe { (api.set)(p.gamepad,GYRO,false); (api.set)(p.gamepad,ACCEL,false); }
+            }
+            // Disabling this event flushes queued events of this type.
+            unsafe { (api.event)(SENSOR_EVENT,false); }
+            self.accel = None;
+            *lock(&self.shared.sensor) = identity.map(|id| (u64::from(id), None));
+            self.sensor_owner = primary.filter(|_| want).map(|p| {
+                let on = unsafe {
+                    let a = (api.set)(p.gamepad,ACCEL,true);
+                    let g = a && (api.set)(p.gamepad,GYRO,true);
+                    if a && !g { (api.set)(p.gamepad,ACCEL,false); }
+                    if g { (api.event)(SENSOR_EVENT,true); }
+                    g
+                };
+                (p.id,on)
+            });
+        }
+        let Some((id, true)) = self.sensor_owner else {
+            *lock(&self.shared.sensor) = identity.map(|id| (u64::from(id), None));
+            return;
+        };
+        let Some(pad) = primary else { return; };
+        // SDL's state includes capacitive pause, independent of clicked button.
+        let touched = api.touch.is_some_and(|touch| (0..2).any(|finger| {
+            let mut down = false;
+            unsafe { touch(pad.gamepad,0,finger,&mut down,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut()) && down }
+        }));
+        let mut events = [Event([0;128]); 32];
+        let mut latest = None;
+        for _ in 0..8 {
+            let n = unsafe { (api.peep)(events.as_mut_ptr(), 32, 2, SENSOR_EVENT, SENSOR_EVENT) }.clamp(0,32) as usize;
+            let ticks = unsafe { (api.ticks)() };
+            let now = Instant::now();
+            for e in &events[..n] {
+                let Some((which, kind, at, data)) = e.parse(now,ticks) else { continue };
+                if which != id || !data.iter().all(|x|x.is_finite()) { continue; }
+                if kind == ACCEL { self.accel = Some((at,data)); }
+                if kind == GYRO && let Some((age,a)) = self.accel
+                    && now.saturating_duration_since(age) < Duration::from_millis(50) {
+                    latest = Some((at,data,a,touched));
+                }
+            }
+            if n < events.len() { break; }
+        }
+        if let Some(sample) = latest {
+            *lock(&self.shared.sensor) = Some((u64::from(id),Some(sample)));
+        } else {
+            // Allow a touch update to revoke accumulated motion even before
+            // another gyroscope event arrives; it does not advance the timestamp.
+            if let Some((_, Some(sample))) = lock(&self.shared.sensor).as_mut() {
+                sample.3 = touched;
+            }
+        }
+    }
+
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
@@ -708,6 +834,23 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_sensor_event_preserves_arrival_time_and_drops_old_motion() {
+        let now=Instant::now();
+        let mut e=Event([0;128]);
+        e.0[..4].copy_from_slice(&SENSOR_EVENT.to_ne_bytes());
+        e.0[8..16].copy_from_slice(&1_000_000_000u64.to_ne_bytes());
+        e.0[16..20].copy_from_slice(&42u32.to_ne_bytes());
+        e.0[20..24].copy_from_slice(&GYRO.to_ne_bytes());
+        e.0[24..28].copy_from_slice(&0.75f32.to_ne_bytes());
+        let (id,kind,t,v)=e.parse(now,1_020_000_000).unwrap();
+        assert_eq!((id,kind,v),(42,GYRO,[0.75,0.,0.]));
+        assert_eq!(now-t,Duration::from_millis(20));
+        assert!(e.parse(now,1_070_000_000).is_none());
+        assert!(e.parse(now,0).is_none());
+    }
+
+
 
     #[test]
     fn f1_leaves_out_other_controllers_and_the_stadia_controller() {

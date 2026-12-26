@@ -139,6 +139,9 @@ impl LookMotion {
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+// The look hook can serve only gyro. Do not change mouse routing or capture in that case.
+static DIRECT_MOUSE: AtomicBool = AtomicBool::new(false);
+static AIM_BYTE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -150,7 +153,7 @@ static STICK_ROUTED: AtomicBool = AtomicBool::new(false);
 static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
 static RAW_DELTA: LookMotion = LookMotion::new();
 static STICK_DELTA: AtomicPair = AtomicPair::new();
-/// When the look last ran (µs since start), and the block, engine tick (ms),
+/// When the look last ran (Ã‚Âµs since start), and the block, engine tick (ms),
 /// and counts it took: a second camera blending in during the same engine tick
 /// (or within 1.5 ms) gets the same counts.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
@@ -191,7 +194,7 @@ fn ptr_ok(at: u64) -> bool {
 
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
-    BASE.load(Ordering::Acquire) != 0
+    DIRECT_MOUSE.load(Ordering::Acquire) && BASE.load(Ordering::Acquire) != 0
 }
 
 /// Installs the look hook if mouse and keyboard is on (`bindings.ini`) and its
@@ -199,14 +202,87 @@ pub fn installed() -> bool {
 ///
 /// # Safety
 /// As [`install`].
-pub(super) unsafe fn install_asked(base: usize) {
-    let Some(aim) = crate::mnk::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
+pub(super) unsafe fn install_asked(base: usize, size: usize) {
+    let aim = crate::mnk::aim_settings().filter(|aim| aim.native);
+    let direct = aim.is_some();
+    let (sens, invert_y, menus) = aim.map_or((None, false, false), |a| (a.sensitivity, a.invert_y, a.menus));
+    // Retain a passive return hook on the supported build so a controller user can enable
+    // gyro from F10 even when playing without mouse bindings. Off neither reads sensors
+    // nor changes the game's look. A separate flag continues to own raw mouse input.
+    if size <= ENGINE_TIME_MS + 4 || size <= LOOK_PULL + LOOK_PULL_PROLOGUE.len() { return; }
+    let field = larp_game::hooks::hooks(crate::BUILD)
+        .and_then(|h| h.aim_vignette.as_ref())
+        .and_then(|p| {
+            let (rva, expected) = p.guards[0];
+            if rva.checked_add(expected.len())? > size { return None; }
+            aim_operand(rva, image_bytes(base, rva, expected.len()), expected, size)
+        });
+    AIM_BYTE.store(field.map_or(0, |rva| base + rva), Ordering::Release);
+    // SAFETY: mapped supported title image, before its threads start; hook prologue checked.
+    unsafe { install(base, sens, invert_y, menus, direct) };
+}
+
+/// The existing spot-meter comparison tells whether the game's *camera* is aiming.
+/// A vehicle brake or a user's button mapping cannot turn this on.
+fn aim_operand(rva: usize, code: &[u8], expected: &[u8], size: usize) -> Option<usize> {
+    if code.len() != 9 || expected.len() != 9 || code[..7] != expected[..7]
+        || code[..2] != [0x80, 0x3d] || code[6] != 1
+        || !matches!(code[7], 0x75 | 0xeb) || code[8] != expected[8] {
+        return None;
     }
-    // SAFETY: the caller's promise.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    let relative = i32::from_le_bytes(code[2..6].try_into().ok()?);
+    let field = rva.checked_add(7)?.checked_add_signed(relative as isize)?;
+    (field < size).then_some(field)
+}
+
+fn gyro_gate(mode: u8, gameplay: bool, aiming: bool, foot: bool) -> bool {
+    gameplay && match mode { 1 => true, 2 => aiming, 3 => foot, _ => false }
+}
+
+fn add_gyro_axis(value: f32, delta: f32, scale: f32) -> Option<f32> {
+    let scale = if scale.is_finite() && (0.02..=2.0).contains(&scale) { scale } else { 1.0 };
+    let next = value + delta * scale;
+    (delta != 0. && next.is_finite()).then_some(next)
+}
+
+pub(crate) fn gyro_aiming() -> bool {
+    let address = AIM_BYTE.load(Ordering::Acquire);
+    // SAFETY: the operand was decoded from the mapped build's registered spot-meter check.
+    address != 0 && unsafe { (address as *const u8).read_volatile() == 1 }
+}
+
+fn apply_gyro(mode: u8, block: u64, tick: u32, locked: bool, was_locked: bool) {
+    if mode == 0 { return; }
+    // A blended inactive secondary camera must not throw away motion for the active
+    // one. If all the cameras were locked across ticks, clear the gate instead.
+    if locked && !was_locked { return; }
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 { return; }
+    let gameplay = !locked && crate::gyro::host_allows() && menu_or_paused().is_none()
+        && !radial_wheel_active() && !crate::vehicle::gyro_cinematic(base);
+    let aiming = gameplay && mode == 2 && gyro_aiming();
+    let foot = gameplay && mode == 3 && crate::vehicle::gyro_on_foot(base);
+    let allowed = gyro_gate(mode, gameplay, aiming, foot);
+    let [right, up] = crate::gyro::camera(mode, allowed, block as usize, tick);
+    if !allowed || (right == 0. && up == 0.) { return; }
+    // SAFETY: look_returned supplied the live, unlocked title LookInputBlock; write only its look lanes and flags.
+    unsafe {
+        let b = block as *mut u8;
+        let mut changed = false;
+        for (axis, zoom, delta) in [(0, 0x30, -right), (4, 0x34, up)] {
+            let dst = b.add(axis).cast::<f32>();
+            if let Some(next) = add_gyro_axis(dst.read_unaligned(), delta, b.add(zoom).cast::<f32>().read_unaligned()) {
+                dst.write_unaligned(next);
+                changed = true;
+            }
+        }
+        if changed {
+            b.add(0x8c).cast::<f32>().write_unaligned(1.);
+            b.add(0x90).cast::<u32>().write_unaligned(tick);
+            b.add(0x94).write(1);
+            crate::vehicle::note_mouse_motion();
+        }
+    }
 }
 
 /// Installs the look hook: `base` the title's image;
@@ -215,7 +291,7 @@ pub(super) unsafe fn install_asked(base: usize) {
 ///
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs.
-unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
+unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool, direct: bool) {
     let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
@@ -234,10 +310,11 @@ unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: 
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
-                invert_y,
-                "mouse aiming: 1:1 through the title's look (released on its menus, for our panels and the weapon wheel)"
+                invert_y, direct_mouse = direct, gyro_hook = true,
+                "camera: 1:1 through the title's look (released on its menus, for our panels and the weapon wheel)"
             );
-            start_raw_input_thread();
+            DIRECT_MOUSE.store(direct, Ordering::Release);
+            if direct { start_raw_input_thread(); }
             // SAFETY: as this function.
             if menus {
                 unsafe { install_menus(base) };
@@ -287,12 +364,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     } else {
         0
     };
+    let gyro_mode = crate::gyro::mode();
+    if !installed() && gyro_mode == 0 { return; }
     // A secondary camera can be idle while the live camera still needs
     // this tick's counts.
     let mut tick = TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let locked = tick.record(now_us(), now_ms, block_locked);
     let changed = LOOK_LOCKED_BY_BLOCK.swap(locked, Ordering::Relaxed) != locked;
     drop(tick);
+    apply_gyro(gyro_mode, block, now_ms, block_locked, locked);
+    if !installed() { return; }
     if changed {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
@@ -1999,6 +2080,33 @@ mod tests {
     use super::{AtomicPair, MouseOwner, mouse_owner, rect_inside, registered_raw_devices, share_latched, window_class};
 
     #[test]
+    fn gyro_checks_actual_camera_comparison_and_tolerates_disabled_vignette() {
+        let (rva, expected) = larp_game::hooks::hooks(crate::BUILD).unwrap().aim_vignette.unwrap().guards[0];
+        let field = rva + 7 + 0x7700ff6;
+        assert_eq!(super::aim_operand(rva, expected, expected, field + 1), Some(field));
+        let mut bytes = expected.to_vec();
+        bytes[7] = 0xeb;
+        assert_eq!(super::aim_operand(rva, &bytes, expected, field + 1), Some(field));
+        assert_eq!(super::aim_operand(rva, &bytes, expected, field), None);
+        bytes[2] ^= 1;
+        assert_eq!(super::aim_operand(rva, &bytes, expected, field + 1), None);
+    }
+
+    #[test]
+    fn gyro_only_changes_allowed_axes_and_never_bypasses_the_gameplay_gate() {
+        for aim in [false, true] { for foot in [false, true] {
+            for (mode, want) in [(0,false),(1,true),(2,aim),(3,foot),(4,false)] {
+                assert_eq!(super::gyro_gate(mode,true,aim,foot),want);
+                assert!(!super::gyro_gate(mode,false,aim,foot));
+            }
+        }}
+        assert_eq!(super::add_gyro_axis(1., -0.5, 0.5), Some(0.75));
+        assert_eq!(super::add_gyro_axis(1., 0.5, f32::NAN), Some(1.5));
+        assert_eq!(super::add_gyro_axis(1., f32::NAN, 1.), None);
+        assert_eq!(super::add_gyro_axis(1., 0., 1.), None);
+    }
+
+    #[test]
     fn slow_camera_ticks_still_receive_recent_motion() {
         let motion = super::LookMotion::new();
         let mut last = 1_000_000;
@@ -2300,7 +2408,7 @@ mod tests {
 
     #[test]
     fn tick_lock_is_locked_only_when_every_block_of_a_tick_is() {
-        // 30 fps ticks (33.333 ms) with the engine clock in step: (µs, ms).
+        // 30 fps ticks (33.333 ms) with the engine clock in step: (Ã‚Âµs, ms).
         let tick = |n: u64| (10_000 + n * 33_333, 500 + (n as u32) * 33);
         for live_first in [true, false] {
             let mut lock = super::TickLock::NEW;

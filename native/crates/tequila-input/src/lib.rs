@@ -19,6 +19,8 @@ mod feel;
 pub mod flight;
 mod frame;
 mod generic;
+pub mod gyro;
+mod gyro_math;
 mod haptics;
 pub mod hotkeys;
 pub mod impulse;
@@ -180,6 +182,8 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // The engine's functions being ours now, this is the first time.
     let _ = HOST.set(host);
     frame::begin(script::load());
+    // Load gyro preferences before input or camera threads have started.
+    let _ = gyro::settings();
     let darners = controls_ini::all();
     vibration::sync(|key| darners.get(key).cloned());
     strength::sync(|key| darners.get(key).cloned());
@@ -196,7 +200,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         prompts::install(&image);
         playstation::install_hook(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
-        mouselook::install_asked(base);
+        mouselook::install_asked(base, image.info().size_of_image as usize);
         linearlook::install(base, image.info().size_of_image as usize);
         vehicle::install(base);
         native_actions::install(base);

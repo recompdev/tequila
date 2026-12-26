@@ -400,6 +400,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "+vibration_landings",
                 ],
             ),
+            ("look.section.gyro", &["+gyro_activation", "+gyro_space", "+gyro_sensitivity_x", "+gyro_sensitivity_y", "+gyro_deadzone", "+gyro_tightening", "+gyro_touch_pause", "+gyro_calibrate"]),
             (PAD_BINDINGS, &[]),
             ("look.section.key_strength", &["+lt_strength", "+rt_strength", "+strength_step"]),
             (BINDINGS, &[]),
@@ -1068,6 +1069,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::PadMap);
                             }
                             if let Some(key) = k.strip_prefix('+') {
+                                if key.starts_with("gyro_") && key != "gyro_activation" && tequila_input::gyro::settings().mode == 0 { return None; }
                                 return super::extra::start(key).map(Item::Start);
                             }
                             if k == "*console" {
@@ -3129,7 +3131,7 @@ fn view(s: &State) -> View {
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
+                        value: if o.key == "gyro_calibrate" { super::extra::gyro_status().to_owned() } else if o.key == "sensitivity" { format!("{:.2}", mouse::look_sensitivity()) } else { values[at].clone() },
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed || waiting(s, i).is_some(),
@@ -3387,7 +3389,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::shown(s, i);
-            let mut notes = if super::picture::live(o.key) || matches!(
+            let mut notes = if o.key.starts_with("gyro_") || super::picture::live(o.key) || matches!(
                 o.key,
                 "display_mode"
                     | "graphics_preset"
