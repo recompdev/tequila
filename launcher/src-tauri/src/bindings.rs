@@ -62,7 +62,7 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "RightStickMouse",
 ];
 
-/// Lines only the game's own menus write; the launcher has no control for them.
+/// Settings from the game's menus or an imported profile with no launcher control.
 const GAMES_OWN: &[&str] = &[
     "Walk",
     "WalkScale",
@@ -71,6 +71,10 @@ const GAMES_OWN: &[&str] = &[
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
+    // Newer VODKA profiles copied by Import from VODKA.
+    "GasRiseMs",
+    "GasFallMs",
+    "AircraftTenkeyless",
 ];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -619,6 +623,24 @@ mod tests {
         let mut odd = parsed;
         odd.others = vec![("Walk".into(), "G\nA = F1".into()), ("Nonsense".into(), "1".into())];
         assert!(validate_and_normalize(odd).unwrap().others.is_empty());
+    }
+
+    #[test]
+    fn imported_vodka_driving_options_survive_a_key_edit() {
+        let mut b =
+            parse("GasRiseMs = 0\nGasFallMs = 250\nAircraftTenkeyless = 1\nMoveUp = W\n").unwrap();
+        b.keys.insert("MoveUp".into(), vec!["I".into()]);
+        let saved = format_ini(&validate_and_normalize(b).unwrap());
+        let reloaded = parse(&saved).unwrap();
+        assert_eq!(reloaded.keys["MoveUp"], ["I"]);
+        assert_eq!(
+            reloaded.others,
+            [
+                ("GasRiseMs".into(), "0".into()),
+                ("GasFallMs".into(), "250".into()),
+                ("AircraftTenkeyless".into(), "1".into()),
+            ]
+        );
     }
 
     #[test]
