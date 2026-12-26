@@ -517,16 +517,19 @@ impl Reads {
                     *unpacker = larp_deflate::Decompressor::new();
                 }
                 let unpacker = unpacker.as_mut().ok_or("no memory to unpack it")?;
-                let mut unpack = |out: &mut [u8]| unpacker.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"));
                 // (What is kept is unpacked beside its place: the card's memory is slow to read.)
-                match stream.and_then(|key| Some((key, Warm::room(out.len())?))) {
-                    Some((key, mut there)) => unpack(&mut there).map(|n| {
-                        there.truncate(n);
-                        out[..n].copy_from_slice(&there);
-                        self.warm.put(key, there);
-                        n
-                    }),
-                    None => unpack(out),
+                match stream.and_then(|key| Some((key, Warm::room_uninit(out.len())?))) {
+                    Some((key, mut there)) => {
+                        let res = unpacker.zlib_uninit(packed, &mut there.spare_capacity_mut()[..out.len()]);
+                        res.map_err(|e| format!("a packed stream: {e:?}")).map(|n| {
+                            // SAFETY: libdeflate verified the stream and initialized the first `n` bytes.
+                            unsafe { there.set_len(n) };
+                            out[..n].copy_from_slice(&there);
+                            self.warm.put(key, there);
+                            n
+                        })
+                    }
+                    None => unpacker.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}")),
                 }
             }
         }?;

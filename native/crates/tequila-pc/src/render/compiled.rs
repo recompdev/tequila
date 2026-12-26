@@ -15,7 +15,7 @@ use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -51,7 +51,7 @@ struct Place {
 /// See the module.
 pub(crate) struct Compiled {
     code: Arc<File>,
-    known: Arc<Mutex<HashMap<Name, Place>>>,
+    known: Arc<RwLock<HashMap<Name, Place>>>,
     /// Names of blobs that wait to be written.
     coming: Arc<Mutex<HashSet<Name>>>,
     /// (Gone first when this goes: then the writer writes what waits and ends.)
@@ -196,7 +196,7 @@ impl Compiled {
         let mut list_end = (HEAD + whole * ENTRY) as u64;
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
 
-        let (code, known, counts) = (Arc::new(code), Arc::new(Mutex::new(known)), Arc::<Counts>::default());
+        let (code, known, counts) = (Arc::new(code), Arc::new(RwLock::new(known)), Arc::<Counts>::default());
         let coming = Arc::<Mutex<HashSet<Name>>>::default();
         let (to_write, waiting) = sync_channel::<(Name, Vec<u8>)>(WAITING);
         let writer = {
@@ -211,7 +211,7 @@ impl Compiled {
                     let place = Place { at: end, len: blob.len() as u64, sum: sum(&blob) };
                     if room && write_all(&code, &blob, end).and_then(|()| write_all(&list, &entry(name, place), list_end)).is_ok() {
                         (end, list_end) = (end + place.len, list_end + ENTRY as u64);
-                        lock(&known).insert(name, place);
+                        known.write().unwrap_or_else(|e| e.into_inner()).insert(name, place);
                         counts.written.fetch_add(1, Relaxed);
                         counts.bytes.fetch_add(place.len, Relaxed);
                     } else {
@@ -228,12 +228,12 @@ impl Compiled {
 
     /// Something is kept under a name, or will be soon.
     pub(crate) fn has(&self, name: Name) -> bool {
-        lock(&self.coming).contains(&name) || lock(&self.known).contains_key(&name)
+        lock(&self.coming).contains(&name) || self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(&name)
     }
 
     /// What was made under a name.
     pub(super) fn get(&self, name: Name) -> Option<Vec<u8>> {
-        let place = *lock(&self.known).get(&name)?;
+        let place = *self.known.read().unwrap_or_else(|e| e.into_inner()).get(&name)?;
         let mut blob = vec![0; place.len as usize];
         if read_all(&self.code, &mut blob, place.at).is_err() || sum(&blob) != place.sum {
             self.counts.damaged.fetch_add(1, Relaxed);
@@ -262,7 +262,7 @@ impl Compiled {
     }
 
     pub(crate) fn len(&self) -> usize {
-        lock(&self.known).len()
+        self.known.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub(super) fn not_written(&self) -> u64 {
@@ -355,7 +355,7 @@ pub(super) mod tests {
 
         // A blob that is not what was written is none.
         let kept = open(1);
-        let place = lock(&kept.known)[&7];
+        let place = kept.known.read().unwrap_or_else(|e| e.into_inner())[&7];
         write_all(&kept.code, &[1, 2, 3], place.at + 500).unwrap();
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
         drop(kept);

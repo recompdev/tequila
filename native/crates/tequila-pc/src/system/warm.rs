@@ -131,11 +131,10 @@ impl Warm {
         lock(self.part(key)).kept.contains_key(key)
     }
 
-    /// Room for one that is to be [`put`][Self::put] there; none: there is no memory for it.
-    pub(super) fn room(bytes: usize) -> Option<Vec<u8>> {
+    /// Uninitialized room for `zlib_uninit` that is to be [`put`][Self::put] there; none: there is no memory for it.
+    pub(super) fn room_uninit(bytes: usize) -> Option<Vec<u8>> {
         let mut room = Vec::new();
         room.try_reserve_exact(bytes).ok()?;
-        room.resize(bytes, 0);
         Some(room)
     }
 

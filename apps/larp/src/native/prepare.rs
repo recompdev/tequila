@@ -224,7 +224,8 @@ impl Far {
 /// The page as `native/`'s `render/prepare.rs` has it: both have to be the same.
 #[repr(C)]
 struct Sheet {
-    far: [AtomicU32; 5],
+    /// `[looked, missing, made, work, done, early, first]` — matches `native/crates/tequila-pc/src/render/prepare.rs`.
+    far: [AtomicU32; 7],
     stop: AtomicU32,
     whole: AtomicU32,
     /// The names of the driver's files, which the game's program asks for itself.
