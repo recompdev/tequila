@@ -101,6 +101,10 @@ pub struct LaunchOptions {
     pub xbox_led: String,
     pub ds_haptics: bool,
     pub ds_speaker: bool,
+    /// Set once the DualSense speaker was checked against the post-0.6.0
+    /// opt-in default. Missing in 0.6.0 files: checked once by [`review_ds_speaker`].
+    #[serde(default)]
+    pub ds_speaker_reviewed: bool,
     pub ds_police_radio: bool,
     pub ds_ps5_feel: String,
     pub ds_haptics_gain_db: Option<i32>,
@@ -210,7 +214,8 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
             ds_haptics: true,
-            ds_speaker: true,
+            ds_speaker: false,
+            ds_speaker_reviewed: true,
             ds_police_radio: true,
             ds_ps5_feel: "auto".into(),
             ds_haptics_gain_db: None,
@@ -409,6 +414,16 @@ impl Config {
                             "launcher: console moved from Series S to Series X: before 0.5.1 Series S only \
                              shrank the game's texture pool (blurry cars and faces) without lowering its \
                              graphics; it can be chosen again, and now applies a lighter preset"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.ds_speaker_reviewed {
+                    if review_ds_speaker(&mut config.launch) {
+                        eprintln!(
+                            "launcher: DualSense speaker turned off by default: phone and UI sounds now \
+                             stay on your main output or headphones instead of routing to the controller \
+                             speaker; turn it back on in Controls"
                         );
                     }
                     dirty = true;
@@ -861,6 +876,17 @@ fn review_console(launch: &mut LaunchOptions, vram: u64) -> bool {
     false
 }
 
+/// One-time check of profiles written in 0.6.0, where the DualSense speaker
+/// defaulted to on and routed phone calls and UI cues away from PC headphones
+/// to the controller speaker. Moves back to opt-in once; a later choice to
+/// turn it on is kept.
+fn review_ds_speaker(launch: &mut LaunchOptions) -> bool {
+    launch.ds_speaker_reviewed = true;
+    let changed = launch.ds_speaker;
+    launch.ds_speaker = false;
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1085,6 +1111,32 @@ mod tests {
         assert_eq!(loaded.launch.cpu_profile, "hybrid");
         assert_eq!((loaded.launch.subrender_workers, loaded.launch.async_compute), (6, false));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("hybrid_large"));
+    }
+
+    #[test]
+    fn ds_speaker_defaults_off_and_migrates_060_default_once() {
+        let new = LaunchOptions::default();
+        assert!(!new.ds_speaker);
+        assert!(new.ds_speaker_reviewed);
+        let saved = serde_json::to_string(&Config::default()).unwrap();
+        assert!(saved.contains("\"dsSpeaker\":false"));
+        assert!(saved.contains("\"dsSpeakerReviewed\":true"));
+
+        let missing: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(!missing.launch.ds_speaker);
+
+        // A 0.6.0 profile with dsSpeaker=true and no review marker turns off once.
+        let mut old: Config = serde_json::from_str(r#"{"launch":{"dsSpeaker":true}}"#).unwrap();
+        assert!(!old.launch.ds_speaker_reviewed);
+        assert!(review_ds_speaker(&mut old.launch));
+        assert_eq!((old.launch.ds_speaker, old.launch.ds_speaker_reviewed), (false, true));
+
+        // Enabling it later is kept across save/load.
+        old.launch.ds_speaker = true;
+        let reloaded: Config =
+            serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(reloaded.launch.ds_speaker_reviewed);
+        assert!(reloaded.launch.ds_speaker);
     }
 
     #[test]
