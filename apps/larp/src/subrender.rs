@@ -336,7 +336,7 @@ mod tests {
         // AND `settings::force_async_compute_off()` holds the title settings block field `+0x4f0 = 0`,
         // so the title uses 1 context slot per worker (`1 + 8 = 9 <= 12`, zero RT BLAS drops) even if
         // an older `settings.ini` left `async_compute_enabled = on`.
-        // Users can still explicitly request 5 workers (`LARP_SUBRENDER_WORKERS=5`), and `<16T` CPUs
+        // Users can still explicitly request 5 workers (`LARP_SUBRENDER_WORKERS=5`), and `<24T` CPUs
         // pass `most = 5` so they naturally keep 5 workers with title async compute untouched.
         let title = Some(true);
         assert_eq!(asked_with(8, None, None, None, title), Some(8));
@@ -362,9 +362,12 @@ mod tests {
         assert_eq!(default_workers(8, 12), None);
         assert_eq!(default_workers(8, 14), None);
         assert_eq!(default_workers(8, 15), None);
-        assert_eq!(default_workers(8, 16), Some(8));
-        assert_eq!(default_workers(8, 20), Some(8));
-        assert_eq!(default_workers(5, 16), None);
+        assert_eq!(default_workers(8, 16), None);
+        assert_eq!(default_workers(8, 20), None);
+        assert_eq!(default_workers(8, 23), None);
+        assert_eq!(default_workers(8, 24), Some(8));
+        assert_eq!(default_workers(8, 32), Some(8));
+        assert_eq!(default_workers(5, 24), None);
     }
 
     #[test]
@@ -6973,14 +6976,15 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// Default recording-thread cap when `LARP_SUBRENDER_WORKERS` is unset or
-/// `auto` (adapted from larp-more-better v0.6.3's `recommended_subrender_workers`):
-/// - `< 16` logical processors (4C/8T, 6C/12T): keep the title's built-in `5`
-///   workers (`None`) to avoid oversubscribing 6-core CPUs and avoid the partial
-///   6-worker RT BLAS drop quirk observed live.
-/// - `>= 16` logical processors (8C/16T, 6P+8E 20T, 12C/16C+): use `most` (`8`)
-///   workers with synchronized `async_compute_enabled = off`.
+/// `auto`:
+/// - `< 24` logical processors (4C/8T, 6C/12T, 8C/16T, 6P+8E 20T): keep the
+///   title's built-in `5` workers (`None`) with async compute left enabled,
+///   matching `launcher`'s `LARGE_HYBRID_THREADS = 24` so 8-core CPUs do not
+///   saturate every physical core and starve background shader compilation.
+/// - `>= 24` logical processors (12C/24T, 16C/32T, 24T+ hybrids): use `most`
+///   (`8`) workers with synchronized `async_compute_enabled = off`.
 fn default_workers(most: usize, logical_processors: usize) -> Option<usize> {
-    if most <= BUILT || logical_processors < 16 {
+    if most <= BUILT || logical_processors < 24 {
         return None;
     }
     Some(most)
@@ -7005,7 +7009,7 @@ fn async_compute_active(title: Option<bool>) -> bool {
 /// contexts). Beyond 5 workers, `place` turns off the title's internal async-compute switch
 /// and synchronizes `settings::force_async_compute_off` so the title uses 1 context slot per
 /// worker (`1 + N <= 9 <= 12`, zero RT BLAS drops) even if an older `settings.ini` carried
-/// `async_compute_enabled = on`. Explicit `LARP_SUBRENDER_WORKERS=5` (or `<16` logical CPUs,
+/// `async_compute_enabled = on`. Explicit `LARP_SUBRENDER_WORKERS=5` (or `<24` logical CPUs,
 /// which pass `most = 5`) keeps the built-in 5 workers and leaves title async compute untouched.
 fn asked_with(
     most: usize,
