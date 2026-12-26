@@ -146,14 +146,25 @@ impl Can {
     }
 }
 
-/// What else could be tried for a card that lacks only what NVIDIA's driver may have.
+/// What else could be tried for a card that lacks only what Resizable BAR / NVIDIA's driver provides.
 fn advice(lacks: &[&str], vendor: u32) -> &'static str {
-    if lacks == [IN_PLACE] && vendor == NVIDIA { "; if it is on, NVAPI CPU-Visible VRAM (`nvapi_cvv = on` in settings.ini) gets it from NVIDIA's driver" } else { "" }
+    if lacks == [IN_PLACE] && vendor == NVIDIA {
+        "; enable Resizable BAR in BIOS (if it is on, NVAPI CPU-Visible VRAM `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver; LARP_PC_RENDER_SHARED=1 opts in to the slow L0 fallback)"
+    } else if lacks == [IN_PLACE] {
+        "; enable Resizable BAR in BIOS (LARP_PC_RENDER_SHARED=1 opts in to the slow L0 fallback)"
+    } else {
+        ""
+    }
+}
+
+fn shared_fallback_allowed(env_val: Option<&str>) -> bool {
+    env_val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// The first card that can do all of it, in the order the native program looks at them.
 fn find() -> Result<String, String> {
     let mut refused = Vec::new();
+    let shared_ok = shared_fallback_allowed(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref());
     // SAFETY: plain creations and queries.
     unsafe {
         let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("Windows lists no graphics cards: {e}"))?;
@@ -170,7 +181,7 @@ fn find() -> Result<String, String> {
                 refused.push(format!("{name} makes no Direct3D 12 device"));
                 continue;
             };
-            let asks = said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1");
+            let asks = shared_ok || (said.VendorId == NVIDIA && std::env::var("LARP_CVV").is_ok_and(|v| v == "1"));
             let lacks = Can::of(&device, asks).lacks();
             if lacks.is_empty() {
                 let driver = card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64;
@@ -197,9 +208,22 @@ mod tests {
     }
 
     #[test]
+    fn shared_fallback_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some(" 0 ")] {
+            assert!(!shared_fallback_allowed(off), "expected off for {off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True "] {
+            assert!(shared_fallback_allowed(Some(on)), "expected on for {on:?}");
+        }
+    }
+
+    #[test]
     fn only_a_card_of_nvidias_that_lacks_nothing_else_is_told_of_its_driver() {
-        assert!(!advice(&[IN_PLACE], 0x10de).is_empty());
-        assert_eq!([advice(&[IN_PLACE], 0x1002), advice(&["mesh shaders", IN_PLACE], 0x10de), advice(&["mesh shaders"], 0x10de)], [""; 3]);
+        let nv = advice(&[IN_PLACE], 0x10de);
+        assert!(nv.contains("Resizable BAR in BIOS") && nv.contains("nvapi_cvv") && nv.contains("LARP_PC_RENDER_SHARED=1"));
+        let amd = advice(&[IN_PLACE], 0x1002);
+        assert!(amd.contains("Resizable BAR in BIOS") && amd.contains("LARP_PC_RENDER_SHARED=1") && !amd.contains("nvapi_cvv"));
+        assert_eq!([advice(&["mesh shaders", IN_PLACE], 0x10de), advice(&["mesh shaders"], 0x10de)], [""; 2]);
     }
 
     #[test]

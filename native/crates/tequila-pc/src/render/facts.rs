@@ -40,7 +40,13 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
         free: kept.free,
         memory_target: memory.and_then(|[[budget, _], _]| limit::target(budget, limit::of(budget), limit::beside())),
         card_memory: super::card_memory(),
-        card: super::card_name().unwrap_or_default(),
+        card: {
+            let mut name = super::card_name().unwrap_or_default();
+            if super::cvv::using_shared_fallback() && !name.contains("ReBAR OFF") {
+                name.push_str(" (ReBAR OFF / L0)");
+            }
+            name
+        },
         pipelines: hooks::pipelines(),
         starting: false,
         world_for: frames::world_for(),

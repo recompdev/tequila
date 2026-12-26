@@ -5,12 +5,12 @@
 //! (`NvAPI_D3D12_QueryCpuVisibleVidmem`). It is asked if the player says so (`nvapi_cvv = on`), and only where Windows has none: without either there
 //! is no renderer. With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
 //!
-//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker) the classic version draws. With
-//! `LARP_PC_RENDER_SHARED=1` this one does all the same, out of ordinary memory that the card reads over the bus: slower the more of it a frame reads. A
-//! heap that NVIDIA's driver refuses comes from there as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what
-//! every such card gets.)
+//! Where there is neither (Resizable BAR is off, or an older Windows with a card of another maker), ordinary memory that the card reads over the bus
+//! stands in automatically (slower the more of it a frame reads). `LARP_PC_RENDER_SHARED=0` turns that fallback off (so the classic version draws instead).
+//! A heap that NVIDIA's driver refuses comes from ordinary memory as well. (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where
+//! it is what every such card gets.)
 //!
-//! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
+//! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both. `LARP_CVV=0` skips NVIDIA's driver path.
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
@@ -41,18 +41,37 @@ type Query = unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64) -> i32;
 type CreateHeap = unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *const Params, *const GUID, *mut *mut c_void) -> i32;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+/// True once we actually fell back to `L0` ordinary system memory (ReBAR off or CVV exhausted).
+static USING_SHARED: AtomicBool = AtomicBool::new(false);
 /// How heaps are made, once a card gets them this way.
 static MAKES: OnceLock<CreateHeap> = OnceLock::new();
+
+/// Whether the renderer has placed any GPU-upload heap in `L0` shared system memory.
+pub(super) fn using_shared_fallback() -> bool {
+    USING_SHARED.load(Relaxed)
+}
 
 /// What the setting says. Before the card is chosen.
 pub(crate) fn ask(on: bool) {
     ASKED.store(on, Relaxed);
 }
 
-/// Whether ordinary memory will do where there is none of the card's (`LARP_PC_RENDER_SHARED=1`).
+fn env_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn shared_enabled_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn nvapi_allowed_from(env_cvv: Option<&str>, _asked: bool) -> bool {
+    !env_off(env_cvv)
+}
+
+/// Whether ordinary memory may stand in where there is none of the card's (opt-in via `LARP_PC_RENDER_SHARED=1`).
 fn shared() -> bool {
     static SHARED: OnceLock<bool> = OnceLock::new();
-    *SHARED.get_or_init(|| std::env::var("LARP_PC_RENDER_SHARED").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+    *SHARED.get_or_init(|| shared_enabled_from(std::env::var("LARP_PC_RENDER_SHARED").ok().as_deref()))
 }
 
 /// What Windows says of such heaps on this card.
@@ -79,13 +98,17 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         return true;
     }
     if shared() {
-        tracing::warn!("PC renderer: the processor cannot write this card's memory in place: ordinary memory stands in for it, which the card reads slowly (LARP_PC_RENDER_SHARED=1)");
+        USING_SHARED.store(true, Relaxed);
+        tracing::warn!("PC renderer: Resizable BAR is OFF — running Native on L0 shared system memory fallback (LARP_PC_RENDER_SHARED=1); expect severe performance loss (10-15 FPS). Enable Resizable BAR in BIOS or unset LARP_PC_RENDER_SHARED to use Classic.");
+        true
+    } else {
+        tracing::warn!("PC renderer: Resizable BAR is OFF (processor cannot write VRAM in place); Native renderer will fall back to Classic for better performance. Enable Resizable BAR in BIOS (or set LARP_PC_RENDER_SHARED=1 to force slow L0 fallback).");
+        false
     }
-    shared()
 }
 
 fn by_driver(device: &ID3D12Device, vendor: u32) -> bool {
-    if vendor != NVIDIA || !ASKED.load(Relaxed) {
+    if vendor != NVIDIA || !nvapi_allowed_from(std::env::var("LARP_CVV").ok().as_deref(), ASKED.load(Relaxed)) {
         return false;
     }
     match seen(device) {
@@ -94,19 +117,24 @@ fn by_driver(device: &ID3D12Device, vendor: u32) -> bool {
             true
         }
         Ok(all) => {
-            tracing::warn!("nvapi_cvv: of no use: the processor sees {} MiB of the card's memory (Resizable BAR is off)", all >> 20);
+            tracing::warn!("nvapi_cvv: of no use: the processor sees {} MiB of the card's memory (Resizable BAR is off); will use ordinary memory fallback if enabled", all >> 20);
             false
         }
         Err(why) => {
-            tracing::warn!("nvapi_cvv: of no use: {why}");
+            tracing::warn!("nvapi_cvv: of no use: {why}; will use ordinary memory fallback if enabled");
             false
         }
     }
 }
 
+/// Whether heaps actually live in the card's own memory (via Windows `GPU_UPLOAD` or NVAPI CVV), not the `L0` ordinary memory fallback.
+pub(super) fn on_card(device: &ID3D12Device) -> bool {
+    MAKES.get().is_some() || by_windows(device)
+}
+
 /// Whether heaps can be had, by whichever way the card was chosen with.
 pub(super) fn has(device: &ID3D12Device) -> bool {
-    MAKES.get().is_some() || by_windows(device) || shared()
+    on_card(device) || shared()
 }
 
 /// For tests: with `LARP_PC_RENDER_GPU_UPLOAD=0` all of them try the driver's.
@@ -136,7 +164,9 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = MAKES.set(makes);
+                if enough(all) {
+                    let _ = MAKES.set(makes);
+                }
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
@@ -160,23 +190,37 @@ fn windows_own(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12He
     heap.ok_or_else(|| "no heap".into())
 }
 
-/// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind.
-pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
+/// A heap for buffers in memory of the card's that the processor writes in place, together with
+/// whether the heap actually lives in local VRAM (`true`) or fell back to `L0` ordinary memory (`false`).
+pub(super) fn heap_with_locality(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<(ID3D12Heap, bool), String> {
     if by_windows(device) {
-        return windows_own(device, desc);
+        return windows_own(device, desc).map(|h| (h, true));
     }
     let desc = D3D12_HEAP_DESC { Properties: BESIDE, ..*desc };
     let Some(makes) = MAKES.get() else {
-        return if shared() { windows_own(device, &desc) } else { Err("the processor cannot write this card's memory in place (resizable BAR is off)".into()) };
-    };
-    by_nvidia(*makes, device, &desc).or_else(|why| {
-        // (What the processor sees of the card may be used up. The game goes on, slower.)
-        static SAID: AtomicUsize = AtomicUsize::new(0);
-        if SAID.fetch_add(1, Relaxed) < 8 {
-            tracing::warn!("PC renderer: {why}: {} MiB of ordinary memory instead", desc.SizeInBytes >> 20);
+        if shared() {
+            USING_SHARED.store(true, Relaxed);
+            return windows_own(device, &desc).map(|h| (h, false));
         }
-        windows_own(device, &desc)
-    })
+        return Err("the processor cannot write this card's memory in place (resizable BAR is off)".into());
+    };
+    match by_nvidia(*makes, device, &desc) {
+        Ok(heap) => Ok((heap, true)),
+        Err(why) => {
+            // (What the processor sees of the card may be used up. The game goes on, slower.)
+            static SAID: AtomicUsize = AtomicUsize::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                tracing::warn!("PC renderer: {why}: {} MiB of ordinary memory instead", desc.SizeInBytes >> 20);
+            }
+            USING_SHARED.store(true, Relaxed);
+            windows_own(device, &desc).map(|h| (h, false))
+        }
+    }
+}
+
+/// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind.
+pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
+    heap_with_locality(device, desc).map(|(h, _)| h)
 }
 
 /// `desc` is of [`BESIDE`]: the flag is what makes it the card's.
@@ -200,6 +244,26 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    #[test]
+    fn shared_fallback_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some(" 0 ")] {
+            assert!(!shared_enabled_from(off), "expected off for {off:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 ", " True "] {
+            assert!(shared_enabled_from(Some(on)), "expected on for {on:?}");
+        }
+    }
+
+    #[test]
+    fn nvapi_is_tried_unless_explicitly_disabled() {
+        assert!(nvapi_allowed_from(None, false));
+        assert!(nvapi_allowed_from(Some("1"), false));
+        assert!(nvapi_allowed_from(Some(""), true));
+        for off in ["0", "off", "false", "no"] {
+            assert!(!nvapi_allowed_from(Some(off), true), "expected off for {off:?}");
+        }
     }
 
     /// Ordinary memory in a heap of the kind that stands in for the card's: written by the processor at its mapping, copied by the card.

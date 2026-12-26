@@ -1516,14 +1516,14 @@ impl Space {
         let mut whole: Option<ID3D12Resource> = None;
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
-            let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap(&self.device, &desc)?
+            let (heap, local) = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+                cvv::heap_with_locality(&self.device, &desc)?
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
-                heap.ok_or("no heap")?
+                (heap.ok_or("no heap")?, properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0)
             };
-            if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
+            if local {
                 card::stays(&self.device, &heap, false);
             }
             self.device
