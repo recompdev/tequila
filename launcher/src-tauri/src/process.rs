@@ -532,6 +532,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_DATA_DIR", &paths.data_dir);
     }
     if kind == Kind::Shaders {
+        if native::chosen(config) {
+            child
+                .env("LARP_ENGINE", &launch.engine)
+                .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+            return Ok(child);
+        }
         if launch.prepare_mode != "balanced" || software_preparation() {
             return Ok(child);
         }
@@ -885,7 +891,7 @@ impl Findings {
         {
             self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
         }
-        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode"))
+        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode") || lower.contains("--native"))
             && (lower.contains("unrecognized subcommand")
                 || lower.contains("unknown command")
                 || lower.contains("unexpected argument")
@@ -1090,13 +1096,15 @@ impl Runner {
     /// Sends "play" (Play now) or "quit" (Cancel) to an active embedded native preparation stage.
     pub fn native_progress_action(&self, action: &str) -> Result<()> {
         ensure!(matches!(action, "play" | "quit"), "Unknown native preparation action");
-        let dir = self
-            .active
-            .lock()
-            .unwrap()
+        let mut active = self.active.lock().unwrap();
+        let dir = active
             .embed_dir
             .clone()
             .context("No native preparation is active")?;
+        if action == "quit" {
+            active.cancelled = true;
+        }
+        drop(active);
         write_embed_action(&dir, action)
     }
 
@@ -1134,19 +1142,21 @@ impl Runner {
                 || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
             let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
             details = crash_details(&mut first, lost, off, chosen);
-            if native::chosen(&config) {
-                let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
-                first.envs(native::environment(&config, &logs, inherited));
-                let dir = logs.join("native-embed");
-                let _ = fs::create_dir_all(&dir);
-                clear_embed_files(&dir);
-                first.env(NATIVE_EMBED_ENV, &dir);
-                embed_dir = Some(dir);
-                if details {
-                    // (What of it costs the native version next to nothing.)
-                    first.env("LARP_D3D12_DRED", "faults");
-                }
+        }
+        if matches!(kind, Kind::Play | Kind::Shaders) && native::chosen(&config) {
+            let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+            first.envs(native::environment(&config, &logs, inherited));
+            let dir = logs.join("native-embed");
+            let _ = fs::create_dir_all(&dir);
+            clear_embed_files(&dir);
+            first.env(NATIVE_EMBED_ENV, &dir);
+            embed_dir = Some(dir);
+            if kind == Kind::Play && details {
+                // (What of it costs the native version next to nothing.)
+                first.env("LARP_D3D12_DRED", "faults");
             }
+        }
+        if kind == Kind::Play {
             *self.last_env.lock().unwrap() = first
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -1287,11 +1297,18 @@ impl Runner {
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
             Kind::Shaders => {
-                warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .args(prepare_args(&config.launch.prepare_mode));
+                if native::chosen(config) {
+                    first
+                        .arg("prepare-shaders")
+                        .arg(&config.paths.game_dir)
+                        .arg("--native");
+                } else {
+                    warn_foreign_shaders(config, root, output);
+                    first
+                        .arg("prepare-shaders")
+                        .arg(&config.paths.game_dir)
+                        .args(prepare_args(&config.launch.prepare_mode));
+                }
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -1314,6 +1331,10 @@ impl Runner {
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled
         {
+            ensure!(
+                !native::chosen(config),
+                "Preparing native shaders requires a newer TEQUILA core (tequila.exe). Update or rebuild tequila.exe."
+            );
             ensure!(
                 config.launch.prepare_mode != "balanced",
                 "Balanced requires a newer TEQUILA core. Update or choose Fast or Full."
@@ -1772,7 +1793,8 @@ mod tests {
         for name in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
             cfg.launch.engine = name.into();
             assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(name));
-            assert_eq!(engine(&cfg, Kind::Shaders), None);
+            let expected_shaders = (name == config::ENGINE_NATIVE).then_some(name);
+            assert_eq!(engine(&cfg, Kind::Shaders).as_deref(), expected_shaders);
         }
         cfg.launch.engine = config::ENGINE_NATIVE.into();
         let mut native = prepare_command(&cfg, root, Kind::Play).unwrap();

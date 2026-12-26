@@ -922,6 +922,7 @@ const NATIVE_STARTING = 'Starting the native version'
 const NATIVE_FELL_BACK = 'The native version did not start: playing the classic one'
 
 const PREPARE_SHADERS_HINT = 'Translate and cache the game\'s shaders ahead of play'
+const PREPARE_NATIVE_SHADERS_HINT = 'Convert the game\'s shaders and build native pipelines ahead of play'
 
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return 'PC <b>Setup</b>'
@@ -972,11 +973,15 @@ function updateTopbarLiveChip(): void {
             ? `Preparing the native version: step ${making.step} of ${making.steps}, ${making.percent}%`
             : process.message === NATIVE_STARTING ? NATIVE_STARTING : `${playingSince()}${fpsPart}`
       } else if (process.kind === 'shaders') {
-        const pct =
-          process.done != null && process.total != null && process.total > 0
-            ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
-            : ''
-        label.textContent = `Shaders${pct}`
+        if (nativeProgress) {
+          label.textContent = `${nativeProgress.title} · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
+        } else {
+          const pct =
+            process.done != null && process.total != null && process.total > 0
+              ? ` ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
+              : ''
+          label.textContent = `Shaders${pct}`
+        }
       } else {
         label.textContent = 'NV Profile…'
       }
@@ -1046,11 +1051,15 @@ function updateChrome(): void {
           ? `Preparing · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
           : making ? `Preparing · ${making.percent}%` : playingSince()
       } else if (process.kind === 'shaders') {
-        const pct =
-          process.done != null && process.total != null && process.total > 0
-            ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
-            : ''
-        statusText.textContent = `Shaders${pct}`
+        if (nativeProgress) {
+          statusText.textContent = `Preparing · ${nativeProgress.indeterminate ? '…' : `${nativeProgress.percent}%`}`
+        } else {
+          const pct =
+            process.done != null && process.total != null && process.total > 0
+              ? ` · ${Math.round((Math.min(process.done, process.total) / process.total) * 100)}%`
+              : ''
+          statusText.textContent = `Shaders${pct}`
+        }
       } else {
         statusText.textContent = 'NV Profile…'
       }
@@ -1108,9 +1117,10 @@ function updateChrome(): void {
   drawUpdateUi()
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
-    const notNeeded = btn.dataset.process === 'shaders' && config.launch.engine === 'native'
-    btn.disabled = notNeeded || isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
-    if (btn.dataset.process === 'shaders') btn.title = notNeeded ? nativeNotes.prepareMode : PREPARE_SHADERS_HINT
+    btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
+    if (btn.dataset.process === 'shaders') {
+      btn.title = config.launch.engine === 'native' ? PREPARE_NATIVE_SHADERS_HINT : PREPARE_SHADERS_HINT
+    }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
@@ -1315,7 +1325,7 @@ function updateHeroLiveReadout(): void {
 function updateShaderDrawer(): void {
   const drawer = el('shader-drawer')
   if (!drawer) return
-  const show = !!process?.active && process.kind === 'shaders'
+  const show = !!process?.active && process.kind === 'shaders' && !nativeProgress
   drawer.hidden = !show
   if (!show || !process) return
 
@@ -1338,7 +1348,10 @@ function updateShaderDrawer(): void {
     if (hasDeterminate) {
       msgEl.textContent = `Translating shaders · ${done.toLocaleString()} / ${total.toLocaleString()}`
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
-      msgEl.textContent = 'Scanning game shader archives (~1–2 min on first pass)…'
+      msgEl.textContent =
+        config.launch.engine === 'native'
+          ? 'Checking game files and graphics card…'
+          : 'Scanning game shader archives (~1–2 min on first pass)…'
     } else {
       msgEl.textContent = process.message
     }
@@ -1366,7 +1379,7 @@ function updateNativePrepDrawer(): void {
   const drawer = el('native-prep-drawer')
   if (!drawer) return
   const np = nativeProgress
-  const show = !!np && !!process?.active && process.kind === 'play'
+  const show = !!np && !!process?.active && (process.kind === 'play' || process.kind === 'shaders')
   drawer.hidden = !show
   if (!show || !np) return
 
@@ -5956,6 +5969,8 @@ async function main(): Promise<void> {
           void refreshBenchmark()
           void refreshSettings()
           if (tab === 'Setup') void refreshSetup()
+        } else if (process.kind === 'shaders' && tab === 'Setup') {
+          void refreshSetup()
         }
       }
       updateChrome()

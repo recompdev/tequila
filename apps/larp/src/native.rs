@@ -114,6 +114,55 @@ static PREPARING: Look = Look {
     play: "Play now",
     play_about: "Play now keeps what is built; the rest is built after you close the game.",
 };
+/// Standalone shader/pipeline preparation (without launching the game afterward).
+static PREPARE_MAKING: Look = Look {
+    title: "Preparing native shaders",
+    about: "Made once from your own game files. It all stays on this PC.",
+    play: "",
+    play_about: "",
+};
+static PREPARE_PIPELINES: Look = Look {
+    title: "Preparing native shaders",
+    about: "Built once, so the game does not stop to make them while you play.",
+    play: "",
+    play_about: "",
+};
+
+/// Prepares the native PC version's shaders (`render.pack`), executable (`native\tequila.exe`), and D3D12 pipelines
+/// ahead of play without launching the game.
+pub(crate) fn prepare_shaders(paths: &[PathBuf], jobs: Option<usize>) -> Result<()> {
+    let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
+    let folder = beside.join("native");
+    prepare::stop_later(&folder);
+    let config = larp_core::Config::load()?;
+    let game = resolve_game_exe(paths, config.game_dir.as_deref())?;
+    let title = game.parent().context("the game's folder")?;
+    let settings = crate::translate::settings_path(&config, &[title.to_owned()]);
+    let menu = settings.with_file_name("menu_style.ini");
+    if parts::PARTS.is_empty() && !folder.is_dir() {
+        bail!("this tequila.exe does not carry the native version, and there is no {}", folder.display());
+    }
+    println!("engine         native (prepare-shaders)");
+    let asked = |variable: &str, file: &Path, key: &str| std::env::var(variable).ok().filter(|v| !v.trim().is_empty()).or_else(|| kept(file, key));
+    let threads = match jobs {
+        Some(n) if n > 0 => n.max(2),
+        _ => threads(asked("LARP_PRELOAD_JOBS", &menu, "preload_workers").as_deref()),
+    };
+    let cvv = is_on(asked("LARP_CVV", &settings, "nvapi_cvv").as_deref());
+    let own = std::env::var_os("LARP_LOG_FILE").map(PathBuf::from).filter(|log| log.is_absolute());
+    let logs = Logs { log: log_beside(own.as_deref().unwrap_or(&settings.with_file_name("logs").join("tequila.log"))), said_here: own.is_none() };
+    let run = Run { game: &game, series_s: false, stream_budget: None, card_budget: None, arguments: &[] };
+    let native = Native { run: &run, title, beside: &beside, folder: &folder, logs: &logs, config: &config, threads, cvv };
+    native.prepare_only()
+}
+
+fn resolve_game_exe(paths: &[PathBuf], fallback_dir: Option<&Path>) -> Result<PathBuf> {
+    match paths.first() {
+        Some(path) if path.is_file() => Ok(path.clone()),
+        Some(path) => Ok(path.join(GAME)),
+        None => Ok(fallback_dir.context("no game folder given and LARP_GAME_DIR is not set")?.join(GAME)),
+    }
+}
 
 /// Starts the game's Windows program and stays until the game is over, or says why the classic version starts.
 pub(crate) fn start(run: &Run) -> Start {
@@ -221,6 +270,89 @@ struct Native<'a> {
 }
 
 impl Native<'_> {
+    fn install_parts(&self) -> Result<()> {
+        let (game, folder, config) = (self.run.game, self.folder, self.config);
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+        std::fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
+        room_for(folder, PROGRAMS, "its programs")?;
+        let written = parts::write(folder, parts::PARTS)?;
+        if !written.is_empty() {
+            println!("native         wrote {} to {}", written.join(", "), folder.display());
+        }
+        parts::runtime(folder, self.beside)?;
+        let put = parts::cpp_runtime(folder, self.title, &system)?;
+        if !put.is_empty() {
+            println!("native         Windows lacks {}: the game's own go beside its program", put.join(", "));
+        }
+        make_list(folder, game, &list::lists_in(&config.cache_dir.join("pipelines")));
+        Ok(())
+    }
+
+    fn prepare_only(&self) -> Result<()> {
+        let (game, folder, config) = (self.run.game, self.folder, self.config);
+        let program = folder.join(PROGRAM);
+        if runs(&program) {
+            bail!("the native game is still running; close it first");
+        }
+        let build = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex();
+        if build.as_str() != BUILD {
+            bail!("this is another version of the game than the native program is for (its BLAKE3 is {build})");
+        }
+        let card = card::ask(self.cvv)?;
+        println!("native         {card}");
+        let made_for = format!("{build} {}", card::kind(&card));
+        let by = made_by(card::kind(&card));
+        let source = making::Source { build: &made_for, by: &by };
+        let logs = self.logs.log.parent().context("the log's folder")?;
+        std::fs::create_dir_all(logs).with_context(|| format!("making {}", logs.display()))?;
+        let log = Some(self.logs.log.with_file_name(format!("{}-pipelines.log", self.logs.log.file_stem().unwrap_or_default().to_string_lossy())));
+        let job = prepare::Job { program: program.clone(), threads: self.threads, log, card, cache: config.cache_dir.clone() };
+        self.install_parts()?;
+
+        let mut steps = 0;
+        let missing = making::missing(folder, &source, &making::STEPS);
+        if !missing.is_empty() {
+            making::can(folder, &source, &missing)?;
+            let names = missing.iter().map(|step| step.file).collect::<Vec<_>>().join(", ");
+            println!("native         made from the game's files now: {names}");
+            let mut other = Command::new(std::env::current_exe()?);
+            other.arg("native-make").args([game, folder]).args([source.build, source.by]);
+            let more = usize::from(job.no_room().is_none());
+            match window::show(other, &PREPARE_MAKING, (0, more)) {
+                Outcome::Finished(Ok(ended)) if ended.success() => steps = missing.len(),
+                Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),
+                Outcome::PlayNow | Outcome::Quit => {
+                    window::clear_embed();
+                    return Ok(());
+                }
+            }
+        }
+        self.make_program(&program)?;
+
+        if !job.is_done() {
+            if !job.has_list() {
+                println!("native         no list of the game's pipelines yet: those of compute are made now, the rest after your first session");
+            }
+            if let Some(why) = job.no_room() {
+                bail!("pipelines cannot be prepared: {why}");
+            }
+            let mut other = job.command("native-prepare")?;
+            self.around(&mut other);
+            match window::show(other, &PREPARE_PIPELINES, (steps, 0)) {
+                Outcome::Finished(Ok(ended)) if ended.success() => {}
+                Outcome::Finished(ended) => bail!("not every pipeline was made: {}", failed(ended)),
+                Outcome::PlayNow | Outcome::Quit => {
+                    window::clear_embed();
+                    return Ok(());
+                }
+            }
+        } else if steps == 0 {
+            println!("native         shaders and pipelines are already prepared");
+        }
+        window::clear_embed();
+        Ok(())
+    }
+
     fn go(&self) -> Result<Start> {
         let (game, folder, config) = (self.run.game, self.folder, self.config);
         let program = folder.join(PROGRAM);
@@ -240,19 +372,7 @@ impl Native<'_> {
         let job = prepare::Job { program: program.clone(), threads: self.threads, log, card, cache: config.cache_dir.clone() };
         let mut steps = 0;
         if !runs(&program) {
-            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
-            std::fs::create_dir_all(folder).with_context(|| format!("making {}", folder.display()))?;
-            room_for(folder, PROGRAMS, "its programs")?;
-            let written = parts::write(folder, parts::PARTS)?;
-            if !written.is_empty() {
-                println!("native         wrote {} to {}", written.join(", "), folder.display());
-            }
-            parts::runtime(folder, self.beside)?;
-            let put = parts::cpp_runtime(folder, self.title, &system)?;
-            if !put.is_empty() {
-                println!("native         Windows lacks {}: the game's own go beside its program", put.join(", "));
-            }
-            make_list(folder, game, &list::lists_in(&config.cache_dir.join("pipelines")));
+            self.install_parts()?;
             match make(game, folder, &source, &job)? {
                 Next::On(made) => steps = made,
                 Next::Skip => {

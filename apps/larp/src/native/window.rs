@@ -327,7 +327,13 @@ pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usi
     if let Some(dir) = &embed_dir {
         match resolved {
             Resolved::Quit => embed::clear(dir),
-            Resolved::PlayNow | Resolved::Finished if among.1 == 0 => embed::write_starting(dir, look),
+            Resolved::PlayNow | Resolved::Finished if among.1 == 0 => {
+                if look.play.is_empty() {
+                    embed::clear(dir);
+                } else {
+                    embed::write_starting(dir, look);
+                }
+            }
             Resolved::PlayNow | Resolved::Finished => {}
         }
     }
@@ -524,19 +530,31 @@ mod gdi {
         }
     }
 
-    /// The places of the two buttons (96 dpi; left, top, right, bottom): on without, and quit.
-    fn buttons(look: &Look) -> [[i32; 4]; 2] {
+    /// The places of the buttons (96 dpi; left, top, right, bottom): optional primary button ("Play now"), and quit.
+    fn buttons(look: &Look) -> (Option<[i32; 4]>, [i32; 4]) {
         let right = SIZE.0 - MARGIN;
+        let quit_label = if look.play.is_empty() { "Cancel" } else { "Quit" };
+        if look.play.is_empty() {
+            let quit = [right - label_width(quit_label) - 2 * PAD, ROW[0], right, ROW[1]];
+            return (None, quit);
+        }
         let play = [right - label_width(look.play) - 2 * PAD, ROW[0], right, ROW[1]];
-        let quit = [play[0] - GAP - label_width("Quit") - 2 * PAD, ROW[0], play[0] - GAP, ROW[1]];
-        [play, quit]
+        let quit = [play[0] - GAP - label_width(quit_label) - 2 * PAD, ROW[0], play[0] - GAP, ROW[1]];
+        (Some(play), quit)
     }
 
     /// The button at a point of the client area (pixels): 1 on without, 2 quit, 0 none.
     fn button_at(x: i32, y: i32) -> u8 {
         let Some(look) = *lock(&super::LOOK) else { return 0 };
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-        buttons(look).into_iter().position(|at| inside(rect(at))).map_or(0, |i| i as u8 + 1)
+        let (play, quit) = buttons(look);
+        if play.is_some_and(|at| inside(rect(at))) {
+            1
+        } else if inside(rect(quit)) {
+            2
+        } else {
+            0
+        }
     }
 
     /// # Safety
@@ -620,13 +638,16 @@ mod gdi {
             text(dc, &doing, [MARGIN, 128, right, 148], (13, false), theme.warn, DT_LEFT);
             text(dc, look.about, [MARGIN, 160, right, 180], (13, false), theme.fg_muted, DT_LEFT);
             text(dc, look.play_about, [MARGIN, 180, right, 200], (13, false), theme.fg_muted, DT_LEFT);
-            let [play, quit] = buttons(look);
+            let (play, quit) = buttons(look);
             let corner = scaled(8);
-            let ground = if hover == 1 { mix(theme.accent, theme.fg, 0.25) } else { theme.accent };
-            rounded(dc, &rect(play), corner, || fill(dc, &rect(play), ground));
-            text(dc, look.play, play, (BIG, true), theme.on_accent(), DT_CENTER);
+            if let Some(play) = play {
+                let ground = if hover == 1 { mix(theme.accent, theme.fg, 0.25) } else { theme.accent };
+                rounded(dc, &rect(play), corner, || fill(dc, &rect(play), ground));
+                text(dc, look.play, play, (BIG, true), theme.on_accent(), DT_CENTER);
+            }
+            let quit_label = if look.play.is_empty() { "Cancel" } else { "Quit" };
             rounded(dc, &rect(quit), corner, || fill(dc, &rect(quit), if hover == 2 { theme.border } else { theme.surface_hover }));
-            text(dc, "Quit", quit, (BIG, true), theme.fg, DT_CENTER);
+            text(dc, quit_label, quit, (BIG, true), theme.fg, DT_CENTER);
         }
     }
 
@@ -781,7 +802,7 @@ mod embed {
         let (step_line, count_line, doing_line) = lines(p, now);
         let indeterminate = !p.finished && (p.step == 0 || p.total == 0);
         let percent = if indeterminate { 0 } else { p.percent().min(100) };
-        let can_play_now = !p.finished;
+        let can_play_now = !p.finished && !look.play.is_empty();
         let payload = format!(
             "{{\"phase\":\"prepare\",\"title\":{},\"about\":{},\"stepLine\":{},\"countLine\":{},\"doingLine\":{},\"percent\":{},\"indeterminate\":{},\"canPlayNow\":{},\"playLabel\":{},\"playAbout\":{},\"begins\":false,\"hastens\":false}}",
             json_esc(look.title),
