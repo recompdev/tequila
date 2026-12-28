@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
+use crate::create_tap::CreateTap;
 use crate::hotkeys::{Hotkeys, OURS};
 use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, stand_in, with_keys};
 use crate::pad_bindings::Router;
@@ -201,6 +202,9 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    create: CreateTap,
+    /// Create pressed alone is the game's View.
+    create_is_view: bool,
     /// A combination of the pad opens our menu. (One that is open it always closes.)
     opens: bool,
     buttons: Kept,
@@ -239,6 +243,8 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            create: CreateTap::default(),
+            create_is_view: crate::create_tap::wanted(),
             opens: crate::chord_gate::wanted(),
             buttons: Kept::default(),
             keys: Kept::default(),
@@ -299,12 +305,19 @@ impl Reader {
     /// What the pads' buttons do that is not the game's, and what is left of them for it or for a panel of ours (`out`).
     fn asks(&mut self, out: bool, mut pad: PadState, now: Instant) -> (PadState, Vec<Asked>) {
         let mut asked = Vec::new();
+        let raw = pad.buttons;
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
         if !(self.opens || out) {
             self.gate = Gate::default();
         } else if self.gate.step(&mut pad, now) {
             asked.push(Asked::Menu);
+        }
+        if self.create_is_view {
+            if out || !asked.is_empty() {
+                self.create.spend();
+            }
+            self.create.step(raw, &mut pad, now);
         }
         pad.buttons &= !OURS;
         let shortcut = self.camera.as_mut().is_some_and(|(_, camera)| camera.take());
@@ -416,6 +429,10 @@ pub(crate) fn next() -> Keys {
     let used = used.or(reader.used.take().filter(|_| games));
     let all = reader.taps.poll(all, games, now);
     reader.taps.read(all);
+    if !focused {
+        // (The pad reads as let go then, which is no press of Create.)
+        reader.create.spend();
+    }
     let (all, asked) = reader.asks(out, all, Instant::now());
     *lock(&PADS_NOW) = all;
     if let Some(input) = used
@@ -772,6 +789,26 @@ mod tests {
         assert_eq!(at(0, false).1, vec![]);
         assert_eq!(at(10, false).0.buttons, VIEW | MENU);
         assert_eq!(at(20, true).1, vec![Asked::Menu]);
+    }
+
+    #[test]
+    fn create_alone_opens_the_map_and_its_combinations_do_not() {
+        use crate::hotkeys::{CREATE, TOUCHPAD};
+        use crate::pad::VIEW;
+        for opens in [false, true] {
+            let mut reader = Reader { opens, create_is_view: true, ..Reader::new(None) };
+            let begin = Instant::now();
+            let mut at = |ms, out, buttons| {
+                let (pad, asked) = reader.asks(out, PadState { buttons, ..PadState::REST }, begin + Duration::from_millis(ms));
+                (pad.buttons, asked)
+            };
+            assert_eq!([at(0, false, CREATE), at(80, false, 0), at(200, false, 0)], [(0, vec![]), (VIEW, vec![]), (0, vec![])]);
+            at(300, false, CREATE);
+            assert_eq!(at(400, false, CREATE | TOUCHPAD | VIEW), (0, vec![Asked::FirstPerson]));
+            assert_eq!([at(420, false, CREATE), at(440, false, 0)], [(0, vec![]), (0, vec![])]);
+            // Pressed in our menu, and let go after it closed.
+            assert_eq!([at(500, true, CREATE), at(520, false, CREATE), at(540, false, 0)], [(0, vec![]), (0, vec![]), (0, vec![])]);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod aim;
 mod band;
 mod chord_gate;
 mod controls_ini;
+mod create_tap;
 mod engine;
 mod feedback;
 mod feel;

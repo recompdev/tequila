@@ -661,7 +661,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (0, 0x80, Y), // triangle
     (1, 0x01, LEFT_SHOULDER),
     (1, 0x02, RIGHT_SHOULDER),
-    (1, 0x10, CREATE), // create: not the game's View (`crate::hotkeys`)
+    (1, 0x10, CREATE), // create: the game's View only when pressed alone (`crate::create_tap`)
     (1, 0x20, MENU), // options
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),

@@ -28,7 +28,7 @@ use crate::playstation;
 use crate::xbox_led::{self, Rgb};
 
 /// `SDL_GamepadType`s of the PlayStation pads whose Back is Create/Share
-/// (PS4, PS5): ours there ([`CREATE`]), the touchpad is Select.
+/// (PS4, PS5): [`CREATE`] there, the touchpad is Select.
 const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
 const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
 
@@ -36,8 +36,9 @@ fn create_back(kind: c_int) -> bool {
     matches!(kind, SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5)
 }
 
-/// The bits of one reading: on PlayStation pads Back (Create) is ours, View
-/// only with `LARP_PS_CREATE_SELECT=1`; the touchpad click also sets its bit.
+/// The bits of one reading: on PlayStation pads Back is Create, which
+/// `crate::create_tap` makes a View when pressed alone, or this at once with
+/// `LARP_PS_CREATE_SELECT=1`; the touchpad click also sets its bit.
 fn pad_bits(buttons: u32, back: bool, touchpad: bool, sony: bool) -> u32 {
     let mut bits = buttons;
     if touchpad {
@@ -56,7 +57,7 @@ fn pad_bits(buttons: u32, back: bool, touchpad: bool, sony: bool) -> u32 {
     bits
 }
 
-/// Whether Create gives the game's View as well (`LARP_PS_CREATE_SELECT=1`).
+/// Whether Create gives the game's View at once (`LARP_PS_CREATE_SELECT=1`).
 fn create_is_select() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LARP_PS_CREATE_SELECT").is_ok_and(|v| v.trim() == "1"));
     *ON

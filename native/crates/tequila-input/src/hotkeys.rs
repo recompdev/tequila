@@ -12,7 +12,8 @@ use crate::Asked;
 use crate::pad::{MENU, PadState, VIEW};
 use crate::pad_bindings::button_index;
 
-/// A PlayStation pad's Create (DualShock 4: Share). Never the game's: on these pads the touchpad's click is View.
+/// A PlayStation pad's Create (DualShock 4: Share). The game never sees the bit itself: pressed alone it becomes View ([`crate::create_tap`]), as the
+/// touchpad's click is.
 pub const CREATE: u32 = 0x4000_0000;
 /// The touchpad's click, besides the View or Menu it gives the game.
 pub const TOUCHPAD: u32 = 0x2000_0000;
@@ -30,7 +31,7 @@ pub const PADDLE_L2: u32 = 0x0008_0000;
 /// All that the game never sees of [`PadState::buttons`].
 pub(crate) const OURS: u32 = CREATE | TOUCHPAD | GUIDE | MISC | PADDLE_R1 | PADDLE_L1 | PADDLE_R2 | PADDLE_L2;
 
-/// Create is the game's View as well (`LARP_PS_CREATE_SELECT=1`).
+/// Create is the game's View at once, also in combinations (`LARP_PS_CREATE_SELECT=1`); else [`crate::create_tap`] decides.
 pub(crate) fn create_is_select() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_PS_CREATE_SELECT").is_ok_and(|v| v.trim() == "1"));
     *ON
