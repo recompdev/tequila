@@ -537,6 +537,8 @@ pub fn import_from_vk(
         // (VK's file knows neither: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
+        // (Nor this mark, without which the next start moves the imported Series S to Series X.)
+        launch.console_reviewed = true;
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
         if launch.rt != "hardware" {
             launch.rt = "hardware".into();
@@ -1646,6 +1648,20 @@ mod tests {
         assert_eq!(import(), ours);
         game(&theirs, &all);
         assert_eq!(import(), theirs);
+    }
+
+    #[test]
+    fn an_imported_series_s_is_not_moved_to_series_x_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vodka = tmp.path().join("app.skuza.vodka");
+        let base = tmp.path().join("app.tequila.launcher");
+        fs::create_dir_all(&vodka).unwrap();
+        // As VODKA writes it: without the mark.
+        fs::write(vodka.join("launcher-config.json"), r#"{"launch":{"console":"series-s"}}"#).unwrap();
+        let options = VodkaImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
+        import_from_vodka(&base, Config::initial(&base), &vodka, &options).unwrap();
+        let saved = Config::parse_saved(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
+        assert_eq!((saved.launch.console.as_str(), saved.launch.console_reviewed), ("series-s", true));
     }
 
     #[test]
