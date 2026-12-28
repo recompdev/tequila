@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Site, Subrender, Table};
 
-use super::{beside, patch_pair::SavedPatch};
+use super::{beside, patch_pair::SavedPatch, slots};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -64,6 +64,8 @@ struct Live {
     added: &'static [u8],
     /// The adapter check made at activation, even when lending was explicitly requested.
     discrete: bool,
+    /// The arrays by track slot were moved as well (`slots.rs`).
+    more: bool,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
@@ -339,7 +341,7 @@ mod tests {
             let b = beside::get().expect("lending installed");
             let workers = installed_workers().unwrap();
             assert_eq!(b.may(), 0x5c43);
-            assert_eq!(workers + b.contexts() as usize, 11);
+            assert_eq!(b.contexts() as usize, 6.min(workers));
             assert_eq!(((base + s.count.rva + 6) as *const u32).read_unaligned() as usize, workers);
             assert!(!expanded(), "settings must still permit async compute");
             assert!(super::super::image::matches(base, s.async_compute.rva, s.async_compute.old));
@@ -376,7 +378,7 @@ mod tests {
     fn lighting_uses_the_activated_adapter_and_only_published_lending_contexts() {
         let table = super::super::places().unwrap().subrender.unwrap();
         for workers in [6, 7] {
-            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false };
+            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false, more: false };
             assert_eq!(live.discrete_lending_workers(true), None, "forcing lending on UMA cannot enable automatic splitting");
             live.discrete = true;
             assert_eq!(live.discrete_lending_workers(false), None, "private or failed installation");
@@ -1022,12 +1024,15 @@ pub fn recording_threads(base: usize) {
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
+    // With lending the second contexts get track slots of their own (`slots.rs`), past the title's twelve.
+    let more = lend && slots::wanted();
 
     // 1. The arrays.
     let moved: Vec<larp_loader::Moved> = s
         .tables
         .iter()
         .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .chain(more.then(slots::arrays).into_iter().flatten())
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
@@ -1040,7 +1045,7 @@ pub fn recording_threads(base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false });
+    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false, more });
 }
 
 /// Device creation and array relocation have both completed. DXGI exposes a non-local
@@ -1097,6 +1102,13 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
     if let Err(why) = place(s, base, tls) {
         tracing::warn!("recording threads: {why}, keeping the title's {BUILT}");
         return Ok(());
+    }
+    if may.is_some() && live.more {
+        // SAFETY: the same verified, idle image, with the arrays moved.
+        match unsafe { slots::place(base) } {
+            Ok(()) => tracing::info!("track slots: the second contexts get their own"),
+            Err(why) => tracing::warn!("track slots: {why}; the title keeps its twelve"),
+        }
     }
     let mut saved = Vec::new();
     let commit = || -> Result<_, String> {
