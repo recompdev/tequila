@@ -161,6 +161,12 @@ impl Sound {
                 once!(error, "sound: a packet for stream {at} in slot {slot}, which cannot take one");
                 return;
             };
+            crate::imports::notify_packet(
+                program::image_base(),
+                request.stream,
+                request.packet,
+                request.bytes as usize,
+            );
             let block = table.memory.read();
             let data = block.add(slot * PACKET);
             // (One that is longer than its room, which none is, comes out as a bad one.)

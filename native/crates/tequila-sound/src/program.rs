@@ -99,6 +99,11 @@ fn at(rva: usize) -> usize {
     BASE.load(Acquire) + rva
 }
 
+/// Where the game's program is mapped, or 0 before [`install`].
+pub(crate) fn image_base() -> usize {
+    BASE.load(Acquire)
+}
+
 /// The engine's function that writes into its rings of samples.
 pub fn write_ring() -> xma::WriteRing {
     // SAFETY: the function at this place, with this signature; ours are called only where the program runs.
