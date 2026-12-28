@@ -67,7 +67,7 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     mapped=$(wine_path "$path")
     export "$key=$mapped"
 done
-export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache,no_descriptor_heap}
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
