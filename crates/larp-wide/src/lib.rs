@@ -12,6 +12,7 @@
 //! * [`films`]: cutscenes, the opening credits' cards, the startup films.
 //! * [`credits_movie`]: the pictures behind the end credits.
 //! * [`overlays`]: title cards, and what cameras lay over the picture.
+//! * [`bars`]: the black bars around cutscenes.
 //! * [`arcade`], [`arcade_sight`], [`arcade_intro`]: the mini-games on the console at home.
 //!
 //! Both versions run the same program of the title, so what is changed in it is the same. How code
@@ -28,6 +29,7 @@ use std::time::Instant;
 mod arcade;
 mod arcade_intro;
 mod arcade_sight;
+mod bars;
 mod credits_movie;
 mod films;
 mod hud;
@@ -99,6 +101,7 @@ pub unsafe fn install(base: usize, loader: &Loader, picture: &Picture) -> Done {
             (films::PART, films::install(base, loader)),
             (credits_movie::PART, credits_movie::install(base, loader)),
             (overlays::PART, overlays::install(base, loader)),
+            (bars::PART, bars::install(base, loader)),
             (arcade::PART, arcade::install(base, loader)),
             (arcade_sight::PART, arcade_sight::install(base, loader)),
             (arcade_intro::PART, arcade_intro::install(base, loader)),
