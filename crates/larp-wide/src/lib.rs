@@ -2,12 +2,14 @@
 //! its form there, `engine/wide.rs`) has given it an interface as wide as the picture.
 //!
 //! That alone leaves what the title made for 16:9 in the wrong place or shape: the HUD and what is
-//! in the menus go out to the screen's edges, and whole pages are stretched. The modules here put
-//! that where it is at 16:9 and leave the world, backgrounds, fades and the map as wide as the
-//! screen:
+//! in the menus go out to the screen's edges, and whole pages and films are stretched. The modules
+//! here put that where it is at 16:9 and leave the world, backgrounds, fades and the map as wide as
+//! the screen:
 //!
 //! * [`hud`]: what is in the HUD and the menus.
 //! * [`pages`]: whole pages, and the art behind menus and alerts.
+//! * [`films`]: cutscenes, the opening credits' cards, the startup films.
+//! * [`credits_movie`]: the pictures behind the end credits.
 //!
 //! Both versions run the same program of the title, so what is changed in it is the same. How code
 //! of ours gets into it is each version's own business ([`Loader`]). It goes in before the title
@@ -16,8 +18,12 @@
 //!
 //! First made for larp-more-better (its pull request 170 on GTA Hub) by UnknownSafe, GPL-3.0-or-later.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::time::Instant;
 
+mod credits_movie;
+mod films;
 mod hud;
 mod pages;
 
@@ -83,6 +89,8 @@ pub unsafe fn install(base: usize, loader: &Loader, picture: &Picture) -> Done {
         done.extend([
             (hud::GRIDS, hud::install_grids(base, loader)),
             (pages::PART, pages::install(base, loader)),
+            (films::PART, films::install(base, loader)),
+            (credits_movie::PART, credits_movie::install(base, loader)),
         ]);
     }
     done
@@ -125,6 +133,12 @@ const PAGE_ASPECT: f32 = 16.0 / 9.0;
 /// How wide the picture is in the units of a page that is as high as it.
 fn wide_page(aspect: f32) -> f32 {
     PAGE[1] * aspect
+}
+
+/// Seconds since the first call.
+fn since() -> f32 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
 }
 
 /// One place in the title, and what goes there.
