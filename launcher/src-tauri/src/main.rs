@@ -233,6 +233,12 @@ fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: 
 }
 
 #[tauri::command(async)]
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
+}
+
+#[tauri::command(async)]
 fn restore_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir)))
@@ -1056,6 +1062,7 @@ fn main() {
             has_settings_backup,
             apply_ps5_pro_preset,
             apply_console_preset,
+            reset_settings,
             restore_settings_backup,
             load_bindings,
             save_bindings,

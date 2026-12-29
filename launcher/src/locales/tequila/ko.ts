@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "끄기, 미니, 간단히, 최고 순서로 전환합니다. 지정한 키는 게임에서 다른 동작을 하지 않습니다. 끄기: 단축키 없음.",
   "First-person key": "1인칭 시점 키",
   "Choose Off to free F7 for another action.": "끄기를 선택하면 F7을 다른 동작에 사용할 수 있습니다.",
+  "Reset all": "모두 초기화",
+  "Undo reset": "초기화 되돌리기",
+  "Reset all settings?": "모든 설정을 초기화할까요?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "그래픽, 업스케일링, 사운드 및 고급 옵션이 기본값으로 돌아갑니다. 키 설정, 폴더, 모드는 그대로 유지됩니다.",
+  "Your current settings are saved first; Undo reset brings them back.": "현재 설정을 먼저 저장합니다. ‘초기화 되돌리기’로 복원할 수 있습니다.",
+  "All settings are at their defaults. Undo reset brings yours back.": "모든 설정이 기본값입니다. ‘초기화 되돌리기’로 이전 설정을 복원할 수 있습니다.",
 } satisfies Record<string, string>

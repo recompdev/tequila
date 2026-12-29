@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Wechselt zwischen Aus, Mini, Einfach und Voll. Die Taste tut im Spiel dann nichts anderes mehr. Aus: keine Taste.",
   "First-person key": "Taste für Ego-Perspektive",
   "Choose Off to free F7 for another action.": "Wähle Aus, um F7 für eine andere Aktion freizugeben.",
+  "Reset all": "Alles zurücksetzen",
+  "Undo reset": "Zurücksetzen rückgängig",
+  "Reset all settings?": "Alle Einstellungen zurücksetzen?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, Upscaling, Ton und erweiterte Optionen gehen auf ihre Standardwerte zurück. Tastenbelegung, Ordner und Mods bleiben, wie sie sind.",
+  "Your current settings are saved first; Undo reset brings them back.": "Deine jetzigen Einstellungen werden zuerst gesichert; „Zurücksetzen rückgängig“ bringt sie zurück.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Alle Einstellungen stehen auf Standard. „Zurücksetzen rückgängig“ bringt deine zurück.",
 } satisfies Record<string, string>

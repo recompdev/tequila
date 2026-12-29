@@ -3565,7 +3565,7 @@ button.fact-item:hover {
   box-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.6);
 }
 
-/* A question before something happens (max-rt-dialog.ts) */
+/* A question before something happens (max-rt-dialog.ts, reset-dialog.ts) */
 .ask-dialog {
   width: min(560px, calc(100vw - 48px));
   max-height: calc(100vh - 48px);

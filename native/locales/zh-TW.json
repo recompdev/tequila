@@ -416,6 +416,7 @@
         "look.reset.yes": "是",
         "look.reset_all.about": "將本選單的每項設定恢復為預設值；下次啟動時自動偵測會再次提供建議。遊戲存檔、資料夾與本選單的外觀保留。",
         "look.reset_all.done": "已恢復預設值，部分於下次啟動時生效。",
+        "look.reset_all.kept": "先前的 settings.ini 已保留：在啟動器中點選「還原先前的設定」即可還原。",
         "look.reset_all.label": "全部恢復為遊玩預設值",
         "look.reset_all.value": "恢復",
         "look.reset_controls.about": "將所有按鍵、滑鼠靈敏度和滑鼠開關恢復預設 (Tequila)。按兩次。",

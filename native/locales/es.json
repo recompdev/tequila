@@ -415,6 +415,7 @@
         "look.reset.yes": "Sí",
         "look.reset_all.about": "Devuelve cada ajuste de este menú a su valor predeterminado; la detección automática vuelve a ofrecer sus valores en el próximo inicio. Se conservan tus partidas, las carpetas y el aspecto de este menú.",
         "look.reset_all.done": "Restablecido. Vuelven los valores predeterminados; algunos se aplican en el próximo inicio.",
+        "look.reset_all.kept": "Tu settings.ini anterior se conserva: «Restaurar ajustes anteriores» en el lanzador lo recupera.",
         "look.reset_all.label": "Restablecer todo a los valores de juego",
         "look.reset_all.value": "Restablecer",
         "look.reset_controls.about": "Devuelve todas las teclas, la sensibilidad del ratón y sus interruptores a sus valores predeterminados (Tequila). Pulsa dos veces.",

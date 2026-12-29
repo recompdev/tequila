@@ -413,6 +413,7 @@
         "look.reset.yes": "Sim",
         "look.reset_all.about": "Volta cada configuração deste menu ao padrão; a detecção automática oferece suas escolhas de novo na próxima inicialização. Seus saves, as pastas e a aparência deste menu são mantidos.",
         "look.reset_all.done": "Restaurado. Os padrões voltaram; alguns valem na próxima inicialização.",
+        "look.reset_all.kept": "Seu settings.ini anterior fica guardado: “Restaurar configurações anteriores” no launcher o traz de volta.",
         "look.reset_all.label": "Restaurar tudo para os padrões de jogo",
         "look.reset_all.value": "Restaurar",
         "look.reset_controls.about": "Volta todas as teclas, a sensibilidade do mouse e seus interruptores aos padrões (Tequila). Pressione duas vezes.",

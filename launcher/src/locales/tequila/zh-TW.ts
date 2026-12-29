@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "在關閉、迷你、精簡和完整之間循環切換。該按鍵在遊戲中不再有其他作用。關閉：不使用按鍵。",
   "First-person key": "第一人稱按鍵",
   "Choose Off to free F7 for another action.": "選擇關閉，即可將 F7 用於其他操作。",
+  "Reset all": "全部重設",
+  "Undo reset": "復原重設",
+  "Reset all settings?": "重設所有設定？",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "圖形、升頻、音效與進階選項將恢復為預設值。按鍵設定、資料夾與模組維持不變。",
+  "Your current settings are saved first; Undo reset brings them back.": "會先儲存目前的設定；「復原重設」可將其還原。",
+  "All settings are at their defaults. Undo reset brings yours back.": "所有設定皆已恢復預設。「復原重設」可還原您先前的設定。",
 } satisfies Record<string, string>

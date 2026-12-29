@@ -417,6 +417,7 @@
         "look.reset.yes": "Ja",
         "look.reset_all.about": "Setzt jede Einstellung dieses Menüs auf ihren Standard zurück; die automatische Erkennung bietet ihre Werte beim nächsten Start erneut an. Spielstände, Ordner und das Aussehen dieses Menüs bleiben.",
         "look.reset_all.done": "Zurückgesetzt. Die Standards gelten wieder, manche ab dem nächsten Start.",
+        "look.reset_all.kept": "Deine bisherige settings.ini bleibt erhalten: „Vorherige Einstellungen wiederherstellen“ im Launcher bringt sie zurück.",
         "look.reset_all.label": "Alles auf Spiel-Standard zurücksetzen",
         "look.reset_all.value": "Zurücksetzen",
         "look.reset_controls.about": "Setzt alle Tasten, die Mausempfindlichkeit und die Mausschalter auf ihre Standardwerte (Tequila) zurück. Zweimal drücken.",

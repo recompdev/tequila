@@ -384,6 +384,7 @@
         "look.reset.yes": "Yes",
         "look.reset_all.about": "Puts every setting of this menu back to its default; auto-detect offers its picks again at the next start. Your game saves, the folders and this menu’s look are kept.",
         "look.reset_all.done": "Reset. Play defaults are back; some apply at the next start.",
+        "look.reset_all.kept": "Your settings.ini from before is kept: “Restore previous settings” in the launcher brings it back.",
         "look.reset_all.label": "Reset all to play defaults",
         "look.reset_all.value": "Reset",
         "look.reset_controls.about": "Puts every key, the mouse sensitivity and the mouse switches back to their defaults (Tequila). Press twice.",

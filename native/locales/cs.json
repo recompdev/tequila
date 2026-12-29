@@ -412,6 +412,7 @@
         "look.reset.yes": "Ano",
         "look.reset_all.about": "Vrátí všechna nastavení v této nabídce na výchozí hodnoty. Při příštím spuštění se znovu nabídne automatické nastavení. Uložené pozice, složky a vzhled nabídky zůstanou zachovány.",
         "look.reset_all.done": "Výchozí nastavení hry bylo obnoveno. Některé změny se projeví při příštím spuštění.",
+        "look.reset_all.kept": "Původní settings.ini zůstává uložen: v launcheru ho vrátí „Restore previous settings“.",
         "look.reset_all.label": "Obnovit výchozí nastavení",
         "look.reset_all.value": "Obnovit",
         "look.reset_controls.about": "Obnoví výchozí přiřazení kláves, citlivost myši a její přepínače pro rozložení Tequila. Akci potvrďte dvojím stisknutím.",

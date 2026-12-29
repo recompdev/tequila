@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Kapalı, Mini, Basit ve Tam arasında geçiş yapar. Tuş oyunda artık başka bir şey yapmaz. Kapalı: tuş yok.",
   "First-person key": "Birinci şahıs tuşu",
   "Choose Off to free F7 for another action.": "F7 tuşunu başka bir eyleme ayırmak için Kapalı seçeneğini seçin.",
+  "Reset all": "Tümünü sıfırla",
+  "Undo reset": "Sıfırlamayı geri al",
+  "Reset all settings?": "Tüm ayarlar sıfırlansın mı?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafik, ölçekleme, ses ve gelişmiş seçenekler varsayılanlarına döner. Tuş atamaları, klasörler ve modlar olduğu gibi kalır.",
+  "Your current settings are saved first; Undo reset brings them back.": "Önce şimdiki ayarların kaydedilir; “Sıfırlamayı geri al” onları geri getirir.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Tüm ayarlar varsayılanda. “Sıfırlamayı geri al” seninkileri geri getirir.",
 } satisfies Record<string, string>

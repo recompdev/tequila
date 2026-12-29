@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Przełącza kolejno: Wył., Mini, Prosta i Pełna. Klawisz nie robi wtedy w grze nic innego. Wył.: brak klawisza.",
   "First-person key": "Klawisz widoku FPP",
   "Choose Off to free F7 for another action.": "Wybierz Wył., aby zwolnić F7 dla innej czynności.",
+  "Reset all": "Resetuj wszystko",
+  "Undo reset": "Cofnij reset",
+  "Reset all settings?": "Zresetować wszystkie ustawienia?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Grafika, skalowanie, dźwięk i opcje zaawansowane wracają do wartości domyślnych. Sterowanie, foldery i mody zostają bez zmian.",
+  "Your current settings are saved first; Undo reset brings them back.": "Obecne ustawienia zostaną najpierw zapisane; „Cofnij reset” je przywraca.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Wszystkie ustawienia mają wartości domyślne. „Cofnij reset” przywraca twoje.",
 } satisfies Record<string, string>

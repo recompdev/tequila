@@ -325,8 +325,9 @@ pub(super) fn list_act(s: &mut State, act: u32) {
 /// RESET ALL TO PLAY DEFAULTS: every setting of this menu back to its default (the title's
 /// settings, the console and the start options); the game's saves, the menu's own look and the
 /// folders stay. The auto-detect mark goes too, so the next start offers its picks again (as
-/// Darner's reset, which deletes its settings file).
+/// Darner's reset, which deletes its settings file). Both files are kept as they were first ([`keep_before_reset`]).
 pub(super) fn reset_all(s: &mut State) {
+    let kept = keep_before_reset(&s.path);
     for o in 0..s.opts.len() {
         if s.opts[o].env.is_none() {
             let def = s.opts[o].def;
@@ -351,7 +352,32 @@ pub(super) fn reset_all(s: &mut State) {
     menu::set_value(s, rig::AUTO_KEY, None);
     menu::set_value(s, rig::OFFERED_KEY, None);
     tracing::info!("settings       menu: every setting reset to its default");
-    say(s, t("look.reset_all.done"));
+    match kept {
+        Ok(()) => say(s, &format!("{} {}", t("look.reset_all.done"), t("look.reset_all.kept"))),
+        Err(e) => {
+            tracing::warn!("settings       menu: the settings before the reset are not kept ({e})");
+            say(s, t("look.reset_all.done"));
+        }
+    }
+}
+
+/// `settings.ini` as it is becomes `settings-old.ini`, which the launcher keeps before a preset as well and can put back; and this menu's own file
+/// becomes `menu_style-old.ini`. A file that is not there yet has nothing to keep.
+fn keep_before_reset(settings: &Path) -> std::io::Result<()> {
+    let menu = super::menu_path(settings);
+    for (from, to) in [(settings, "settings-old.ini"), (menu.as_path(), "menu_style-old.ini")] {
+        match std::fs::read(from) {
+            Ok(bytes) => {
+                let to = from.with_file_name(to);
+                let new = to.with_extension("ini.new");
+                std::fs::write(&new, bytes)?;
+                std::fs::rename(&new, &to)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What RESET ALL makes option `key` (its choices' texts `choices`): `None` keeps the
@@ -807,4 +833,29 @@ pub fn fit_resolution_to_monitor(settings: &Path, series_s: bool, monitor: Optio
 fn write_menu_values(settings: &Path, values: &std::collections::BTreeMap<String, String>) -> std::io::Result<()> {
     let text: String = values.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     super::save(&super::menu_path(settings), &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_keeps_both_files_as_they_were() {
+        let dir = std::env::temp_dir().join(format!("tequila-before-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let read = |name: &str| std::fs::read(dir.join(name)).ok();
+        // Nothing there: nothing to keep, and no error.
+        keep_before_reset(&settings).unwrap();
+        assert_eq!((read("settings-old.ini"), read("menu_style-old.ini")), (None, None));
+        for text in [&b"\xef\xbb\xbf[picture]\r\nhdr = on ; mine\r\n"[..], b"[picture]\nhdr = off\n"] {
+            std::fs::write(&settings, text).unwrap();
+            std::fs::write(crate::panels::f1::menu_path(&settings), b"lighting = 3\n").unwrap();
+            keep_before_reset(&settings).unwrap();
+            assert_eq!(read("settings-old.ini").as_deref(), Some(text));
+            assert_eq!(read("menu_style-old.ini").as_deref(), Some(&b"lighting = 3\n"[..]));
+            assert_eq!(read("settings.ini").as_deref(), Some(text));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

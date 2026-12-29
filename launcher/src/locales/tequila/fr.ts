@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Passe de Désactivé à Mini, Simple et Complet. La touche ne fait alors plus rien d’autre en jeu. Désactivé : aucune touche.",
   "First-person key": "Touche de vue subjective",
   "Choose Off to free F7 for another action.": "Choisissez Désactivé pour libérer F7 pour une autre action.",
+  "Reset all": "Tout réinitialiser",
+  "Undo reset": "Annuler la réinitialisation",
+  "Reset all settings?": "Réinitialiser tous les réglages ?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Les graphismes, l’upscaling, le son et les options avancées reviennent à leurs valeurs par défaut. Les touches, les dossiers et les mods restent tels quels.",
+  "Your current settings are saved first; Undo reset brings them back.": "Vos réglages actuels sont d’abord enregistrés ; « Annuler la réinitialisation » les rétablit.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Tous les réglages sont à leurs valeurs par défaut. « Annuler la réinitialisation » rétablit les vôtres.",
 } satisfies Record<string, string>

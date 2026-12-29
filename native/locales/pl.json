@@ -413,6 +413,7 @@
         "look.reset.yes": "Tak",
         "look.reset_all.about": "Przywraca każde ustawienie tego menu do domyślnego; automatyczne wykrywanie znów zaproponuje swoje wartości przy następnym uruchomieniu. Zapisy gry, foldery i wygląd tego menu zostają.",
         "look.reset_all.done": "Przywrócono. Wartości domyślne wróciły; niektóre od następnego uruchomienia.",
+        "look.reset_all.kept": "Poprzedni settings.ini zostaje zachowany: „Przywróć poprzednie ustawienia” w launcherze go przywraca.",
         "look.reset_all.label": "Przywróć wszystko do domyślnych",
         "look.reset_all.value": "Przywróć",
         "look.reset_controls.about": "Przywraca domyślne klawisze, czułość myszy i jej przełączniki (Tequila). Naciśnij dwa razy.",

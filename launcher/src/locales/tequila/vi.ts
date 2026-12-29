@@ -506,4 +506,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Chuyển lần lượt qua Tắt, Nhỏ gọn, Đơn giản và Đầy đủ. Khi đó phím sẽ không thực hiện tác vụ khác trong game. Tắt: không dùng phím.",
   "First-person key": "Phím góc nhìn thứ nhất",
   "Choose Off to free F7 for another action.": "Chọn Tắt để giải phóng F7 cho hành động khác.",
+  "Reset all": "Đặt lại tất cả",
+  "Undo reset": "Hoàn tác đặt lại",
+  "Reset all settings?": "Đặt lại mọi cài đặt?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Đồ họa, nâng cấp độ phân giải, âm thanh và các tùy chọn nâng cao trở về mặc định. Phím điều khiển, thư mục và mod giữ nguyên.",
+  "Your current settings are saved first; Undo reset brings them back.": "Cài đặt hiện tại được lưu trước; “Hoàn tác đặt lại” sẽ đưa chúng trở lại.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Mọi cài đặt đã về mặc định. “Hoàn tác đặt lại” sẽ đưa cài đặt của bạn trở lại.",
 } satisfies Record<string, string>

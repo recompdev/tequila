@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "オフ、ミニ、簡易、完全の順に切り替えます。設定したキーはゲーム内の他の操作には使われません。オフ：キーなし。",
   "First-person key": "一人称視点のキー",
   "Choose Off to free F7 for another action.": "オフにすると F7 を別の操作に使えます。",
+  "Reset all": "すべてリセット",
+  "Undo reset": "リセットを元に戻す",
+  "Reset all settings?": "すべての設定をリセットしますか？",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "グラフィック、アップスケーリング、サウンド、詳細設定が既定値に戻ります。キー割り当て、フォルダー、MODはそのままです。",
+  "Your current settings are saved first; Undo reset brings them back.": "現在の設定は先に保存されます。「リセットを元に戻す」で復元できます。",
+  "All settings are at their defaults. Undo reset brings yours back.": "すべての設定が既定値になりました。「リセットを元に戻す」で元の設定に戻せます。",
 } satisfies Record<string, string>

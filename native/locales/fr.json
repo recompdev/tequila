@@ -417,6 +417,7 @@
         "look.reset.yes": "Oui",
         "look.reset_all.about": "Remet chaque réglage de ce menu à sa valeur par défaut ; la détection automatique repropose ses choix au prochain démarrage. Tes sauvegardes, les dossiers et l’apparence de ce menu sont gardés.",
         "look.reset_all.done": "Réinitialisé. Les valeurs par défaut reviennent ; certaines au prochain démarrage.",
+        "look.reset_all.kept": "Ton settings.ini d’avant est gardé : « Restaurer les réglages précédents » dans le lanceur le remet en place.",
         "look.reset_all.label": "Tout remettre aux réglages de jeu par défaut",
         "look.reset_all.value": "Réinitialiser",
         "look.reset_controls.about": "Remet toutes les touches, la sensibilité de la souris et ses interrupteurs à leurs valeurs par défaut (Tequila). Appuyez deux fois.",

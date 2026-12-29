@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Alterna entre Desactivado, Mini, Simple y Completo. La tecla ya no hace nada más en el juego. Desactivado: sin tecla.",
   "First-person key": "Tecla de primera persona",
   "Choose Off to free F7 for another action.": "Elige Desactivado para liberar F7 para otra acción.",
+  "Reset all": "Restablecer todo",
+  "Undo reset": "Deshacer restablecimiento",
+  "Reset all settings?": "¿Restablecer todos los ajustes?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Los gráficos, el escalado, el sonido y las opciones avanzadas vuelven a sus valores predeterminados. Los controles, las carpetas y los mods se quedan como están.",
+  "Your current settings are saved first; Undo reset brings them back.": "Primero se guardan tus ajustes actuales; «Deshacer restablecimiento» los recupera.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Todos los ajustes tienen sus valores predeterminados. «Deshacer restablecimiento» recupera los tuyos.",
 } satisfies Record<string, string>

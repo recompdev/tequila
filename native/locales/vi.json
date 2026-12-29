@@ -383,6 +383,7 @@
         "look.reset.yes": "Có",
         "look.reset_all.about": "Đưa mọi cài đặt của menu này về mặc định; tự dò cấu hình sẽ đề xuất lại ở lần khởi động sau. Tệp lưu game, các thư mục và giao diện của menu này được giữ nguyên.",
         "look.reset_all.done": "Đã đặt lại về mặc định; một số mục áp dụng từ lần khởi động sau.",
+        "look.reset_all.kept": "Tệp settings.ini trước đó được giữ lại: “Khôi phục cài đặt trước đó” trong trình khởi chạy sẽ đưa nó trở lại.",
         "look.reset_all.label": "Đặt lại tất cả về mặc định",
         "look.reset_all.value": "Đặt lại",
         "look.reset_controls.about": "Đưa mọi phím, độ nhạy chuột và các công tắc chuột về mặc định (Tequila). Nhấn hai lần.",

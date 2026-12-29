@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "يتنقل بين معطّل ومصغّر وبسيط وكامل. لا يفعل المفتاح عندها أي شيء آخر في اللعبة. معطّل: بلا مفتاح.",
   "First-person key": "مفتاح منظور الشخص الأول",
   "Choose Off to free F7 for another action.": "اختر إيقاف لاستخدام F7 لإجراء آخر.",
+  "Reset all": "إعادة ضبط الكل",
+  "Undo reset": "التراجع عن إعادة الضبط",
+  "Reset all settings?": "إعادة ضبط كل الإعدادات؟",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "تعود خيارات الرسوميات ورفع الدقة والصوت والخيارات المتقدمة إلى قيمها الافتراضية. تبقى الأزرار والمجلدات والتعديلات كما هي.",
+  "Your current settings are saved first; Undo reset brings them back.": "تُحفظ إعداداتك الحالية أولاً، ويعيدها «التراجع عن إعادة الضبط».",
+  "All settings are at their defaults. Undo reset brings yours back.": "كل الإعدادات على قيمها الافتراضية. يعيد «التراجع عن إعادة الضبط» إعداداتك.",
 } satisfies Record<string, string>

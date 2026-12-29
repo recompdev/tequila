@@ -632,6 +632,14 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     backup_and_write(data_dir, |text| rewrite(text, changes))
 }
 
+/// Saves the current settings.ini to settings-old.ini, then puts every option the launcher or the native version's menu
+/// writes there back to its default. Other lines of the file are kept.
+pub fn reset(data_dir: &Path) -> Result<Values> {
+    let values: Values =
+        file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
+    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+}
+
 fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
     let current = path(data_dir);
     let before = match fs::read(&current) {
@@ -1323,6 +1331,31 @@ mod tests {
         fs::create_dir(backup_path(dir)).unwrap();
         assert!(apply_ps5_pro_preset(dir).is_err());
         assert_eq!(fs::read(path(dir)).unwrap(), b"original");
+    }
+
+    #[test]
+    fn a_reset_leaves_no_option_set_and_restore_brings_all_of_them_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = concat!(
+            "; mine\r\n[picture]\r\nhdr = on ; keep this\r\nframe_rate = 30\r\nrr_preset = f\r\n",
+            "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
+        );
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        let text = fs::read_to_string(path(dir)).unwrap();
+        assert!(load(dir).unwrap().values().all(|value| value == DEFAULT), "{text}");
+        assert!(!text.contains("rr_preset"), "{text}");
+        for line in ["; mine", "; keep this", "unknown_key = untouched"] {
+            assert!(text.contains(line), "{line}");
+        }
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
+        // Without a file there is nothing to put back.
+        fs::remove_file(path(dir)).unwrap();
+        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        restore_settings_backup(dir).unwrap();
+        assert!(load(dir).unwrap().is_empty());
     }
 
     #[test]

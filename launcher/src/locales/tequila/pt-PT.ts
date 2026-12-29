@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Alterna entre Desligado, Mini, Simples e Completo. A tecla não faz mais nada no jogo. Desligado: sem tecla.",
   "First-person key": "Tecla de primeira pessoa",
   "Choose Off to free F7 for another action.": "Escolha Desligado para libertar o F7 para outra ação.",
+  "Reset all": "Repor tudo",
+  "Undo reset": "Anular reposição",
+  "Reset all settings?": "Repor todas as definições?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Gráficos, upscaling, som e opções avançadas voltam às predefinições. Teclas, pastas e mods ficam como estão.",
+  "Your current settings are saved first; Undo reset brings them back.": "As tuas definições atuais são guardadas primeiro; “Anular reposição” recupera-as.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Todas as definições estão nas predefinições. “Anular reposição” recupera as tuas.",
 } satisfies Record<string, string>;

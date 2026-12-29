@@ -417,6 +417,7 @@
         "look.reset.yes": "是",
         "look.reset_all.about": "将本菜单的每项设置恢复为默认值；下次启动时自动检测会再次给出建议。游戏存档、文件夹和本菜单的外观保留。",
         "look.reset_all.done": "已恢复默认值，部分在下次启动时生效。",
+        "look.reset_all.kept": "之前的 settings.ini 已保留：在启动器中点击“恢复之前的设置”即可还原。",
         "look.reset_all.label": "恢复启动默认设置",
         "look.reset_all.value": "恢复",
         "look.reset_controls.about": "将所有按键、鼠标灵敏度和鼠标开关恢复默认 (Tequila)。按两次。",

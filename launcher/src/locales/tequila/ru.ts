@@ -692,4 +692,10 @@ export default {
   "Goes through Off, Mini, Simple and Full. The key does nothing else in the game then. Off: no key.": "Переключает: Выкл, Мини, Краткая и Полная. Больше эта клавиша в игре ничего не делает. Выкл: без клавиши.",
   "First-person key": "Клавиша вида от первого лица",
   "Choose Off to free F7 for another action.": "Выберите «Выкл.», чтобы освободить F7 для другого действия.",
+  "Reset all": "Сбросить всё",
+  "Undo reset": "Отменить сброс",
+  "Reset all settings?": "Сбросить все настройки?",
+  "Graphics, upscaling, sound and advanced options go back to their defaults. Keybinds, folders and mods stay as they are.": "Графика, масштабирование, звук и расширенные параметры вернутся к значениям по умолчанию. Управление, папки и моды останутся как есть.",
+  "Your current settings are saved first; Undo reset brings them back.": "Текущие настройки сначала сохраняются; «Отменить сброс» вернёт их.",
+  "All settings are at their defaults. Undo reset brings yours back.": "Все настройки по умолчанию. «Отменить сброс» вернёт ваши.",
 } satisfies Record<string, string>

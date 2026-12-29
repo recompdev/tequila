@@ -414,6 +414,7 @@
         "look.reset.yes": "Evet",
         "look.reset_all.about": "Bu menüdeki her ayarı varsayılanına döndürür; otomatik algılama sonraki başlatmada seçimlerini yeniden önerir. Oyun kayıtların, klasörler ve bu menünün görünümü korunur.",
         "look.reset_all.done": "Sıfırlandı. Varsayılanlar geri geldi; bazıları sonraki başlatmada.",
+        "look.reset_all.kept": "Önceki settings.ini saklanır: başlatıcıdaki “Önceki ayarları geri yükle” onu geri getirir.",
         "look.reset_all.label": "Tümünü oyun varsayılanlarına sıfırla",
         "look.reset_all.value": "Sıfırla",
         "look.reset_controls.about": "Tüm tuşları, fare hassasiyetini ve fare anahtarlarını varsayılanlarına (Tequila) döndürür. İki kez basın.",
