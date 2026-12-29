@@ -1266,7 +1266,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_SHADER_REPLACE=0`, `LARP_SHADER_REPLACE_SKIP=<hash>,..`, `LARP_STEADY_SHADOW_EDGES=0` | the title's own programs run in the place of Tequila's: all, these, or the four of the edge of the sun's shadow (`theirs.rs`; the pack's form 82). What is then missing is compiled before play. A folder as `LARP_SHADER_REPLACE` changes nothing |
 | `LARP_RDNA2_BENT_CONES=0` | Radeon RX 6000 with ray tracing: the pack's own program for the bent cones runs instead of the one that keeps a negative tilt (`renewed.rs`) |
 | `LARP_RDNA2_NIGHT_SHADOWS=0` | Radeon RX 6000 with ray tracing: the pack's own upscaled pixel pass runs instead of the dark-shadow exposure compensation (`pack/night.rs`) |
-| `LARP_STEADY_INDIRECT_LIGHT=1` | opts into the updated indirect light program (`renewed.rs`) to reduce flashing soft spots on small surfaces. Off by default from 0.8.1; Steady Indirect Light in the launcher |
+| `LARP_STEADY_INDIRECT_LIGHT=1` | opts into the updated indirect light program (`renewed.rs`) to reduce flashing soft spots on small surfaces. Leaves and twigs keep the title's own light: they sway, and held light made patches of a tree flicker. Off by default from 0.8.1; Steady Indirect Light in the launcher |
 | `LARP_PC_RENDER_LEAN_LISTS=0` | a list for graphics begins with a wait for everything again, though the one before it ended with one, and textures go home and back where the engine only splits a list |
 | `LARP_PC_RENDER_EXACT_WAITS=0` | every wait the engine asks for is one for everything |
 | `LARP_PAIRED_GROUPS=0` | a group of the card does one of the engine's everywhere |

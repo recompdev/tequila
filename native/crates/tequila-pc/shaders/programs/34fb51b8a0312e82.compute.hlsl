@@ -31,6 +31,12 @@
 #define SHORT_HISTORY 0
 #endif
 
+// Leaves (FOLIAGE_CLASS) and whatever else sways with them (twigs) keep their light as the title has it: no floor, no search and no hold. They sway, so
+// what is held of one lies on another a frame later, and whole patches of a tree came and went. LEAVES_HELD=1: as before.
+#ifndef LEAVES_HELD
+#define LEAVES_HELD 0
+#endif
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
@@ -921,6 +927,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         select(isMat2, 2u,
         select((matId3 == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
     const bool foliage = surfaceClass == FOLIAGE_CLASS;
+    const bool asTitle = (foliage | ((matFlags & 8u) != 0u)) & !LEAVES_HELD;
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
@@ -997,7 +1004,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float2 ownStep = float2(du, dv) * screenParams.xy;
         holdRests = dot(viewStep, viewStep) < HOLD_VIEW * HOLD_VIEW;
         bool receiver = dot(ownStep, ownStep) < HOLD_OWN * HOLD_OWN;
-        held = !SHORT_HISTORY & receiver;
+        held = !SHORT_HISTORY & receiver & !asTitle;
         holdShift = select(holdRests, int2(0, 0), int2(round(prevPixF - pixF)));
         float covers = 2.0f * screenParams.w * length(float3(cam8.w, cam24.z, cam40.y)) * linearZ;
         float metre = 1.0f / max(covers, 1.0e-5f);
@@ -1100,7 +1107,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // Neither beside something that moves: what it has just uncovered would take the shade next to it.
         // Both history searches are foliage-only. Keep the existing
         // foreground veto for class-3 surfaces without the sway bit.
-        bool canSearch = foliage & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f);
+        bool canSearch = foliage & !asTitle & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f);
         [branch]
         if (held & holdRests & canSearch)
         {
@@ -1160,7 +1167,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float  topW = max(max(reprojW.x, reprojW.y), max(reprojW.z, reprojW.w));
             int    holdTop = (int)select(reprojW.w == topW, tapHist.w,
                                   select(reprojW.z == topW, tapHist.z, select(reprojW.x == topW, tapHist.x, tapHist.y)));
-            int    histCount = select(holdTop + 1 >= HOLD_WHOLE, HOLD_COUNT, holdTop + 1);
+            int    histCount = select(asTitle, (int)(dot(reprojW, tapHist) + 0.5f) + 1, select(holdTop + 1 >= HOLD_WHOLE, HOLD_COUNT, holdTop + 1));
 #endif
 
             float4 depthPenalty = mad(-0.5f * saturate(64.0f * relDz), motionFactor, 1.0f);
@@ -1259,7 +1266,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             int titleHist = effHistCount;
             float steadyFrames = lerp((float)STEADY_FRAMES, (float)STEADY_MOVING, saturate(STEADY_MOTION));
             int steady = (int)(steadyFrames * saturate(reprojConf));
-            effHistCount = max(effHistCount, min(histCount, steady));
+            effHistCount = select(asTitle, effHistCount, max(effHistCount, min(histCount, steady)));
             // A history the search found is a pixel or two off: the floor's frames of it at most.
             effHistCount = select(searched, min(effHistCount, STEADY_FRAMES), effHistCount);
             // The floor holds only a history that still matches this frame's light. The title shortens
@@ -1271,7 +1278,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // the grain the floor is for is not taken for a change.
             bool floorUp = effHistCount > titleHist;
             [branch]
-            if (!held & (floorUp | (effHistCount <= STEADY_FILL)))
+            if (!held & !asTitle & (floorUp | (effHistCount <= STEADY_FILL)))
             {
                 float3 mean;
                 float3 spread;
@@ -1411,7 +1418,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
             else
             {
-                holdStored = min(effHistCount, HOLD_WHOLE);
+                holdStored = select(asTitle, effHistCount, min(effHistCount, HOLD_WHOLE));
             }
 #endif
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
@@ -1440,7 +1447,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // No history at all (off screen last frame, or just uncovered): the same average.
     [branch]
-    if (!SHORT_HISTORY & !steadyBlended)
+    if (!SHORT_HISTORY & !asTitle & !steadyBlended)
     {
         diffOut = steady_fill(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy, surfaceClass, expCur.x, plane);
     }
@@ -1610,7 +1617,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         uint2 writer = prevHalfPix * 2u;
         bool halfKept = (holdBlend > 0.0f) & all(writer <= uint2(maxCoord));
         [branch]
-        if (halfKept & (nearbyMotion | holdSpread | any(float2(writer) != prevPixF)))
+        if (halfKept & !asTitle & (nearbyMotion | holdSpread | any(float2(writer) != prevPixF)))
         {
             float was = abs(prevDepthTex.Load(int3(writer, 0)).x);
             halfKept = (was != 0.0f) & (abs(was - linearZ) < 0.0500000007f * linearZ) &
