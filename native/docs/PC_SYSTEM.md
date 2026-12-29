@@ -330,6 +330,8 @@ cards under Wine (3000 MiB), or a figure of the player's lower it by the same ra
 files with programs leaves the game's working set, 4 MiB at a time. `LARP_RAM_TRIM`: `driver-cache` (this), `soft` (other files that are only read as
 well, and also when the game has two fifths of the PC's memory, 6 to 20 GB), `whole` (everything at once, at most every 30 s), `off`. Nothing goes while a
 pipeline is wanted or the driver's threads work, nor for 60 s after that (10 s for other files when memory is short). The log says "memory went back".
+Where less than 2 GiB are free, the renderer asks for it (`trim::pressed`): then two seconds of quiet are enough, and other files that are only read go too.
+It looks at every address a file may be mapped at. (It began at 1 TiB, and the driver's files can lie below that: then nothing went back.)
 
 `LARP_AUDIO_HEAP_LOCK=1` (or Tequila's `LARP_AUDIO_LOCK=1`) holds the block with the sounds' waves in memory (`tequila-sound/src/memory.rs`).
 
