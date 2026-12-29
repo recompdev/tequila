@@ -343,10 +343,10 @@ impl Model {
     }
 }
 
-/// The part of each side Neural Rendering works at. Anything but 25% to 100% counts as its default, the whole.
+/// The part of each side Neural Rendering works at. Anything but 25% to 100% counts as its default, 70%.
 fn neural_part(scale: &str) -> f64 {
     let percent = scale.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok());
-    percent.filter(|n| (25.0..=100.0).contains(n)).map_or(1.0, |n| n / 100.0)
+    percent.filter(|n| (25.0..=100.0).contains(n)).map_or(0.7, |n| n / 100.0)
 }
 
 #[cfg(test)]
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn neural_rendering_costs_what_its_resolution_takes() {
         let parts = ["25%", "60%", "100%", "default", "", "7%", "400%"].map(neural_part);
-        assert_eq!(parts, [0.25, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(parts, [0.25, 0.6, 1.0, 0.7, 0.7, 0.7, 0.7]);
         let m = model();
         let cost = |scale: &str| {
             let s = Settings {
@@ -462,7 +462,7 @@ mod tests {
             };
             m.costs(&s, 24576, adapter(true)).neural
         };
-        assert!(cost("50%") < cost("60%") && cost("60%") < cost("75%") && cost("75%") < cost("default"));
+        assert!(cost("50%") < cost("60%") && cost("60%") < cost("default") && cost("default") < cost("75%"));
     }
 
     #[test]

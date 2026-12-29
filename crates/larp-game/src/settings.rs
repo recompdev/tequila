@@ -126,7 +126,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::BeerRr => Some("off"),
             Target::NeuralRendering => Some("off"),
-            Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralRenderingScale => Some("70%"),
             Target::NrLevel(of) => Some(of.usual()),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
@@ -650,6 +650,15 @@ const NR_SCALES: &[Choice] = &[
     c("25%", 0.25), c("30%", 0.30), c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60),
     c("65%", 0.65), c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
 ];
+/// What Neural Rendering's resolution is called at its three marks, as DLSS names its modes. The other steps have no name.
+pub fn nr_scale_name(text: &str) -> Option<&'static str> {
+    match text {
+        "70%" => Some("Quality"),
+        "60%" => Some("Balanced"),
+        "50%" => Some("Performance"),
+        _ => None,
+    }
+}
 const NR_SKIN: &[Choice] = &[
     c("auto", -1.0),
     c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
@@ -949,7 +958,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering_scale",
         page: Page::Picture,
         label: "Neural Rendering resolution",
-        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
+        about: "Default 70% (Quality) looks close to 100% for just over half its GPU cost. For more speed: 60% (Balanced) or 50% (Performance).",
         target: Target::NeuralRenderingScale,
         choices: TitleChoices::Fixed(NR_SCALES),
         when: When::Now,
@@ -1556,14 +1565,15 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_is_opt_in_and_defaults_to_full_resolution() {
+    fn neural_rendering_is_opt_in_and_its_resolution_has_a_default() {
         assert_eq!(Target::NeuralRendering.layer_default(), Some("off"));
         let nr = SETTINGS.iter().find(|s| s.key == "neural_rendering").unwrap();
         assert_eq!(nr.choices.all(), &[c("off", 0.0), c("on", 1.0), c(NR_FORCE, 2.0)]);
         assert_eq!(nr.env, Some("LARP_NEURAL_RENDERING"));
         let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
         assert_eq!(def.target, Target::NeuralRenderingScale);
-        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.target.layer_default(), Some("70%"));
+        assert!(lines(def.about, 74) <= 2, "{}", def.about);
         let steps: Vec<_> = def.choices.all().iter().map(|c| (c.text.to_owned(), (c.value * 100.0).round() as u32)).collect();
         assert_eq!(steps, (5..=20).map(|n| (format!("{}%", n * 5), n * 5)).collect::<Vec<_>>());
     }

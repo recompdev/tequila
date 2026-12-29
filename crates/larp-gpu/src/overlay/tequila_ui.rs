@@ -1404,9 +1404,10 @@ fn paint_settings_card(
                         84.0 * s,
                         23.0 * s,
                     );
-                    let (_, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
+                    let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
+                    // A value wider than its place grows to the left, away from the track.
                     canvas.draw_text(
-                        val_pill.x + val_pill.w * 0.5,
+                        val_pill.right() - val_pill.w.max(vw) * 0.5,
                         val_pill.center_y() - vh * 0.5,
                         FontStyle::Numeric,
                         12.0 * s,

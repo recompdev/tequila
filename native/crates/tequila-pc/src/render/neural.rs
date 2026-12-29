@@ -51,7 +51,10 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// The player chose Neural Rendering's "force on".
 static FORCE: AtomicBool = AtomicBool::new(false);
 /// How much of the picture's width and height the model works at (bits of a float).
-static PART: AtomicU32 = AtomicU32::new(1f32.to_bits());
+/// The part of the size it works at unless the player chose another. Above it the picture hardly comes closer to that of the whole size, while the cost
+/// goes on growing with the number of pixels.
+pub(crate) const USUAL_PART: f32 = 0.7;
+static PART: AtomicU32 = AtomicU32::new(USUAL_PART.to_bits());
 /// Counts how often it was switched: what was refused before is tried again.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// It takes no frame as things are (refused, or no NGX): nothing is copied for it.

@@ -115,6 +115,10 @@ impl Opt {
                 "renodx" => "RenoDX HDR".to_owned(),
                 _ => "Off".to_owned(),
             },
+            Some(i) if self.def.target == Target::NeuralRenderingScale => {
+                let text = self.def.choices[i].text;
+                larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"))
+            }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -3037,10 +3041,10 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_resolution_defaults_to_full() {
+    fn neural_rendering_resolution_defaults_to_70_percent() {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
         assert_eq!(def.key, "neural_rendering_scale");
-        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.target.layer_default(), Some("70%"));
         for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("60%", 0.6), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);

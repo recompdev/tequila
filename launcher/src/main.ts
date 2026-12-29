@@ -1330,9 +1330,10 @@ function formatSliderReadout(
     return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
   }
   if (key === 'neural_rendering_scale') {
-    const parsed = val === 'default' ? 100 : Number.parseInt(val, 10)
-    const percent = Number.isFinite(parsed) ? Math.min(100, Math.max(25, parsed)) : 100
-    return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
+    const parsed = val === 'default' ? 70 : Number.parseInt(val, 10)
+    const percent = Number.isFinite(parsed) ? Math.min(100, Math.max(25, parsed)) : 70
+    const name = { 50: 'Performance', 60: 'Balanced', 70: 'Quality' }[percent]
+    return { text: name ? `${percent}% ${t(name)}` : `${percent}%`, isDefault: percent === 70, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -6159,7 +6160,8 @@ function wireEvents(): void {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
       } else if (key === 'audio_volume' || key === 'neural_rendering_scale') {
-        saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
+        const usual = key === 'audio_volume' ? 20 : 14
+        saveTitleSetting(key, idx === usual ? 'default' : `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
     } else if (target.dataset.kbRange && bindingsState) {

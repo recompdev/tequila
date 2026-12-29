@@ -141,7 +141,7 @@ fn pick(index: usize) -> Pick {
 fn label(def: &Setting) -> &'static str {
     match def.key {
         "rr_preset" => "RR Preset",
-        // (A slider's value stands closer to its label.)
+        // (A slider's value stands closer to its label, and this one has a name too.)
         "neural_rendering_scale" => "NR Resolution",
         _ => def.label,
     }
@@ -209,9 +209,13 @@ fn text(o: &Shown, pick: Pick) -> String {
             _ => "Off",
         }.into();
     }
+    if target == Target::NeuralRenderingScale {
+        let part = pick.map_or(o.usual.as_str(), |i| o.def.choices[i].text);
+        return larp_game::settings::nr_scale_name(part).map_or_else(|| part.into(), |name| format!("{part} {name}"));
+    }
     match pick {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -863,9 +867,14 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let (first, last) = track_range(o.def);
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
+    let value_at = match o.def.target {
+        Target::FirstPersonFov => 21,
+        Target::NeuralRenderingScale => 18,
+        _ => 28,
+    };
     let spans = vec![
         span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text }),
-        span(if o.def.target == Target::FirstPersonFov { 21 } else { 28 }, text(o, value), Tone::Value),
+        span(value_at, text(o, value), Tone::Value),
         span(WHEN_AT, RESET, if value.is_some() { Tone::Text } else { Tone::Dim }),
         span(WHEN_AT + 10, "now", Tone::Now),
     ];

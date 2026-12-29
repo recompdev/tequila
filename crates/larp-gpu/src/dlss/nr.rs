@@ -96,7 +96,10 @@ const GIVE_UP_AFTER: u32 = 8;
 // Zero is off, one is waiting for the runtime check. Values above one
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// The scale until another is asked. Above it the picture hardly comes closer to that of the full
+/// size, while the cost goes on growing with the number of pixels.
+const USUAL_SCALE: f32 = 0.7;
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(USUAL_SCALE.to_bits());
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -353,7 +356,7 @@ pub(crate) fn epoch() -> u64 {
 pub fn ask_scale(scale: Option<f64>) {
     let bits = scale
         .filter(|v| v.is_finite())
-        .map_or(1.0, |v| nearest_scale(v as f32))
+        .map_or(USUAL_SCALE, |v| nearest_scale(v as f32))
         .to_bits();
     ASKED_SCALE.store(bits, Relaxed);
 }
@@ -3119,7 +3122,7 @@ mod tests {
     #[test]
     fn disabled_by_default_and_reset_does_not_request_guides() {
         assert!(!asked());
-        assert_eq!(scale(), 1.0);
+        assert_eq!(scale(), USUAL_SCALE);
         assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());

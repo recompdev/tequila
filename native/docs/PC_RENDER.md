@@ -965,6 +965,11 @@ The file of the same name that Darner's releases come with is refused by NGX, so
 looked for in the folders above, then in the game's folder beside `darner.exe` and in `dlss5-compat` there. The calls go through `tequila_nvngx.dll`, which
 the program has in it and writes beside itself. `LARP_DLSS5_DIRECT=0` leaves that file out.
 
+`neural_rendering_scale` is 25% to 100% of each side in 5% steps. The menus name three marks: 70% Quality (the default), 60% Balanced and 50%
+Performance. They come from still pictures of a street (day, dusk and night; six runs at 4K, one at 1440p) beside pictures at 100%: each mark down took
+0.5 to 0.8 ms less on an RTX 4090 at 4K and left about a tenth more of the model's effect different. Above 70% the picture hardly came closer to 100%
+(3.6 ms against 6.5 ms), and below 50% little time was won.
+
 `nr_intensity`, `nr_structure`, `nr_tone` (0% to 100% in 5% steps; default 100%, 100% and 0%) and `nr_skin` (the same, or `auto`, the
 default) are given to the model with each picture. They are in F10 with either version of the game and in the F1 **DLSS 5** tab; levels an
 older version kept in `dlss5.ini` go over to `settings.ini` at the first start.

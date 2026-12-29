@@ -454,14 +454,21 @@ fn the_resolution_of_dlss_5_is_a_slider_in_steps_of_5_percent() {
     m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
     m.scroll();
     m.show();
-    // The default is 100%, the right end of the track.
+    // The default is what the renderer takes, and its place is on the track.
+    let usual = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap();
+    let part = usual.choices.iter().find(|c| Some(c.text) == usual.target.layer_default()).unwrap().value;
+    assert_eq!(part as f32, crate::render::neural::USUAL_PART);
     press(&mut m, menu::CONFIRM);
     press(&mut m, menu::LEFT);
-    assert_eq!(pick(key), settings::named(key, "95%").unwrap());
+    assert_eq!(pick(key), settings::named(key, "65%").unwrap());
     press(&mut m, menu::BACK);
     assert_eq!(pick(key), None);
+    // Its marks have names that fit before the track, and exist among the steps.
+    let named: Vec<_> = usual.choices.iter().filter_map(|c| larp_game::settings::nr_scale_name(c.text).map(|name| (c.text, name))).collect();
+    assert_eq!(named, [("50%", "Performance"), ("60%", "Balanced"), ("70%", "Quality")]);
+    assert!(named.iter().all(|(text, name)| 18 + text.len() + 1 + name.len() <= usize::from(menu::VALUE_AT)));
     press(&mut m, menu::CONFIRM);
-    for _ in 0..8 {
+    for _ in 0..2 {
         press(&mut m, menu::LEFT);
     }
     press(&mut m, menu::CONFIRM);
