@@ -39,6 +39,8 @@ fast-bcpack = "=0.2.0"
 larp-opus = { path = "crates/larp-opus" }
 # Tequila's rules for the mods folder, the one the launcher uses too.
 larp-modman = { path = "../crates/larp-modman" }
+# What stands in the place it has at 16:9 on a wider picture; the classic version has it too.
+larp-wide = { path = "../crates/larp-wide" }
 
 
 # External crates

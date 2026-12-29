@@ -27,6 +27,8 @@ larp-ultrawide = { path = "crates/larp-ultrawide" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 larp-modman = { path = "crates/larp-modman" }
+# What stands in the place it has at 16:9 on a wider picture; the native version has it too.
+larp-wide = { path = "crates/larp-wide" }
 larp-recomp = { path = "crates/larp-recomp" }
 larp-archive = { path = "crates/larp-archive" }
 larp-pack = { path = "crates/larp-pack" }

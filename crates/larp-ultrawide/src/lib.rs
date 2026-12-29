@@ -4,7 +4,9 @@
 //! commit 2368fc4), vendored as a library
 //! with local changes for the options directory, image selection, VODKA's
 //! Resolution option and memory budgets, and outcome's pause map fix (b97f616).
-//! Its `dxgi.dll` proxy, Wine check and test pad are left out.
+//! Its `dxgi.dll` proxy, Wine check and test pad are left out, and so is its fix
+//! for the stretched pages ("LOAD SAVED GAME?"): `larp-wide` has those with all
+//! else that the title makes for 16:9.
 //!
 //! [`start`] reads (or creates) `uw-options.ini` in the given folder and
 //! starts the in-memory patcher, which waits for the title image to be mapped.

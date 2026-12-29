@@ -78,6 +78,7 @@ mod water_order;
 mod weather;
 mod weathers;
 pub mod wide;
+pub mod wide_interface;
 
 pub use small::leave_out_levels;
 

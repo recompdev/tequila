@@ -371,7 +371,9 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::OutputSize { .. } | Target::HudPlacement => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -510,6 +512,8 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        // (Asked for once, before the title runs: [`hud_at_the_edges`].)
+        Target::HudPlacement => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -554,6 +558,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
+        | Target::HudPlacement
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -842,6 +847,14 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// (`high`; medium on the Series X, low on the Series S).
 const TREES_ABOVE: f64 = 2.0;
 
+/// Whether this run has the HUD and the menus at the edges of a picture wider than 16:9, and not in
+/// its 16:9 middle: for `apps/larp`'s `wide_interface`, before the title runs.
+pub fn hud_at_the_edges() -> bool {
+    let guard = state();
+    let at = |s: &State| s.opts.iter().find(|o| o.def.target == Target::HudPlacement).and_then(Opt::written);
+    guard.as_ref().and_then(at) == Some(1.0)
+}
+
 /// Whether this run's settings ask for better trees than the title's own: for
 /// `apps/larp`'s patch before the title runs, without which they vanish.
 pub fn trees_asked() -> bool {
@@ -1043,6 +1056,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts => None,
         }
@@ -1092,6 +1106,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts => {}
         }

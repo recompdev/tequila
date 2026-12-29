@@ -33,6 +33,7 @@ mod tree_quality;
 mod vehfree;
 mod vehlock;
 mod weather;
+mod wide_interface;
 
 use std::path::PathBuf;
 

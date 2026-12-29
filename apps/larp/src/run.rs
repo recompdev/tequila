@@ -181,7 +181,13 @@ pub fn run(
         // SAFETY: load finished TLS redirection and clzero patching. This
         // thread exclusively owns the mapped image until the hooks below.
         unsafe { larp_ultrawide::apply_now(image.base()) }.context("applying ultrawide patches")?;
-        larp_ultrawide::settle();
+        if larp_ultrawide::settle()
+            && hash.as_str() == larp_wide::PROGRAM
+            && let Some(target) = crate::mods::ultrawide_target()
+        {
+            // SAFETY: as above, and the patches for this picture are in.
+            unsafe { crate::wide_interface::install(image.base(), target.output, target.ui) };
+        }
     }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
