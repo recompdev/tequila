@@ -11,6 +11,16 @@
 //! doubles or triples the smooth dither crossfade without altering `0x0615_a2c4`
 //! or the CPU's LOD masks. Set `LARP_TREE_FADE=0` (or `5` / `off`) to keep the
 //! stock 5 m fade, or `LARP_TREE_FADE=15` for 15 m.
+//!
+//! **And the next change behind it**, from the flat imposter to the far model of a whole group of
+//! trees: its length is the title's setting `imposter.trees.SLODFadeLength`, read once at the start.
+//! The answer is given back [`far_times`] as long (`LARP_TREE_FAR_FADE`: 2 unset, `4`, `0` or `1` for
+//! the title's own). The change begins nearer and ends where the title ends it, so nothing is drawn
+//! farther away than before. From larp-more-better's pull request 1128 by brunofgmag, whose hook is
+//! VODKA's by 0xcreate0 (8cfadee4), both GPL-3.0. That pull request also makes the first change longer,
+//! in the programs that sort trees; here the load above has done that already.
+
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// The title build the offsets are of (retail 1.0.2.1).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -28,6 +38,62 @@ const FIFTEEN: usize = 0x0615_b980;
 const PATCH_10M: [u8; 9] = [0xc5, 0xfa, 0x10, 0x05, 0xf0, 0x5a, 0xbb, 0x02, 0x90];
 /// `vmovss xmm0, dword ptr [rip + (FIFTEEN - (LOAD + 8))]; nop`
 const PATCH_15M: [u8; 9] = [0xc5, 0xfa, 0x10, 0x05, 0xa0, 0x78, 0xbb, 0x02, 0x90];
+
+/// The title's getter of a setting by the hash of its name, with what stands where nobody set it.
+const GET: usize = 0x0501_aca0;
+const GET_HEAD: [u8; 13] = [0x56, 0x48, 0x83, 0xec, 0x30, 0x89, 0xce, 0xc5, 0xfa, 0x11, 0x4c, 0x24, 0x2c];
+/// `push rsi; sub rsp, 30h`: what the detour takes of it.
+const GET_DISPLACED: usize = 5;
+/// `imposter.trees.SLODFadeLength`.
+const FAR_FADE_LENGTH: u32 = 0xa810_0a50;
+
+static GET_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// The bits of how many times as long the far change is.
+static FAR_TIMES: AtomicU32 = AtomicU32::new(1f32.to_bits());
+
+/// What `LARP_TREE_FAR_FADE` asks for.
+fn far_times(raw: Option<&str>) -> f32 {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "1" | "off" | "false" | "no" | "stock") => 1.0,
+        Some("4") => 4.0,
+        _ => 2.0,
+    }
+}
+
+/// In the place of the title's getter: every setting as it is but the one.
+extern "system" fn get(name: u32, default: f32) -> f32 {
+    // SAFETY: the title's own function, set before this one was put in its place.
+    let original: extern "system" fn(u32, f32) -> f32 = unsafe { std::mem::transmute(GET_ORIGINAL.load(Ordering::Acquire)) };
+    let value = original(name, default);
+    if name != FAR_FADE_LENGTH {
+        return value;
+    }
+    let given = value * f32::from_bits(FAR_TIMES.load(Ordering::Relaxed));
+    tracing::info!("trees: the change from flat to far trees takes {given} m, not {value} (LARP_TREE_FAR_FADE=0 for the title's own)");
+    given
+}
+
+/// Makes the change from flat to far trees longer.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_far(base: usize) {
+    let times = far_times(std::env::var("LARP_TREE_FAR_FADE").ok().as_deref());
+    if times == 1.0 {
+        tracing::info!("trees: the change from flat to far trees is the title's own (LARP_TREE_FAR_FADE)");
+        return;
+    }
+    // SAFETY: the caller's: a mapped image that reaches past it.
+    if unsafe { !matches(base + GET, &GET_HEAD) } {
+        tracing::warn!("trees: the title's getter of settings is not where it should be; the change from flat to far trees stays as it is");
+        return;
+    }
+    FAR_TIMES.store(times.to_bits(), Ordering::Relaxed);
+    // SAFETY: whole instructions of a function that nothing runs yet, compared above; ours takes the same.
+    if let Err(why) = unsafe { larp_loader::detour(base + GET, &GET_HEAD[..GET_DISPLACED], &[], get as *const () as usize, &GET_ORIGINAL) } {
+        tracing::warn!("trees: the change from flat to far trees stays as it is: {why}");
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fade {
@@ -89,6 +155,10 @@ unsafe fn matches(at: usize, expected: &[u8]) -> bool {
 /// `base` must be the mapped image of the build `hash`, with no title code
 /// running yet.
 pub(super) unsafe fn install(hash: &str, base: usize) -> bool {
+    if supported(hash) {
+        // SAFETY: the caller's.
+        unsafe { install_far(base) };
+    }
     let Some(fade) = choice(std::env::var("LARP_TREE_FADE").ok().as_deref()) else {
         tracing::info!("trees: imposter fade kept at stock 5 m (LARP_TREE_FADE)");
         return false;
@@ -132,6 +202,13 @@ unsafe fn install_at(base: usize, fade: Fade) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_no_leaves_the_far_change_alone() {
+        for (raw, times) in [(None, 2.0), (Some(""), 2.0), (Some("2"), 2.0), (Some(" 4 "), 4.0), (Some("0"), 1.0), (Some("off"), 1.0), (Some("1"), 1.0)] {
+            assert_eq!(far_times(raw), times, "{raw:?}");
+        }
+    }
 
     #[test]
     fn choice_parses_default_and_overrides() {
