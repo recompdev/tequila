@@ -197,7 +197,9 @@ impl Word {
             return over(0);
         }
         // (Going to sleep and being woken takes longer than what is left of many of these waits.)
-        for _ in 0..64 {
+        static PROBES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let probes = *PROBES.get_or_init(|| if std::thread::available_parallelism().is_ok_and(|p| p.get() <= 4) { 8 } else { 64 });
+        for _ in 0..probes {
             std::hint::spin_loop();
             if there(word.load(Acquire)) {
                 return over(1);

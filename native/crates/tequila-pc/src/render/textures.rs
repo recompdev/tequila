@@ -767,6 +767,8 @@ impl Copies {
         let work = move || {
             let budget = || Self::budget(limit::pressure(), card::short());
             let mut held = 0;
+            // Worker-local history. No prediction bookkeeping on the recording thread.
+            let mut history = VecDeque::<(D3D12_RESOURCE_DESC1, Instant)>::with_capacity(32);
             loop {
                 let request = if held == 0 {
                     receive.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -788,13 +790,23 @@ impl Copies {
                 }
                 drop(gone);
                 let Ok((desc, bytes)) = request else { continue };
-                let (_, casts) = cast_formats(desc.Format.0 as u32, false, share_casts, false);
+                // Ramp the reserve from one to three fresh resources only during bursts.
+                // A cold shape must not evict more frequently streamed formats.
+                let now = Instant::now();
+                while history.front().is_some_and(|(_, t)| now.duration_since(*t) >= Duration::from_secs(2)) {
+                    history.pop_front();
+                }
+                let target = 1 + history.iter().rev().filter(|(d, _)| *d == desc).take(2).count();
+                if history.len() == 32 { history.pop_front(); }
+                history.push_back((desc, now));
+                let mut cast_list = None;
                 // One producer. Other threads can only take from the reserve while the driver works.
                 while held + bytes <= limit && held + bytes <= budget() {
-                    if pool.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.desc == desc).count() >= 3 {
+                    if pool.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| s.desc == desc).take(target).count() >= target {
                         break;
                     }
-                    let resource = match committed(&device, &desc, &casts, None, true) {
+                    let casts = cast_list.get_or_insert_with(|| cast_formats(desc.Format.0 as u32, false, share_casts, false).1);
+                    let resource = match committed(&device, &desc, casts, None, true) {
                         Ok(Some(resource)) => resource,
                         other => {
                             tracing::warn!("PC renderer: could not make a copy destination ahead: {other:?}");
@@ -2534,7 +2546,7 @@ mod tests {
             drop(copies.requests.take());
             copies.worker.take().unwrap().join().unwrap();
             let ready = copies.ready.lock().unwrap();
-            assert_eq!(ready.len(), 3);
+            assert_eq!(ready.len(), 1);
             assert!(ready.iter().all(|s| s.bytes == first.bytes() && s.resource != first.resource));
             assert!(copies.take(&ready[0].desc).is_none(), "a busy reserve must fall through immediately");
             let mut other = ready[0].desc;
@@ -2554,7 +2566,7 @@ mod tests {
             let queried = !all.opt2 && super::super::files::stream_opt();
             assert_eq!(all.cards.sizes.hits.load(Relaxed) - before, u64::from(queried));
             assert_eq!(copies.hits.load(Relaxed), 1);
-            assert_eq!(copies.ready.lock().unwrap().len(), 2);
+            assert!(copies.ready.lock().unwrap().is_empty());
             copies.release();
             assert!(copies.ready.lock().unwrap().is_empty());
         }

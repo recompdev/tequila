@@ -3378,7 +3378,23 @@ impl Recorder {
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
+    #[inline]
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        // Keep the common transient-table hit in the caller. Never memoize
+        // persistent slots: their contents can be rewritten between draws.
+        let table = &self.tables[n][i];
+        if table.run == NONE {
+            let Some(cell) = table.cells.get(entry as usize) else { return NULL };
+            if cell.known && cell.slot != NONE {
+                return cell.slot;
+            }
+        }
+        // SAFETY: same record lifetime as the caller, only the original miss
+        // path may allocate a descriptor or populate the cell.
+        unsafe { self.materialize_slot(n, i, entry) }
+    }
+
+    unsafe fn materialize_slot(&mut self, n: usize, i: usize, entry: u32) -> u32 {
         let t = &self.tables[n][i];
         if self.r.views.optimize() && t.run != NONE {
             return t.place(entry).map_or(NULL, |place| self.r.views.of(place));
@@ -3452,6 +3468,13 @@ impl Recorder {
 
     /// The same, and how many there are, if they are constants (else 0).
     unsafe fn constants_of(&mut self, n: usize, i: usize, entry: u32) -> (u64, u32) {
+        let table = &self.tables[n][i];
+        if table.run == NONE {
+            let Some(cell) = table.cells.get(entry as usize) else { return (0, 0) };
+            if cell.known && (cell.va != 0 || cell.slot != NONE) {
+                return (cell.va, cell.size);
+            }
+        }
         // SAFETY: the caller's.
         unsafe {
             let c = self.cell(n, i, entry);
