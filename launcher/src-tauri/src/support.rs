@@ -669,6 +669,12 @@ fn native_section(config: &Config, logs: &Path) -> Option<String> {
     Some(s)
 }
 
+fn looks_windows_abs(value: &str) -> bool {
+    let b = value.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || value.starts_with(r"\\")
+}
+
 fn write_env(s: &mut String, env: &[(String, String)], empty: &str) {
     if env.is_empty() {
         let _ = writeln!(s, "{empty}");
@@ -678,6 +684,12 @@ fn write_env(s: &mut String, env: &[(String, String)], empty: &str) {
             REDACTED.to_owned()
         } else if Path::new(value).is_absolute() {
             file_name_only(Path::new(value))
+        } else if looks_windows_abs(value) {
+            let last = value
+                .rsplit(['\\', '/'])
+                .find(|part| !part.is_empty())
+                .unwrap_or("");
+            if last.is_empty() { "<path>".to_owned() } else { format!(r"<path>\{last}") }
         } else {
             value.clone()
         };

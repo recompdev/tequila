@@ -374,6 +374,7 @@ fn in_use(path: &Path) -> bool {
     fs::File::open(path).is_err_and(|e: io::Error| cfg!(windows) && e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
+#[allow(unused_imports)]
 pub use sys::{Game, at_work, free, game, helpers_of, is_helper_process, is_native_process, running};
 
 #[cfg(windows)]
@@ -639,7 +640,107 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        process::ExitStatus,
+    };
+
+    use crate::platform::linux::procs;
+
+    pub struct Game {
+        pub pid: u32,
+    }
+
+    impl Game {
+        pub fn ended(&self) -> io::Result<Option<ExitStatus>> {
+            if procs::is_alive(self.pid) {
+                Ok(None)
+            } else {
+                Ok(Some(std::os::unix::process::ExitStatusExt::from_raw(0)))
+            }
+        }
+
+        pub fn stop(&self) -> io::Result<()> {
+            procs::stop_process(self.pid)
+        }
+    }
+
+    pub fn program(pid: u32) -> Option<PathBuf> {
+        procs::program_path(pid)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_native_process(pid: u32) -> bool {
+        program(pid).is_some_and(|p| super::is_program(&p))
+    }
+
+    #[allow(dead_code)]
+    pub fn is_helper_process(pid: u32) -> bool {
+        program(pid).is_some_and(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(super::MAKER))
+        })
+    }
+
+    pub fn game(of: Option<&Path>) -> Option<Game> {
+        let want = of.and_then(|dir| std::fs::canonicalize(dir).ok().or_else(|| Some(dir.to_owned())));
+        for pid in procs::all_pids() {
+            let Some(prog) = program(pid) else { continue };
+            if !super::is_program(&prog) {
+                continue;
+            }
+            if let Some(ref folder) = want {
+                let Some(parent) = prog.parent() else { continue };
+                let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_owned());
+                if &canon != folder {
+                    continue;
+                }
+            }
+            return Some(Game { pid });
+        }
+        None
+    }
+
+    pub fn running() -> bool {
+        game(None).is_some()
+    }
+
+    pub fn at_work(folder: &Path) -> bool {
+        let lock = folder.join(super::LATER_LOCK);
+        if !lock.is_file() {
+            return false;
+        }
+        let target = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
+        procs::all_pids().into_iter().any(|pid| {
+            program(pid).is_some_and(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(super::MAKER))
+                    && p.parent()
+                        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_owned()))
+                        .as_ref()
+                        == Some(&target)
+            })
+        })
+    }
+
+    pub fn helpers_of(pid: u32) -> Vec<Game> {
+        procs::descendants_of(pid)
+            .into_iter()
+            .map(|pid| Game { pid })
+            .collect()
+    }
+
+    pub fn free(folder: &Path) -> Option<u64> {
+        crate::platform::linux::free_bytes(folder)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
     use std::{
         io,

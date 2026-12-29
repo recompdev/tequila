@@ -18,11 +18,7 @@ mod mods;
 mod native;
 mod pcinfo;
 mod pcsetup;
-#[cfg(windows)]
-mod platform {
-    pub(crate) mod windows;
-    pub(crate) use windows::dll_search;
-}
+mod platform;
 mod players;
 
 #[cfg(not(test))]
@@ -168,14 +164,7 @@ fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
             let template = "[\n  {\n    \"name\": \"Example District\",\n    \"parent\": \"Vice City\",\n    \"rect\": [-500.0, -500.0, 500.0, 500.0]\n  }\n]\n";
             fs::write(&path, template).context("Creating discord-regions.json")?;
         }
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(format!("/select,{}", path.display()))
-            .spawn()
-            .context("Opening discord-regions.json")?;
+        platform::show_in_folder(&path).context("Opening discord-regions.json")?;
         Ok(())
     })())
 }
@@ -718,14 +707,7 @@ fn open_link(name: String) -> Reply<()> {
             .find(|(key, _)| *key == name)
             .map(|(_, url)| *url)
             .context("Unknown link")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(url)
-            .spawn()
-            .context("Opening the link in your browser")?;
+        platform::open_url(url).context("Opening the link in your browser")?;
         Ok(())
     })())
 }
@@ -740,14 +722,7 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(logs)
-            .spawn()
-            .context("Opening the logs folder")?;
+        platform::open_folder(&logs).context("Opening the logs folder")?;
         Ok(())
     })())
 }
@@ -976,14 +951,17 @@ fn main() {
         .setup(move |app| {
             updater::recover_installation()?;
             updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
+            #[cfg(windows)]
+            let user_data = Some(Path::new("F:/UserData")).filter(|p| p.is_dir());
+            #[cfg(not(windows))]
+            let user_data: Option<&Path> = None;
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| portable_directory(dir));
             let base = if let Some(dir) = portable {
                 dir
-            } else if user_data.is_dir() {
+            } else if let Some(user_data) = user_data {
                 user_data.join("tequila-launcher")
             } else {
                 app.path().app_config_dir()?

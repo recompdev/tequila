@@ -264,6 +264,89 @@ jobs:
           retention-days: 1
           path: launcher/src-tauri/target/release/tequila-launcher.exe
 
+  build-launcher-linux:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set the version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          python3 scripts/set-version.py "$RELEASE_TAG"
+
+      - name: Install Linux Tauri dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rust cache (launcher-linux)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "launcher/src-tauri"
+          cache-on-failure: true
+          save-if: "true"
+
+      - name: Build launcher web UI
+        shell: bash
+        working-directory: launcher
+        env:
+          COREPACK_ENABLE_AUTO_PIN: '0'
+        run: |
+          pnpm install --frozen-lockfile --config.strict-dep-builds=false
+          pnpm run build
+
+      - name: Build Linux launcher executable
+        shell: bash
+        env:
+          BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_WORKSPACE"
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=$HOME=~" \
+            "--remap-path-prefix=$repo=tequila" \
+            "--remap-path-prefix=$rustup_home=rustup" \
+            "--remap-path-prefix=$cargo_home=cargo")"
+          export TEQUILA_BUILD_ID="$BUILD_ID"
+          test -n "$TEQUILA_BUILD_ID"
+          cd launcher/src-tauri
+          cargo build --release --locked
+          cp target/release/tequila-launcher target/release/tequila-launcher-linux-x86_64
+          chmod 0755 target/release/tequila-launcher-linux-x86_64
+
+      - name: Upload Linux launcher binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-linux-bin
+          if-no-files-found: error
+          retention-days: 1
+          path: launcher/src-tauri/target/release/tequila-launcher-linux-x86_64
+
   build-classic:
     needs: [prepare, build-native]
     runs-on: windows-latest
@@ -439,7 +522,7 @@ jobs:
             D3D12
 
   package-and-release:
-    needs: [prepare, build-native, build-classic, build-launcher]
+    needs: [prepare, build-native, build-classic, build-launcher, build-launcher-linux]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -463,6 +546,12 @@ jobs:
         with:
           name: launcher-bin
           path: target/launcher/release
+
+      - name: Download Linux launcher binary
+        uses: actions/download-artifact@v4
+        with:
+          name: launcher-linux-bin
+          path: target/launcher-linux/release
 
       - name: Download classic binaries, shaders, and Agility SDK
         uses: actions/download-artifact@v4
@@ -513,13 +602,23 @@ jobs:
 
           $zip = 'dist\tequila-win64.zip'
           $sums = 'dist\SHA256SUMS.txt'
+          $linuxBin = 'dist\tequila-launcher-linux-x86_64'
           if (-not (Test-Path $zip) -or -not (Test-Path $sums)) {
             throw "Missing release artifacts in dist\."
           }
+          $linuxSrc = 'target\launcher-linux\release\tequila-launcher-linux-x86_64'
+          $releaseAssets = @($zip)
+          if (Test-Path -LiteralPath $linuxSrc -PathType Leaf) {
+            Copy-Item -Force $linuxSrc $linuxBin
+            $linuxHash = (Get-FileHash -LiteralPath $linuxBin -Algorithm SHA256).Hash.ToLowerInvariant()
+            Add-Content -Path $sums -Value "$linuxHash  tequila-launcher-linux-x86_64" -Encoding UTF8
+            $releaseAssets += $linuxBin
+          }
+          $releaseAssets += $sums
 
           # A tag that is there already is somebody's release: it is never replaced.
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) { throw "There is a release $tag already. Choose the next version." }
           $kind = if ($tag.Contains('-')) { '--prerelease' } else { '--latest' }
-          gh release create $tag $zip $sums --target $env:COMMIT_SHA --title $tag --notes-file $notesFile $kind
+          gh release create $tag @releaseAssets --target $env:COMMIT_SHA --title $tag --notes-file $notesFile $kind
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE." }

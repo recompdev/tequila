@@ -231,7 +231,12 @@ fn hybrid() -> Option<bool> {
     (!classes.is_empty()).then(|| classes.len() > 1)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn hybrid() -> Option<bool> {
+    crate::platform::linux::cpu_hybrid()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn hybrid() -> Option<bool> {
     None
 }

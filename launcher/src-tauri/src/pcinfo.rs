@@ -96,7 +96,20 @@ mod system {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod system {
+    pub fn commit() -> Option<(u64, u64)> {
+        crate::platform::linux::commit_mib()
+    }
+    pub fn wine() -> Option<String> {
+        crate::platform::linux::runner::detected_runner_label()
+    }
+    pub fn upload_heaps() -> Option<bool> {
+        crate::platform::linux::gpu::detect_gpus().primary.and_then(|g| g.rebar)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod system {
     pub fn commit() -> Option<(u64, u64)> {
         None
@@ -119,7 +132,8 @@ pub fn look(hardware: &Hardware, cache: &Path) -> Pc {
     let mib = |bytes: u64| bytes >> 20;
     let vram_mib = hardware.vram_bytes.map(|bytes| mib(bytes as u64));
     // (Asked for memory alone: the full list has the card's serial number.)
-    let bar1_mib = (facts.vendor == 0x10de).then(|| bar1(&pcsetup::run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])?)).flatten();
+    let smi = if cfg!(windows) { "nvidia-smi.exe" } else { "nvidia-smi" };
+    let bar1_mib = (facts.vendor == 0x10de).then(|| bar1(&pcsetup::run(smi, &["-q", "-d", "MEMORY"])?)).flatten();
     let commit = system::commit();
     Pc {
         gpu: hardware.gpu.clone(),

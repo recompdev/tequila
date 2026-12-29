@@ -140,6 +140,7 @@ pub struct Runner {
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
     let mut command = Command::new(path);
     #[cfg(windows)]
     {
@@ -298,6 +299,9 @@ fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
 /// `VK` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
 fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+    if !cfg!(windows) {
+        return;
+    }
     let is_nvidia = crate::hardware::detect()
         .gpu
         .is_some_and(|gpu| gpu.to_ascii_lowercase().contains("nvidia"));
@@ -1758,6 +1762,8 @@ impl Runner {
                 first.arg("nvprofile");
             }
         };
+        #[cfg(target_os = "linux")]
+        let first = crate::platform::linux::runner::wrap_windows_command(&first, root, config)?;
         let report = self.execute(first, follow, output)?;
         if kind == Kind::Profile
             && report.exit.code() == Some(2)
@@ -1792,6 +1798,8 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .args(prepare_args(&config.launch.prepare_mode));
+            #[cfg(target_os = "linux")]
+            let fallback = crate::platform::linux::runner::wrap_windows_command(&fallback, root, config)?;
             let mut report = self.execute(fallback, None, output)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -2574,7 +2582,10 @@ mod tests {
     fn what_the_native_log_says_decides_the_message() {
         let mut lost = Findings::default();
         lost.read_native("ERROR host GPU device removed; the card's device is gone: hung");
+        #[cfg(windows)]
         let exit = command("cmd.exe").args(["/c", "exit 1"]).status().unwrap();
+        #[cfg(not(windows))]
+        let exit = command("sh").args(["-c", "exit 1"]).status().unwrap();
         let report = lost.report(exit);
         assert!(diagnose_exit(Kind::Play, &report, Path::new("x"), Path::new(""), true).contains("stopped answering"));
         let mut cannot = Findings::default();

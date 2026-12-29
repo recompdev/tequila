@@ -255,15 +255,15 @@ impl RpcStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PresencePayload {
+pub(crate) struct PresencePayload {
     details: String,
     state: String,
     started_at: u64,
-    pid: u32,
+    pub(crate) pid: u32,
 }
 
 impl PresencePayload {
-    fn to_activity_json(&self, large_image: &str, large_text: &str) -> Value {
+    pub(crate) fn to_activity_json(&self, large_image: &str, large_text: &str) -> Value {
         json!({
             "type": 0,
             "details": truncate_discord(&self.details),
@@ -1037,7 +1037,12 @@ mod ipc {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod ipc {
+    pub use crate::platform::linux::discord::Client;
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod ipc {
     use super::PresencePayload;
     pub struct Client;

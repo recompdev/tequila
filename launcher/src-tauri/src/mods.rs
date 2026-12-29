@@ -151,17 +151,88 @@ struct Provided {
     folders: Vec<PathBuf>,
 }
 
+#[cfg(not(windows))]
+const WINE_SYSTEM_DLLS: &[&str] = &[
+    "advapi32.dll",
+    "avrt.dll",
+    "bcrypt.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "crypt32.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "d3dcompiler_47.dll",
+    "dbghelp.dll",
+    "dinput8.dll",
+    "dwmapi.dll",
+    "dxgi.dll",
+    "gdi32.dll",
+    "hid.dll",
+    "imm32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "mmdevapi.dll",
+    "msvcp140.dll",
+    "msvcrt.dll",
+    "netapi32.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "opengl32.dll",
+    "powrprof.dll",
+    "psapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ucrtbase.dll",
+    "user32.dll",
+    "userenv.dll",
+    "uxtheme.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "version.dll",
+    "winhttp.dll",
+    "wininet.dll",
+    "winmm.dll",
+    "wintrust.dll",
+    "ws2_32.dll",
+    "xinput1_3.dll",
+    "xinput1_4.dll",
+    "xinput9_1_0.dll",
+];
+
 impl Provided {
     fn has(&self, dll: &str) -> bool {
         let dll = dll.to_lowercase();
         // Names that Windows maps to its own DLLs; there is no such file.
-        dll.starts_with("api-ms-")
+        if dll.starts_with("api-ms-")
             || dll.starts_with("ext-ms-")
             || self.mods.contains(&dll)
-            || self
-                .folders
-                .iter()
-                .any(|folder| folder.join(&dll).is_file())
+        {
+            return true;
+        }
+        #[cfg(not(windows))]
+        if WINE_SYSTEM_DLLS.binary_search(&dll.as_str()).is_ok() {
+            return true;
+        }
+        self.folders.iter().any(|folder| {
+            if folder.join(&dll).is_file() {
+                return true;
+            }
+            #[cfg(not(windows))]
+            if let Ok(entries) = fs::read_dir(folder) {
+                return entries.flatten().any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&dll))
+                        && e.path().is_file()
+                });
+            }
+            false
+        })
     }
 }
 
@@ -292,14 +363,7 @@ pub fn set_mods_off(config: Config, off: bool) -> Reply<ModList> {
 pub fn open_mods_folder(config: Config) -> Reply<()> {
     reply((|| {
         let dir = folder_to_open(&config)?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(dir)
-            .spawn()
-            .context("Opening the mods folder")?;
+        crate::platform::open_folder(&dir).context("Opening the mods folder")?;
         Ok(())
     })())
 }

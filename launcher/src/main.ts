@@ -73,6 +73,7 @@ import type {
   AudioOutput,
   DiscordRpcStatus,
   Hardware,
+  LinuxRunnerConfig,
   LiveTelemetry,
   LogFilter,
   LogLine,
@@ -363,6 +364,17 @@ function frameGenerationOptions(): SegmentedOption[] {
 
 function larpRootDir(): string {
   return config.paths.larpExe.replace(/[\\/][^\\/]+$/, '')
+}
+
+function isLinuxHost(): boolean {
+  if (hardware?.os) return hardware.os.toLowerCase().includes('linux')
+  return typeof navigator !== 'undefined' && navigator.platform.toLowerCase().includes('linux')
+}
+
+function joinHostPath(root: string, sub: string): string {
+  if (!sub) return root
+  const sep = root.includes('/') && !root.includes('\\') ? '/' : '\\'
+  return `${root.replace(/[\\/]+$/, '')}${sep}${sub.replace(/^[\\/]+/, '')}`
 }
 
 function isBusyProcess(): boolean {
@@ -2567,6 +2579,72 @@ function getDiscordConfig(): DiscordRpcConfig {
   return config.discord
 }
 
+function getLinuxConfig(): LinuxRunnerConfig {
+  if (!config.linux) {
+    config.linux = { runner: 'auto', protonPath: '', winePrefix: '' }
+  }
+  return config.linux
+}
+
+function renderLinuxRunnerSection(): string {
+  if (!isLinuxHost()) return ''
+  const lx = getLinuxConfig()
+  const runner = (lx.runner || 'auto').toLowerCase()
+  const choices: [string, string][] = [
+    ['auto', 'Auto'],
+    ['proton', 'Proton (umu-run)'],
+    ['wine', 'Wine'],
+  ]
+  return `
+      <div class="adv-section" id="linux-runner-section">
+        <h3 class="adv-section-title">Linux Runner (Proton / Wine)</h3>
+        <div class="flat-rows">
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Compatibility Runner</span>
+              </div>
+              <p class="setting-desc">Chooses how <code>tequila.exe</code> is launched on Linux. Auto prefers Proton via <code>umu-run</code> and falls back to Wine with vkd3d-proton and DXVK.</p>
+            </div>
+            <div class="setting-control-cell">
+              <div class="segmented" role="radiogroup" aria-label="Compatibility Runner">${choices
+                .map(
+                  ([val, label]) =>
+                    `<button type="button" class="seg-btn" data-linux-runner="${val}" aria-pressed="${runner === val}">${esc(label)}</button>`,
+                )
+                .join('')}</div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Proton Directory (optional)</span>
+              </div>
+              <p class="setting-desc">Override <code>PROTONPATH</code> (folder containing the <code>proton</code> script). Leave empty to auto-detect GE-Proton or Proton Experimental.</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;">
+              <input id="linux-proton-path" class="input" type="text" data-linux="protonPath" value="${esc(lx.protonPath)}" placeholder="Auto-detect" spellcheck="false" style="width:240px;">
+              <button type="button" class="btn sm" data-pick-linux="protonPath">Browse</button>
+              ${lx.protonPath ? `<button type="button" class="btn sm ghost" data-clear-linux="protonPath" aria-label="Clear Proton path">${icons.close}</button>` : ''}
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Wine Prefix (optional)</span>
+              </div>
+              <p class="setting-desc">Override <code>WINEPREFIX</code>. Leave empty to use the default prefix under <code>~/.local/share/tequila/</code>.</p>
+            </div>
+            <div class="setting-control-cell" style="display:flex;gap:8px;align-items:center;">
+              <input id="linux-wine-prefix" class="input" type="text" data-linux="winePrefix" value="${esc(lx.winePrefix)}" placeholder="Default (~/.local/share/tequila/…)" spellcheck="false" style="width:240px;">
+              <button type="button" class="btn sm" data-pick-linux="winePrefix">Browse</button>
+              ${lx.winePrefix ? `<button type="button" class="btn sm ghost" data-clear-linux="winePrefix" aria-label="Clear Wine prefix">${icons.close}</button>` : ''}
+            </div>
+          </div>
+        </div>
+      </div>`
+}
+
 function renderDiscordRpcStatusText(status?: DiscordRpcStatus): string {
   if (!status) return 'Starting…'
   const parts: string[] = [status.message]
@@ -3099,11 +3177,12 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
       </div>
       ${renderAppearanceSection()}
       ${renderDiscordRpcSection()}
+      ${renderLinuxRunnerSection()}
       <div class="adv-section">
-        <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
+        <h3 class="adv-section-title">${isLinuxHost() ? 'Paths &amp; Migration' : 'Paths &amp; Driver Profile'}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
+          ${isLinuxHost() ? '' : `<div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">NVIDIA Driver Shader Profile</span>
@@ -3113,7 +3192,7 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
-          </div>
+          </div>`}
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
@@ -3347,7 +3426,7 @@ function refreshSettingsViewPreservingFocus(): void {
 function runtimeFolderFor(pkg: Package): string {
   const root = larpRootDir()
   if (!root) return ''
-  return pkg.folder ? `${root}\\${pkg.folder}` : root
+  return pkg.folder ? joinHostPath(root, pkg.folder) : root
 }
 
 function renderRuntimeBadgeHtml(status: string): string {
@@ -4377,7 +4456,7 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
   const root = larpRootDir()
   if (!root) return
   const pkg = packages.find(p => p.id === pkgId)
-  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? `${root}\\${pkg.folder}` : root
+  const targetDir = pkg && pkg.status !== 'Missing' && pkg.folder ? joinHostPath(root, pkg.folder) : root
   try {
     await open({
       title: pkg ? `${pkg.title} — ${targetDir}` : `Runtime Directory — ${root}`,
@@ -6018,6 +6097,34 @@ function wireEvents(): void {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
         await changePath(button.dataset.clearPath as keyof Paths | 'mfgUnlocker', '')
+      } else if (button.dataset.linuxRunner) {
+        const lx = getLinuxConfig()
+        lx.runner = button.dataset.linuxRunner
+        await saveConfig(`Linux runner: ${lx.runner}`)
+        drawSettingsTabContent()
+        scheduleSetupRefresh()
+      } else if (button.dataset.pickLinux) {
+        const key = button.dataset.pickLinux as 'protonPath' | 'winePrefix'
+        const lx = getLinuxConfig()
+        const picked = await open({
+          title: key === 'protonPath' ? 'Select Proton Directory' : 'Select Wine Prefix Directory',
+          directory: true,
+          multiple: false,
+          defaultPath: lx[key] || undefined,
+        })
+        if (typeof picked === 'string' && picked) {
+          lx[key] = picked
+          await saveConfig('Linux runner')
+          drawSettingsTabContent()
+          scheduleSetupRefresh()
+        }
+      } else if (button.dataset.clearLinux) {
+        const key = button.dataset.clearLinux as 'protonPath' | 'winePrefix'
+        const lx = getLinuxConfig()
+        lx[key] = ''
+        await saveConfig('Linux runner')
+        drawSettingsTabContent()
+        scheduleSetupRefresh()
       } else if (button.dataset.process) {
         await launchProcess(button.dataset.process as ProcessKind)
       } else if (button.dataset.runtime) {
@@ -6088,6 +6195,16 @@ function wireEvents(): void {
         dc[key] = (target as HTMLInputElement).checked
       }
       void saveConfig('Discord RPC').catch(err => setNotice(String(err), true))
+    } else if (target.dataset.linux) {
+      const key = target.dataset.linux as 'protonPath' | 'winePrefix'
+      const lx = getLinuxConfig()
+      lx[key] = target.value.trim()
+      void saveConfig('Linux runner')
+        .then(() => {
+          drawSettingsTabContent()
+          scheduleSetupRefresh()
+        })
+        .catch(err => setNotice(String(err), true))
     } else if (target.dataset.tequilaOpt) {
       const key = target.dataset.tequilaOpt as keyof TequilaImportOptions
       tequilaOptions = { ...tequilaOptions, [key]: (target as HTMLInputElement).checked }

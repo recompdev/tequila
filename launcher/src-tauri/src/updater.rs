@@ -62,6 +62,7 @@ impl Source {
 }
 
 pub const ASSET_NAME: &str = "tequila-win64.zip";
+pub const LINUX_LAUNCHER_ASSET: &str = "tequila-launcher-linux-x86_64";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -80,6 +81,8 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linux_launcher_url: Option<String>,
     /// [`Source::name`] of the release.
     pub source: String,
 }
@@ -322,6 +325,7 @@ pub fn check(allow_dev_updates: bool) -> Result<UpdateInfo> {
             asset_url: None,
             asset_size: None,
             checksums_url: None,
+            linux_launcher_url: None,
             source: "Local".to_owned(),
         });
     }
@@ -408,6 +412,7 @@ fn github_page_info(source: Source, page: Response) -> Result<UpdateInfo> {
         asset_url: Some(format!("{releases}/download/{tag}/{ASSET_NAME}")),
         asset_size: None,
         checksums_url: Some(format!("{releases}/download/{tag}/{CHECKSUMS_NAME}")),
+        linux_launcher_url: None,
         source: source.name.to_owned(),
     })
 }
@@ -468,6 +473,7 @@ fn release_info(source: Source, release: GitHubRelease, current: &str) -> Update
         .to_owned();
     let asset = release.asset(ASSET_NAME);
     let checksums = release.asset(CHECKSUMS_NAME);
+    let linux_launcher = release.asset(LINUX_LAUNCHER_ASSET);
     let update_available = is_newer(current, &latest_version) && asset.is_some();
 
     UpdateInfo {
@@ -477,6 +483,7 @@ fn release_info(source: Source, release: GitHubRelease, current: &str) -> Update
         asset_url: asset.map(|a| a.browser_download_url.clone()),
         asset_size: asset.map(|a| a.size),
         checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        linux_launcher_url: linux_launcher.map(|a| a.browser_download_url.clone()),
         release_name: if release.name.trim().is_empty() {
             release.tag_name
         } else {
@@ -509,7 +516,7 @@ fn download_verified_zip(
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
-) -> Result<NamedTempFile> {
+) -> Result<(NamedTempFile, String)> {
     let asset_url = info
         .asset_url
         .as_deref()
@@ -618,7 +625,62 @@ fn download_verified_zip(
         "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
     );
 
-    Ok(temp)
+    Ok((temp, sums_text))
+}
+
+#[cfg(not(windows))]
+fn download_verified_linux_launcher(
+    app: &AppHandle,
+    client: &Client,
+    info: &UpdateInfo,
+    sums_text: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(url) = info.linux_launcher_url.as_deref() else {
+        return Ok(None);
+    };
+    let Some(expected_hash) = parse_checksum(sums_text, LINUX_LAUNCHER_ASSET) else {
+        return Ok(None);
+    };
+    ensure!(
+        allowed_update_url(url),
+        "Refusing Linux launcher download from an unknown host"
+    );
+    emit_progress(
+        app,
+        "downloading",
+        format!("Downloading Linux launcher v{}…", info.latest_version),
+        0,
+        None,
+    );
+    let mut response = client
+        .get(url)
+        .send()
+        .context("Downloading Linux launcher binary")?;
+    ensure!(
+        response.status().is_success(),
+        "Linux launcher download returned HTTP {}",
+        response.status()
+    );
+    let mut bytes = Vec::new();
+    response
+        .by_ref()
+        .take(MAX_RELEASE_MEMBER + 1)
+        .read_to_end(&mut bytes)
+        .context("Reading Linux launcher binary")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RELEASE_MEMBER,
+        "Linux launcher binary exceeds size limit"
+    );
+    ensure!(
+        bytes.starts_with(b"\x7fELF"),
+        "Downloaded Linux launcher is not a valid ELF binary"
+    );
+    let actual_hash = sha_hex(&bytes);
+    ensure!(
+        actual_hash.eq_ignore_ascii_case(&expected_hash),
+        "SHA-256 mismatch for {LINUX_LAUNCHER_ASSET}: expected {expected_hash}, got {actual_hash}"
+    );
+    Ok(Some(bytes))
 }
 
 // Restrict shader-pack extraction to an explicit safe allowlist of current and
@@ -800,7 +862,8 @@ fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
             });
             ensure!(
                 (checked.as_ref() == Some(path) || retired)
-                    && path != Path::new("tequila-launcher.exe"),
+                    && path != Path::new("tequila-launcher.exe")
+                    && path != Path::new("tequila-launcher"),
                 "Unexpected rollback destination"
             );
             let dest = root.join(path);
@@ -843,6 +906,12 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
         f.write_all(new_bytes)
             .with_context(|| format!("Writing {}", staged.display()))?;
         f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Marking {} executable", staged.display()))?;
     }
 
     if backup.exists() {
@@ -918,13 +987,23 @@ fn collect_retired_shaders(
 }
 
 /// Extract validated payload entries from `archive_file` into `install_dir`.
-/// Returns any new `tequila-launcher.exe` bytes separately so the caller can perform
+/// Returns any new launcher bytes separately so the caller can perform
 /// self-replacement only after every non-launcher file (including `tequila.exe`) succeeds.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
+    apply_archive_inner(archive_file, install_dir, None, true)
+}
+
+fn apply_archive_inner(
+    archive_file: File,
+    install_dir: &Path,
+    override_launcher: Option<Vec<u8>>,
+    extract_windows_launcher: bool,
+) -> Result<(Option<Vec<u8>>, bool)> {
     ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart TEQUILA to recover the previous update");
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
+    let mut launcher_bytes: Option<Vec<u8>> = override_launcher;
     let mut installed_tequila_exe = false;
 
     for i in 0..archive.len() {
@@ -958,7 +1037,9 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             rel.display()
         );
         if rel == Path::new("tequila-launcher.exe") {
-            launcher_bytes = Some(bytes);
+            if extract_windows_launcher && launcher_bytes.is_none() {
+                launcher_bytes = Some(bytes);
+            }
         } else {
             if rel == Path::new("tequila.exe") {
                 installed_tequila_exe = true;
@@ -1054,7 +1135,11 @@ pub fn install_and_restart(
     };
 
     let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let (temp, _sums_text) = download_verified_zip(app, &client, &info, &install_dir)?;
+    #[cfg(not(windows))]
+    let linux_launcher = download_verified_linux_launcher(app, &client, &info, &_sums_text)?;
+    #[cfg(windows)]
+    let linux_launcher: Option<Vec<u8>> = None;
 
     emit_progress(
         app,
@@ -1066,12 +1151,13 @@ pub fn install_and_restart(
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     let lock = install_lock(&install_dir)?;
     ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
-    let applied = apply_archive(archive_file, &install_dir).and_then(|(launcher_bytes, installed)| {
-        if let Some(new_launcher) = &launcher_bytes {
-            self_replace_executable(&current_exe, new_launcher)?;
-        }
-        Ok((launcher_bytes, installed))
-    });
+    let applied = apply_archive_inner(archive_file, &install_dir, linux_launcher, cfg!(windows))
+        .and_then(|(launcher_bytes, installed)| {
+            if let Some(new_launcher) = &launcher_bytes {
+                self_replace_executable(&current_exe, new_launcher)?;
+            }
+            Ok((launcher_bytes, installed))
+        });
     let (launcher_bytes, installed_tequila_exe) = match applied {
         Ok(done) => done,
         Err(error) => {
@@ -1092,9 +1178,19 @@ pub fn install_and_restart(
 
     let mut relaunch_target = current_exe.clone();
     if let Some(new_launcher) = launcher_bytes {
-        let canonical_launcher = install_dir.join("tequila-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
+        #[cfg(windows)]
+        let canonical_name = "tequila-launcher.exe";
+        #[cfg(not(windows))]
+        let canonical_name = "tequila-launcher";
+        let canonical_launcher = install_dir.join(canonical_name);
+        if canonical_launcher != current_exe
+            && write_atomic_file(&canonical_launcher, &new_launcher).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&canonical_launcher, fs::Permissions::from_mode(0o755));
+            }
             relaunch_target = canonical_launcher;
         }
     }
@@ -1687,6 +1783,38 @@ mod tests {
         // User data untouched!
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn linux_archive_extraction_skips_windows_launcher_and_accepts_linux_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("release.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("tequila.exe", opts).unwrap();
+            zw.write_all(b"CORE-V2").unwrap();
+            zw.start_file("tequila-launcher.exe", opts).unwrap();
+            zw.write_all(b"WIN-LAUNCHER").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Without a Linux launcher asset, the Windows launcher PE is skipped while tequila.exe updates.
+        let (launcher, installed) =
+            apply_archive_inner(File::open(&zip_path).unwrap(), dir.path(), None, false).unwrap();
+        assert!(installed);
+        assert!(launcher.is_none());
+        assert_eq!(fs::read(dir.path().join("tequila.exe")).unwrap(), b"CORE-V2");
+
+        // Clear journal, then verify a verified Linux ELF override is returned instead of the Windows PE.
+        fs::remove_dir_all(dir.path().join(JOURNAL)).unwrap();
+        let fake_elf = b"\x7fELF-linux-launcher".to_vec();
+        let (launcher, installed) =
+            apply_archive_inner(File::open(&zip_path).unwrap(), dir.path(), Some(fake_elf.clone()), false)
+                .unwrap();
+        assert!(installed);
+        assert_eq!(launcher.as_deref(), Some(fake_elf.as_slice()));
     }
 
     #[test]
