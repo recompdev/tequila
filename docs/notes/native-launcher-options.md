@@ -34,7 +34,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultimate Edition, Vice City pack | `LARP_OWNED` | yes | |
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
 | DLSS INT8 | `LARP_DLSS_INT8`, `_DIR` | yes | the package beside `tequila.exe` or the folder named; the library says itself whether the card can |
-| Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | |
+| Texture Mip Bias | `LARP_MIP_BIAS` | yes, `stable` too | with Ray Reconstruction, `stable` keeps the samplers the engine marked half a level softer |
 | CPU Profile | the two below | yes | `LARP_CORES` works natively too, but the launcher does not set it for either |
 | Subrender Workers | `LARP_SUBRENDER_WORKERS` | yes, 5 up to what the game allows, and `auto` | |
 | Async Compute Queue | `LARP_ASYNC_COMPUTE` | yes | off: the engine's compute work runs on queues of the card's graphics kind. The game's own row in F10 (`async_compute_enabled`) decides whether the engine puts work there at all |

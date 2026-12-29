@@ -77,8 +77,13 @@ pub(crate) fn set_bias(bias: Option<f64>) {
 }
 
 /// What it goes by now: where this changes, what the card was told is out of date.
-pub(super) fn goes_by() -> (u32, u32) {
-    (BIAS.load(Relaxed), super::upscaler::drawn_part().map_or(0, f32::to_bits))
+pub(super) fn goes_by() -> (u32, u32, bool) {
+    (BIAS.load(Relaxed), super::upscaler::drawn_part().map_or(0, f32::to_bits), rays())
+}
+
+/// Whether the player has Ray Reconstruction. (Not whether it rests just now: the samplers would change back and forth with it.)
+fn rays() -> bool {
+    super::upscaler::who() == super::upscaler::Who::Dlss && super::rr::enabled()
 }
 
 /// For a sampler with these two numbers of the engine's.
@@ -86,12 +91,12 @@ fn bias(own: f32, second: f32) -> f32 {
     let (wanted, part) = (f32::from_bits(BIAS.load(Relaxed)), super::upscaler::drawn_part());
     static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
     static OPT: OnceLock<bool> = OnceLock::new();
-    let most = added(wanted, part, 0.0, 0.0);
+    let most = added(wanted, part, 0.0, 0.0, false);
     let bits = most.to_bits();
     if (!*OPT.get_or_init(|| super::dlss_inputs::says("LARP_PC_SAMPLERS_OPT")) || SAID.load(Relaxed) != bits) && SAID.swap(bits, Relaxed) != bits {
         tracing::info!("PC renderer: {most:+.3} is added to the level of most textures (part of the output that is drawn: {part:?})");
     }
-    added(wanted, part, own, second)
+    added(wanted, part, own, second, rays())
 }
 
 /// Whether it reads a picture to be looked at. (Not where it compares, or takes the least or greatest, or reads one level alone: those are for

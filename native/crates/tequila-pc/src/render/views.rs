@@ -644,7 +644,7 @@ pub(crate) struct Views {
     shapes: Shapes,
     described: Samplers,
     /// The record of each sampler the card was told of, and what was added to them.
-    sampled: Mutex<((u32, u32), HashMap<u32, samplers::Record>)>,
+    sampled: Mutex<((u32, u32, bool), HashMap<u32, samplers::Record>)>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
     shows: Box<[Mutex<HashMap<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
