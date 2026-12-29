@@ -199,12 +199,16 @@ fn processes() -> Vec<String> {
         .collect()
 }
 
+fn elevated_powershell_command(script: &str) -> String {
+    let inner = crate::process::ps_single_quote(script);
+    format!(
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command',{inner}; exit $p.ExitCode"
+    )
+}
+
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
-    let inner = script.replace('\'', "''");
-    let outer = format!(
-        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
-    );
+    let outer = elevated_powershell_command(script);
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
         .status()
@@ -1545,16 +1549,18 @@ fn check_overlays(procs: &[String]) -> Option<Check> {
     })
 }
 
-#[cfg(windows)]
 fn free_gb(path: &Path) -> Option<f64> {
-    let drive = path.components().next()?.as_os_str().to_string_lossy().into_owned();
-    let text = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-PSDrive '{}').Free", drive.trim_end_matches(':'))])?;
-    text.trim().parse::<f64>().ok().map(|b| b / (1u64 << 30) as f64)
+    crate::native::free(path).map(|b| b as f64 / (1u64 << 30) as f64)
 }
 
-#[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
-    None
+fn validate_system_drive(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Ok(format!("{}:", bytes[0].to_ascii_uppercase() as char))
+    } else {
+        bail!("Invalid SystemDrive environment variable.")
+    }
 }
 
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -1630,7 +1636,8 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;
     match id {
         "pagefile" => {
-            let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let raw_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            let drive = validate_system_drive(&raw_drive)?;
             elevated_powershell(&format!(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
             ))?;
@@ -2322,5 +2329,32 @@ mod tests {
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
+    }
+
+    #[test]
+    fn system_drive_validation_rejects_invalid_values() {
+        assert_eq!(validate_system_drive("C:").unwrap(), "C:");
+        assert_eq!(validate_system_drive(" d: ").unwrap(), "D:");
+        for bad in ["", "C:\\", "C:'; calc; #", "\\\\host\\share", "1:"] {
+            assert!(validate_system_drive(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn elevated_powershell_command_quotes_ascii_and_typographic_quotes() {
+        let cmd = elevated_powershell_command("Write-Output 'a\u{2019}b'");
+        assert!(cmd.contains("'-Command','Write-Output ''a\u{2019}\u{2019}b'''"), "{cmd}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_gb_reads_valid_paths_and_rejects_crafted_unc_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("marker.txt");
+        fs::write(&file, b"ok").unwrap();
+        assert!(free_gb(temp.path()).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(&temp.path().join("nonexistent-sub")).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(&file).is_some_and(|gb| gb >= 0.0));
+        assert!(free_gb(Path::new(r"\\invalid'; calc; '\share\cache")).is_none());
     }
 }
