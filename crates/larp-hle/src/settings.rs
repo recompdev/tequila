@@ -3041,13 +3041,13 @@ mod tests {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
         assert_eq!(def.key, "neural_rendering_scale");
         assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("60%", 0.6), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
-        assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
-        assert_eq!(parse(def, "0.25"), Some(Some(3)));
+        assert_eq!(parse(def, "0.75"), parse(def, "75%"), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(0)));
+        assert_eq!(parse(def, "20%"), None);
     }
 
     #[test]

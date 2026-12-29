@@ -141,6 +141,8 @@ fn pick(index: usize) -> Pick {
 fn label(def: &Setting) -> &'static str {
     match def.key {
         "rr_preset" => "RR Preset",
+        // (A slider's value stands closer to its label.)
+        "neural_rendering_scale" => "NR Resolution",
         _ => def.label,
     }
 }
@@ -209,7 +211,7 @@ fn text(o: &Shown, pick: Pick) -> String {
     }
     match pick {
         None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
-        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::SharperTextures | Target::Ours(Ours::AudioVolume | Ours::AudioDevice)) => o.usual.clone(),
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -222,7 +224,7 @@ fn text(o: &Shown, pick: Pick) -> String {
 }
 
 fn has_track(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::Ours(Ours::AudioVolume))
+    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NeuralRenderingScale | Target::Ours(Ours::AudioVolume))
 }
 
 /// Slider positions use edit indices. FOV includes the game default on its track.
@@ -237,7 +239,7 @@ fn track_range(def: &Setting) -> (usize, usize) {
 }
 
 fn track_index(o: &Shown, edit: usize) -> usize {
-    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
+    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NeuralRenderingScale | Target::NrPasses | Target::Ours(Ours::AudioVolume)) {
         return index(o.def.choices.iter().position(|c| c.text == o.usual));
     }
     edit
@@ -862,7 +864,7 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let at = track_index(o, index(value)).saturating_sub(first);
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let spans = vec![
-        span(LABEL_AT, o.def.label, if selected { Tone::Heading } else { Tone::Text }),
+        span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text }),
         span(if o.def.target == Target::FirstPersonFov { 21 } else { 28 }, text(o, value), Tone::Value),
         span(WHEN_AT, RESET, if value.is_some() { Tone::Text } else { Tone::Dim }),
         span(WHEN_AT + 10, "now", Tone::Now),

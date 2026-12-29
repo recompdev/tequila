@@ -348,8 +348,8 @@ pub(crate) fn epoch() -> u64 {
     }
 }
 
-/// The model's working scale, each side as a part of the picture's: one
-/// of the scales it is offered ([`SCALES`]), the nearest to what is asked.
+/// The model's working scale, each side as a part of the picture's: the
+/// nearest step of 5% to what is asked, from 25% to 100%.
 pub fn ask_scale(scale: Option<f64>) {
     let bits = scale
         .filter(|v| v.is_finite())
@@ -358,17 +358,8 @@ pub fn ask_scale(scale: Option<f64>) {
     ASKED_SCALE.store(bits, Relaxed);
 }
 
-/// Fractions of each output dimension, largest first to break ties.
-pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
-
 fn nearest_scale(v: f32) -> f32 {
-    let mut best = SCALES[0];
-    for s in SCALES {
-        if (s - v).abs() < (best - v).abs() {
-            best = s;
-        }
-    }
-    best
+    (v.clamp(0.25, 1.0) * 20.0).round() / 20.0
 }
 
 pub fn scale() -> f32 {
@@ -3039,7 +3030,10 @@ mod tests {
     #[test]
     fn quarter_scale_keeps_even_dimensions_and_the_model_minimum() {
         assert_eq!(nearest_scale(0.25), 0.25);
-        assert_eq!(nearest_scale(0.375), 0.5);
+        assert_eq!(nearest_scale(0.6), 0.6);
+        assert_eq!(nearest_scale(0.62), 0.6);
+        assert_eq!([0.0, 0.1, 1.5].map(nearest_scale), [0.25, 0.25, 1.0]);
+        assert_eq!(work_size([3840, 2160], 0.6), [2304, 1296]);
         assert_eq!(work_size([1920, 1080], 0.25), [480, 270]);
         assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
         assert_eq!(work_size([320, 180], 0.25), [80, 64]);

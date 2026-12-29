@@ -436,6 +436,51 @@ fn tracing_cycles_from_off_without_duplicate_defaults() {
 }
 
 #[test]
+fn the_resolution_of_dlss_5_is_a_slider_in_steps_of_5_percent() {
+    let _one = settings::alone();
+    let folder = folder("nr-resolution");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    let (page, key) = (menu::PICTURE_PAGE, "neural_rendering_scale");
+    assert_eq!(m.page, page);
+    m.cursor[page] = m.rows().iter().position(|&k| k == key).unwrap();
+    m.scroll();
+    m.show();
+    // The default is 100%, the right end of the track.
+    press(&mut m, menu::CONFIRM);
+    press(&mut m, menu::LEFT);
+    assert_eq!(pick(key), settings::named(key, "95%").unwrap());
+    press(&mut m, menu::BACK);
+    assert_eq!(pick(key), None);
+    press(&mut m, menu::CONFIRM);
+    for _ in 0..8 {
+        press(&mut m, menu::LEFT);
+    }
+    press(&mut m, menu::CONFIRM);
+    assert_eq!(pick(key), settings::named(key, "60%").unwrap());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("neural_rendering_scale = 60%"));
+    // It goes no lower than 25%.
+    press(&mut m, menu::CONFIRM);
+    for _ in 0..12 {
+        press(&mut m, menu::LEFT);
+    }
+    press(&mut m, menu::CONFIRM);
+    assert_eq!(pick(key), settings::named(key, "25%").unwrap());
+    press(&mut m, f1::TOGGLE);
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn native_visual_controls_preview_cancel_and_save_independently() {
     let _one = settings::alone();
     let folder = folder("native-visuals");

@@ -3003,7 +3003,11 @@ mod tests {
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 0.75);
         change(&mut s, on, Some(1));
-        change(&mut s, scale, Some(2));
+        let step = |text| s.opts[scale].def.choices.iter().position(|c| c.text == text);
+        let (sixty, half) = (step("60%"), step("50%"));
+        change(&mut s, scale, sixty);
+        assert_eq!(nr::scale(), 0.6);
+        change(&mut s, scale, half);
         assert!(nr::asked());
         assert_eq!(nr::scale(), 0.5);
         assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));

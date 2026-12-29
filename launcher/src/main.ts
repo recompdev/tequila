@@ -889,7 +889,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = key === 'audio_device'
     ? keepAudioDeviceName(nextValue)
-    : key === 'audio_volume' ? formatSliderReadout(key, nextValue).text
+    : key === 'audio_volume' || key === 'neural_rendering_scale' ? formatSliderReadout(key, nextValue).text
     : nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
 
@@ -1328,6 +1328,11 @@ function formatSliderReadout(
   if (key === 'audio_volume') {
     const percent = val === 'default' ? 100 : Math.min(100, Math.max(0, Number.parseInt(val, 10) || 0))
     return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
+  }
+  if (key === 'neural_rendering_scale') {
+    const parsed = val === 'default' ? 100 : Number.parseInt(val, 10)
+    const percent = Number.isFinite(parsed) ? Math.min(100, Math.max(25, parsed)) : 100
+    return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
   }
   if (val === 'default') {
     return { text: 'Auto (2.40)', isDefault: true, index: 15, min: 0, max: 30, pct: 50 }
@@ -1970,7 +1975,7 @@ function renderTitleSettingRow(def: Definition): string {
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
-  } else if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'audio_volume')) {
+  } else if (!isRes && (def.key === 'upscaler_sharpening' || def.key === 'gamma' || def.key === 'audio_volume' || def.key === 'neural_rendering_scale')) {
     const sl = formatSliderReadout(def.key, current)
     controlHtml = `
       <div class="slider-control">
@@ -6153,7 +6158,7 @@ function wireEvents(): void {
       } else if (key === 'gamma') {
         saveTitleSetting(key, String(idx), undefined, 180)
         syncSliderInPlace(key)
-      } else if (key === 'audio_volume') {
+      } else if (key === 'audio_volume' || key === 'neural_rendering_scale') {
         saveTitleSetting(key, idx === 20 ? 'default' : `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
