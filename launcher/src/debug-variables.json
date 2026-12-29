@@ -1308,7 +1308,7 @@
 {"name": "LARP_RT_ROOM", "in": "native", "about": "The engine makes its two buffers from the same number right after SETUP: 12 bytes a corner and twice 4, so 40 MiB more. LARP_RT_ROOM=0 keeps engine defaults", "value": "0"},
 {"name": "LARP_RT_SLAB_HEAPS", "in": "classic"},
 {"name": "LARP_RT_SPARE_SLABS", "in": "classic"},
-{"name": "LARP_RT_STEADY_OBJECTS", "in": "native", "about": "LARP_RT_STEADY_OBJECTS (on unless 0): cars and people at the edge of the ray-traced reflections no longer drop out and come back."},
+{"name": "LARP_RT_STEADY_OBJECTS", "in": "native", "about": "LARP_RT_STEADY_OBJECTS (on unless 0): objects at the edge of the ray-traced reflections no longer drop out and come back."},
 {"name": "LARP_RT_SUN_ABOVE_LOW", "in": "native+classic", "about": "larp-hle's settings::floor only accepts a literal 1 for these overrides."},
 {"name": "LARP_RT_TL_REFIT", "in": "classic", "about": "Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches"},
 {"name": "LARP_RT_TL_REFIT_EVERY", "in": "classic", "about": "Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches"},
