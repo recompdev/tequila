@@ -120,7 +120,9 @@ mod container;
 mod counted;
 mod f16native;
 #[allow(dead_code)]
-pub(crate) mod hdr_join;
+pub mod hdr_join;
+mod join;
+pub use hdr_join::set_ui_blit as set_reno4_ui;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;

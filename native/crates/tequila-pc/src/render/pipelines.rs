@@ -64,6 +64,7 @@ static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
     root_srvs: Vec::new(),
     root_uavs: Vec::new(),
     system: false,
+    reno4: false,
     cbvs: Vec::new(),
     raw_srvs: Vec::new(),
     structures: Vec::new(),
@@ -483,7 +484,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -1837,7 +1838,7 @@ impl Programs {
 
     fn alternate(&self, pack: &Pack, first: &Code, pixel: Option<&[u8]>) -> Option<Code> {
         let of = &self.first;
-        if self.usual && of.stage == Stage::Compute && pixel.is_none() && !super::parts::may_pair(Some(of.hash)) {
+        if self.usual && of.stage == Stage::Compute && !of.bindings.reno4 && pixel.is_none() && !super::parts::may_pair(Some(of.hash)) {
             pack.alternate(of.hash, of.stage, first)
         } else {
             None
@@ -2575,7 +2576,7 @@ pub(crate) mod tests {
     fn a_worker_cannot_claim_a_promoted_job_at_background_priority() {
         assert_eq!(worker_priority(true), THREAD_PRIORITY_BELOW_NORMAL);
         assert_eq!(worker_priority(false), THREAD_PRIORITY_ABOVE_NORMAL);
-        let made = Made::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, NAMELESS);
+        let made = Made::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, NAMELESS);
         made.asked.store(AHEAD, Ordering::Release);
         // The background worker has popped the job, but the draw raises it before begin().
         assert_eq!(made.asked.fetch_max(NOW, Ordering::AcqRel), AHEAD);
@@ -4189,6 +4190,49 @@ pub(crate) mod tests {
         // SAFETY: plain creations.
         unsafe { D3D12CreateDevice(&factory().EnumWarpAdapter::<IDXGIAdapter1>().unwrap(), windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut made) }.unwrap();
         made.unwrap()
+    }
+
+    /// Pass the two-program make-pack output (or the complete pack) to check actual GPU pipeline creation.
+    #[test]
+    fn reno4_marked_pack_builds_both_lut_pipelines() {
+        let Some(path) = std::env::var_os("TEQUILA_RENO4_TEST_PACK") else {
+            eprintln!("Set TEQUILA_RENO4_TEST_PACK to run the optional LUT pipeline check");
+            return;
+        };
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(std::path::Path::new(&path)).unwrap());
+        let pipelines = Pipelines::new(&device, pack.clone(), 1).unwrap();
+        let mut marked = std::collections::HashSet::new();
+        let mut roots = 0usize;
+        for (hash, stage) in pack.programs().filter(|&(h, stage)| super::super::hdr_hooks::accepts(h, stage)) {
+            let program = pack.program(hash, stage).unwrap();
+            assert!(program.bindings.reno4, "unmarked {hash:016x} {stage:?}");
+            let stages = [(stage, &*program.bindings)];
+            let sig = rootsig::build(&stages, false).unwrap();
+            rootsig::tests::assert_agrees(&sig, &stages);
+            assert!(sig.plan.reno4.is_some(), "{hash:016x} {stage:?}");
+            // SAFETY: a root signature serialized by D3D12 for this exact stage.
+            let _gpu_root = unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &sig.bytes) }.unwrap();
+            marked.insert(hash);
+            roots += 1;
+        }
+        println!("RenoDX.4 {} marked programs, {roots} native root signatures validated", marked.len());
+        if pack.programs().count() > 2 {
+            assert!(marked.len() >= 159, "expected the full RenoDX program set");
+            for hash in [0x6318_f669_e4f1_7d65, 0x7c64_9c42_2f62_08e4, 0xfd46_5200_3220_8bed] {
+                assert!(marked.contains(&hash), "required override {hash:016x} missing");
+            }
+        }
+        for hash in [0x9cf3_5ba0_2ea5_89f6, 0x56a4_ccd7_485c_a6c1] {
+            assert!(pack.program(hash, Stage::Compute).unwrap().bindings.reno4);
+            let of = Pipeline::compute(hash, 0);
+            let ahead = pipelines.prepare(&of, false);
+            let made = pipelines.get(&of, false);
+            assert!(Arc::ptr_eq(&ahead, &made));
+            assert!(made.plan.reno4.is_some(), "{hash:016x} {:?}", made.failed());
+            assert!(made.wait(Duration::from_secs(60)).is_some(), "{hash:016x} {:?}", made.failed());
+            println!("RenoDX LUT {hash:016x} D3D12 PSO ready, b13 space50 at {:?}", made.plan.reno4);
+        }
     }
 
     /// The pairs that do not fit as they are, given to D3D12 all the same: it takes none of them. So our own look at the values refuses

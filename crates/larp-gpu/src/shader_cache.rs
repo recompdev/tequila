@@ -151,6 +151,7 @@ pub fn warm_container(container: &[u8]) -> Result<HostShader, String> {
 /// Replacement code expects the original unpromoted bindings. A stripped
 /// program keeps the translated code and its ordinary ABI in both paths.
 pub(crate) fn replacement_abi(container: &[u8], hash: &str, stage: Option<&str>) -> bool {
+    if crate::hdr::keep_join(hash) { return false; }
     use_replacement_abi(
         stage,
         |stage| crate::shader_replace::has(hash, stage),

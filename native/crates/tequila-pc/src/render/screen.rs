@@ -1442,6 +1442,7 @@ impl Out {
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
     fn present(&self, paced: bool) -> Result<(), String> {
+        hdr::refresh_metadata(&self.swap);
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
@@ -1579,6 +1580,10 @@ struct Pass {
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// A single snapshot for both RenoDX activation and the independently calibrated game interface.
+    renodx_ui: fn() -> Option<f32>,
+    #[cfg(test)]
+    test_lut_graded: bool,
 }
 
 impl Pass {
@@ -1697,6 +1702,9 @@ impl Pass {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 wanted: Wanted::now,
+                renodx_ui: hdr::renodx_ui,
+                #[cfg(test)]
+                test_lut_graded: false,
             })
         }
     }
@@ -1824,6 +1832,7 @@ impl Pass {
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
         const RENODX: u32 = 64;
+        const LUT_GRADED: u32 = 128;
         let coverage = format == DXGI_FORMAT_R8_UNORM;
         let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
         let beside_the_window = coverage || n >= IN_THE_AIR as u32;
@@ -1856,8 +1865,15 @@ impl Pass {
                 true if !bright => UNDER_IS_BRIGHT,
                 _ => 0,
             };
-            if bright && hdr::is_renodx() {
+            let ui_nits = if bright { (self.renodx_ui)() } else { None };
+            if ui_nits.is_some() {
                 what |= RENODX;
+                let graded = hdr::lut_active();
+                #[cfg(test)]
+                let graded = graded || self.test_lut_graded;
+                if graded {
+                    what |= LUT_GRADED;
+                }
             }
             if let Some(over) = &laid.over {
                 what |= COVERED
@@ -1889,7 +1905,7 @@ impl Pass {
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), ui_nits.or(laid.shines).unwrap_or(0.0).to_bits(), red, green, blue,
                 hdr::peak().to_bits(), first, last,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);

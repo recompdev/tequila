@@ -891,6 +891,51 @@ fn light(c: i32) -> f64 {
     10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
 }
 
+/// Read the actual HDR10 output for both UI paths. A change to UI white cannot alter an uncovered pixel.
+#[test]
+fn reno4_game_ui_white_is_independent_of_the_scene() {
+    let gpu = Gpu::get().expect("D3D12 device for UI brightness test");
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |_, _| 3 << 30 | 500 * 0x10_0401);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x < 8 { 0xffff_ffff } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let mut scene = None;
+    let samples: [(f64, fn() -> Option<f32>); 4] = [(48.0, || Some(48.0)), (178.0, || Some(178.0)), (203.0, || Some(203.0)), (500.0, || Some(500.0))];
+    for as_light in [false, true] {
+        for (nits, ui) in samples {
+            pass.renodx_ui = ui;
+            SHINES.set(as_light.then_some(150.0));
+            let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+            SHINES.set(None);
+            eprintln!("Native light={as_light} requested={nits} measured={:.2}", light(ten(at(&shot, 2, 1))[0]));
+            for code in ten(at(&shot, 2, 1)) {
+                assert!((light(code - 2)..=light(code + 2)).contains(&nits), "{as_light} {} for {nits}", light(code));
+            }
+            let bare = at(&shot, 12, 1);
+            assert_eq!(*scene.get_or_insert(bare), bare);
+            assert_ne!(bare & 0x3fff_ffff, 0);
+        }
+    }
+    // A LUT-graded backbuffer passes through exactly. Both blending paths still apply UI white.
+    pass.test_lut_graded = true;
+    for as_light in [false, true] {
+        for (nits, ui) in samples {
+            pass.renodx_ui = ui;
+            SHINES.set(as_light.then_some(150.0));
+            let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+            SHINES.set(None);
+            assert_eq!(ten(at(&shot, 12, 1)), [500; 3]);
+            for code in ten(at(&shot, 2, 1)) {
+                assert!((light(code - 2)..=light(code + 2)).contains(&nits));
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// The interface over a picture in HDR as the engine itself lays it: light over light, of which the power 0.65 of its cover is kept back.
 #[test]
 fn an_interface_is_laid_over_a_bright_picture_as_light() {

@@ -164,6 +164,8 @@ pub struct Plan {
     pub slot_entries: Vec<(u8, u32)>,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
+    /// Immutable layer CBV for marked HDR draws and dispatches.
+    pub reno4: Option<u32>,
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,

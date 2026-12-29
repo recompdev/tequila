@@ -21970,6 +21970,7 @@ impl Host {
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
         let shown = enhanced.as_deref().unwrap_or(shown);
+        crate::hdr::refresh_metadata(&p.swap_chain);
         // RenoDX HDR's grading of a scene with no interface in it yet, for all of them too.
         let graded = crate::planes::grade_presented(self, shown, size, format);
         let shown = graded.as_deref().unwrap_or(shown);

@@ -22,10 +22,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the HDR join / RenoDX layer constants (larp-gpu `tonemap`) are bound:
-/// `b13 space50`, 32 dwords (128 bytes).
+/// `b13 space50`, 36 dwords (144 bytes).
 pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
 pub const LAYER_CONSTANTS_SPACE: u32 = 50;
-pub const LAYER_CONSTANTS_BYTES: u32 = 128;
+pub const LAYER_CONSTANTS_BYTES: u32 = 144;
 /// Where Tier-3 promoted 1-DWORD root descriptor table SRVs (dynamic-offset raw
 /// buffers and static-table textures/typed buffers) are bound: `t0..` in this space.
 pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;

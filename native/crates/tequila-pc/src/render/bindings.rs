@@ -105,6 +105,8 @@ pub struct Bindings {
     pub root_uavs: Vec<u8>,
     /// It reads one of t252 to t255, space 1.
     pub system: bool,
+    /// VSH5 flag 0x4. A replaced compute or pixel shader reads b13, space50.
+    pub reno4: bool,
     pub cbvs: Vec<Constants>,
     pub raw_srvs: Vec<RawBuffer>,
     pub structures: Vec<Structure>,
@@ -174,7 +176,8 @@ impl Bindings {
             return Err(format!("{} bytes behind the binding data", r.0.len()));
         }
         // Bit 1: it decodes the engine's own records itself, which nothing of ours lays out for it.
-        if flags > 1 {
+        let reno4 = flags & 4 != 0;
+        if flags & !5 != 0 || (reno4 && !matches!(stage, Stage::Compute | Stage::Pixel)) {
             return Err(format!("flags {flags:#x}"));
         }
 
@@ -254,7 +257,7 @@ impl Bindings {
         let slot_entries = entries(slot_views.map(|[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
         }))?;
-        Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
+        Ok(Self { stage, reno4, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
     }
 }
 

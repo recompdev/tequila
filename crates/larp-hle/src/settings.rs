@@ -110,6 +110,9 @@ impl Opt {
                 "Game Default (TAAU)".to_owned()
             }
             // The words of the launcher; the file has `off`, `on` and `renodx`.
+            Some(i) if self.def.target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
+            Some(i) if self.def.target == Target::Reno4(12) => ["Auto", "DCI-P3", "BT.2020"][i].into(),
+            None if self.def.target == Target::Reno4(0) => "PhotopicDRT".into(),
             Some(i) if self.def.target == Target::Hdr => match self.def.choices[i].text {
                 "on" => "HDR10".to_owned(),
                 "renodx" => "RenoDX HDR".to_owned(),
@@ -278,6 +281,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
+    // Match the closest F10 step for hand-edited values from either engine.
+    if s.target == Target::HdrUiNits && n.is_finite() {
+        return s.choices.iter().enumerate().min_by(|(_, a), (_, b)| {
+            (a.value - n.clamp(48.0, 500.0)).abs().total_cmp(&(b.value - n.clamp(48.0, 500.0)).abs())
+        }).map(|(i, _)| Some(i));
+    }
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -416,6 +425,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
+        Target::Reno4(field) => larp_game::settings::reno4_env(field, text),
+        Target::HdrUiNits => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(48.0, 500.0)),
     }
 }
 
@@ -486,7 +497,10 @@ fn ours(target: Target, value: Option<f64>) {
             let kept = value.is_none_or(|v| v >= 0.5);
             match effect {
                 ScreenEffect::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(kept),
-                ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
+                ScreenEffect::Vignette => {
+                    larp_gpu::reno4::master_vignette(kept);
+                    larp_gpu::shader_cache::ask_vignette(kept);
+                }
                 ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
                 ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
                 ScreenEffect::AimVignette => {}
@@ -500,6 +514,8 @@ fn ours(target: Target, value: Option<f64>) {
             _ => larp_gpu::hdr::Mode::Off,
         }),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::Reno4(field) => larp_gpu::reno4::set(field, value.map(|v| v as f32)),
+        Target::HdrUiNits => larp_gpu::hdr::ask_ui_nits(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => crate::color_filter::set(value.map(|v| v as f32)),
@@ -517,7 +533,7 @@ fn ours(target: Target, value: Option<f64>) {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(def: &Setting) -> String {
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_ui_nits") {
         if !larp_gpu::hdr::hdr_active() {
             return "No effect while HDR10 is inactive.".into();
         }
@@ -543,6 +559,11 @@ fn ours_status(def: &Setting) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::HdrUiNits if larp_gpu::hdr::mode() == larp_gpu::hdr::Mode::RenoDx => {
+            format!("RenoDX UI white: {:.0} nits.", larp_gpu::hdr::ui_nits())
+        }
+        Target::Reno4(_) if larp_gpu::hdr::hdr_active() && larp_gpu::hdr::mode() == larp_gpu::hdr::Mode::RenoDx => String::new(),
+        Target::Reno4(_) | Target::HdrUiNits => "Choose RenoDX HDR and restart to use this setting.".into(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::ColorFilter => crate::color_filter::status(),
@@ -629,12 +650,28 @@ pub fn prepare_screen_effects(path: &Path) {
     }
 }
 
-/// `beer_rr` decides which replacement shaders open, before the rest of the settings file is
-/// used: looked at alone, without creating the file.
+/// Select replacement shaders and the RenoDX UI variant before either shader cache opens.
+/// Do not ask hdr::mode() here. It freezes the setting before load() supplies the INI value.
 pub fn prepare_beer(path: &Path) {
     // An unreadable file is reported by [`load`] and [`prepare_screen_effects`].
     let text = read_settings(path).ok().flatten().unwrap_or_default();
     larp_gpu::rrraw::ask_beer(beer_in(&text));
+    let hdr = std::env::var("LARP_HDR").or_else(|_| std::env::var("DARNER_HDR")).ok();
+    larp_gpu::hdr::prepare_ui_blit(reno4_in(&text, hdr.as_deref()));
+}
+
+fn reno4_in(text: &str, override_value: Option<&str>) -> bool {
+    if let Some(value) = override_value {
+        return larp_gpu::hdr::parse_mode(value) == Some(larp_gpu::hdr::Mode::RenoDx);
+    }
+    let Some(def) = SETTINGS.iter().find(|s| s.target == Target::Hdr) else { return false };
+    let mut active = false;
+    for entry in file::File::parse(text).entries() {
+        if entry.key == def.key && let Some(pick) = parse(def, entry.value) {
+            active = pick.is_some_and(|i| def.choices[i].value == 2.0);
+        }
+    }
+    active
 }
 
 /// The last valid `beer_rr` of a settings file's text.
@@ -1037,6 +1074,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrUiNits
+            | Target::Reno4(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1086,6 +1125,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrUiNits
+            | Target::Reno4(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -2992,6 +3033,38 @@ mod tests {
         for (text, value) in [("0", Some(0.0)), ("1", Some(1.0)), ("on", Some(1.0)), ("force", Some(2.0)), (" Force on ", Some(2.0)), ("maybe", None)] {
             assert_eq!(env_value(def, text), value, "{text}");
         }
+    }
+
+    #[test]
+    fn reno4_controls_round_trip_for_all_classic_fields() {
+        let mut file = file::File::parse("[picture]\nhdr = renodx\nhdr_ui_nits = 178\n");
+        let mut seen = 0;
+        for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::Reno4(_))) {
+            seen += 1;
+            let count = def.choices.len();
+            for i in [0, count / 2, count - 1] {
+                let c = &def.choices[i];
+                assert_eq!(parse(def, c.text), Some(Some(i)), "{}", def.key);
+                file.set(def.key, c.text, def.page);
+                let opts = options(Path::new("settings.ini"), &file::File::parse(&file.text()));
+                let active = opts.iter().find(|o| o.def.key == def.key).unwrap();
+                assert_eq!(active.wanted, Some(i), "{}", def.key);
+                let ui = opts.iter().find(|o| o.def.key == "hdr_ui_nits").unwrap();
+                assert_eq!(ui.text(ui.wanted), "178");
+            }
+        }
+        assert_eq!(seen, 20);
+    }
+
+    #[test]
+    fn reno4_ui_shader_follows_hdr_precedence_before_cache_open() {
+        let mode = "[picture]\nhdr = renodx\nhdr = invalid\n";
+        assert!(reno4_in(mode, None));
+        assert!(reno4_in("", Some("2")));
+        assert!(!reno4_in(mode, Some("on")));
+        assert!(!reno4_in(mode, Some("invalid")));
+        assert!(!reno4_in("[picture]\nhdr = 2\nhdr = default\n", None));
+        assert!(!reno4_in("[picture]\nhdr = hdr10\n", None));
     }
 
     #[test]

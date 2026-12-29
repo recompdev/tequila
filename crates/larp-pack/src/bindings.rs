@@ -63,6 +63,14 @@ fn structures(s: &HostShader) -> Vec<Structure> {
 
 /// The binding data of `s`, made from `native`. An error where the renderer has nothing for what the program reads.
 pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String> {
+    written_for(s, native, None)
+}
+
+/// Only the selected RenoDX compute and pixel translations may bind our live calibration buffer.
+/// It is a host descriptor in a separate space, never a game root CBV.
+pub(crate) fn written_for(s: &HostShader, native: &NativeProgram, hash: Option<u64>) -> Result<Vec<u8>, String> {
+    let is_hdr = matches!(s.stage, HwStage::Cs | HwStage::Ps)
+        && hash.is_some_and(larp_shader::emit::hdr_join::needs_layer_constants);
     let stage = match s.stage {
         HwStage::Vs => 4,
         HwStage::Ps => 5,
@@ -73,7 +81,9 @@ pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String
     if s.root_uavs.contains(&SLOT_FAULTS) || s.root_srvs.contains(&SLOT_MEMORY) {
         return Err("it reads the game's memory by address, which the renderer has no list for".to_owned());
     }
-    if let Some(what) = undeclared(s)? {
+    let declarations = declared(&s.dxil)?;
+    let calibration = is_hdr && declarations.iter().any(is_reno4_cbv);
+    if let Some(what) = missing_register(s, &declarations, calibration) {
         return Err(format!("its code binds {what}, which nothing here fills"));
     }
     let structures = structures(s);
@@ -148,7 +158,9 @@ pub fn written(s: &HostShader, native: &NativeProgram) -> Result<Vec<u8>, String
     out.word(u32::from(s.promoted_bundle));
     out.rows(sorted(&s.promoted_samplers));
     out.rows(sorted(&s.promoted_table_uavs));
-    out.word(u32::from(s.packed_shifts));
+    // VSH5 bit 2 requests b13, space50 in tequila-pc's graphics or compute root signature.
+    // A translation without that descriptor keeps the original root signature.
+    out.word(u32::from(s.packed_shifts) | (u32::from(calibration) << 2));
     out.word(u32::from(s.raw_uav_shift_base));
     // (The classic version's digest is keyed by its cache; nobody checks one here.)
     out.0.extend([0; 32]);
@@ -215,6 +227,14 @@ pub(crate) fn declared(code: &[u8]) -> Result<Vec<Declared>, String> {
 
 /// The first register `s`'s code binds that its lists do not have. (After `larp-gpu`, `shader_replace.rs`, `declared`.)
 pub(crate) fn undeclared(s: &HostShader) -> Result<Option<String>, String> {
+    Ok(missing_register(s, &declared(&s.dxil)?, false))
+}
+
+fn is_reno4_cbv(d: &Declared) -> bool {
+    (d.kind, d.space, d.first, d.last) == (2, 50, 13, 13)
+}
+
+fn missing_register(s: &HostShader, declarations: &[Declared], calibration: bool) -> Option<String> {
     let named = |d: &Declared, r: u32| {
         let Ok(r) = u8::try_from(r) else { return false };
         let table = |rows: &[(u8, u8, u32, u8)]| d.space == PROMOTED_TABLE_SRV_SPACE && rows.iter().any(|v| v.0 == r && d.is(v.3));
@@ -231,13 +251,16 @@ pub(crate) fn undeclared(s: &HostShader) -> Result<Option<String>, String> {
             _ => false,
         }
     };
-    for d in declared(&s.dxil)? {
+    for d in declarations {
+        if calibration && is_reno4_cbv(d) {
+            continue;
+        }
         let endless = d.last < d.first || d.last - d.first > 255;
-        if let Some(r) = if endless { Some(d.first) } else { d.registers().find(|&r| !named(&d, r)) } {
-            return Ok(Some(format!("register {r} of space {} as a resource of kind {}", d.space, d.kind)));
+        if let Some(r) = if endless { Some(d.first) } else { d.registers().find(|&r| !named(d, r)) } {
+            return Some(format!("register {r} of space {} as a resource of kind {}", d.space, d.kind));
         }
     }
-    Ok(None)
+    None
 }
 
 /// Takes from `s` the root views its code does not bind. For our own programs, which stand in for a translation that may bind more.
@@ -252,4 +275,23 @@ pub(crate) fn only_declared(s: &mut HostShader) -> Result<(), String> {
         return Err("it looks up triangles, but not where they are".to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reno4_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_calibration_cbv_is_supported() {
+        let cbv = Declared { kind: 2, space: 50, first: 13, last: 13, shape: Some(13) };
+        assert!(is_reno4_cbv(&cbv));
+        for other in [
+            Declared { kind: 4, ..cbv },
+            Declared { space: 1, ..cbv },
+            Declared { first: 12, ..cbv },
+            Declared { last: 14, ..cbv },
+        ] {
+            assert!(!is_reno4_cbv(&other));
+        }
+    }
 }

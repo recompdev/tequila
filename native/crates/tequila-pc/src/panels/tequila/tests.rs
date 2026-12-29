@@ -118,6 +118,47 @@ fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
 }
 
 #[test]
+fn reno4_reset_single_press_preserves_hdr_and_overlay() {
+    let _one = settings::alone();
+    let folder = folder("reno4-reset");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nhdr = renodx\nhdr_paper_white = 150\nhdr_ui_nits = 500\nhdr_game_nits = 300\nreno4_peak_nits = 1000\nhdr_tonemap = psychov\nhdr_bloom = 30\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut menu = menu::Menu::default();
+    let press = |menu: &mut menu::Menu, key| {
+        menu.poll(key, &[]);
+        menu.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::HDR_FX_PAGE;
+    let keys = menu.rows();
+    let at = keys.iter().position(|&k| k == "reset_reno4").unwrap();
+    assert_eq!(keys[at - 1], "hdr_vignette");
+    menu.cursor[menu.page] = at;
+    menu.scroll();
+    let panel = menu.panel("");
+    let row = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+    assert_eq!(row.spans[0].text, "Reset RenoDX Settings");
+    std::fs::write(&file, format!("{original}; external edit\nframe_rate = 60\n")).unwrap();
+    assert!(pick("hdr_ui_nits").is_some());
+    press(&mut menu, menu::CONFIRM);
+    assert!(menu.open);
+    for k in ["hdr_ui_nits", "hdr_tonemap", "reno4_peak_nits", "hdr_bloom"] {
+        assert_eq!(pick(k), None, "{k}");
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    for line in ["hdr = renodx", "hdr_paper_white = 150", "hdr_game_nits = 203", "; external edit", "frame_rate = 60"] {
+        assert!(saved.lines().any(|s| s == line), "{line} in {saved}");
+    }
+    let words = crate::reno4::constants(true, 446., 150., 203.).map(f32::from_bits);
+    assert_eq!(&words[..3], &[2., 446., 203.]);
+    press(&mut menu, f1::TOGGLE);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+}
+
+#[test]
 fn exit_game_needs_a_second_press_and_never_writes_a_setting() {
     let _one = settings::alone();
     let folder = folder("exit-game");

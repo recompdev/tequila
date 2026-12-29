@@ -54,6 +54,18 @@ pub(super) fn apply(s: &mut State, hit: overlay::MenuHit, press: Press) -> bool 
         overlay::MenuHit::Row(v) => {
             let page = s.menu.page;
             let target = s.menu.top[page] + v;
+            // Reset is a button, so a single left click activates it even
+            // when the cursor started on a different row.
+            if page == super::HDR_FX_PAGE && super::on_page(s, page).get(target) == Some(&super::Entry::Reno4Reset) {
+                if press == Press::Left {
+                    if s.menu.edit.is_some() {
+                        act_on(s, BACK);
+                    }
+                    s.menu.cursor[page] = target;
+                    act_on(s, CONFIRM);
+                }
+                return true;
+            }
             if target != s.menu.cursor[page] {
                 if s.menu.edit.is_some() {
                     act_on(s, BACK);

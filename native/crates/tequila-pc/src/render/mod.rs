@@ -80,6 +80,7 @@ pub(crate) mod fsr;
 mod fsrfg;
 pub(crate) mod handles;
 pub(crate) mod hdr;
+mod hdr_hooks;
 mod hooks;
 pub(crate) mod kept;
 pub(crate) mod labels;

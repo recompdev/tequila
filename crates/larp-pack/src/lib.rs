@@ -183,20 +183,15 @@ pub fn identity(card: Card) -> [u8; 32] {
 }
 
 /// This crate, as far as a pack comes from it. ([`ballots`] is in the recipe of the cards whose packs it changes, and in no other.)
-#[cfg(test)]
 const MAKER: [&str; 4] = [include_str!("lib.rs"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")];
-/// The version of it (0.7.1's) that makes the same packs for every card with rays: a player who has one of those keeps it, which saves the half hour
-/// of the pipelines behind it. When what this crate makes changes for those cards, [`MAKER`] takes its place (or a copy of what it is then), and a
-/// change that leaves the packs as they are only needs `the_maker_makes_what_it_made`'s word.
+/// Historical recipe without the shader calibration flag, for the invalidation test.
+#[cfg(test)]
 const MADE_AS: [&str; 4] = [
     include_str!("../made-as/lib.rs.txt"),
     include_str!("../made-as/bindings.rs.txt"),
     include_str!("../made-as/handed.rs.txt"),
     include_str!("../made-as/ours.rs.txt"),
 ];
-/// The same for the cards without rays, whose packs held this crate as it was when they were made: `lib.rs` as it stood before [`ballots`] came.
-const MADE_WITHOUT_RAYS: [&str; 4] =
-    [include_str!("../made-as/lib-without-rays.rs.txt"), include_str!("bindings.rs"), include_str!("handed.rs"), include_str!("ours.rs")];
 
 /// Whether pixel programs run in waves of 64 lanes on a card, where the console's have 32: on AMD's with more than 32. (Intel's and NVIDIA's packs
 /// stay as they are.)
@@ -216,7 +211,9 @@ pub fn recipe(card: Card) -> String {
     part(card.to_string().as_bytes());
     larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
     part(&emit::settings_hash(&emit::effective_settings()));
-    if card.no_rays { MADE_WITHOUT_RAYS } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
+    // RenoDX changes VSH5 metadata for compute and pixel programs on all cards. Invalidate old packs
+    // even if a translator build otherwise has the same settings.
+    MAKER.iter().for_each(|s| part(s.as_bytes()));
     if wide_pixels(card.amd, card.lanes) {
         part(include_str!("ballots.rs").as_bytes());
     }
@@ -320,9 +317,12 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         HwStage::Cs => Stage::Compute,
         _ => Stage::Pixel,
     };
+    // The translated version contains the live HDR branch and serves SDR too.
+    // An unrelated hand-written replacement would silently omit that branch.
+    let calibration = emit::hdr_join::needs_layer_constants(hash);
     let titles = |stage: Stage, form: u8, note: Option<String>| -> Result<Made, String> {
         let (host, _) = chosen(container, stage == Stage::Quad)?;
-        Ok(Made { hash, stage, bindings: bindings::written(&host, &native)?, code: with_whole_ballots(host.dxil, stage, native.wave64), ours: false, form, note })
+        Ok(Made { hash, stage, bindings: bindings::written_for(&host, &native, Some(hash))?, code: with_whole_ballots(host.dxil, stage, native.wave64), ours: false, form, note })
     };
     let missing = |why: String| Missing { hash, stage: Some(stage), why };
     // Darner f45d664 (GPL-3.0-or-later). The regular translation and raw RT forms
@@ -341,7 +341,7 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
         });
         out.push(raw.map_err(|why| missing(format!("its raw version: {why}"))));
     }
-    match ours::of(hash, native.stage).filter(|_| !SUN_TILES.contains(&hash)).map(|own| replaced(own, container, &native)) {
+    match ours::of(hash, native.stage).filter(|_| !calibration && !SUN_TILES.contains(&hash)).map(|own| replaced(own, container, &native)) {
         None => out.push(titles(stage, USUAL, None).map_err(missing)),
         Some(Ok(host)) => {
             let made = |code: Vec<u8>, bindings, form| Made { hash, stage, bindings, code, ours: true, form, note: None };
@@ -364,7 +364,7 @@ pub fn program(hash: u64, container: &[u8], tight: &Tight) -> Vec<Result<Made, M
     if tight.has(container, stage) {
         out.extend(packed(hash, stage, container, &native, &out));
     }
-    if let Some(own) = ours::native(hash, native.stage) {
+    if !calibration && let Some(own) = ours::native(hash, native.stage) {
         beside(own, &mut out);
     }
     // (The usual form last: [`Pack::kept`] takes it for the sign that all of the program is there.)
@@ -485,7 +485,7 @@ impl Half<'_> {
                 })
             };
             // (Bound as the usual form is, whichever way that was: see `chosen`.)
-            let same = |host: &HostShader| bindings::written(host, &native).is_ok_and(|b| b == usual.1);
+            let same = |host: &HostShader| bindings::written_for(host, &native, Some(hash(container))).is_ok_and(|b| b == usual.1);
             let host = match link(false)? {
                 host if same(&host) => host,
                 _ => link(true).ok().filter(same).ok_or("it binds something else than the usual form")?,
@@ -901,32 +901,12 @@ mod tests {
         assert_eq!(["nvidia-32+", "nvidia-32+quarter"].map(str::parse::<Card>), [Err(()); 2]);
     }
 
-    /// A pack of 0.7.1 is used on: the pack this makes for a card with rays was compared with it: the same programs in the same places, 62 joined halves written another way. Whoever changes a file of [`MAKER`]
-    /// compares again (`make-pack --against`), then either writes the new word here or makes [`MADE_AS`] the new files.
+    /// The old pack has no calibration metadata. Require a different maker
+    /// even if the driver and the shader settings have not changed.
     #[test]
-    fn the_maker_makes_what_it_made() {
+    fn reno4_changes_pack_identity_on_every_card() {
         let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let word = |files: &[&str]| {
-            let mut all = blake3::Hasher::new();
-            // (Without this test's own word.)
-            files.iter().flat_map(|f| f.lines()).filter(|l| !l.contains("LOOKED_AT: &str")).for_each(|l| _ = all.update(l.as_bytes()).update(b"\n"));
-            all.finalize().to_hex()[..16].to_owned()
-        };
-        const LOOKED_AT: &str = "49b9ce9d1b6f4dc2";
-        assert_eq!(word(&MAKER), LOOKED_AT);
-        // A card without rays has packs of its own.
         assert_ne!(identity(CARD), identity(Card { no_rays: true, ..CARD }));
-    }
-
-    /// Only the packs of AMD's cards with waves of 64 lanes are made again for [`ballots`]: all others have the recipe of cb7343ea, with rays and without.
-    #[test]
-    fn only_wide_amd_cards_have_another_digest() {
-        let _guard = CARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // (What cb7343ea had in the recipe of a card without rays: its four files, by their digest.)
-        let mut files = blake3::Hasher::new();
-        MADE_WITHOUT_RAYS.iter().for_each(|f| _ = files.update(f.as_bytes()));
-        assert_eq!(files.finalize().to_hex().as_str(), "f68650e7f97924fa8f295c4ecc14ead27d4e44beb77492164a70ae9173b1e729");
-        // The recipe as cb7343ea wrote it.
         let before = |card: Card| -> [u8; 32] {
             set_card(card);
             let mut all = blake3::Hasher::new();
@@ -936,25 +916,21 @@ mod tests {
             part(card.to_string().as_bytes());
             larp_shader::sources().iter().for_each(|s| part(s.as_bytes()));
             part(&emit::settings_hash(&emit::effective_settings()));
-            if card.no_rays { MADE_WITHOUT_RAYS } else { MADE_AS }.iter().for_each(|s| part(s.as_bytes()));
+            MADE_AS.iter().for_each(|s| part(s.as_bytes()));
+            if wide_pixels(card.amd, card.lanes) {
+                part(include_str!("ballots.rs").as_bytes());
+            }
             let of = |digest: &[u8; 32]| u64::from_be_bytes(*digest.first_chunk().expect("thirty-two are more"));
             let ours = ours::digests(card.no_rays).iter().map(|(hash, digest)| format!("\n{hash:016x} {:016x}", of(digest))).collect::<String>();
             *blake3::hash(format!("all {}{ours}", all.finalize().to_hex()).as_bytes()).as_bytes()
         };
-        for (word, same) in [
-            ("nvidia-32+half", true),
-            ("nvidia-32", true),
-            ("nvidia-32+half+blackwell", true),
-            ("nvidia-32+half+wine", true),
-            ("other-32+half", true),
-            ("other-16", true),
-            ("amd-32+half", true),
-            ("amd-64+half", false),
-            ("amd-64+half+rdna2", false),
+        for word in [
+            "nvidia-32+half", "nvidia-32", "nvidia-32+half+blackwell", "nvidia-32+half+wine", "other-32+half",
+            "other-16", "amd-32+half", "amd-64+half", "amd-64+half+rdna2",
         ] {
             let card: Card = word.parse().unwrap();
             for card in [card, Card { no_rays: true, ..card }] {
-                assert_eq!(identity(card) == before(card), same, "{card}");
+                assert_ne!(identity(card), before(card), "{card}");
             }
         }
     }

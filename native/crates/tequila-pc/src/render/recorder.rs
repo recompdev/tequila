@@ -1145,6 +1145,8 @@ pub(crate) struct Recorder {
     asking: Vec<Asking>,
     /// Our piece of the tables' buffer and our block of the ring, and what is used of them.
     piece: (u64, u64),
+    // A CPU snapshot and the immutable address for this frame. Changes get a new upload.
+    hdr_upload: Option<([u32; 36], u64)>,
     ring: DrawViews,
     /// The first group of the part of a dispatch that is recorded now ([`super::parts`]).
     first_group: u32,
@@ -1338,6 +1340,7 @@ impl Recorder {
             longer: Map::default(),
             asking: Vec::new(),
             piece: (0, PIECE),
+            hdr_upload: None,
             ring: DrawViews::new(),
             first_group: 0,
             led: 0,
@@ -1493,6 +1496,7 @@ impl Recorder {
         self.ring.begin(new_frame);
         if new_frame {
             (self.frame, self.piece.1) = (frame, PIECE);
+            self.hdr_upload = None;
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went || new_frame {
             self.forget_copies();
@@ -3117,7 +3121,7 @@ impl Recorder {
             // SAFETY: as for structure_of, on the current list.
             unsafe { self.traces() };
         }
-        let cache = n == 0 && self.dedup && self.opt2 && !self.has_touch() && !listing::on() && !prove::on();
+        let cache = n == 0 && made.plan.reno4.is_none() && self.dedup && self.opt2 && !self.has_touch() && !listing::on() && !prove::on();
         let signature_id = signature.as_raw() as usize;
         // SetPipelineState leaves root bindings intact. A second PSO with the
         // same signature and plan can reuse even the complete argument walk.
@@ -3161,6 +3165,26 @@ impl Recorder {
             }
         }
         let plan = &made.plan;
+        if let Some(param) = plan.reno4 {
+            if commands(&self.open, list).is_none() {
+                return false;
+            }
+            let words = super::hdr::layer_constants();
+            let address = if let Some((old, address)) = &self.hdr_upload && *old == words {
+                *address
+            } else {
+                let (offset, dst) = self.room(256, 256);
+                // SAFETY: the frame owns these 256 aligned bytes until retirement, as for spilled root words.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), dst, words.len()) };
+                let address = self.r.views.tables.va + offset;
+                self.hdr_upload = Some((words, address));
+                address
+            };
+            self.set(list, n, param, Kind::Constants, address);
+            if let Some(hash) = self.hashes()[if n == 0 { 2 } else { 0 }] {
+                super::hdr::layer_bound(hash, &words);
+            }
+        }
         if let Some(param) = plan.system
             && !self.sets[n].system
         {
@@ -4181,7 +4205,7 @@ pub(super) use tests::assert_warns;
 fn clean_graphics_arguments_require_the_same_live_inputs() {
     let (ready, constants, ..) = Pipe::Graphics.values();
     let mut memory = vec![0u64; (constants.max(ready) + 64) / 8];
-    let plan = Plan { system: None, stages: vec![], slot_entries: vec![], dwords: 0 };
+    let plan = Plan { system: None, reno4: None, stages: vec![], slot_entries: vec![], dwords: 0 };
     let mut roots = Roots::default();
     roots.tables[1] = (1, 3);
     let mut tables: [Table; 4] = Default::default();

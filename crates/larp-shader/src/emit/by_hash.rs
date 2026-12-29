@@ -1563,6 +1563,14 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         f.u64(NAMED_ROWS_TAG);
         any = true;
     }
+    if let Some(tag) = super::hdr_join::cache_tag(h) {
+        f.u64(u64::from_le_bytes(*b"tqhdr4_2"));
+        f.u64(tag);
+        if super::hdr_join::uses_join_ir(tag) {
+            f.0.update(super::hdr_join::digest());
+        }
+        any = true;
+    }
     if road_gradients_of(h) {
         f.u64(ROAD_GRADIENTS_TAG);
         any = true;

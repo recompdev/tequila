@@ -89,6 +89,10 @@ pub enum Target {
     BeerRr,
     /// How bright the interface's white is on an HDR10 output, in nits.
     HdrPaperWhite,
+    /// Game HUD diffuse white, independent of the scene and the F10 overlay.
+    HdrUiNits,
+    /// Dword in the shared RenoDX calibration buffer.
+    Reno4(usize),
     /// Rain under roofs (`tequila-pc` `engine::rain`): 0 as the title has it, 1 kept out; not chosen: as the launcher says.
     RainFix,
     /// When warnings lie over the game: 0 never, 1 when they are due, 2 always.
@@ -280,6 +284,8 @@ impl Target {
             Target::FirstPersonKey => Some("f7"),
             Target::BeerRr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
+            Target::HdrUiNits => Some("203"),
+            Target::Reno4(field) => Some(reno4_default(field)),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::PanelOpacity => Some("80%"),
@@ -339,6 +345,8 @@ impl Target {
             | Target::FirstPersonKey
             | Target::BeerRr
             | Target::HdrPaperWhite
+            | Target::HdrUiNits
+            | Target::Reno4(_)
             | Target::RainFix
             | Target::PerfAlerts
             | Target::PanelOpacity
@@ -675,6 +683,9 @@ const HDR_LEVELS: &[Choice] = numbers![
 /// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
 const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
 
+const fn reno4_choices(rows: &'static [Choice]) -> &'static [Choice] { rows }
+include!("../../../../crates/larp-game/src/reno4_rows.rs");
+
 const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
     c("stable", MIP_STABLE),
@@ -837,7 +848,7 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
 }
 
 /// So many of [`SETTINGS`], the first ones, are Tequila's; those after them only this way to run the game has.
-pub const TEQUILAS: usize = 130;
+pub const TEQUILAS: usize = 151;
 
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
@@ -966,13 +977,43 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hdr_paper_white",
         page: Page::Picture,
-        label: "HDR HUD brightness",
-        about: "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.",
+        label: "HDR paper white",
+        about: "White level for HDR overlays and the standard HDR10 HUD in nits. RenoDX has its own UI brightness setting.",
         target: Target::HdrPaperWhite,
         choices: HDR_PAPER_WHITES,
         when: When::Now,
         env: Some("LARP_HDR_PAPER_WHITE"),
     },
+    Setting {
+        key: "hdr_ui_nits",
+        page: Page::Picture,
+        label: "RenoDX UI brightness",
+        about: "Brightness of the game HUD and menus in RenoDX HDR, in nits. The default is 203. Scene brightness stays unchanged.",
+        target: Target::HdrUiNits,
+        choices: HDR_UI_NITS,
+        when: When::Now,
+        env: Some("LARP_HDR_UI_NITS"),
+    },
+    reno4_row(0),
+    reno4_row(1),
+    reno4_row(2),
+    reno4_row(12),
+    reno4_row(4),
+    reno4_row(5),
+    reno4_row(6),
+    reno4_row(7),
+    reno4_row(8),
+    reno4_row(9),
+    reno4_row(10),
+    reno4_row(11),
+    reno4_row(27),
+    reno4_row(31),
+    reno4_row(32),
+    reno4_row(33),
+    reno4_row(28),
+    reno4_row(29),
+    reno4_row(30),
+    reno4_row(14),
     Setting {
         key: "frame_rate",
         page: Page::Picture,

@@ -77,10 +77,10 @@ impl Key {
         layout.extend([static_cbv as u32, inputs as u32]);
         for &(stage, b) in stages {
             let Bindings {
-                stage: declared, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs,
+                stage: declared, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, reno4, cbvs,
                 raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries,
             } = b;
-            layout.extend([stage as u32, *declared as u32, *system as u32, *bundle as u32, words.len() as u32]);
+            layout.extend([stage as u32, *declared as u32, *system as u32, *reno4 as u32, *bundle as u32, words.len() as u32]);
             self.words.extend_from_slice(words);
             layout.push(static_samplers.len() as u32);
             for s in static_samplers {
@@ -205,6 +205,12 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
     }
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
+    let reno4 = stages.iter().any(|s| s.1.reno4).then(|| {
+        params.add(D3D12_SHADER_VISIBILITY_ALL, Param::View {
+            kind: D3D12_ROOT_PARAMETER_TYPE_CBV, register: 13, space: 50,
+            flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+        })
+    });
     let dwords = params.words();
     if dwords > MOST_WORDS {
         return Err(format!("its bindings take {dwords} words of a root signature, with the constants out of it already"));
@@ -214,7 +220,7 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
     slot_entries.dedup();
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, system, reno4, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -241,7 +247,7 @@ fn others(b: &Bindings) -> u32 {
     let structures = b.structures.len() + places + usize::from(places != 0);
     let views = b.cbvs.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
     let tables = own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
-    views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
+    (views as u32 + u32::from(b.reno4)) * VIEW_WORDS + tables as u32 * TABLE_WORDS
 }
 
 fn empty(stage: Stage, b: &Bindings) -> StagePlan {
@@ -482,7 +488,7 @@ pub(crate) mod tests {
                 let seen = p.ShaderVisibility.0;
                 let view = |kind| {
                     let d = p.Anonymous.Descriptor;
-                    let fixed = p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && (d.RegisterSpace == WORDS_SPACE || static_cbv);
+                    let fixed = p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV && (matches!(d.RegisterSpace, WORDS_SPACE | 50) || static_cbv);
                     assert_eq!(d.Flags, if fixed { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE } else { D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE });
                     Read { seen, kind, register: d.ShaderRegister, space: d.RegisterSpace, count: 1 }
                 };
@@ -572,11 +578,41 @@ pub(crate) mod tests {
         if let Some(param) = made.plan.system {
             is(param, D3D12_SHADER_VISIBILITY_ALL, "t..", 252, 1, 4);
         }
+        assert_eq!(made.plan.reno4.is_some(), stages.iter().any(|s| s.1.reno4));
+        if let Some(param) = made.plan.reno4 {
+            is(param, D3D12_SHADER_VISIBILITY_ALL, "b", 13, 50, 1);
+        }
         assert!(named.iter().all(|&n| n == 1), "each parameter named once: {named:?}");
         assert_eq!(samplers, wanted_samplers);
         let words: u32 = params.iter().map(|p| match p.kind { "constants" => p.count, "b" | "t" | "u" => 2, _ => 1 }).sum();
         assert_eq!(made.plan.dwords, words);
         assert!(words <= MOST_WORDS);
+    }
+
+    #[test]
+    fn reno4_lut_cbv_is_distinct_and_spills_words_when_needed() {
+        let mut data = Data::of(COMPUTE).with_words(64);
+        let plain = data.read().unwrap();
+        let plain_sig = super::build(&[(Stage::Compute, &plain)], false).unwrap();
+        assert!(plain_sig.plan.reno4.is_none());
+        data.flags = 4;
+        let lut = data.read().unwrap();
+        let stages = [(Stage::Compute, &lut)];
+        let marked = super::build(&stages, false).unwrap();
+        assert_ne!(plain_sig.bytes, marked.bytes);
+        assert_eq!(marked.plan.dwords, 4);
+        assert_agrees(&marked, &stages);
+        data.stage = PIXEL;
+        let pixel = data.read().unwrap();
+        let vertex = Data::of(VERTEX).with_words(4).read().unwrap();
+        for stage in [Stage::Pixel, Stage::Quad] {
+            let stages = [(Stage::Vertex, &vertex), (stage, &pixel)];
+            let sig = super::build(&stages, false).unwrap();
+            assert_agrees(&sig, &stages);
+            assert!(sig.plan.reno4.is_some());
+        }
+        data.stage = VERTEX;
+        assert!(data.read().is_err());
     }
 
     #[test]

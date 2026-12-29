@@ -25,6 +25,7 @@ mod impulse;
 pub mod mods;
 pub mod panels;
 pub mod player;
+pub mod reno4;
 pub mod render;
 pub mod rows;
 pub mod scale;

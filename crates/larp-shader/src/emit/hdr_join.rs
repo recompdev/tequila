@@ -1,23 +1,17 @@
-// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later (`crates/larp-shader/src/emit/hdr_join.rs`).
+// Adapted from mqhaji/larp-more-better v0.8.1-renodx.4, GPL-3.0-or-later.
+//! Runtime hooks for composite grading, vignette strength, footage blends and the output shoulder.
 
-//! Runtime hooks for composite grading, vignette strength and the output shoulder: RenoDX's
-//! native HDR tone mapping joined into the 12 composite pixel programs ([`PROGRAMS`], tag 41)
-//! at their second grading LUT's sample, the HDR output blits' shoulder bypass and triangular
-//! 10-bit PQ dither ([`BLITS`], tag 42), and the vignette-only override of the composites
-//! (`LARP_VIGNETTE=0`, tag 43). All of it reads the layer's constants, `b13 space50` (larp-gpu
-//! `tonemap`).
-//!
-//! Tequila (Wave 10E port, B-H4 `emit/shader.rs` wiring): a joined program binds `b13 space50`,
-//! declared by [`super::shader::Shader::layer_constants_handle`] via [`layer_constants_handle`].
-//! The remaining host files — cache-key hashing (`by_hash::rules_for`), HLSL replay
-//! (`emit/join.rs`, `join::HDR`), `hdr.rs` ([`set`]) before the shader cache opens, and root CBV
-//! binding/filling in `pipeline/host.rs` and `draw.rs` for [`needs_layer_constants`] — are not
-//! yet wired. Until those host files are wired, [`HOST_WIRED`] stays `false`; additionally, the
-//! hook is strictly gated by `LARP_RENODX=1` ([`renodx_enabled`], default OFF), so when OFF (or
-//! until [`HOST_WIRED`] is flipped on) [`cache_tag`] returns `None`, no program is tagged, no
-//! root CBV is added, and every translation and cache key matches the plain path byte for byte.
-//! Even with both enabled, SDR (or `LARP_HDR_JOIN=0` / `LARP_HDR_TONEMAP=off` with vignette on)
-//! leaves [`set`] at `(false, false)`, producing zero cache or compile impact.
+mod footage;
+mod code;
+mod composite;
+mod passes;
+mod sdr_effects;
+
+use code::{Code, descriptor, find_cb_load, logged, scalar, unique};
+use composite::{find, find_bilateral_effects, find_bilateral_vignette, find_blit, find_composite_effects, find_tint, find_vignette};
+use footage::find_footage;
+use passes::{find_calibration, find_lut_baker, find_screenshot, find_ui_blit, find_ui_blur};
+use sdr_effects::{find_composite_sdr_effects, find_late_composite_sdr_effects};
 
 use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -40,50 +34,195 @@ pub const PROGRAMS: &[u64] = &[
 
 pub const BLITS: &[u64] = &[0x76cf_2130_6691_cd0c, 0x6c94_8c6e_5643_0fb7];
 
-#[derive(Clone, Copy, Default)]
-struct Settings {
-    join: bool,
-    vignette_off: bool,
+/// The 64^3 `TonemapOnly` QuasiLog compute LUT builders:
+/// `CS_BakeACESWithGamutCompressTonemapOnlyLUT_QuasiLogShaper` and
+/// `CS_BakeCESTonemapOnlyLUT_QuasiLogShaper`.
+pub const LUT_BAKERS: &[u64] = &[0x9cf3_5ba0_2ea5_89f6, 0x56a4_ccd7_485c_a6c1];
+
+/// SDR UI blit to HDR backbuffer (`PS_BlitUISDRToBackbuffer`).
+pub const UI_BLITS: &[u64] = &[0x6cf6_4d35_bc43_3830];
+
+/// HDR calibration menu paper-white preview (`PS_BlitHDRPaperwhiteCalibration`).
+pub const CALIBRATION: &[u64] = &[0xef40_c3ef_fec7_60ba];
+
+/// HDR-to-SDR game screenshot blit (`PS_BlitHDRGameScreenshotToSRGB`).
+pub const SCREENSHOTS: &[u64] = &[0x6cab_b2ec_53ed_114d];
+
+/// UI blur copy passes (`PS_PassthroughCopyWithTonemapping`,
+/// `PS_GaussianPyramidAnalysisWithTonemapping`).
+pub const UI_BLURS: &[u64] = &[0xa253_0e1f_5fec_64a3, 0xb70b_f456_4303_b0ee];
+
+/// Late composite pass (`PS_LateComposite`): vignette and film grain after menu blur.
+pub const LATE_COMPOSITES: &[u64] = &[0x5b9e_e955_5f84_d178];
+
+/// Local-exposure luminance bilateral grid compute shader (`CS_ComputeLuminanceBilateralGrid`).
+pub const BILATERAL_GRIDS: &[u64] = &[0xfd46_5200_3220_8bed];
+
+pub const FOOTAGE: &[(u64, u8, u8)] = &[
+    (0x007e_40d7_0587_a1b1, 0x04, 1),
+    (0x0181_ff0a_1b0a_dbd7, 0x03, 4),
+    (0x01fa_5b10_74b0_1cb5, 0x03, 1),
+    (0x02f2_74e0_8d89_6d67, 0x01, 5),
+    (0x0371_0110_445d_d3f0, 0x02, 23),
+    (0x0488_901e_d30c_2d25, 0x02, 9),
+    (0x07aa_b853_44f9_1b56, 0x02, 26),
+    (0x07d0_9ef0_f23e_da72, 0x02, 24),
+    (0x08b5_06b5_6d76_c1d4, 0x04, 15),
+    (0x094e_02b2_ba47_565a, 0x02, 3),
+    (0x0bad_1613_e415_5aca, 0x02, 2),
+    (0x0c5a_ce3f_dbc4_3c6f, 0x02, 25),
+    (0x0cda_dc33_b6fb_eb35, 0x01, 22),
+    (0x1136_c06c_01cc_c8d2, 0x00, 1),
+    (0x1b44_d533_f50d_4835, 0x00, 3),
+    (0x1c59_1db9_3172_aa02, 0x04, 21),
+    (0x233a_9426_95b3_a16d, 0x00, 15),
+    (0x23c0_5049_9041_b44f, 0x01, 12),
+    (0x243e_72cc_38ed_acd9, 0x04, 0),
+    (0x24b9_25df_e700_331d, 0x02, 0),
+    (0x25d2_404f_0ede_785f, 0x00, 0),
+    (0x27d8_2d52_010d_7b1c, 0x00, 11),
+    (0x27f7_7c42_79a3_1ead, 0x01, 6),
+    (0x2aa0_6caf_cc9b_e3ea, 0x00, 8),
+    (0x2bcf_98b4_8652_e35b, 0x00, 16),
+    (0x2bd0_e023_2ddb_dbba, 0x04, 18),
+    (0x303f_634b_db66_b653, 0x03, 26),
+    (0x33f6_5d12_e28a_ab79, 0x04, 11),
+    (0x35cd_5d17_870e_4f31, 0x00, 25),
+    (0x3611_f5bf_2e53_a23c, 0x02, 20),
+    (0x3a53_9f99_8fb5_bd97, 0x01, 24),
+    (0x3a70_6a61_7e07_9d90, 0x03, 8),
+    (0x3d46_c77e_d1fc_79c4, 0x04, 22),
+    (0x427a_aa2f_e040_6a0f, 0x00, 17),
+    (0x42a8_a4ec_55e6_de76, 0x04, 14),
+    (0x438d_1406_9fe2_84a3, 0x00, 13),
+    (0x4479_6931_6901_a209, 0x03, 22),
+    (0x44c9_1386_11e1_541c, 0x03, 23),
+    (0x4601_7ea7_90ed_462b, 0x01, 0),
+    (0x46cb_8297_277a_177f, 0x00, 10),
+    (0x46e2_b7ce_96f7_8e48, 0x10, 0),
+    (0x4723_30ad_3116_5746, 0x01, 17),
+    (0x472c_2b1f_c48e_32e3, 0x03, 11),
+    (0x48c9_a7e3_88b1_2ac4, 0x03, 5),
+    (0x49b3_486b_5151_72f4, 0x04, 7),
+    (0x4f8a_ca5d_df82_daf6, 0x04, 4),
+    (0x5067_e33d_c8ca_8120, 0x04, 26),
+    (0x5214_cf55_2d1d_b684, 0x01, 1),
+    (0x526b_113a_835e_d9ea, 0x02, 8),
+    (0x5360_41fa_5801_b245, 0x00, 9),
+    (0x5389_fd0e_b39b_7d0c, 0x00, 6),
+    (0x5538_a24a_629c_4fdb, 0x00, 5),
+    (0x5681_feea_dbda_b38b, 0x03, 16),
+    (0x5891_2183_103a_4951, 0x01, 19),
+    (0x5b53_e400_ff00_c55b, 0x04, 3),
+    (0x5b66_81af_7072_d1b1, 0x04, 17),
+    (0x5d98_b8bb_1734_b4a9, 0x00, 2),
+    (0x5ee8_2d34_cf44_eb71, 0x01, 13),
+    (0x62ea_706a_3042_a7f5, 0x01, 9),
+    (0x6307_2f2b_3949_7197, 0x04, 19),
+    (0x6aaf_4772_728f_4739, 0x02, 13),
+    (0x6bdb_4eb6_9a83_d54f, 0x04, 25),
+    (0x711f_df99_a662_5e1c, 0x04, 23),
+    (0x75df_5906_9f8d_6a0f, 0x01, 15),
+    (0x76f2_991e_eb51_010a, 0x03, 24),
+    (0x7ac4_84b2_69b4_8741, 0x02, 7),
+    (0x7af6_9964_aec4_6ab5, 0x03, 14),
+    (0x7d2e_e2bb_ee71_ce75, 0x01, 11),
+    (0x7da5_b354_cbc2_04ef, 0x04, 20),
+    (0x7f8f_fd06_745f_5a03, 0x03, 18),
+    (0x8029_2e42_ba94_7d8b, 0x01, 7),
+    (0x83b7_b8f2_4ddd_d4da, 0x02, 11),
+    (0x8dae_1156_2852_5b6a, 0x02, 15),
+    (0x8ea2_e278_6d42_2167, 0x01, 4),
+    (0x907c_a2d9_45bc_4418, 0x03, 10),
+    (0x91a6_82a8_20e3_c128, 0x02, 1),
+    (0x91aa_b1b7_bdd6_c1f3, 0x01, 3),
+    (0x9321_d342_fcbe_447f, 0x01, 18),
+    (0x9498_33c1_67a2_2fe4, 0x04, 13),
+    (0x9b09_53fb_0b77_687c, 0x03, 2),
+    (0x9b78_d661_7e4d_b70d, 0x03, 0),
+    (0x9d08_9002_f646_775a, 0x02, 21),
+    (0x9dfb_aed4_8d5f_f8b3, 0x00, 14),
+    (0x9eb4_dd19_4d0d_237d, 0x04, 8),
+    (0xa1d2_346e_94ef_39f2, 0x03, 19),
+    (0xa280_94de_33bd_8404, 0x04, 12),
+    (0xa2ae_758e_6085_fdc0, 0x03, 20),
+    (0xa633_393a_1139_6254, 0x04, 24),
+    (0xa6a5_9a08_2b64_2ca9, 0x00, 21),
+    (0xa709_86e3_746e_e630, 0x00, 12),
+    (0xa75a_1fb6_875d_b9bd, 0x02, 18),
+    (0xa867_2fa5_1700_9d0a, 0x00, 18),
+    (0xa8df_fa00_b7c9_6705, 0x03, 7),
+    (0xa8f9_1d17_ab29_2cf3, 0x04, 16),
+    (0xab4d_30e5_afee_8b4a, 0x03, 15),
+    (0xabcb_0f95_07a6_d41b, 0x04, 6),
+    (0xb142_06ea_33d3_480b, 0x02, 10),
+    (0xb3b0_ef41_db9e_b581, 0x00, 26),
+    (0xb41c_7861_d683_d949, 0x01, 21),
+    (0xb4db_9830_8c63_f121, 0x02, 12),
+    (0xb561_fe27_b6e1_2b7e, 0x02, 4),
+    (0xb57f_2972_98fb_171f, 0x00, 19),
+    (0xbb2a_dcb1_0664_6e45, 0x02, 22),
+    (0xbf8c_43a2_30c5_fc71, 0x03, 6),
+    (0xbfcb_76de_d358_bbdd, 0x02, 6),
+    (0xc07c_a62f_39a1_6770, 0x00, 22),
+    (0xc216_2df4_11b4_7c16, 0x01, 16),
+    (0xc387_8e7e_ee5a_e6e5, 0x00, 0),
+    (0xc45e_2d3a_bb11_d55e, 0x03, 13),
+    (0xc7e5_45d7_fc81_bc15, 0x01, 23),
+    (0xcb13_3ce2_4a97_23b1, 0x03, 21),
+    (0xce54_d176_dbb5_1187, 0x03, 9),
+    (0xce95_736d_bd76_c98e, 0x02, 14),
+    (0xd2b6_da7d_02bd_1925, 0x01, 25),
+    (0xd39e_e287_b59f_50ec, 0x01, 20),
+    (0xd3d7_d120_d10d_4ce2, 0x03, 25),
+    (0xd46e_36cf_4c37_bd3a, 0x00, 7),
+    (0xd4e3_b8d4_c644_9c5f, 0x01, 8),
+    (0xd4fa_c2b3_fa41_4fce, 0x00, 20),
+    (0xd5bb_ca1d_04f0_c51b, 0x03, 3),
+    (0xd731_20f9_de2c_6a9a, 0x02, 5),
+    (0xda8a_0f5d_4e59_6d02, 0x04, 10),
+    (0xdc75_aacd_ee00_949b, 0x01, 10),
+    (0xdde8_6dea_c4a4_e595, 0x00, 4),
+    (0xe1fc_199c_4ced_e67f, 0x02, 19),
+    (0xe7ef_d3b0_67aa_6319, 0x02, 16),
+    (0xeaa4_5030_82cf_5d84, 0x04, 5),
+    (0xeba6_7f4b_e6ee_270c, 0x01, 2),
+    (0xed64_e809_b8cf_4ec3, 0x00, 23),
+    (0xee47_3255_7ba1_0a12, 0x01, 26),
+    (0xefb0_123a_5316_1dac, 0x04, 9),
+    (0xf36d_6338_7e0b_d72a, 0x03, 17),
+    (0xf825_ad61_b5cb_bcbd, 0x04, 2),
+    (0xf84b_231d_540e_6deb, 0x02, 17),
+    (0xf876_7e34_ca0f_8ab2, 0x00, 24),
+    (0xfaae_a52c_612f_153a, 0x01, 14),
+    (0xfea2_7da1_835f_17f4, 0x03, 12),
+];
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub join: bool,
+    pub vignette_off: bool,
 }
 
-static SETTINGS: OnceLock<Settings> = OnceLock::new();
-
-/// The host supplies both options before it opens the shader cache.
-pub fn set(join: bool, vignette_off: bool) {
-    SETTINGS.get_or_init(|| Settings { join, vignette_off });
-}
-
-fn settings() -> Settings {
-    SETTINGS.get().copied().unwrap_or_default()
-}
-
-fn parse_renodx(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
-}
-
-/// Strict opt-in gate for the RenoDX HDR join hook (`LARP_RENODX=1`; default `false`).
-pub fn renodx_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_renodx(std::env::var("LARP_RENODX").ok().as_deref()))
-}
-
-pub fn on() -> bool {
-    HOST_WIRED && renodx_enabled() && settings().join
+pub fn footage_entry(hash: u64) -> Option<(u8, u8)> {
+    FOOTAGE
+        .binary_search_by_key(&hash, |&(h, _, _)| h)
+        .ok()
+        .map(|i| (FOOTAGE[i].1, FOOTAGE[i].2))
 }
 
 pub fn joined(hash: u64) -> bool {
-    matches!(cache_tag(hash), Some(41 | 42))
+    matches!(cache_tag(hash), Some(41 | 42 | 44 | 45 | 46 | 47 | 48 | 49 | 51 | 53))
 }
 
 pub fn vignette_only(hash: u64) -> bool {
-    cache_tag(hash) == Some(43)
+    matches!(cache_tag(hash), Some(43 | 50 | 52))
 }
 
 pub fn needs_layer_constants(hash: u64) -> bool {
     cache_tag(hash).is_some()
 }
 
-fn tag(hash: u64, settings: Settings) -> Option<u64> {
+pub fn tag(hash: u64, settings: Settings) -> Option<u64> {
     if PROGRAMS.contains(&hash) {
         if settings.join {
             Some(41)
@@ -94,338 +233,191 @@ fn tag(hash: u64, settings: Settings) -> Option<u64> {
         }
     } else if settings.join && BLITS.contains(&hash) {
         Some(42)
+    } else if settings.join && LUT_BAKERS.contains(&hash) {
+        Some(44)
+    } else if settings.join && UI_BLITS.contains(&hash) {
+        Some(45)
+    } else if settings.join && CALIBRATION.contains(&hash) {
+        Some(46)
+    } else if settings.join && SCREENSHOTS.contains(&hash) {
+        Some(47)
+    } else if settings.join && UI_BLURS.contains(&hash) {
+        Some(48)
+    } else if LATE_COMPOSITES.contains(&hash) {
+        if settings.join {
+            Some(49)
+        } else if settings.vignette_off {
+            Some(50)
+        } else {
+            None
+        }
+    } else if BILATERAL_GRIDS.contains(&hash) {
+        if settings.join {
+            Some(51)
+        } else if settings.vignette_off {
+            Some(52)
+        } else {
+            None
+        }
+    } else if settings.join && footage_entry(hash).is_some() {
+        Some(53)
     } else {
         None
     }
 }
 
-/// Whether the full host side of the join is in place: `Shader::layer_constants_handle`
-/// (`b13 space50`) and [`layer_constants_handle`] are wired in `emit/shader.rs` and here,
-/// while `emit::join::HDR` replay, `emit/lower.rs` call sites, `by_hash::rules_for` cache
-/// tagging, `hdr.rs` publication, and `pipeline/host.rs` + `draw.rs` root CBV binding remain
-/// for coordinator integration. Kept `false` until those files are wired so this branch has
-/// zero cache or compile impact.
-pub const HOST_WIRED: bool = false;
-
-fn tag_if_enabled(hash: u64, wired: bool, renodx: bool, settings: Settings) -> Option<u64> {
-    if !wired || !renodx {
-        return None;
-    }
-    tag(hash, settings)
+pub fn cache_tag(hash: u64) -> Option<u64> {
+    tag(hash, Settings { join: true, vignette_off: false })
 }
 
-pub fn cache_tag(hash: u64) -> Option<u64> {
-    tag_if_enabled(hash, HOST_WIRED, renodx_enabled(), settings())
+pub const UI_BLIT: u64 = UI_BLITS[0];
+
+/// Compatibility with old launcher startup calls. Cache contents now support
+/// live switching in either direction. The GPU supplies the gating constants.
+pub fn set_ui_blit(_enabled: bool) {}
+
+
+/// True for cache tags whose lowering replays one or more `.ll` join IRs from
+/// `shaders/hdr/` (composite, LUT baker, calibration, screenshot, UI blur,
+/// late composite, and footage blends).
+pub(super) fn uses_join_ir(tag: u64) -> bool {
+    matches!(tag, 41 | 44 | 46 | 47 | 48 | 49 | 53)
 }
 
 type Place = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LutBaker {
+    pub params_site: Place,
+    pub lut_site: Place,
+    pub store_site: Place,
+    pub gamut_compress: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UiBlit {
+    pub scale: Place,
+    pub reg: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Calibration {
+    pub params_site: Place,
+    pub sample: Place,
+    pub scene: [Value; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Screenshot {
+    pub sample: Place,
+    pub frame: [Value; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UiBlur {
+    pub export: Place,
+    pub ap1: [Value; 3],
+    pub gamma: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FilmGrain {
+    /// `s_buffer_load_dwordx8 s[data..data+8], params, 0x70`.
+    pub blend_load: Place,
+    pub strength_reg: u8,
+    pub compress_reg: u8,
+    pub soft_light: Value,
+    pub overlay: Value,
+    pub sqrts: [(Place, u8, Value); 3],
+    pub darks: [(Place, u8, Value, Value, Value); 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SdrEffects {
+    /// `use_luts` SGPR value (`s_buffer_load_dword` at 0x514 of params) in `PS_Composite*`.
+    pub use_luts: Option<Value>,
+    /// `s_buffer_load_dwordx8 s[data..data+8], params, 0x230` (vignette `white` at `data + 6`).
+    pub vig_white: (Place, u8),
+    /// Present on the 8 `*Noise` `PS_Composite*` variants and `PS_LateComposite`.
+    pub film_grain: Option<FilmGrain>,
+    /// In `PS_Composite*`: decode site right before the final `ComputeExposureLuminance`.
+    pub composite_decode: Option<(Place, [Value; 3])>,
+    /// In `PS_LateComposite`: encode site right after the 2D scene `image_sample`.
+    pub late_encode: Option<(Place, [Value; 3])>,
+    /// In `PS_LateComposite`: decode site at `exp mrt0`.
+    pub late_export: Option<Place>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DynamicGradient {
+    /// Three final `(tmp * gh)` multiplies: `(place, dst_reg, scene, gv, gh)`.
+    pub muls: [(Place, u8, Value, Value, Value); 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LocalExposure {
+    pub load: Place,
+    /// SGPRs holding `[shadow_contrast, highlight_contrast, detail_contrast]`.
+    pub regs: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompositeEffects {
+    pub dynamic_gradient: DynamicGradient,
+    /// Clamped `v_fma_f32` producing `bloom_weight` and its destination VGPR.
+    pub bloom_weight: (Place, u8),
+    /// Pre-tonemap vignette `v_mul_legacy_f32` feeding bloom (separate from `find_tint`).
+    pub bloom_vignette: Option<(Place, u8)>,
+    /// `PS_Composite*` only: lens flare params load and intensity SGPR (`0x40.x`).
+    pub lens_flare: Option<(Place, u8)>,
+    /// `PS_Composite*` only: local exposure contrast load (`0x3c4.xyz` or `0x3c0.yzw`).
+    pub local_exposure: Option<LocalExposure>,
+    /// `PS_Composite*` only: clamped `v_fma_f32` producing `scotopic_weight`.
+    pub scotopic_weight: Option<(Place, u8)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Footage {
+    pub tex_set: u8,
+    pub mode: u8,
+    /// `s_buffer_load_dwordx4 s[d..d+4], params, 0x190` in BB0 and `d` (`is_hdr` SGPR).
+    pub mode_samplers: (Place, u8),
+    /// First `s_buffer_load_dword s_, params, 0x1a8` (`reference_white`).
+    pub white_load: Place,
+    /// `tex_set == 0` only: `0x1b0` load + SGPR and the 3 gamma-2.2 `v_exp_f32` sites paired with pre-log src.
+    pub gamma22: Option<((Place, u8), [(Place, u8, Value); 3])>,
+    /// `tex_set == 4` only: last `v_mul_legacy_f32` place and `[R, G, B]` `(dst_vreg, pre_fg, post_fg)`.
+    pub ictcp_scale: Option<(Place, [(u8, Value, Value); 3])>,
+    /// `blend_alpha` SSA value from `v_cmpx_ge_f32 exec, 0, v_alpha` in BB0.
+    pub blend_alpha: Value,
+    /// Pre-Reinhard `fg` `[R, G, B]` SSA values after invert.
+    pub fg_rgb: [Value; 3],
+    /// Raw background `[R, G, B]` SSA values from `image_sample dmask:0x7`.
+    pub bg_rgb: [Value; 3],
+    /// `exp mrt0` site for non-entity-masked variants.
+    pub export: Option<Place>,
+    /// Entity-masked variant: `(first_cndmask_place, [blended_r, blended_g, blended_b])`.
+    pub entity_mask: Option<(Place, [Value; 3])>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Sites {
     pub lut: Option<Site>,
     pub blit: Option<Blit>,
+    pub lut_baker: Option<LutBaker>,
+    pub ui_blit: Option<UiBlit>,
+    pub calibration: Option<Calibration>,
+    pub screenshot: Option<Screenshot>,
+    pub ui_blur: Option<UiBlur>,
+    pub sdr_effects: Option<SdrEffects>,
+    pub composite_effects: Option<CompositeEffects>,
+    pub footage: Option<Footage>,
     pub masks: [Option<(usize, usize, u8)>; 2],
     pub hdr_flag: Option<Place>,
+    pub bloom: Option<Place>,
+    pub finite_adds: Option<[Place; 3]>,
 }
 
-impl Sites {
-    /// Whether the program has any site of the join (else its lowering is the plain one).
-    pub fn any(&self) -> bool {
-        self.lut.is_some() || self.blit.is_some() || self.masks.iter().any(Option::is_some)
-    }
-}
-
-pub(super) fn sites(p: &Program, hash: u64) -> Sites {
-    match cache_tag(hash) {
-        None => Sites::default(),
-        tag => sites_tagged(p, hash, tag),
-    }
-}
-
-/// The sites of program `p` for its join tag `tag` (41 composite, 42 blit, 43 vignette only).
-fn sites_tagged(p: &Program, hash: u64, tag: Option<u64>) -> Sites {
-    if tag.is_none() {
-        return Sites::default();
-    }
-
-    let code = Code::new(p);
-    let mut sites = Sites::default();
-    if matches!(tag, Some(41 | 43)) {
-        sites.masks = [
-            logged(hash, find_vignette(&code)),
-            logged(hash, find_tint(&code)),
-        ];
-    }
-    if tag == Some(41) {
-        sites.hdr_flag =
-            find_cb_load(&code, 0x500, "s_buffer_load_dword", 12, None).map(|(site, _, _)| site);
-    }
-    if tag == Some(41)
-        && let Some((mut lut, _)) = logged(hash, find(&code))
-    {
-        lut.hdr_flag = sites.hdr_flag;
-        sites.lut = (lut.hdr_flag.is_some()).then_some(lut);
-        if lut.hdr_flag.is_none() {
-            eprintln!("HDR-JOIN {hash:016x}: not joined: composite HDR flag is absent");
-        }
-    }
-    if tag == Some(42) {
-        sites.blit = logged(hash, find_blit(&code, hash));
-    }
-    sites
-}
-
-/// Cached `b13 space50` layer constants CBV handle for the RenoDX HDR join hook.
-pub(super) fn layer_constants_handle(
-    s: &mut super::shader::Shader,
-    cached: &mut Option<super::bitcode::V>,
-) -> super::bitcode::V {
-    *cached.get_or_insert_with(|| s.layer_constants_handle())
-}
-
-fn logged<T>(hash: u64, result: Result<T, &'static str>) -> Option<T> {
-    result
-        .map_err(|why| eprintln!("HDR-JOIN {hash:016x}: not joined: {why}"))
-        .ok()
-}
-
-struct Code<'a> {
-    p: &'a Program,
-    text: Vec<Vec<String>>,
-    defs: std::collections::HashMap<Value, Place>,
-    idoms: Vec<usize>,
-}
-
-impl<'a> Code<'a> {
-    fn new(p: &'a Program) -> Self {
-        let order = crate::ir::reverse_postorder(&p.blocks);
-        let mut index = vec![usize::MAX; p.blocks.len()];
-        for (i, &b) in order.iter().enumerate() {
-            index[b] = i;
-        }
-        let text = p
-            .blocks
-            .iter()
-            .map(|b| b.insts.iter().map(|i| i.machine.text(p.wave64)).collect())
-            .collect();
-        let defs = p
-            .blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(b, block)| {
-                block.insts.iter().enumerate().flat_map(move |(i, inst)| {
-                    inst.writes.iter().map(move |&(_, value)| (value, (b, i)))
-                })
-            })
-            .collect();
-        Self {
-            p,
-            text,
-            defs,
-            idoms: crate::ir::idoms(&p.blocks, &order, &index),
-        }
-    }
-
-    fn insts(&self) -> impl Iterator<Item = (usize, usize, &'a Inst, &str)> {
-        self.p
-            .blocks
-            .iter()
-            .zip(&self.text)
-            .enumerate()
-            .flat_map(|(b, (block, text))| {
-                block
-                    .insts
-                    .iter()
-                    .zip(text)
-                    .enumerate()
-                    .map(move |(i, (inst, t))| (b, i, inst, t.as_str()))
-            })
-    }
-
-    fn dominates(&self, (from, i): Place, (mut to, j): Place) -> bool {
-        if from == to {
-            return i < j;
-        }
-        loop {
-            let next = self.idoms[to];
-            if next == usize::MAX || next == to {
-                return false;
-            }
-            if next == from {
-                return true;
-            }
-            to = next;
-        }
-    }
-}
-
-fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
-    let first = items.next()?;
-    items.next().is_none().then_some(first)
-}
-
-fn scalar(op: Operand) -> Option<u8> {
-    match op {
-        Operand::Scalar { code, .. } => Some(code),
-        _ => None,
-    }
-}
-
-fn s_load(inst: &Inst, name: &str, byte: i32) -> Option<(u8, u8)> {
-    let Fields::Smem {
-        base,
-        data: Some(data),
-        offset,
-        soffset,
-        ..
-    } = inst.fields
-    else {
-        return None;
-    };
-    if inst.name() == name && offset == byte && scalar(soffset) == Some(NULL) {
-        Some((scalar(base)?, scalar(data)?))
-    } else {
-        None
-    }
-}
-
-/// All four descriptor dwords must come from the same table load.
-fn descriptor(code: &Code, inst: &Inst, base: u8, byte: i32) -> Option<[Value; 2]> {
-    let &(b, i) = code.defs.get(&inst.read(Reg::S(base))?)?;
-    let load = &code.p.blocks[b].insts[i];
-    let (table, dest) =
-        s_load(load, "s_load_dwordx4", byte).or_else(|| s_load(load, "s_load_dwordx8", byte))?;
-    for n in 0..4 {
-        if inst.read(Reg::S(base + n))? != load.write(Reg::S(dest + n))? {
-            return None;
-        }
-    }
-    Some([load.read(Reg::S(table))?, load.read(Reg::S(table + 1))?])
-}
-
-fn find_cb_load(
-    code: &Code,
-    descriptor_byte: i32,
-    name: &str,
-    load_byte: i32,
-    table: Option<[Value; 2]>,
-) -> Option<(Place, Value, [Value; 2])> {
-    unique(code.insts().filter_map(|(b, i, inst, _)| {
-        let (base, data) = s_load(inst, name, load_byte)?;
-        let actual = descriptor(code, inst, base, descriptor_byte)?;
-        if table.is_some_and(|table| actual != table) {
-            return None;
-        }
-        Some(((b, i), inst.write(Reg::S(data))?, actual))
-    }))
-}
-
-/// The composite's vignette: the instruction (block, place) that makes its strength and the
-/// register it writes. The join scales it by the layer's vignette setting (`LARP_HDR_VIGNETTE`).
-///
-/// The shape, as in 7c649c422f6208e4 (0x1274, 0x1294): an `image_sample` of one channel
-/// (`dmask:0x8`) of a 1-D texture into a register, and the first `v_mul_legacy_f32 d, sN, d` of
-/// that register after it in its block.
-fn find_vignette(code: &Code) -> Result<(usize, usize, u8), &'static str> {
-    unique(code.insts().filter_map(|(b, i, inst, t)| {
-        if inst.name() != "v_mul_legacy_f32" {
-            return None;
-        }
-        let o = operands(t);
-        let [dest, scale, source] = o[..] else {
-            return None;
-        };
-        if dest != source || !scale.starts_with('s') {
-            return None;
-        }
-        let reg = vreg(dest)?;
-        let &(sb, si) = code.defs.get(&inst.read(Reg::V(reg))?)?;
-        let sample = &code.p.blocks[sb].insts[si];
-        (sb == b
-            && si < i
-            && sample.name() == "image_sample"
-            && matches!(
-                sample.fields,
-                Fields::Image {
-                    dim: 0,
-                    dmask: 8,
-                    ..
-                }
-            ))
-        .then_some((b, i, reg))
-    }))
-    .ok_or("expected one vignette mask")
-}
-
-/// The composite's second vignette mask: the instruction (block, place) that makes it and its register.
-///
-/// The shape, as in 7c649c422f6208e4 (0x984 to 0x9b0): `v_mul_legacy_f32 d, sN, d`, then three
-/// `v_fma_f32 t, c, x, -x` (a colour times a tint, less itself), then three
-/// `v_fma_f32 y, t, d, x` or `v_fmac_f32 x, t, d` (that much of the tint, by the strength).
-fn find_tint(code: &Code) -> Result<(usize, usize, u8), &'static str> {
-    let mut found = None;
-    for (b, texts) in code.text.iter().enumerate() {
-        let insts = &code.p.blocks[b].insts;
-        for i in 0..texts.len().saturating_sub(6) {
-            let o = operands(&texts[i]);
-            if !(texts[i].starts_with("v_mul_legacy_f32 ")
-                && o.len() == 3
-                && o[0] == o[2]
-                && o[1].starts_with('s'))
-            {
-                continue;
-            }
-            let d = o[0];
-            let Some(r) = vreg(d) else { continue };
-            let Some(strength) = insts[i].write(Reg::V(r)) else {
-                continue;
-            };
-            let mut tints: Vec<_> = (1..=3)
-                .filter_map(|k| {
-                    let a = operands(&texts[i + k]);
-                    if !texts[i + k].starts_with("v_fma_f32 ")
-                        || a.len() != 4
-                        || a[3].strip_prefix('-') != Some(a[2])
-                    {
-                        return None;
-                    }
-                    let reg = Reg::V(vreg(a[0])?);
-                    Some((reg, insts[i + k].write(reg)?))
-                })
-                .collect();
-            let blends = tints.len() == 3
-                && (4..=6).all(|k| {
-                    let a = operands(&texts[i + k]);
-                    let inst = &insts[i + k];
-                    if !matches!(inst.name(), "v_fma_f32" | "v_fmac_f32")
-                        || a.len() < 3
-                        || a[2] != d
-                        || inst.read(Reg::V(r)) != Some(strength)
-                    {
-                        return false;
-                    }
-                    let Some(reg) = vreg(a[1]).map(Reg::V) else {
-                        return false;
-                    };
-                    let Some(index) = tints
-                        .iter()
-                        .position(|&(tr, v)| reg == tr && inst.read(tr) == Some(v))
-                    else {
-                        return false;
-                    };
-                    tints.swap_remove(index);
-                    true
-                });
-            if blends {
-                if found.is_some() {
-                    return Err("the HDR join: two tints of the shape");
-                }
-                found = Some((b, i, r));
-            }
-        }
-    }
-    found.ok_or("the HDR join: no tint of the shape")
-}
 
 /// The blit's shoulder: the instruction (block, place) that makes the factor the picture is
 /// scaled by, the register it writes, and the title's transfer mode (0 gamma, 1 sRGB, 2 scRGB,
@@ -439,67 +431,7 @@ pub(super) struct Blit {
     pub shoulder: Place,
     pub reg: u8,
     pub mode: Value,
-    pub dither_flag: Option<Value>,
-}
-
-fn find_blit(code: &Code, hash: u64) -> Result<Blit, &'static str> {
-    let (mode_place, mode, table) = find_cb_load(code, 0, "s_buffer_load_dwordx2", 0x58, None)
-        .ok_or("output mode does not come from the display view")?;
-    // Calibration and display controls come from different entries in that same table.
-    if !code.insts().any(|(_, _, inst, _)| {
-        s_load(inst, "s_load_dwordx4", 0x60)
-            .or_else(|| s_load(inst, "s_load_dwordx8", 0x60))
-            .is_some_and(|(base, _)| {
-                [inst.read(Reg::S(base)), inst.read(Reg::S(base + 1))] == table.map(Some)
-            })
-    }) {
-        return Err("output display and calibration views do not share a table");
-    }
-    let (shoulder, reg) = unique(code.insts().filter_map(|(b, i, inst, t)| {
-        if inst.name() != "v_mul_legacy_f32" || !code.dominates(mode_place, (b, i)) {
-            return None;
-        }
-        let reg = vreg(*operands(t).first()?)?;
-        let factor = inst.write(Reg::V(reg))?;
-        let next = code.p.blocks[b].insts.get(i + 1..i + 4)?;
-        next.iter()
-            .all(|n| {
-                n.name() == "v_mul_legacy_f32"
-                    && n.read(Reg::V(reg)) == Some(factor)
-                    && n.write(Reg::V(reg)).is_none()
-            })
-            .then_some(((b, i), reg))
-    }))
-    .ok_or("expected one output shoulder")?;
-    let dither_flag = if hash == BLITS[1] {
-        [
-            "s_buffer_load_dwordx4",
-            "s_buffer_load_dwordx2",
-            "s_buffer_load_dword",
-            "s_buffer_load_dwordx8",
-        ]
-        .into_iter()
-        .find_map(|name| find_cb_load(code, 0x80, name, 32, Some(table)))
-        .filter(|(flag, _, _)| {
-            code.insts()
-                .filter(|(_, _, inst, _)| matches!(inst.fields, Fields::Exp { target: 0, .. }))
-                .all(|(b, i, _, _)| {
-                    code.dominates(*flag, (b, i)) && code.dominates(mode_place, (b, i))
-                })
-        })
-        .map(|(_, value, _)| value)
-    } else {
-        None
-    };
-    if hash == BLITS[1] && dither_flag.is_none() {
-        eprintln!("HDR-JOIN {hash:016x}: not joined: native dither flag is absent");
-    }
-    Ok(Blit {
-        shoulder,
-        reg,
-        mode,
-        dither_flag,
-    })
+    pub brightness: Option<[(Place, u8, Value); 3]>,
 }
 
 /// Where the join goes in a composite and what it is handed.
@@ -519,343 +451,119 @@ pub(super) struct Site {
     pub hdr_flag: Option<Place>,
 }
 
-fn operands(text: &str) -> Vec<&str> {
-    text.split_once(' ').map_or_else(Vec::new, |(_, o)| {
-        o.split(", ")
-            .map(|x| x.split(' ').next().unwrap_or(""))
-            .collect()
-    })
+pub(super) fn finite_composite(hash: u64) -> bool {
+    matches!(hash, 0x6318_f669_e4f1_7d65 | 0x7c64_9c42_2f62_08e4)
 }
 
-fn vreg(x: &str) -> Option<u8> {
-    x.strip_prefix('v').and_then(|n| n.parse().ok())
-}
+pub(super) fn sites(p: &Program, hash: u64) -> Sites {
+    let tag = cache_tag(hash);
+    let finite = finite_composite(hash);
+    if tag.is_none() && !finite {
+        return Sites::default();
+    }
 
-/// The value `inst` reads from VGPR `r`.
-fn read(inst: &Inst, r: u8) -> Option<Value> {
-    inst.read(Reg::V(r))
-}
-
-/// The join's site in `p`, read from its code, or why it is not found.
-///
-/// The shape, as in 7c649c422f6208e4: three `v_add_f32 d, lit(0x3b4b7e21), s` (the ungraded
-/// picture plus a constant: red, blue, green in that order); three
-/// `v_mul_legacy_f32 d, lit(0x41600000), s` (times 14); then in the same block the 3-D
-/// `image_sample_lz` whose first coordinate was last written by `v_fma_f32 c, scale, t, offset`.
-fn find(code: &Code) -> Result<(Site, [Place; 3]), &'static str> {
-    let p = code.p;
-    let mut found = None;
-    let mut scaled = Vec::with_capacity(3);
-    for (b, texts) in code.text.iter().enumerate() {
-        scaled.clear();
-        for (i, t) in texts.iter().enumerate() {
-            let inst = &p.blocks[b].insts[i];
-            if inst.name() == "v_mul_legacy_f32" {
-                let a = operands(t);
-                if a.len() == 3 && a[1] == "lit(0x41600000)" {
-                    let d = vreg(a[0]).ok_or("grading scale destination is not a register")?;
-                    scaled.push(
-                        inst.write(Reg::V(d))
-                            .ok_or("grading scale is not written")?,
-                    );
+    let code = Code::new(p);
+    let mut sites = Sites::default();
+    if matches!(tag, Some(41 | 43)) {
+        sites.masks = [
+            logged(hash, find_vignette(&code)),
+            logged(hash, find_tint(&code)),
+        ];
+    }
+    if tag == Some(41) {
+        sites.hdr_flag =
+            find_cb_load(&code, 0x500, "s_buffer_load_dword", 12, None).map(|(site, _, _)| site);
+        sites.composite_effects = logged(hash, find_composite_effects(&code));
+    }
+    if tag == Some(41) || finite {
+        if let Some((mut lut, adds)) = logged(hash, find(&code)) {
+            if finite {
+                sites.finite_adds = Some(adds);
+            }
+            if tag == Some(41) {
+                lut.hdr_flag = sites.hdr_flag;
+                sites.lut = (lut.hdr_flag.is_some()).then_some(lut);
+                if lut.hdr_flag.is_none() {
+                    eprintln!("HDR-JOIN {hash:016x}: not joined: composite HDR flag is absent");
                 }
             }
-            if let Fields::Image { dim, .. } = inst.fields {
-                if inst.name() == "image_sample_lz" && dim == 2 && scaled.len() == 3 {
-                    if found.is_some() {
-                        return Err("expected one grading LUT sample");
-                    }
-                    found = Some((b, i, [scaled[0], scaled[1], scaled[2]]));
-                }
-                scaled.clear();
-            }
         }
     }
-    let (sb, si, scaled) = found.ok_or("the HDR join: no sample of the grading LUT's shape")?;
-    let sample = &p.blocks[sb].insts[si];
-    let stext = sample.machine.text(p.wave64);
-    // (`image_sample_lz v[14:16], v[10:12], ...`: the coordinates' first register)
-    let coord = operands(&stext)
-        .get(1)
-        .and_then(|c| c.strip_prefix("v["))
-        .and_then(|c| c.split(':').next())
-        .and_then(|n| n.parse::<u8>().ok())
-        .ok_or("the HDR join: the LUT's coordinates")?;
-    let fma = p.blocks[sb].insts[..si]
-        .iter()
-        .rev()
-        .find(|x| x.write(Reg::V(coord)).is_some())
-        .ok_or("the HDR join: the LUT's first coordinate is not made in the sample's block")?;
-    let ftext = fma.machine.text(p.wave64);
-    let fa = operands(&ftext);
-    if !(ftext.starts_with("v_fma_f32 ") && fa.len() == 4) {
-        return Err("the HDR join: the LUT's first coordinate is not a multiply-add");
-    }
-    let lut_scale = vreg(fa[1])
-        .and_then(|r| read(fma, r))
-        .ok_or("the HDR join: the coordinate's scale")?;
-    let lut_offset = vreg(fa[3])
-        .and_then(|r| read(fma, r))
-        .ok_or("the HDR join: the coordinate's offset")?;
-    // The ungraded picture: the adds of 0.003105..., as they come: red, blue, green.
-    let mut adds = Vec::with_capacity(3);
-    let mut dominators = vec![sb];
-    while let Some(&last) = dominators.last() {
-        let parent = code.idoms[last];
-        if parent == last || parent == usize::MAX {
-            break;
-        }
-        dominators.push(parent);
-    }
-    for b in dominators.into_iter().rev() {
-        let end = if b == sb { si } else { code.text[b].len() };
-        for (i, t) in code.text[b][..end].iter().enumerate() {
-            let a = operands(t);
-            if t.starts_with("v_add_f32 ") && a.len() == 3 && a[1] == "lit(0x3b4b7e21)" {
-                let inst = &p.blocks[b].insts[i];
-                adds.push((
-                    (b, i),
-                    vreg(a[2])
-                        .and_then(|r| read(inst, r))
-                        .ok_or("ungraded input is not a register")?,
-                ));
-            }
-        }
-    }
-    let [(r, red), (b, blue), (g, green)] = adds[..] else {
-        return Err("expected three dominating ungraded inputs");
-    };
-    Ok((
-        Site {
-            sample: (sb, si),
-            ungraded: [red, green, blue],
-            grade_log: scaled,
-            lut_scale,
-            lut_offset,
-            hdr_flag: None,
-        },
-        [r, g, b],
-    ))
-}
-
-/// Cache-key digest helper for the joined HLSL source (Wave B passes `super::join::HDR`).
-pub(super) fn digest_of(source: &str) -> [u8; 32] {
-    *blake3::hash(source.as_bytes()).as_bytes()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `LARP_HDR_TEST_CORPUS`: a folder of the console containers (`<hash>.dxbc`) of
-    /// [`PROGRAMS`] and [`BLITS`]; each must show the sites of its tag (whatever
-    /// [`HOST_WIRED`] says: the sites are read, not joined). `LARP_HDR_TEST_MODE=vignette`: the
-    /// vignette-only tag.
-    #[test]
-    fn corpus_joins_reach_the_expected_sites() {
-        let Some(corpus) = std::env::var_os("LARP_HDR_TEST_CORPUS").map(std::path::PathBuf::from)
-        else {
-            return;
-        };
-        let vignette_only = std::env::var("LARP_HDR_TEST_MODE").as_deref() == Ok("vignette");
-        let settings = Settings {
-            join: !vignette_only,
-            vignette_off: vignette_only,
-        };
-        let mut failures = Vec::new();
-        for &hash in PROGRAMS.iter().chain(BLITS) {
-            let path = corpus.join(format!("{hash:016x}.dxbc"));
-            if !path.is_file() {
-                eprintln!("missing fixture {hash:016x}");
-                continue;
-            }
-            let input = std::fs::read(path).unwrap();
-            let container = crate::Container::parse(&input).unwrap();
-            let program = super::super::translated_program(&container).unwrap();
-            let p = crate::spill::build(&program).unwrap();
-            let sites = sites_tagged(&p, hash, tag(hash, settings));
-            eprintln!(
-                "{hash:016x} lut={:?} masks={:?} blit={:?}",
-                sites.lut.map(|s| s.sample),
-                sites.masks,
-                sites.blit.map(|s| s.shoulder)
-            );
-            if PROGRAMS.contains(&hash)
-                && ((!vignette_only && sites.lut.is_none())
-                    || sites.masks.iter().any(Option::is_none))
-            {
-                failures.push(hash);
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "missing composite sites: {failures:016x?}"
+    if tag == Some(41) {
+        sites.sdr_effects = logged(
+            hash,
+            find_composite_sdr_effects(&code, sites.lut.map(|s| s.sample)),
         );
     }
-
-    /// Until Wave B wires the host side, `HOST_WIRED` is false and every program is untagged
-    /// with zero cache or compile impact.
-    #[test]
-    fn host_gate_tags_nothing_until_wired() {
-        assert!(!HOST_WIRED);
-        assert!(!on());
-        for &hash in PROGRAMS.iter().chain(BLITS) {
-            assert_eq!(cache_tag(hash), None, "{hash:016x}");
-            assert!(!joined(hash) && !vignette_only(hash) && !needs_layer_constants(hash));
-        }
-        assert!(!Sites::default().any());
+    if tag == Some(42) {
+        sites.blit = logged(hash, find_blit(&code, hash));
     }
-
-    /// What the host binds is what the translation joins: with the join on, exactly the 12
-    /// composites and 2 blits need the layer's constants, and no other program does.
-    #[test]
-    fn layer_constants_follow_the_tag_in_hdr() {
-        let hdr = Settings { join: true, vignette_off: false };
-        for &hash in PROGRAMS.iter().chain(BLITS) {
-            assert!(tag(hash, hdr).is_some(), "{hash:016x}");
-        }
-        for hash in [0u64, 0x922e_1d0e_e1e1_9a85, 0x776d_835d_a5ff_a646, u64::MAX] {
-            assert_eq!(tag(hash, hdr), None);
-            assert_eq!(tag(hash, Settings::default()), None);
-        }
+    if tag == Some(44) {
+        sites.lut_baker = logged(hash, find_lut_baker(&code));
     }
-
-    #[test]
-    fn program_lists_and_digest_helper() {
-        assert_eq!(PROGRAMS.len(), 12);
-        assert_eq!(BLITS.len(), 2);
-        let mut all: Vec<u64> = PROGRAMS.iter().chain(BLITS).copied().collect();
-        all.sort_unstable();
-        all.dedup();
-        assert_eq!(all.len(), 14);
-        assert_eq!(&digest_of("hdr"), blake3::hash(b"hdr").as_bytes());
+    if tag == Some(45) {
+        sites.ui_blit = logged(hash, find_ui_blit(&code));
     }
-
-    #[test]
-    fn mode_tags_are_distinct() {
-        let hdr = Settings {
-            join: true,
-            vignette_off: false,
-        };
-        let override_only = Settings {
-            join: false,
-            vignette_off: true,
-        };
-        for &hash in PROGRAMS {
-            assert_eq!(tag(hash, hdr), Some(41));
-            assert_eq!(tag(hash, override_only), Some(43));
-            assert_eq!(tag(hash, Settings::default()), None);
-        }
-        for &hash in BLITS {
-            assert_eq!(tag(hash, hdr), Some(42));
-            assert_eq!(tag(hash, override_only), None);
-            assert_eq!(tag(hash, Settings::default()), None);
-        }
+    if tag == Some(46) {
+        sites.calibration = logged(hash, find_calibration(&code));
     }
-
-    #[test]
-    fn renodx_env_gate_defaults_off() {
-        for off in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("2")] {
-            assert!(!parse_renodx(off), "expected OFF for {off:?}");
-        }
-        assert!(parse_renodx(Some("1")));
-        assert!(parse_renodx(Some(" 1 ")));
-
-        let hdr = Settings { join: true, vignette_off: false };
-        assert_eq!(tag_if_enabled(PROGRAMS[0], false, false, hdr), None);
-        assert_eq!(tag_if_enabled(PROGRAMS[0], false, true, hdr), None);
-        assert_eq!(tag_if_enabled(PROGRAMS[0], true, false, hdr), None);
-        assert_eq!(tag_if_enabled(PROGRAMS[0], true, true, hdr), Some(41));
-        assert_eq!(tag_if_enabled(BLITS[0], true, false, hdr), None);
-        assert_eq!(tag_if_enabled(BLITS[0], true, true, hdr), Some(42));
+    if tag == Some(47) {
+        sites.screenshot = logged(hash, find_screenshot(&code));
     }
-
-    #[test]
-    fn layer_constants_handle_emits_valid_b13_space50_dxil() {
-        use super::super::bitcode::{Attr, Term};
-        use super::super::shader::{
-            LAYER_CONSTANTS_BYTES, LAYER_CONSTANTS_REGISTER, LAYER_CONSTANTS_SPACE, Shader,
-        };
-        use crate::dxbc::FourCC;
-
-        let make = |with_layer: bool| {
-            let mut s = Shader::new(true);
-            s.outputs.push(super::super::container::SigElement {
-                name: "SV_Target".into(),
-                index: 0,
-                kind: 16,
-                comp: 9,
-                interp: 0,
-                row: Some(0),
-                col: 0,
-                cols: 4,
-                usage: 0b1111,
-                half: false,
-            });
-            let b = s.entry;
-            let val = if with_layer {
-                let mut cached = None;
-                let h0 = layer_constants_handle(&mut s, &mut cached);
-                let h1 = layer_constants_handle(&mut s, &mut cached);
-                assert_eq!(h0, h1);
-                assert_eq!(h0, s.layer_constants_handle());
-                let row = s.m.i32(0);
-                let ret = s.op(
-                    b,
-                    "cbufferLoadLegacy.i32",
-                    Attr::ReadOnly,
-                    s.t.cbuf_ret,
-                    59,
-                    &[h0, row],
-                );
-                let bits = s.m.extract(b, ret, 0);
-                s.m.cast(b, super::super::bitcode::Cast::Bitcast, bits, s.t.f32)
-            } else {
-                s.m.f32(1.0f32.to_bits())
+    if tag == Some(48) {
+        sites.ui_blur = logged(hash, find_ui_blur(&code));
+    }
+    if matches!(tag, Some(49 | 50)) {
+        sites.masks[0] = logged(hash, find_vignette(&code));
+    }
+    if tag == Some(49) {
+        sites.sdr_effects = logged(hash, find_late_composite_sdr_effects(&code));
+    }
+    if matches!(tag, Some(51 | 52)) {
+        sites.masks[0] = logged(hash, find_bilateral_vignette(&code));
+    }
+    if tag == Some(51) {
+        sites.composite_effects = logged(hash, find_bilateral_effects(&code));
+    }
+    if tag == Some(53)
+        && let Some((layout_flags, mode)) = footage_entry(hash)
+    {
+        sites.footage = logged(hash, find_footage(&code, layout_flags, mode));
+    }
+    if finite {
+        sites.bloom = unique(code.insts().filter_map(|(b, i, inst, _)| {
+            let Fields::Image {
+                rsrc,
+                dim: 1,
+                dmask,
+                ..
+            } = inst.fields
+            else {
+                return None;
             };
-            let void = s.t.void;
-            for col in 0..4u8 {
-                let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), val];
-                s.op(b, "storeOutput.f32", Attr::NoUnwind, void, 5, &args);
-            }
-            s.m.terminate(b, Term::Ret);
-            s.finish()
-        };
-
-        assert_eq!(LAYER_CONSTANTS_REGISTER, 13);
-        assert_eq!(LAYER_CONSTANTS_SPACE, 50);
-        assert_eq!(LAYER_CONSTANTS_BYTES, 128);
-
-        let plain = make(false);
-        let mut joined_dxil = make(true);
-        assert_ne!(plain, joined_dxil);
-
-        // Parse PSV0 from the joined container and verify b13 space50 CBV binding exists.
-        let parsed = crate::Container::parse(&joined_dxil).unwrap();
-        let psv = parsed.part(FourCC::PSV0).unwrap().data;
-        let info_size = u32::from_le_bytes(psv[0..4].try_into().unwrap()) as usize;
-        let res_count = u32::from_le_bytes(psv[4 + info_size..8 + info_size].try_into().unwrap()) as usize;
-        let bind_size = u32::from_le_bytes(psv[8 + info_size..12 + info_size].try_into().unwrap()) as usize;
-        assert_eq!(res_count, 1);
-        let bind = &psv[12 + info_size..12 + info_size + bind_size];
-        let kind = u32::from_le_bytes(bind[0..4].try_into().unwrap());
-        let space = u32::from_le_bytes(bind[4..8].try_into().unwrap());
-        let lower = u32::from_le_bytes(bind[8..12].try_into().unwrap());
-        let upper = u32::from_le_bytes(bind[12..16].try_into().unwrap());
-        assert_eq!((kind, space, lower, upper), (2, 50, 13, 13));
-
-        // Verify the plain shader declares zero PSV0 resource bindings.
-        let plain_parsed = crate::Container::parse(&plain).unwrap();
-        let plain_psv = plain_parsed.part(FourCC::PSV0).unwrap().data;
-        let plain_info = u32::from_le_bytes(plain_psv[0..4].try_into().unwrap()) as usize;
-        let plain_res_count =
-            u32::from_le_bytes(plain_psv[4 + plain_info..8 + plain_info].try_into().unwrap());
-        assert_eq!(plain_res_count, 0);
-
-        // Validate DXIL container through dxil.dll when the Windows SDK is installed.
-        if let Some(path) = super::super::validator::Validator::default_path() {
-            let mut validator = super::super::validator::Validator::load(Some(&path)).unwrap();
-            validator.validate(&mut joined_dxil).unwrap();
-        }
+            (inst.name() == "image_sample"
+                && dmask & 7 == 7
+                && descriptor(&code, inst, scalar(rsrc)?, 0x4e0).is_some())
+            .then_some((b, i))
+        }));
     }
+    sites
+}
+
+/// What a joined program's cache key takes: all join function texts.
+pub(super) fn digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(super::join::HDR.as_bytes());
+        h.update(super::join::HDR_LUT.as_bytes());
+        h.update(super::join::HDR_CALIBRATION.as_bytes());
+        h.update(super::join::HDR_SCREENSHOT.as_bytes());
+        h.update(super::join::HDR_BLUR.as_bytes());
+        h.update(super::join::HDR_SDR_ENCODE.as_bytes());
+        h.update(super::join::HDR_SDR_DECODE.as_bytes());
+        h.update(super::join::HDR_FOOTAGE.as_bytes());
+        h.update(super::join::HDR_FOOTAGE_ICTCP.as_bytes());
+        *h.finalize().as_bytes()
+    })
 }

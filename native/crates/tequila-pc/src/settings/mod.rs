@@ -134,6 +134,10 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.target == Target::Hdr {
         return hdr_mode(text).map(|n| Some(n as usize));
     }
+    if of.target == Target::HdrUiNits {
+        let n = text.parse::<f64>().ok().filter(|v| v.is_finite())?.clamp(48.0, 500.0);
+        return of.choices.iter().enumerate().min_by(|(_, a), (_, b)| (a.value - n).abs().total_cmp(&(b.value - n).abs())).map(|(i, _)| Some(i));
+    }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
@@ -196,6 +200,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Warmth => part(text, -1.0, 1.0),
         Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
+        Target::Reno4(field) => larp_game::settings::reno4_env(field, text),
+        Target::HdrUiNits => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(48.0, 500.0)),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         Target::RayReconstruction | Target::NeuralRendering if matches!(word.as_str(), "2" | "force" | "force on") => Some(2.0),
@@ -622,13 +628,20 @@ fn tell(o: &Opt) {
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
+        Target::Reno4(field) => crate::reno4::set(field, value.map(|v| v as f32)),
+        Target::HdrUiNits => crate::render::hdr::set_ui_nits(value.unwrap_or(203.0) as f32),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
-        Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::ScreenEffect(effect) => {
+            if effect == ScreenEffect::Vignette {
+                crate::reno4::master_vignette(value != Some(0.0));
+            }
+            engine::effects::keep(effect, value != Some(0.0));
+        }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
@@ -837,6 +850,39 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
 fn idle(of: &Setting) -> bool {
     // (The figures are always on the left, as Tequila has them. And what has one choice is no choice.)
     matches!(of.target, Target::PanelSide) || of.choices.len() < 2
+}
+
+/// Save the whole reset once, then publish it live only after the write succeeds.
+pub(crate) fn reset_reno4() -> Result<(), String> {
+    let _writer = one_writes();
+    let mut guard = state();
+    let s = guard.as_mut().ok_or("Settings unavailable")?;
+    let mut lines = Vec::new();
+    let mut changes = Vec::new();
+    for (i, o) in s.opts.iter().enumerate() {
+        if o.env.is_some() {
+            continue;
+        }
+        let value = match o.def.target {
+            // Explicit diffuse white prevents inheriting an unrelated overlay white.
+            Target::Reno4(2) => "203",
+            Target::Reno4(_) | Target::HdrUiNits => "default",
+            _ => continue,
+        };
+        let pick = choice(o.def, value).ok_or_else(|| format!("Invalid default for {}", o.def.key))?;
+        lines.push((o.def.key, value));
+        changes.push((i, pick));
+    }
+    if changes.is_empty() {
+        return Err("All RenoDX settings are locked".into());
+    }
+    keep_lines(&s.path, &lines, "picture").map_err(|e| e.to_string())?;
+    for (i, pick) in changes {
+        let o = &mut s.opts[i];
+        o.select(pick);
+        tell(o);
+    }
+    Ok(())
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -1635,6 +1681,61 @@ mod tests {
     }
 
     #[test]
+    fn reno4_reset_skips_locked_and_aborts_on_write_failure() {
+        let _one = alone();
+        let path = std::env::temp_dir().join(format!("tequila-locked-reset-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr_ui_nits = 500\nhdr_game_nits = 300\n";
+        std::fs::write(&path, text).unwrap();
+        let mut all = opts(text);
+        opt(&mut all, "hdr_ui_nits").env = Some(178.);
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(reset_reno4().is_err());
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "hdr_game_nits").value(), Some(300.));
+        drop(lock);
+        reset_reno4().unwrap();
+        assert_eq!(opt(&mut state().as_mut().unwrap().opts, "hdr_ui_nits").value(), Some(178.));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("hdr_ui_nits = 500"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reno4_controls_round_trip_for_all_native_fields() {
+        let mut file = file::File::parse("[picture]\nhdr = renodx\nhdr_ui_nits = 178\n");
+        let mut seen = 0;
+        for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::Reno4(_))) {
+            seen += 1;
+            let count = def.choices.len();
+            for i in [0, count / 2, count - 1] {
+                let c = &def.choices[i];
+                assert_eq!(choice(def, c.text), Some(Some(i)), "{}", def.key);
+                file.set(def.key, c.text, "picture");
+                let mut all = opts(&file.text());
+                assert_eq!(opt(&mut all, def.key).value(), Some(c.value), "{}", def.key);
+                assert_eq!(opt(&mut all, "hdr_ui_nits").value(), Some(178.0));
+            }
+        }
+        assert_eq!(seen, 20);
+    }
+
+    #[test]
+    fn reno4_ui_settings_round_trip_and_apply_live() {
+        let mut all = opts("[picture]\nhdr = renodx\nhdr_paper_white = 150\nhdr_ui_nits = 178\n");
+        let def = setting("hdr_ui_nits");
+        assert_eq!(def.target.layer_default(), Some("203"));
+        let ui = opt(&mut all, "hdr_ui_nits");
+        assert_eq!(ui.value(), Some(178.0));
+        assert!(ui.select(choice(def, "500").unwrap()));
+        assert_eq!(ui.value(), Some(500.0));
+        assert_eq!(opt(&mut all, "hdr_paper_white").value(), Some(150.0));
+        for value in ["48", "178", "203", "500"] {
+            let mut file = file::File::parse("[picture]\nhdr = renodx\n");
+            file.set("hdr_ui_nits", value, "picture");
+            assert_eq!(opt(&mut opts(&file.text()), "hdr_ui_nits").value(), value.parse::<f64>().ok());
+        }
+    }
+
+    #[test]
     fn hdr_is_saved_for_the_next_display_probe() {
         let mut all = opts("hdr = on\n");
         let hdr = opt(&mut all, "hdr");
@@ -1829,7 +1930,7 @@ mod tests {
             ("frame_warp_reach", " -2 ", Some(0.5)),
             ("frame_warp_reach", "17", Some(15.0)),
             ("frame_warp_reach", "1.9", Some(f64::from(1.9f32))),
-            ("frame_warp_reach", "2°", None),
+            ("frame_warp_reach", "2Â°", None),
             ("frame_warp_reach", "1e50", None),
             ("frame_warp_reach", "NaN", None),
             ("draw_scale", "50%", Some(0.5)),
@@ -1837,6 +1938,10 @@ mod tests {
             ("panel_scale", "1.2", Some(1.2)),
             ("panel_scale", "60%", None),
             ("panel_opacity", "20%", Some(0.2)),
+            ("hdr_ui_nits", "1", Some(48.0)),
+            ("hdr_ui_nits", "178", Some(178.0)),
+            ("hdr_ui_nits", "999", Some(500.0)),
+            ("hdr_ui_nits", "NaN", None),
             ("overlay_mode", "off", Some(0.0)),
             ("overlay_mode", "MINI", Some(1.0)),
             ("overlay_mode", "small", Some(2.0)),

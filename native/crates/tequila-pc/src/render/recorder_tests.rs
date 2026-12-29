@@ -552,7 +552,7 @@ fn transient_words_match_the_general_walk_through_rebinds() {
         d.constants(1, ARENA + 0x40, 16);
         d.constants(2, ARENA + 0x100, 256);
         d.constants(4, ARENA + 0x210, 16);
-        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, dwords: 0 };
+        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, reno4: None, dwords: 0 };
         let mut result = Vec::new();
         for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
             for place in [7, 8] {
@@ -588,7 +588,7 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
     d.bind(0, 4, d.record(8));
     d.constants(2, ARENA + 0x100, 80);
     let mut roots = Roots::default();
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
     let layouts = [
         d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
         d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
@@ -1124,7 +1124,7 @@ fn recorder_cycles() {
     d.bind(0, 8, d.record(8));
     d.constants(2, ARENA + 0x100, 256);
     d.constants(4, ARENA + 0x240, 64);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
     let work = Work::Indices { count: 3, instances: 1, first: 0, base: 0 };
     // SAFETY: current processor in the calling thread's group.
     let mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber()) };

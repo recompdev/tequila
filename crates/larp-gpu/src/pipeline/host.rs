@@ -1192,6 +1192,7 @@ pub(crate) struct HostPipeline {
     /// (`crate::hdr::renodx_host`) for a stage whose DXIL declares it
     /// ([`declares_layer_constants`]). `crate::draw` fills it at each full bind.
     pub(crate) layer_constants: Option<u32>,
+    pub(crate) reno4: bool,
     /// The root parameters whose data is static while set (`crate::draw::static_data_params`
     /// of [`Self::stages`]), laid out once here rather than at each bind's epoch sync.
     // Ported from VODKA v0.8.1 (`derive_static_param_masks`), GPL-3.0-or-later.
@@ -2176,10 +2177,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        // RenoDX (`LARP_RENODX=1` only; unset, nothing is read and every root signature
-        // is as before): one root CBV of the layer's constants after every stage's
-        // parameters, for the stages whose DXIL (linked, as created) declares them.
-        let layer_constants = if crate::hdr::renodx_host() {
+        // Joined shaders also carry an inactive path. Supply their constants
+        // in every mode, including SDR and offline PSO creation.
+        let reno4 = stages.iter().any(|(s, _, _)| crate::tonemap::joined(&s.hash));
+        let layer_constants = if reno4 || crate::hdr::renodx_host() {
             let visibilities: Vec<_> = stages.iter().map(|&(_, vis, _)| vis).collect();
             layer_constants_visibility(&visibilities, |i| {
                 dxils.get(i).and_then(|d| d.as_deref()).is_some_and(declares_layer_constants)
@@ -2409,7 +2410,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                layer_constants,
+                layer_constants, reno4,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: shader_name.into(),
@@ -2491,7 +2492,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                layer_constants,
+                layer_constants, reno4,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: shader_name.into(),
@@ -2676,7 +2677,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
-            layer_constants,
+            layer_constants, reno4,
             static_data_params: crate::draw::static_data_params(&bound),
             stages: bound,
             name: shader_name.into(),

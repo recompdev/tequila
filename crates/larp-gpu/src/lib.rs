@@ -133,6 +133,7 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod reno4;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
