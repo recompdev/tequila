@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
 use super::fast::Map;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, Source, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, SlotIndex, Source, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
 use super::{sampler_places, samplers};
 
 /// The words a root signature holds at most.
@@ -218,9 +218,10 @@ fn uncached(stages: &[(Stage, &Bindings)], inputs: bool, static_cbv: bool) -> Re
     let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
     slot_entries.sort_unstable();
     slot_entries.dedup();
+    let slot_index = SlotIndex::new(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, reno4, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_index, system, reno4, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -264,6 +265,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         srvs: Vec::new(),
         uavs: Vec::new(),
         samplers: Vec::new(),
+        halves_index: SlotIndex::new(&b.halves),
         halves: b.halves.clone(),
     }
 }

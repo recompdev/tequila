@@ -136,6 +136,63 @@ pub struct Samplers {
     pub param: u32,
 }
 
+/// Compact O(1) lookup index over a slice of `(slot, entry)` pairs sorted by `slot`.
+///
+/// Most root signatures only use slot numbers below 63, so a `u64` bitmask + `count_ones()`
+/// indexes directly into `spans` with zero allocations for empty slices. Any slot >= 63 sets
+/// bit 63 and falls back to `partition_point`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SlotIndex {
+    mask: u64,
+    spans: Box<[(u32, u32)]>,
+}
+
+impl SlotIndex {
+    pub fn new(entries: &[(u8, u32)]) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        debug_assert!(entries.windows(2).all(|w| w[0].0 <= w[1].0), "entries must be sorted by slot");
+        let mut mask = 0u64;
+        let mut spans = Vec::new();
+        let mut i = 0usize;
+        while i < entries.len() {
+            let slot = entries[i].0;
+            let start = i;
+            i += 1;
+            while i < entries.len() && entries[i].0 == slot {
+                i += 1;
+            }
+            if slot < 63 {
+                mask |= 1u64 << slot;
+                spans.push((start as u32, i as u32));
+            } else {
+                mask |= 1u64 << 63;
+            }
+        }
+        Self { mask, spans: spans.into_boxed_slice() }
+    }
+
+    #[inline]
+    pub fn range<'a>(&self, entries: &'a [(u8, u32)], slot: u8) -> &'a [(u8, u32)] {
+        if slot < 63 {
+            let bit = 1u64 << slot;
+            if self.mask & bit == 0 {
+                return &[];
+            }
+            let idx = (self.mask & (bit - 1)).count_ones() as usize;
+            let (from, to) = self.spans[idx];
+            &entries[from as usize..to as usize]
+        } else if self.mask & (1u64 << 63) == 0 {
+            &[]
+        } else {
+            let from = entries.partition_point(|&(s, _)| s < slot);
+            let len = entries[from..].partition_point(|&(s, _)| s == slot);
+            &entries[from..from + len]
+        }
+    }
+}
+
 /// One program's part of the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagePlan {
@@ -155,6 +212,14 @@ pub struct StagePlan {
     pub samplers: Vec<Samplers>,
     /// Entries (slot, entry) whose 16-bit float or signed buffer views are shown as the unsigned format of the same layout.
     pub halves: Vec<(u8, u32)>,
+    pub halves_index: SlotIndex,
+}
+
+impl StagePlan {
+    #[inline]
+    pub fn halves_of(&self, slot: u8) -> &[(u8, u32)] {
+        self.halves_index.range(&self.halves, slot)
+    }
 }
 
 /// The plan of a pipeline.
@@ -164,6 +229,7 @@ pub struct Plan {
     /// binding data, all stages together, sorted, each once): the recorder gives these a descriptor and never the short form that names
     /// bytes of the constants' ring.
     pub slot_entries: Vec<(u8, u32)>,
+    pub slot_index: SlotIndex,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
     /// Immutable layer CBV for marked HDR draws and dispatches.
@@ -171,4 +237,99 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+}
+
+impl Plan {
+    #[inline]
+    pub fn slot_entries_of(&self, slot: u8) -> &[(u8, u32)] {
+        self.slot_index.range(&self.slot_entries, slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of_table_ref(all: &[(u8, u32)], title_slot: u8) -> &[(u8, u32)] {
+        let from = all.partition_point(|&(s, _)| s < title_slot);
+        let to = all[from..].partition_point(|&(s, _)| s == title_slot) + from;
+        &all[from..to]
+    }
+
+    #[test]
+    fn slot_index_matches_partition_point_across_all_slots() {
+        let sets: &[&[(u8, u32)]] = &[
+            &[],
+            &[(0, 1)],
+            &[(5, 0), (5, 2), (5, 9)],
+            &[(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)],
+            &[(0, 10), (3, 1), (3, 2), (7, 5), (15, 0), (62, 7), (62, 8), (63, 1), (63, 2), (64, 9), (127, 3), (255, 4)],
+            &[(63, 1), (64, 2), (255, 3)],
+        ];
+        for entries in sets {
+            let idx = SlotIndex::new(entries);
+            for slot in 0u8..=255 {
+                assert_eq!(idx.range(entries, slot), of_table_ref(entries, slot), "slot={slot} entries={entries:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "SlotIndex vs partition_point benchmark; run with --release --ignored --nocapture"]
+    fn bench_slot_index_vs_partition_point() {
+        const ITERS: usize = 2_000_000;
+        let cases: &[(&str, &[(u8, u32)], &[(u8, u32)], &[u8])] = &[
+            ("empty/empty (miss)", &[], &[], &[2, 3, 4, 5]),
+            ("8-slot/empty (miss)", &[(0, 1), (1, 2), (1, 3), (2, 4), (4, 5), (5, 6), (6, 7), (7, 8)], &[], &[3, 8, 9, 10]),
+            ("8-slot/empty (hit)", &[(0, 1), (1, 2), (1, 3), (2, 4), (4, 5), (5, 6), (6, 7), (7, 8)], &[], &[1, 2, 4, 7]),
+            (
+                "16-slot/4-half (mixed)",
+                &[(0, 0), (0, 1), (1, 2), (1, 3), (2, 4), (2, 5), (4, 6), (4, 7), (5, 8), (5, 9), (7, 10), (7, 11), (8, 12), (8, 13), (10, 14), (11, 15)],
+                &[(1, 0), (2, 3), (5, 1), (8, 7)],
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            ),
+        ];
+        for &(name, slots, halves, query) in cases {
+            let si = SlotIndex::new(slots);
+            let hi = SlotIndex::new(halves);
+            let mut t_ref = Vec::with_capacity(7);
+            let mut t_idx = Vec::with_capacity(7);
+            for round in 0..7 {
+                let run_ref = || {
+                    let t0 = std::time::Instant::now();
+                    let mut acc = 0usize;
+                    for i in 0..ITERS {
+                        let s = std::hint::black_box(query[i % query.len()]);
+                        let a = of_table_ref(std::hint::black_box(slots), s);
+                        let b = of_table_ref(std::hint::black_box(halves), s);
+                        acc = acc.wrapping_add(a.len() + b.len());
+                    }
+                    std::hint::black_box(acc);
+                    t0.elapsed().as_nanos() as f64 / ITERS as f64
+                };
+                let run_idx = || {
+                    let t0 = std::time::Instant::now();
+                    let mut acc = 0usize;
+                    for i in 0..ITERS {
+                        let s = std::hint::black_box(query[i % query.len()]);
+                        let a = si.range(std::hint::black_box(slots), s);
+                        let b = hi.range(std::hint::black_box(halves), s);
+                        acc = acc.wrapping_add(a.len() + b.len());
+                    }
+                    std::hint::black_box(acc);
+                    t0.elapsed().as_nanos() as f64 / ITERS as f64
+                };
+                if round % 2 == 0 {
+                    t_ref.push(run_ref());
+                    t_idx.push(run_idx());
+                } else {
+                    t_idx.push(run_idx());
+                    t_ref.push(run_ref());
+                }
+            }
+            t_ref.sort_by(f64::total_cmp);
+            t_idx.sort_by(f64::total_cmp);
+            println!("{name:<24}: partition_point {:.2} ns vs SlotIndex {:.2} ns [{:.2}x]", t_ref[3], t_idx[3], t_ref[3] / t_idx[3]);
+        }
+    }
 }

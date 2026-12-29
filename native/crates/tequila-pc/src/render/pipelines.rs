@@ -527,7 +527,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_index: Default::default(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -2680,7 +2680,7 @@ pub(crate) mod tests {
     fn a_worker_cannot_claim_a_promoted_job_at_background_priority() {
         assert_eq!(worker_priority(true), THREAD_PRIORITY_BELOW_NORMAL);
         assert_eq!(worker_priority(false), THREAD_PRIORITY_ABOVE_NORMAL);
-        let made = Made::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, NAMELESS);
+        let made = Made::new(Arc::new(Plan { slot_entries: Vec::new(), slot_index: Default::default(), system: None, reno4: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, NAMELESS);
         made.asked.store(AHEAD, Ordering::Release);
         // The background worker has popped the job, but the draw raises it before begin().
         assert_eq!(made.asked.fetch_max(NOW, Ordering::AcqRel), AHEAD);

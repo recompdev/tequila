@@ -3825,19 +3825,15 @@ impl Recorder {
     ///
     /// Most programs take a word with a short address as well as a slot's number. `plan` names the entries it takes as a number only, and
     /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
-    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, halves: &[(u8, u32)]) -> u64 {
+    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage: &StagePlan) -> u64 {
         let run = self.tables[n][i].run;
         // Watched lists still need looks_up to account for byte reads, even with no named views.
-        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && halves.is_empty() && !self.has_touch() {
+        if self.r.fast_lookup && run != NONE && plan.slot_entries.is_empty() && stage.halves.is_empty() && !self.has_touch() {
             return Views::table(run, packed);
         }
         let r = self.shared();
-        let of_table = |all: &[(u8, u32)]| -> (usize, usize) {
-            let from = all.partition_point(|&(s, _)| s < title_slot);
-            (from, all[from..].partition_point(|&(s, _)| s == title_slot) + from)
-        };
-        let ((s0, s1), (h0, h1)) = (of_table(&plan.slot_entries), of_table(halves));
-        let (numbers, halves) = (&plan.slot_entries[s0..s1], &halves[h0..h1]);
+        let numbers = plan.slot_entries_of(title_slot);
+        let halves = stage.halves_of(title_slot);
         if n == 1 {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
@@ -4097,7 +4093,7 @@ impl Recorder {
                     Source::Constant { dword: 0, .. } if let Some(word) = self.first_word.filter(|_| pipe != Pipe::Graphics) => word,
                     Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
                     Source::Table { slot, packed } => match slots.table_at(slot) {
-                        Some(i) => (self.words(n, i, slot, packed, plan, &stage.halves) * 8) as u32,
+                        Some(i) => (self.words(n, i, slot, packed, plan, stage) * 8) as u32,
                         None => {
                             r.why("a program wants a table the engine's layout does not have");
                             0
@@ -4363,7 +4359,7 @@ pub(super) use tests::assert_warns;
 fn clean_graphics_arguments_require_the_same_live_inputs() {
     let (ready, constants, ..) = Pipe::Graphics.values();
     let mut memory = vec![0u64; (constants.max(ready) + 64) / 8];
-    let plan = Plan { system: None, reno4: None, stages: vec![], slot_entries: vec![], dwords: 0 };
+    let plan = Plan { system: None, reno4: None, stages: vec![], slot_entries: vec![], slot_index: Default::default(), dwords: 0 };
     let mut roots = Roots::default();
     roots.tables[1] = (1, 3);
     let mut tables: [Table; 4] = Default::default();

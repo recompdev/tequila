@@ -553,7 +553,26 @@ fn transient_words_match_the_general_walk_through_rebinds() {
         d.constants(1, ARENA + 0x40, 16);
         d.constants(2, ARENA + 0x100, 256);
         d.constants(4, ARENA + 0x210, 16);
-        let plan = Plan { slot_entries: vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)], stages: vec![], system: None, reno4: None, dwords: 0 };
+        let slot_entries = vec![(TABLE_A, 3), (TABLE_A, 7), (TABLE_A, 8)];
+        let slot_index = crate::render::plan::SlotIndex::new(&slot_entries);
+        let plan = Plan { slot_entries, slot_index, stages: vec![], system: None, reno4: None, dwords: 0 };
+        let halves = vec![(TABLE_A, 1)];
+        let stage = crate::render::plan::StagePlan {
+            stage: crate::render::desc::Stage::Compute,
+            words: None,
+            root_srvs: vec![],
+            root_uavs: vec![],
+            root_cbvs: vec![],
+            cbvs: vec![],
+            raw_srvs: vec![],
+            structures: vec![],
+            pool: None,
+            srvs: vec![],
+            uavs: vec![],
+            samplers: vec![],
+            halves_index: crate::render::plan::SlotIndex::new(&halves),
+            halves,
+        };
         let mut result = Vec::new();
         for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
             for place in [7, 8] {
@@ -564,7 +583,7 @@ fn transient_words_match_the_general_walk_through_rebinds() {
                     d.rec.table(pipe, n, 0, &roots);
                     assert_eq!(d.rec.transient_cell(n, 0, u32::MAX).slot, NULL);
                     for packed in [false, true] {
-                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[(TABLE_A, 1)]);
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &stage);
                         let words = get::<[u32; 9]>(d.r.views.tables.cpu + at as usize);
                         assert_eq!([words[0], words[1], words[2], words[3], words[4], words[5]],
                             [place, NULL, 8, 20, 8, NULL].map(|slot| d.r.views.slot_word(slot, packed)));
@@ -589,7 +608,7 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
     d.bind(0, 4, d.record(8));
     d.constants(2, ARENA + 0x100, 80);
     let mut roots = Roots::default();
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
     let layouts = [
         d.layout(16, &[(2, 0), (4, 15)], &[], &[(2, 3)]),
         d.layout(16, &[(2, 1), (4, 1)], &[], &[]),
@@ -603,13 +622,29 @@ fn ordinary_words_match_across_layout_changes_and_holes() {
         for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
             for layout in layouts {
                 roots.tables[0] = (layout, TABLE_A);
+                let stage = crate::render::plan::StagePlan {
+                    stage: crate::render::desc::Stage::Compute,
+                    words: None,
+                    root_srvs: vec![],
+                    root_uavs: vec![],
+                    root_cbvs: vec![],
+                    cbvs: vec![],
+                    raw_srvs: vec![],
+                    structures: vec![],
+                    pool: None,
+                    srvs: vec![],
+                    uavs: vec![],
+                    samplers: vec![],
+                    halves_index: Default::default(),
+                    halves: vec![],
+                };
                 // SAFETY: the desk owns each layout, record and upload.
                 unsafe {
                     d.rec.table(pipe, n, 0, &roots);
                     let count = d.rec.tables[n][0].cells.len();
                     for packed in [false, true] {
-                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
-                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &[]), at);
+                        let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &stage);
+                        assert_eq!(d.rec.words(n, 0, TABLE_A, packed, &plan, &stage), at);
                         for e in 0..count {
                             result.push(get::<u32>(d.r.views.tables.cpu + at as usize + e * 4));
                         }
@@ -642,7 +677,23 @@ fn a_row_that_a_dispatch_reads_ends_with_its_view() {
     d.constants(2, places[2], 64);
     let mut roots = Roots::default();
     roots.tables[0] = (d.layout(3, &[(2, 0), (4, 1)], &[], &[(2, 2)]), TABLE_A);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
+    let empty_stage = crate::render::plan::StagePlan {
+        stage: crate::render::desc::Stage::Compute,
+        words: None,
+        root_srvs: vec![],
+        root_uavs: vec![],
+        root_cbvs: vec![],
+        cbvs: vec![],
+        raw_srvs: vec![],
+        structures: vec![],
+        pool: None,
+        srvs: vec![],
+        uavs: vec![],
+        samplers: vec![],
+        halves: vec![],
+        halves_index: Default::default(),
+    };
     let short = places.map(|at| short_word(d.r.space.short(at, 64).expect("a short address")));
     for (n, pipe) in [Pipe::Graphics, Pipe::Compute].into_iter().enumerate() {
         for (opt, packed) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -651,7 +702,7 @@ fn a_row_that_a_dispatch_reads_ends_with_its_view() {
             // SAFETY: the desk owns the layout, the records and what the views show.
             let words = unsafe {
                 d.rec.table(pipe, n, 0, &roots);
-                let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &[]);
+                let at = d.rec.words(n, 0, TABLE_A, packed, &plan, &empty_stage);
                 get::<[u32; 3]>(d.r.views.tables.cpu + at as usize)
             };
             assert_eq!(words[1..], short[1..], "two rows and constants have short addresses");
@@ -1187,7 +1238,7 @@ fn measure_recorder(v2: bool) {
     d.bind(0, 8, d.record(8));
     d.constants(2, ARENA + 0x100, 256);
     d.constants(4, ARENA + 0x240, 64);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
     let work = Work::Indices { count: 3, instances: 1, first: 0, base: 0 };
     // SAFETY: current processor in the calling thread's group.
     let mask = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1 << GetCurrentProcessorNumber()) };
@@ -1225,12 +1276,28 @@ fn measure_recorder(v2: bool) {
                     let start = cycles();
                     match case {
                         "table+words" => {
+                            let stage = crate::render::plan::StagePlan {
+                                stage: crate::render::desc::Stage::Compute,
+                                words: None,
+                                root_srvs: vec![],
+                                root_uavs: vec![],
+                                root_cbvs: vec![],
+                                cbvs: vec![],
+                                raw_srvs: vec![],
+                                structures: vec![],
+                                pool: None,
+                                srvs: vec![],
+                                uavs: vec![],
+                                samplers: vec![],
+                                halves_index: Default::default(),
+                                halves: vec![],
+                            };
                             d.rec.views_base = Some(d.records as u64);
                             for j in 0..N {
                                 let n = (j & 1) as usize;
                                 d.rec.tables[n][0].dirty = true;
                                 d.rec.table(if n == 0 { Pipe::Graphics } else { Pipe::Compute }, n, 0, &roots);
-                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &[]));
+                                std::hint::black_box(d.rec.words(n, 0, TABLE_A, j & 2 != 0, &plan, &stage));
                             }
                             d.rec.views_base = None;
                         }
@@ -1373,7 +1440,23 @@ fn transient_dependency_records_match_across_plans_rebuilds_and_lists() {
     d.bind(0, 4, d.record(8));
     let mut roots = Roots::default();
     roots.tables[0] = (d.layout(2, &[(2, 0), (4, 1)], &[], &[]), TABLE_A);
-    let plan = Plan { slot_entries: vec![], stages: vec![], system: None, reno4: None, dwords: 0 };
+    let plan = Plan { slot_entries: vec![], slot_index: Default::default(), stages: vec![], system: None, reno4: None, dwords: 0 };
+    let empty_stage = crate::render::plan::StagePlan {
+        stage: crate::render::desc::Stage::Compute,
+        words: None,
+        root_srvs: vec![],
+        root_uavs: vec![],
+        root_cbvs: vec![],
+        cbvs: vec![],
+        raw_srvs: vec![],
+        structures: vec![],
+        pool: None,
+        srvs: vec![],
+        uavs: vec![],
+        samplers: vec![],
+        halves: vec![],
+        halves_index: Default::default(),
+    };
     let other = plan.clone();
     let mut record = |v2| {
         d.rec.v2 = v2;
@@ -1389,7 +1472,7 @@ fn transient_dependency_records_match_across_plans_rebuilds_and_lists() {
                     d.rec.tables[0][0].dirty = true;
                     d.rec.table(Pipe::Graphics, 0, 0, &roots);
                     for p in [&plan, &plan, &other, &plan, &other] {
-                        d.rec.words(0, 0, TABLE_A, false, p, &[]);
+                        d.rec.words(0, 0, TABLE_A, false, p, &empty_stage);
                     }
                 }
             }
