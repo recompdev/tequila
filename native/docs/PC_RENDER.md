@@ -229,6 +229,11 @@ stale; no such constants are copied since they lie on 256 from the start.
 Where a program reads at a fixed place behind the end of the view the engine gave it, a copy with noughts behind it is bound, as the console would read noughts there
 (`LARP_CBV_PAD=0`: the view's address, and what lies behind it is read). The pack says how far each program reads; `recorder.rs` counts how often that is.
 
+Bytes that are no constants have a short address too, and it does not say where they end. That matters where a program works out the place: the programs that shade
+what a ray hit get one row of 64 bytes and read the row of the instance that was hit, which is noughts on the console for all but the first. With the short address
+they read what lies next in memory, and props of one batch (the yellow posts at the motel) turned black in windows and mirrors for single frames. A dispatch
+therefore reads a view of up to 64 bytes through a view of its own (`recorder.rs`, `Cell::short_for`; `LARP_PC_ROWS_END=0`: by the short address).
+
 ### Sizes
 
 The engine has fixed sizes for what it keeps constants in, measured with 16 bytes from one to the next. With 256 they fill up faster, and nothing

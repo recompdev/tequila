@@ -756,6 +756,28 @@ struct Cell {
 
 const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, cbv_va: 0, size: 0, len: 0, known: true };
 
+/// The longest view of bytes that a dispatch reads through a view of its own: one row of what the engine keeps for its instances.
+const ONE_ROW: u32 = 64;
+
+impl Cell {
+    /// The word with the short address of the entry's bytes; 0: it has none, or the program has to have a view.
+    ///
+    /// A short address says where bytes begin, but not where they end. Behind the end of a view the console reads noughts, and there it is
+    /// whatever lies next in memory. The programs that shade what a ray hit read there all the time: the engine gives them a single row, where a
+    /// draw has one for each of its instances, and they ask for the row of the instance that was hit. What they found decided whether a prop
+    /// in a window was lit or black in that frame. So a row a dispatch reads is a view, which ends where the engine says.
+    #[inline]
+    fn short_for(&self, dispatch: bool) -> u32 {
+        if dispatch && (1..=ONE_ROW).contains(&self.len) && rows_end() { 0 } else { self.short }
+    }
+}
+
+/// `LARP_PC_ROWS_END=0`: dispatches read such a row by its short address, with whatever lies behind it.
+fn rows_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PC_ROWS_END").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
 /// One of the engine's tables as it is bound now.
 #[derive(Default)]
 struct Table {
@@ -3735,11 +3757,12 @@ impl Recorder {
             unsafe {
                 for (e, word) in words[..count].iter_mut().enumerate() {
                     let c = self.transient_cell(n, i, e as u32);
-                    *word = if c.short != 0 {
-                        c.short
-                    } else {
-                        let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
-                        r.views.word(slot, packed)
+                    *word = match c.short_for(n == 1) {
+                        0 => {
+                            let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
+                            r.views.word(slot, packed)
+                        }
+                        short => short,
                     };
                 }
                 return self.upload_words(n, i, packed, Some(whose), &words[..count]);
@@ -3794,8 +3817,8 @@ impl Recorder {
                     } else {
                         r.views.slot_word(slot(self), packed)
                     }
-                } else if let Some(c) = cell && c.short != 0 {
-                    c.short
+                } else if let Some(short @ 1..) = cell.map(|c| c.short_for(n == 1)) {
+                    short
                 } else {
                     r.views.word(slot(self), packed)
                 };

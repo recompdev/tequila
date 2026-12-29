@@ -969,6 +969,7 @@
 {"name": "LARP_PC_RINGS_OPT", "in": "native", "about": "Rollback (LARP_PC_RINGS_OPT=0) for the storage the mapper keeps between batches, and the pool's search and marks by whole words.", "value": "0"},
 {"name": "LARP_PC_ROAD_NORMALS", "in": "native", "about": "Explicit requests for the title's own programs still apply. LARP_PC_ROAD_NORMALS=0 returns just the concrete road pixel and quad programs to the pack.", "value": "0"},
 {"name": "LARP_PC_ROOTSIG_STATIC_CBV", "in": "native", "about": "With LARP_PC_ROOTSIG_STATIC_CBV=1 the recorder rebinds root CBVs before writes so their data can be static while set at execute.", "value": "1"},
+{"name": "LARP_PC_ROWS_END", "in": "native", "about": "LARP_PC_ROWS_END=0: dispatches read such a row by its short address, with whatever lies behind it.", "value": "0"},
 {"name": "LARP_PC_RR_CAR_OPT", "in": "native", "about": "LARP_PC_RR_CAR_OPT=0: on a card with less than NEEDS_CARD it steps aside whenever pictures are generated or less than 768 MiB are free, as before.", "value": "0"},
 {"name": "LARP_PC_RR_GPU_OPT", "in": "native", "about": "LARP_PC_RR_GPU_OPT=0 restores separate preparation barriers and overlap snapshots."},
 {"name": "LARP_PC_RR_GUIDE_RETIRE", "in": "native", "about": "This also runs before DLSS has installed LISTS and after switching away."},
