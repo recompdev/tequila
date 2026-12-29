@@ -416,6 +416,10 @@ A crash is written down first; then the same is done as far as it goes, by a thr
 what the others need. When the game has made no progress for half a minute, a thread of the engine's ends it by a crash on purpose (it writes to address
 nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where every thread is (`larp_loader::dump_stacks`).
 
+`engine/title_code.rs` and the nine files that use it put guards into the title's code where it was seen to end: a pool of events two threads read at once,
+a vehicle's distances with no model behind them, an interior without bounds, entities and lists that went meanwhile, and the like; each file says which.
+Each compares the code it was written for first and is left out where it differs; the log says so of every one. `LARP_PC_GAME_GUARDS=0`: none of them.
+
 ## Threads
 
 `system/threads.rs`. The engine lays its threads out for fourteen processors of the console. Here Windows says where they run; only their importance is

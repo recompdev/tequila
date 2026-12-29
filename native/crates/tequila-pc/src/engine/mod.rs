@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod addon_records;
 mod audio_cmd_ring;
 mod beside;
 pub mod budget;
@@ -20,6 +21,8 @@ mod csm_tuning;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+mod entity_components;
+mod event_pool;
 mod exit_game;
 mod far_objects;
 pub(crate) mod fast_startup;
@@ -31,14 +34,18 @@ mod hair;
 mod hotspots;
 pub mod hud_width;
 mod image;
+mod interior_bounds;
 mod jobpool;
 mod joinwake;
+mod kind_lookup;
+mod model_check;
 mod lock_retry;
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod object_room;
 pub(crate) mod order;
+mod page_transitions;
 mod patch_pair;
 mod phone_exposure;
 pub mod placement;
@@ -64,10 +71,13 @@ mod steady_reflections;
 mod tables;
 mod textures;
 pub mod threads;
+mod title_code;
 mod tree_fade;
 mod tree_keys;
 mod tree_quality;
 pub(crate) mod ultra;
+mod uploads;
+mod vehicle_lod_distances;
 mod vehfree;
 mod vehlock;
 pub mod view_angle;
@@ -213,6 +223,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Foam and ripples of small waters, on unless `LARP_WATER_DISTURBER_ORDER=0`. It compares the lock `spins` replaces in `finish`.)
     // SAFETY: by contract.
     unsafe { water_order::install(crate::title::BUILD, base) };
+    // (More of the kind, from Suspect Native and Darner: each compares its places first, and is left out where one of them differs.)
+    event_pool::install(base);
+    vehicle_lod_distances::install(base);
+    interior_bounds::install(base);
+    entity_components::install(base);
+    page_transitions::install(base);
+    model_check::install(base);
+    kind_lookup::install(base);
+    addon_records::install(base);
+    uploads::install(base);
     Ok(())
 }
 
