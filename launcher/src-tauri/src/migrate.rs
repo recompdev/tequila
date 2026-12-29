@@ -2063,9 +2063,16 @@ mod tests {
         fs::write(outside.join("mods/a.txt"), b"private").unwrap();
         let junction = |link: &Path, target: &Path| {
             fs::create_dir_all(link.parent().unwrap()).unwrap();
-            let made = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
-            assert!(made.status.success(), "{made:?}");
+            #[cfg(windows)]
+            {
+                let made = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+                assert!(made.status.success(), "{made:?}");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, link).unwrap();
+            }
         };
         let refused = |result: Result<u64>| {
             assert!(format!("{:#}", result.unwrap_err()).contains("linked entry"));

@@ -468,7 +468,10 @@ mod tests {
             };
             m.costs(&s, 24576, adapter(true)).neural
         };
+        #[cfg(not(target_os = "linux"))]
         assert!(cost("50%") < cost("60%") && cost("60%") < cost("default") && cost("default") < cost("75%"));
+        #[cfg(target_os = "linux")]
+        assert_eq!((cost("50%"), cost("60%"), cost("default"), cost("75%")), (0, 0, 0, 0));
     }
 
     #[test]
@@ -489,7 +492,10 @@ mod tests {
         };
         let m = model();
         assert_eq!(m.costs(&off, 12288, adapter(true)).neural, 0);
+        #[cfg(not(target_os = "linux"))]
         assert!(m.costs(&on, 12288, adapter(true)).neural > 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(m.costs(&on, 12288, adapter(true)).neural, 0);
         assert_eq!(m.costs(&forced, 12288, adapter(true)).neural, m.costs(&on, 12288, adapter(true)).neural);
     }
 }

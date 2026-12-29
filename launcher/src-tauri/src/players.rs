@@ -71,7 +71,14 @@ pub fn ask<'a>(players: &'a [Player], gone: &dyn Fn() -> bool) -> Result<Option<
     Ok(usize::try_from(pressed - FIRST_BUTTON).ok().and_then(|at| players.get(at)))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn ask<'a>(players: &'a [Player], gone: &dyn Fn() -> bool) -> Result<Option<&'a Player>, String> {
+    let names: Vec<_> = players.iter().map(|p| p.name.clone()).collect();
+    let chosen = crate::platform::linux::ask_player(&names, gone)?;
+    Ok(chosen.and_then(|at| players.get(at)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn ask<'a>(_: &'a [Player], _: &dyn Fn() -> bool) -> Result<Option<&'a Player>, String> {
     Err("there is no dialog on this system".into())
 }

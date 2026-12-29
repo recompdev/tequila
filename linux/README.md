@@ -1,10 +1,61 @@
 # Tequila on Linux (experimental)
 
-Use the Windows **portable ZIP** with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
+Use the Windows **portable ZIP** (`tequila-win64.zip`) with either the **native Linux GUI launcher** (`tequila-launcher`) or the CLI wrapper scripts below. Both run `tequila.exe` via [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or via a configured Wine prefix with [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and [DXVK](https://github.com/doitsujin/dxvk). Skip the Windows Agility SDK download on Linux.
 
 You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported GPU and your own game files. Check `vulkaninfo --summary` for the hardware GPU before troubleshooting Tequila. A software renderer is unsuitable. The community reported gameplay on NVIDIA with GE-Proton 11-17 in [#204](https://github.com/skuza-oss/vodka/pull/204). That report covers an earlier VODKA build. Other drivers, GPUs and releases need testing.
 
-## Quick start with Proton
+## Native Linux launcher (GUI)
+
+The Tauri v2 desktop launcher builds and runs natively on Linux (Wayland and X11) with full feature parity: PC Setup checks (including one-click verified `d3dcompiler_47.dll` installation), graphics/upscaling settings, mod manager, marketplace, Discord Rich Presence, problem reports, and automatic updates of `tequila.exe` + shaders (plus self-updating the Linux launcher when a release includes `tequila-launcher-linux-x86_64`).
+
+### Quick start (prebuilt release)
+
+1. Install the runtime prerequisites (`umu-launcher` and `cabextract`) plus **Proton Experimental** (via Steam) or **GE-Proton** (via [ProtonUp-Qt](https://davidotek.github.io/protonup-qt/) or [GitHub](https://github.com/GloriousEggroll/proton-ge-custom)):
+
+```bash
+# Arch / CachyOS
+sudo pacman -S --needed umu-launcher cabextract
+
+# Fedora (umu-launcher via COPR or upstream if not in repos)
+sudo dnf install cabextract umu-launcher
+
+# Debian / Ubuntu (install umu-launcher from Open-Wine-Components releases)
+sudo apt install cabextract
+
+# openSUSE
+sudo zypper install cabextract umu-launcher
+```
+
+2. Download `tequila-win64.zip`, `tequila-launcher-linux-x86_64`, and `SHA256SUMS.txt` from the same release and verify them with `sha256sum -c --ignore-missing SHA256SUMS.txt`.
+3. Extract `tequila-win64.zip` into a writable folder on a Linux filesystem (separate from the game).
+4. Place `tequila-launcher-linux-x86_64` beside `tequila.exe`, mark it executable, and run it:
+
+```bash
+chmod +x tequila-launcher-linux-x86_64
+./tequila-launcher-linux-x86_64
+```
+
+5. In **Settings → Game & Paths → Linux Runner (Proton / Wine)**, choose **Auto**, **Proton (umu-run)**, or **Wine** (and optionally override `PROTONPATH` or `WINEPREFIX`). Open the **Setup** tab to verify your runner and install `d3dcompiler_47.dll` in one click.
+
+### Build the Linux launcher from source
+
+Install the system dependencies for your distribution:
+
+- **Arch / CachyOS**: `sudo pacman -S --needed webkit2gtk-4.1 gtk3 librsvg openssl pkgconf nodejs pnpm rustup umu-launcher cabextract`
+- **Fedora**: `sudo dnf install webkit2gtk4.1-devel gtk3-devel librsvg2-devel openssl-devel pkgconf nodejs pnpm cabextract`
+- **Debian / Ubuntu**: `sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev pkg-config nodejs npm cabextract` (then `npm i -g pnpm`)
+- **openSUSE**: `sudo zypper install webkit2gtk3-devel gtk3-devel librsvg-devel libopenssl-devel pkg-config nodejs22 cabextract`
+
+Optional desktop helpers used by the launcher when available: `wl-copy` (Wayland) or `xclip` (X11) for copying problem reports to the clipboard, `xdg-open` and a D-Bus file manager for opening folders, and `zenity` or `kdialog` for native dialogs.
+
+```bash
+bash linux/build-launcher.sh --check-deps
+bash linux/build-launcher.sh
+```
+
+The release binary is written to `launcher/src-tauri/target/release/tequila-launcher`. Copy it beside `tequila.exe` and run `./tequila-launcher`.
+
+## Quick start with Proton (CLI scripts)
 
 1. Download `tequila-win64.zip` and `SHA256SUMS.txt` from the same release. Compare `sha256sum tequila-win64.zip` with the ZIP entry. Extract into a new, writable folder on a Linux filesystem, separate from the game. Open a terminal there.
 2. Install Bash, coreutils, curl, cabextract and umu-launcher through your distribution or trusted upstream packages. Install a recent [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) or Proton Experimental. The scripts look in common Steam locations. To pick a specific install, set `PROTONPATH` to its directory, for example `export PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"`.

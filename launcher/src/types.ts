@@ -160,6 +160,12 @@ export interface DiscordRpcStatus {
   regionsFile: string
 }
 
+export interface LinuxRunnerConfig {
+  runner: string
+  protonPath: string
+  winePrefix: string
+}
+
 export interface Config {
   paths: Paths
   launch: LaunchOptions
@@ -167,6 +173,7 @@ export interface Config {
   language?: string
   discord?: DiscordRpcConfig
   showPlaytime?: boolean
+  linux?: LinuxRunnerConfig
 }
 
 export interface Definition {
@@ -232,6 +239,7 @@ export interface UpdateInfo {
   assetUrl: string | null
   assetSize: number | null
   checksumsUrl: string | null
+  linuxLauncherUrl?: string | null
   source?: string
 }
 

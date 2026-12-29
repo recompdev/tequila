@@ -1091,7 +1091,16 @@ fn find_gpu() -> Option<GpuPresetProfile> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn find_gpu() -> Option<GpuPresetProfile> {
+    let gpu = crate::platform::linux::gpu::detect_gpus().primary?;
+    Some(GpuPresetProfile {
+        vendor_id: gpu.vendor_id,
+        vram_bytes: gpu.vram_bytes,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn find_gpu() -> Option<GpuPresetProfile> {
     None
 }
