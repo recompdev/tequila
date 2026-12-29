@@ -2,15 +2,17 @@
 //! its form there, `engine/wide.rs`) has given it an interface as wide as the picture.
 //!
 //! That alone leaves what the title made for 16:9 in the wrong place or shape: the HUD and what is
-//! in the menus go out to the screen's edges, whole pages and films are stretched, and a mission's
-//! name is written as much wider. The modules here put that where it is at 16:9 and leave the world,
-//! backgrounds, fades and the map as wide as the screen:
+//! in the menus go out to the screen's edges, whole pages and films are stretched, a mission's name
+//! is written as much wider, and the HUD of the mini-games is squeezed into the left of the screen.
+//! The modules here put that where it is at 16:9 and leave the world, backgrounds, fades and the
+//! map as wide as the screen:
 //!
 //! * [`hud`]: what is in the HUD and the menus.
 //! * [`pages`]: whole pages, and the art behind menus and alerts.
 //! * [`films`]: cutscenes, the opening credits' cards, the startup films.
 //! * [`credits_movie`]: the pictures behind the end credits.
 //! * [`overlays`]: title cards, and what cameras lay over the picture.
+//! * [`arcade`], [`arcade_sight`], [`arcade_intro`]: the mini-games on the console at home.
 //!
 //! Both versions run the same program of the title, so what is changed in it is the same. How code
 //! of ours gets into it is each version's own business ([`Loader`]). It goes in before the title
@@ -23,6 +25,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
+mod arcade;
+mod arcade_intro;
+mod arcade_sight;
 mod credits_movie;
 mod films;
 mod hud;
@@ -94,6 +99,9 @@ pub unsafe fn install(base: usize, loader: &Loader, picture: &Picture) -> Done {
             (films::PART, films::install(base, loader)),
             (credits_movie::PART, credits_movie::install(base, loader)),
             (overlays::PART, overlays::install(base, loader)),
+            (arcade::PART, arcade::install(base, loader)),
+            (arcade_sight::PART, arcade_sight::install(base, loader)),
+            (arcade_intro::PART, arcade_intro::install(base, loader)),
         ]);
     }
     done
@@ -102,6 +110,11 @@ pub unsafe fn install(base: usize, loader: &Loader, picture: &Picture) -> Done {
 /// Whether what is in the HUD and the menus stands in the 16:9 middle of a wider picture.
 pub fn centred() -> bool {
     !edges()
+}
+
+/// To be called once a frame on the thread that updates the title, between two frames.
+pub fn frame() {
+    arcade_intro::frame();
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +131,11 @@ fn base() -> usize {
 
 fn aspect() -> f32 {
     f32::from_bits(ASPECT.load(Relaxed))
+}
+
+/// The share of the picture's width that 16:9 takes.
+fn share() -> f32 {
+    PAGE_ASPECT / aspect()
 }
 
 /// The size of the title's own stage: that of the interface.
