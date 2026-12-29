@@ -2029,8 +2029,8 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
-            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule of one window"));
+        if address % GRANULE != 0 || !Self::holds(address, len) {
+            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule"));
         }
         let tiles = len.div_ceil(GRANULE);
         let mut b = self.lock();
@@ -2056,7 +2056,7 @@ impl Space {
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
         for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+            runs.extend(split_window_runs(address, tile, count, heap));
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, t as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
@@ -2071,7 +2071,12 @@ impl Space {
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, copy_local });
-        super::overlap::frames_data(self.va(address), len, named, read);
+        let first_len = (STEP - address % STEP).min(len);
+        if first_len < len {
+            super::overlap::frames_data_span(self.va(address), first_len, self.va(address + first_len), len - first_len, named, read);
+        } else {
+            super::overlap::frames_data(self.va(address), len, named, read);
+        }
         Ok(cpu)
     }
 
@@ -2124,7 +2129,7 @@ impl Space {
         }
         let b = self.arena.get()?;
         let offset = address.wrapping_sub(b.address);
-        if offset >= b.len || end.wrapping_sub(b.address) > b.len {
+        if offset >= b.len || end.wrapping_sub(b.address) > b.len || address / STEP != (end - 1) / STEP {
             return None;
         }
         let va = self.window_at(address)?.va + address % STEP;
@@ -2588,6 +2593,23 @@ impl Space {
             + "; "
             + &self.mapper.line()
     }
+}
+
+/// Splits a contiguous tile range starting at `address + tile * GRANULE` across `STEP` (2 GiB) window boundaries.
+fn split_window_runs(address: u64, tile: u64, mut count: u64, heap: u32) -> Vec<Run> {
+    let mut runs = Vec::new();
+    let mut cur = address + tile * GRANULE;
+    let mut from = 0u64;
+    while count != 0 {
+        let to = cur % STEP / GRANULE;
+        let room = PER - to;
+        let take = count.min(room);
+        runs.push(Run { window: cur / STEP, earlier: 0, to: to as u32, heap, from: from as u32, tiles: take as u32 });
+        cur += take * GRANULE;
+        from += take;
+        count -= take;
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -4172,5 +4194,25 @@ mod tests {
         drop(space);
         // SAFETY: our own allocation, no longer held by any OpenExistingHeapFromAddress heap.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+
+    #[test]
+    fn split_window_runs_splits_at_step_boundary() {
+        let base = 0x20f0_0000_00u64; // inside window 0x41, near 0x2100_0000_00 (window 0x42)
+        let boundary = (base / STEP + 1) * STEP;
+        let start = boundary - 2 * GRANULE;
+
+        let single = split_window_runs(start, 0, 2, 7);
+        assert_eq!(single.len(), 1);
+        assert_eq!((single[0].window, single[0].to, single[0].from, single[0].tiles, single[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 7));
+
+        let split = split_window_runs(start, 0, 5, 9);
+        assert_eq!(split.len(), 2);
+        assert_eq!((split[0].window, split[0].to, split[0].from, split[0].tiles, split[0].heap), (start / STEP, (PER - 2) as u32, 0, 2, 9));
+        assert_eq!((split[1].window, split[1].to, split[1].from, split[1].tiles, split[1].heap), (boundary / STEP, 0, 2, 3, 9));
+
+        let shifted = split_window_runs(start, 2, 3, 11);
+        assert_eq!(shifted.len(), 1);
+        assert_eq!((shifted[0].window, shifted[0].to, shifted[0].from, shifted[0].tiles, shifted[0].heap), (boundary / STEP, 0, 0, 3, 11));
     }
 }
