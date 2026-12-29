@@ -466,7 +466,7 @@ fn the_resolution_of_dlss_5_is_a_slider_in_steps_of_5_percent() {
     // Its marks have names that fit before the track, and exist among the steps.
     let named: Vec<_> = usual.choices.iter().filter_map(|c| larp_game::settings::nr_scale_name(c.text).map(|name| (c.text, name))).collect();
     assert_eq!(named, [("50%", "Performance"), ("60%", "Balanced"), ("70%", "Quality")]);
-    assert!(named.iter().all(|(text, name)| 18 + text.len() + 1 + name.len() <= usize::from(menu::VALUE_AT)));
+    assert!(named.iter().all(|(text, name)| usize::from(menu::SCALE_AT) + text.len() + 1 + name.len() <= usize::from(menu::VALUE_AT)));
     press(&mut m, menu::CONFIRM);
     for _ in 0..2 {
         press(&mut m, menu::LEFT);

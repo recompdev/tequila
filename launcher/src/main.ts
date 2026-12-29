@@ -1330,8 +1330,9 @@ function formatSliderReadout(
     return { text: `${percent}%`, isDefault: percent === 100, index: Math.round(percent / 5), min: 0, max: 20, pct: percent }
   }
   if (key === 'neural_rendering_scale') {
-    const parsed = val === 'default' ? 70 : Number.parseInt(val, 10)
-    const percent = Number.isFinite(parsed) ? Math.min(100, Math.max(25, parsed)) : 70
+    // As the game reads it: 75% or 0.75, and its default for anything but 25% to 100% in steps of 5%.
+    const parsed = val.endsWith('%') ? Number.parseFloat(val) : Math.round(Number.parseFloat(val) * 100)
+    const percent = parsed >= 25 && parsed <= 100 && parsed % 5 === 0 ? parsed : 70
     const name = { 50: 'Performance', 60: 'Balanced', 70: 'Quality' }[percent]
     return { text: name ? `${percent}% ${t(name)}` : `${percent}%`, isDefault: percent === 70, index: Math.round(percent / 5), min: 5, max: 20, pct: ((percent - 25) / 75) * 100 }
   }

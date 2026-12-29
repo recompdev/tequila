@@ -36,6 +36,8 @@ pub(super) const COLUMNS: u16 = 76;
 pub(super) const VISIBLE: usize = 14;
 pub(super) const LABEL_AT: u16 = 2;
 pub(super) const VALUE_AT: u16 = 34;
+/// Where the Neural Rendering resolution's value begins: its names are long, and end before [`VALUE_AT`].
+pub(super) const SCALE_AT: u16 = 18;
 pub(super) const WHEN_AT: u16 = 60;
 pub(super) const ABOUT_ROWS: usize = 2;
 pub(super) const EFFECT_ROWS: usize = 2;
@@ -869,7 +871,7 @@ fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let value_at = match o.def.target {
         Target::FirstPersonFov => 21,
-        Target::NeuralRenderingScale => 18,
+        Target::NeuralRenderingScale => SCALE_AT,
         _ => 28,
     };
     let spans = vec![

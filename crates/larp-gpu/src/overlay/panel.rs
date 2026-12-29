@@ -26,7 +26,7 @@ fn picture_controls_and_nr_status_fit_the_grid_and_glass_menu() {
         ("HDR Brightness Multiplier", "4.00x"),
         ("HDR Tone Mapper", "RenoDX"),
         ("Gamma", "30"),
-        ("Neural Rendering resolution", "100%"),
+        ("Neural Rendering resolution", "default (70% Quality)"),
         ("Neural Rendering (DLSS 5)", "on"),
     ];
     let span = |column, text: &str, tone| Span { column, text: text.into(), tone };

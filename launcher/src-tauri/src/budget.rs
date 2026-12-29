@@ -343,10 +343,13 @@ impl Model {
     }
 }
 
-/// The part of each side Neural Rendering works at. Anything but 25% to 100% counts as its default, 70%.
+/// The part of each side Neural Rendering works at, as the game reads it: 75% or 0.75, and its default (70%) for anything but 25% to 100% in steps of 5%.
 fn neural_part(scale: &str) -> f64 {
-    let percent = scale.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok());
-    percent.filter(|n| (25.0..=100.0).contains(n)).map_or(0.7, |n| n / 100.0)
+    let percent = match scale.strip_suffix('%') {
+        Some(n) => n.trim().parse::<f64>().ok(),
+        None => scale.trim().parse::<f64>().ok().map(|part| (part * 100.0).round()),
+    };
+    percent.filter(|n| (25.0..=100.0).contains(n) && n % 5.0 == 0.0).map_or(0.7, |n| n / 100.0)
 }
 
 #[cfg(test)]
@@ -449,8 +452,8 @@ mod tests {
 
     #[test]
     fn neural_rendering_costs_what_its_resolution_takes() {
-        let parts = ["25%", "60%", "100%", "default", "", "7%", "400%"].map(neural_part);
-        assert_eq!(parts, [0.25, 0.6, 1.0, 0.7, 0.7, 0.7, 0.7]);
+        let parts = ["25%", "60%", "100%", "default", "", "7%", "62%", "400%", "0.55", "1"].map(neural_part);
+        assert_eq!(parts, [0.25, 0.6, 1.0, 0.7, 0.7, 0.7, 0.7, 0.7, 0.55, 1.0]);
         let m = model();
         let cost = |scale: &str| {
             let s = Settings {

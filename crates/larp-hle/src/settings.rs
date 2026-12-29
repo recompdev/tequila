@@ -115,9 +115,10 @@ impl Opt {
                 "renodx" => "RenoDX HDR".to_owned(),
                 _ => "Off".to_owned(),
             },
-            Some(i) if self.def.target == Target::NeuralRenderingScale => {
-                let text = self.def.choices[i].text;
-                larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"))
+            pick if self.def.target == Target::NeuralRenderingScale => {
+                let text = pick.map_or_else(|| self.def.target.layer_default().unwrap_or_default(), |i| self.def.choices[i].text);
+                let named = larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"));
+                if pick.is_some() { named } else { format!("default ({named})") }
             }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
@@ -3051,7 +3052,11 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75"), parse(def, "75%"), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(0)));
-        assert_eq!(parse(def, "20%"), None);
+        assert_eq!([parse(def, "20%"), parse(def, "62%")], [None, None]);
+        let opts = options(Path::new("settings.ini"), &file::File::parse(""));
+        let opt = opts.iter().find(|o| o.def.target == Target::NeuralRenderingScale).unwrap();
+        let text = |percent| opt.text(parse(def, percent).unwrap());
+        assert_eq!([opt.text(None), text("70%"), text("65%")], ["default (70% Quality)", "70% Quality", "65%"]);
     }
 
     #[test]
