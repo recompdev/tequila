@@ -893,23 +893,123 @@ pub(crate) struct Files {
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
 
-/// A sum of bytes, to see whether they changed.
-fn sum(bytes: &[u8]) -> u64 {
+/// Scalar 4-lane sum of bytes, bit-exact with the original implementation.
+fn sum_scalar(bytes: &[u8]) -> u64 {
     const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
-    let mut s = [bytes.len() as u64, 1, 2, 3];
-    let mut rows = bytes.chunks_exact(32);
-    for row in &mut rows {
-        for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {
-            *s = mix(*s, w);
+    let mix = |s: u64, w: [u8; 8]| (s ^ u64::from_le_bytes(w)).wrapping_mul(ODD).rotate_left(29);
+    let mut s0 = bytes.len() as u64;
+    let mut s1 = 1u64;
+    let mut s2 = 2u64;
+    let mut s3 = 3u64;
+    let (rows, rem) = bytes.as_chunks::<32>();
+    for row in rows {
+        s0 = mix(s0, [row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+        s1 = mix(s1, [row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]]);
+        s2 = mix(s2, [row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+        s3 = mix(s3, [row[24], row[25], row[26], row[27], row[28], row[29], row[30], row[31]]);
+    }
+    let mut last = [0u8; 32];
+    last[..rem.len()].copy_from_slice(rem);
+    s0 = mix(s0, [last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7]]);
+    s1 = mix(s1, [last[8], last[9], last[10], last[11], last[12], last[13], last[14], last[15]]);
+    s2 = mix(s2, [last[16], last[17], last[18], last[19], last[20], last[21], last[22], last[23]]);
+    s3 = mix(s3, [last[24], last[25], last[26], last[27], last[28], last[29], last[30], last[31]]);
+    let mut all = 0u64;
+    for s in [s0, s1, s2, s3] {
+        all = mix(all, s.to_le_bytes());
+    }
+    all
+}
+
+/// Hardware-accelerated 4-lane AES-NI sum (64 bytes/iter).
+///
+/// Only compared in-memory against itself to detect changes in title-owned textures.
+#[target_feature(enable = "aes")]
+unsafe fn sum_aes(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{__m128i, _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x, _mm_srli_si128};
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    let len = bytes.len() as i64;
+    let mut a = _mm_set_epi64x(0x243f_6a88_85a3_08d3_u64 as i64, len);
+    let mut b = _mm_set_epi64x(0x1319_8a2e_0370_7344_u64 as i64, len ^ 1);
+    let mut c = _mm_set_epi64x(0xa409_3822_299f_31d0_u64 as i64, len ^ 2);
+    let mut d = _mm_set_epi64x(0x082e_fa98_ec4e_6c89_u64 as i64, len ^ 3);
+    let (blocks, rem) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` is 64 readable bytes; unaligned loads are allowed.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
         }
     }
-    let mut last = [0; 32];
-    last[..rows.remainder().len()].copy_from_slice(rows.remainder());
-    for (s, w) in s.iter_mut().zip(last.chunks_exact(8)) {
-        *s = mix(*s, w);
+    if !rem.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        let p = tail.as_ptr();
+        // SAFETY: `tail` is 64 readable bytes on the stack.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
+        }
     }
-    s.iter().fold(0, |all, s| mix(all, &s.to_le_bytes()))
+    let len_mix = _mm_set_epi64x(len.wrapping_mul(ODD as i64), len);
+    let ab = _mm_aesenc_si128(a, b);
+    let cd = _mm_aesenc_si128(c, d);
+    let m0 = _mm_aesenc_si128(ab, cd);
+    let m1 = _mm_aesenc_si128(m0, ab);
+    let m2 = _mm_aesenc_si128(m1, len_mix);
+    let lo = _mm_cvtsi128_si64(m2) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(m2)) as u64;
+    lo ^ hi.rotate_left(29).wrapping_mul(ODD)
+}
+
+fn use_aes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && super::dlss_inputs::says("LARP_PC_FILES_SUM_AES"))
+}
+
+/// A sum of bytes, to see whether they changed.
+fn sum(bytes: &[u8]) -> u64 {
+    if use_aes() {
+        // SAFETY: `use_aes()` verified CPU support for AES-NI.
+        unsafe { sum_aes(bytes) }
+    } else {
+        sum_scalar(bytes)
+    }
+}
+
+/// Copies `to.len()` bytes of the title's memory from `address` on into uninitialized `to`.
+/// Returns `true` only if `ReadProcessMemory` succeeds and reads the full slice.
+fn copied_uninit(address: u64, to: &mut [std::mem::MaybeUninit<u8>]) -> bool {
+    if to.is_empty() {
+        return true;
+    }
+    let mut read = 0usize;
+    // SAFETY: Windows reads our own process into `to` (which has room for `to.len()` bytes)
+    // and writes the actual byte count into `read`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            to.as_mut_ptr().cast(),
+            to.len(),
+            Some(&mut read),
+        )
+    }
+    .is_ok();
+    ok && read == to.len()
 }
 
 /// Copies the title's memory from `address` on into `to`. `false`: there is not so much of it (any more).
@@ -937,9 +1037,17 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
-        copy.resize(bytes, 0);
-        let done = copied(address, copy);
-        let r = look(done.then(|| (sum(copy), &copy[..])));
+        copy.clear();
+        copy.reserve(bytes);
+        let done = copied_uninit(address, &mut copy.spare_capacity_mut()[..bytes]);
+        let r = if done {
+            // SAFETY: `copied_uninit` returned `true`, confirming `ReadProcessMemory`
+            // initialized all `bytes` bytes in `copy`'s spare capacity.
+            unsafe { copy.set_len(bytes) };
+            look(Some((sum(copy), &copy[..])))
+        } else {
+            look(None)
+        };
         if copy.capacity() > KEEP {
             *copy = Vec::new();
         }
@@ -2541,5 +2649,202 @@ mod pressure_tests {
         assert_eq!(store.trim(0), 0, "an unallocated texture was already removed on leave");
         store.charge_pending();
         assert!(store.pending.is_empty());
+    }
+
+    fn sum_original(bytes: &[u8]) -> u64 {
+        const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
+        let mut s = [bytes.len() as u64, 1, 2, 3];
+        let mut rows = bytes.chunks_exact(32);
+        for row in &mut rows {
+            for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {
+                *s = mix(*s, w);
+            }
+        }
+        let mut last = [0; 32];
+        last[..rows.remainder().len()].copy_from_slice(rows.remainder());
+        for (s, w) in s.iter_mut().zip(last.chunks_exact(8)) {
+            *s = mix(*s, w);
+        }
+        s.iter().fold(0, |all, s| mix(all, &s.to_le_bytes()))
+    }
+
+    #[test]
+    fn sum_detects_single_bit_and_length_changes() {
+        let has_aes = std::arch::is_x86_feature_detected!("aes");
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 131, 4096] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 37) ^ (i >> 3) ^ 0x5a) as u8;
+            }
+            let scalar = sum_scalar(&data);
+            assert_eq!(scalar, sum_original(&data), "sum_scalar parity at len={len}");
+            assert_eq!(scalar, sum_scalar(&data), "sum_scalar repeatable at len={len}");
+            if has_aes {
+                let aes = unsafe { sum_aes(&data) };
+                assert_eq!(aes, unsafe { sum_aes(&data) }, "sum_aes repeatable at len={len}");
+            }
+        }
+        let mut buf = vec![0u8; 131];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 53) + 11) as u8;
+        }
+        let base_scalar = sum_scalar(&buf);
+        let base_aes = has_aes.then(|| unsafe { sum_aes(&buf) });
+        for i in 0..buf.len() {
+            for bit in 0..8 {
+                buf[i] ^= 1 << bit;
+                assert_ne!(sum_scalar(&buf), base_scalar, "scalar missed flip at byte={i} bit={bit}");
+                if let Some(base) = base_aes {
+                    assert_ne!(unsafe { sum_aes(&buf) }, base, "aes missed flip at byte={i} bit={bit}");
+                }
+                buf[i] ^= 1 << bit;
+            }
+        }
+        let zero_lens = [0usize, 1, 31, 32, 63, 64, 65];
+        let mut seen_scalar = BTreeSet::new();
+        let mut seen_aes = BTreeSet::new();
+        for len in zero_lens {
+            let zeros = vec![0u8; len];
+            assert!(seen_scalar.insert(sum_scalar(&zeros)), "scalar length collision at len={len}");
+            if has_aes {
+                assert!(seen_aes.insert(unsafe { sum_aes(&zeros) }), "aes length collision at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_copy_reads_without_zeroing_and_handles_alternating_sizes_and_failures() {
+        let make = |n: usize, seed: u8| -> Vec<u8> {
+            (0..n).map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8)).collect()
+        };
+        let buffers = [
+            make(64, 1),
+            make(128 << 10, 2),
+            make(32, 3),
+            make(256 << 10, 4),
+            Vec::new(),
+        ];
+        for src in &buffers {
+            let addr = src.as_ptr() as u64;
+            let got = with_copy(addr, src.len(), |res| {
+                let (h, bytes) = res.expect("valid read");
+                assert_eq!(bytes, &src[..]);
+                h
+            });
+            assert_eq!(got, sum(src));
+        }
+        // Invalid address returns None and leaves thread-local COPY usable.
+        let bad = with_copy(0x1000, 4096, |res| res.is_none());
+        assert!(bad, "invalid ReadProcessMemory should return None");
+        let after = make(1024, 9);
+        let got_after = with_copy(after.as_ptr() as u64, after.len(), |res| {
+            let (h, bytes) = res.expect("valid read after failure");
+            assert_eq!(bytes, &after[..]);
+            h
+        });
+        assert_eq!(got_after, sum(&after));
+        // Buffers larger than KEEP (8 MiB) release the cached Vec afterwards.
+        let big = make(9 << 20, 7);
+        let got_big = with_copy(big.as_ptr() as u64, big.len(), |res| {
+            let (h, bytes) = res.expect("large read");
+            assert_eq!(bytes.len(), big.len());
+            assert_eq!(bytes, &big[..]);
+            h
+        });
+        assert_eq!(got_big, sum(&big));
+        let cap_after = COPY.with_borrow(|c| c.capacity());
+        assert_eq!(cap_after, 0, "COPY capacity above KEEP must be released");
+    }
+
+    #[test]
+    #[ignore = "files::sum and files::with_copy benchmark; run with --release --ignored --nocapture"]
+    fn bench_files_sum_and_with_copy() {
+        let has_aes = std::arch::is_x86_feature_detected!("aes");
+        for &(len, iters) in &[(4096usize, 40_000usize), (65536, 4_000), (1 << 20, 400), (4 << 20, 100)] {
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
+            let measure = |f: fn(&[u8]) -> u64| -> f64 {
+                let mut times = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        std::hint::black_box(f(std::hint::black_box(&data)));
+                    }
+                    times.push(t0.elapsed().as_secs_f64());
+                }
+                times.sort_by(f64::total_cmp);
+                times[3]
+            };
+            let t_orig = measure(sum_original);
+            let t_scal = measure(sum_scalar);
+            let bytes = (len * iters) as f64;
+            let gb = |t: f64| bytes / t / 1e9;
+            if has_aes {
+                let aes_fn = |b: &[u8]| unsafe { sum_aes(b) };
+                let t_aes = measure(aes_fn);
+                println!(
+                    "sum {:>7} B: orig {:.2} GB/s ({:.0} ns) | scalar {:.2} GB/s ({:+.1}%) | aes {:.2} GB/s ({:.0} ns, {:.2}x vs orig)",
+                    len,
+                    gb(t_orig),
+                    t_orig * 1e9 / iters as f64,
+                    gb(t_scal),
+                    (t_orig / t_scal - 1.0) * 100.0,
+                    gb(t_aes),
+                    t_aes * 1e9 / iters as f64,
+                    t_orig / t_aes,
+                );
+            } else {
+                println!(
+                    "sum {:>7} B: orig {:.2} GB/s ({:.0} ns) | scalar {:.2} GB/s ({:+.1}%)",
+                    len,
+                    gb(t_orig),
+                    t_orig * 1e9 / iters as f64,
+                    gb(t_scal),
+                    (t_orig / t_scal - 1.0) * 100.0,
+                );
+            }
+        }
+        // Alternating-size with_copy benchmark (old resize(bytes, 0) + copied + old_sum vs new).
+        for &(small, large, pairs) in &[(4096usize, 1 << 20, 200usize), (4096, 4 << 20, 60)] {
+            let s_buf: Vec<u8> = (0..small).map(|i| (i * 17) as u8).collect();
+            let l_buf: Vec<u8> = (0..large).map(|i| (i * 29) as u8).collect();
+            let mut old_vec = Vec::new();
+            let mut old_t = Vec::with_capacity(5);
+            let mut new_t = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for _ in 0..pairs {
+                    for b in [&s_buf, &l_buf] {
+                        old_vec.resize(b.len(), 0);
+                        assert!(copied(b.as_ptr() as u64, &mut old_vec));
+                        std::hint::black_box(sum_original(&old_vec));
+                    }
+                }
+                old_t.push(t0.elapsed().as_secs_f64());
+
+                let t1 = Instant::now();
+                for _ in 0..pairs {
+                    for b in [&s_buf, &l_buf] {
+                        with_copy(b.as_ptr() as u64, b.len(), |r| {
+                            std::hint::black_box(r.unwrap().0);
+                        });
+                    }
+                }
+                new_t.push(t1.elapsed().as_secs_f64());
+            }
+            old_t.sort_by(f64::total_cmp);
+            new_t.sort_by(f64::total_cmp);
+            let total_bytes = ((small + large) * pairs) as f64;
+            println!(
+                "with_copy {} <-> {} B: old {:.2} GB/s ({:.2} ms) | new {:.2} GB/s ({:.2} ms, {:.2}x)",
+                small,
+                large,
+                total_bytes / old_t[2] / 1e9,
+                old_t[2] * 1e3,
+                total_bytes / new_t[2] / 1e9,
+                new_t[2] * 1e3,
+                old_t[2] / new_t[2],
+            );
+        }
     }
 }
