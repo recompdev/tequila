@@ -1313,6 +1313,7 @@
 {"name": "LARP_RT_TL_REFIT", "in": "classic", "about": "Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches"},
 {"name": "LARP_RT_TL_REFIT_EVERY", "in": "classic", "about": "Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches"},
 {"name": "LARP_RT_TRANSIENT_POOL", "in": "classic", "about": "With LARP_RT_TRANSIENT_POOL off (or a buffer too large to pool) a fresh buffer, as before."},
+{"name": "LARP_RT_TREE_DISTANCE", "in": "native", "about": "Nothing else of the scene changes: not what the picture itself draws, and not which objects other than trees the rays find. LARP_RT_TREE_DISTANCE=0 (or 1, off) keeps the title's distance.", "value": "0"},
 {"name": "LARP_RT_ULTRA", "in": "native+classic", "about": "Both tiers keep a 16-wide probe atlas unless LARP_RT_PROBE_ATLAS_32=1 explicitly opts into the risk of blown-out mirrors. - **Live denoiser preset (LARP_RT_ULTRA=auto|crisp|max|raw|rr|off):** off when unset (always-on Q3/SR_DESTROY crash guards remain active)."},
 {"name": "LARP_RT_WHOLE", "in": "classic", "about": "LARP_RT_WHOLE: the buffers are made whole whatever the device has, for a frame capture: a replay builds the structures again in buffers it maps itself, and one of a capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight Graphics 2026.4 under Proton)"},
 {"name": "LARP_S3_FAST_CLEAR", "in": "classic", "about": "Adapted under GPL-3.0-or-later from larp-more-better v0.6.1 (crates/larp-gpu/src/barriers.rs, LARP_S3_FAST_CLEAR)."},
