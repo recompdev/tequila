@@ -2,14 +2,15 @@
 //! its form there, `engine/wide.rs`) has given it an interface as wide as the picture.
 //!
 //! That alone leaves what the title made for 16:9 in the wrong place or shape: the HUD and what is
-//! in the menus go out to the screen's edges, and whole pages and films are stretched. The modules
-//! here put that where it is at 16:9 and leave the world, backgrounds, fades and the map as wide as
-//! the screen:
+//! in the menus go out to the screen's edges, whole pages and films are stretched, and a mission's
+//! name is written as much wider. The modules here put that where it is at 16:9 and leave the world,
+//! backgrounds, fades and the map as wide as the screen:
 //!
 //! * [`hud`]: what is in the HUD and the menus.
 //! * [`pages`]: whole pages, and the art behind menus and alerts.
 //! * [`films`]: cutscenes, the opening credits' cards, the startup films.
 //! * [`credits_movie`]: the pictures behind the end credits.
+//! * [`overlays`]: title cards, and what cameras lay over the picture.
 //!
 //! Both versions run the same program of the title, so what is changed in it is the same. How code
 //! of ours gets into it is each version's own business ([`Loader`]). It goes in before the title
@@ -25,6 +26,7 @@ use std::time::Instant;
 mod credits_movie;
 mod films;
 mod hud;
+mod overlays;
 mod pages;
 
 /// The program all of this is for (v1.0.2.1), by the BLAKE3 hash of its file.
@@ -91,6 +93,7 @@ pub unsafe fn install(base: usize, loader: &Loader, picture: &Picture) -> Done {
             (pages::PART, pages::install(base, loader)),
             (films::PART, films::install(base, loader)),
             (credits_movie::PART, credits_movie::install(base, loader)),
+            (overlays::PART, overlays::install(base, loader)),
         ]);
     }
     done
