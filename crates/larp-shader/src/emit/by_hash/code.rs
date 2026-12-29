@@ -3187,5 +3187,19 @@ const _: () = {
             0x03ddec10, 0x0e0000ff, 0x3c780000, 0x20080900,
         ],
     },
+    // CS_UIOverlayAlphaCompensation_a4006c24 (47631473)
+    // The title raises the interface's alpha to a power in the opening credits, for the way the
+    // console's display lays one plane over another. Here it is laid over the scene by one minus
+    // that alpha, on an HDR output raised to a power of the layer's own for every picture, and the
+    // title's only darkens what is behind a soft glow, up to a hard edge. The alpha is left as it
+    // is: no log, product and exp.
+    Code {
+        len: 256,
+        fnv: 0xfd98614a5020d51d,
+        from: 0x4c,
+        to: 0x58,
+        every_host: true,
+        words: &[0xbf800000, 0xbf800000, 0xbf800000],
+    },
 ]
 }
