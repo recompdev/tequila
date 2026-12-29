@@ -437,7 +437,7 @@ pub(crate) const DARNERS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "On a picture wider than 16:9: the HUD and the menus in its 16:9 middle or at its edges.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,

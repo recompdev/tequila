@@ -143,6 +143,8 @@ const TITLE_CASE: Values = {
   default: 'Auto',
   borderless: 'Borderless',
   windowed: 'Windowed',
+  centered: 'Centered',
+  'screen edges': 'Screen edges',
   dlss: 'DLSS',
   fsr: 'FSR',
   xess: 'XeSS',

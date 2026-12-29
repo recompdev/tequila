@@ -658,6 +658,7 @@ export const graphicsTabFields: string[] = [
   'aspectRatio',
   'resolution',
   'ultrawide',
+  'hud_placement',
   'allowTearing',
   'vsync',
   'frame_rate',

@@ -26,7 +26,6 @@ const ALWAYS: &[(&str, &str)] = &[
 /// Why an option of the settings cannot be changed.
 fn of_option(key: &str) -> &'static str {
     match key {
-        "hud_placement" if crate::engine::wide::plane().is_some() => "The interface is as wide as the picture here, so this changes nothing. The game's Safe Zone (Settings > Display) brings it further in.",
         "hud_placement" => "The picture is not wider than 16:9, so the interface is at its edges already.",
         "hud_scale" => "At 3840x2160 with LARP_UI_PLANE_4K=0 the game draws the interface into the picture itself, so it cannot be scaled.",
         _ => LATER,

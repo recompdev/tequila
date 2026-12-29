@@ -86,7 +86,12 @@ pub(crate) fn when_of(def: &Setting) -> When {
 
 /// Why a change of a setting that counts at once otherwise waits for the next start in this run.
 pub(crate) fn held_until_start(key: &str) -> Option<&'static str> {
-    if key == "async_compute_enabled" { held::async_waits() } else { None }
+    match key {
+        "async_compute_enabled" => held::async_waits(),
+        // (An interface as wide as the picture is laid out by it. One of 16:9 has only its radar moved, at once.)
+        "hud_placement" if engine::wide::plane().is_some() => Some("the interface is laid out for one place, before the game begins"),
+        _ => None,
+    }
 }
 
 struct State {
@@ -825,8 +830,8 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// It changes nothing in a picture of this size.
 fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
-        // (The interface is as wide as such a picture, and as any other that it is laid out for: the radar is as far out as it can be.)
-        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16 || engine::wide::plane().is_some(),
+        // (Both are the same place then.)
+        Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
         // (It has no picture of its own then: [`interface`].)
         Target::HudScale => (width, height) == (3840, 2160) && !engine::budget::apart(),
         _ => false,
@@ -1441,8 +1446,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if wide {
-                engine::hud_width::install(base, w, h);
+            if let Some(interface) = engine::wide::plane().filter(|_| wide) {
+                let edges = wanted(Target::HudPlacement) == Some(1.0);
+                engine::wide_interface::install(base, (w, h), interface, edges);
             } else {
                 engine::shapes::fit(base, w, h)?;
             }

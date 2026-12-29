@@ -249,6 +249,7 @@ extern "system" fn flipping() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    larp_wide::frame();
     view_guard::flipped();
     if !heapfeed::on() {
         return original();

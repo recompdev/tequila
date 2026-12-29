@@ -105,6 +105,8 @@ pub enum Target {
     PanelScale,
     /// F9 performance overlay background opacity (how much of the game shows through).
     PanelOpacity,
+    /// Where the HUD and the menus are on a picture wider than 16:9 (`larp-wide`): 0 in its 16:9 middle, 1 at its edges.
+    HudPlacement,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -143,6 +145,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::HudPlacement => Some("centered"),
             Target::PerfAlerts => Some("auto"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelOpacity => Some("80%"),
@@ -181,6 +184,7 @@ impl Target {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts => false,
         }
@@ -1282,6 +1286,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: TitleChoices::Fixed(SWITCH),
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "On a picture wider than 16:9: the HUD and the menus in its 16:9 middle or at the screen's edges.",
+        target: Target::HudPlacement,
+        choices: TitleChoices::Fixed(&[c("centered", 0.0), c("screen edges", 1.0)]),
+        when: When::Start("the interface is laid out for one place, before the game begins"),
+        env: Some("LARP_HUD_PLACEMENT"),
     },
     Setting {
         key: "panel_scale",
