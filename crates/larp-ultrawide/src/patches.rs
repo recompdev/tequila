@@ -32,6 +32,11 @@ const BASE_ASPECT_GETTER: usize = 0x73C0D0;
 const CAMERA_ASPECT_CALLS: [usize; 5] = [0x417AB11, 0x4193A69, 0x418AAC9, 0x41798AA, 0x4163225];
 const STUB: usize = 0x5F409EE;
 const FOV_ASPECT_DISP: usize = 0x4163244;
+/// `call g(aspect)` in the camera FOV scaling: g gives the entry of the title's shape table nearest to the aspect, and for
+/// 32:9 (3.5556) that is 16:9, which doubled the FOV (21:9 sizes came out 1.6 to 2.9% too wide). With the call gone
+/// xmm0 stays the real aspect: aspect / aspect, the FOV as it was (Hor+). VI-Ultrawide #25 by Selene0623, as in
+/// `native/crates/tequila-pc/src/engine/wide.rs`.
+const FOV_ASPECT_CALL: usize = 0x416323B;
 
 fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
@@ -357,6 +362,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
         p.push((c + 1, rel(BASE_ASPECT_GETTER, c + 5).to_vec(), rel(STUB, c + 5).to_vec()));
     }
     p.push((FOV_ASPECT_DISP, rel(0x615A1C0, FOV_ASPECT_DISP + 4).to_vec(), rel(entry, FOV_ASPECT_DISP + 4).to_vec()));
+    p.push((FOV_ASPECT_CALL, hex("e81091c7ff"), hex("9090909090")));
     Some(p)
 }
 
@@ -1512,6 +1518,16 @@ mod tests {
         assert!(!super::host_covers(&o((3440, 1440), true)), "native render: the page pool stays with the mod");
         assert!(!super::host_covers(&Options { disable_upscaling: DisableUpscaling::Game, ..o((3440, 1440), false) }));
         assert!(super::host_covers(&Options::default()), "no resolution: nothing to grow");
+    }
+
+    #[test]
+    fn the_camera_fov_does_not_take_the_nearest_listed_shape() {
+        let read = |_at: usize, n: usize| Some(vec![0u8; n]);
+        for size in [(3840, 1080), (5120, 1440), (3440, 1440), (2560, 1600)] {
+            let p = super::resolution(size, size, None, true, &read).unwrap();
+            let call = p.iter().find(|x| x.0 == super::FOV_ASPECT_CALL).expect("the call is taken out");
+            assert_eq!((&call.1, &call.2), (&super::hex("e81091c7ff"), &super::hex("9090909090")));
+        }
     }
 
     #[test]
