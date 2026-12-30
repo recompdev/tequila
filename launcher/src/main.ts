@@ -4468,7 +4468,7 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string): Promise<boolean> {
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_preset' | 'reset_settings' | 'restore_settings_backup', target?: string, launchToo = false): Promise<boolean> {
   if (presetDisabled()) return false
   const dataDir = config.paths.dataDir
   const applying = command !== 'restore_settings_backup'
@@ -4479,7 +4479,13 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_console_
   let done = false
   await queueSettingsWrite(async previousSaved => {
     if (!previousSaved) return
-    values = await invoke<Values>(command, target ? { dataDir, console: target } : { dataDir })
+    const next = await invoke<Values | null>(command, command === 'reset_settings' ? { dataDir, launchToo } : target ? { dataDir, console: target } : { dataDir })
+    if (!next) {
+      // Everything was at its default already: what the last reset saved is still there to go back to.
+      setNotice(launchBeforeReset ? 'All settings are at their defaults. Undo reset brings yours back.' : 'All settings reset')
+      return
+    }
+    values = next
     done = true
     hasSettingsBackup = applying
     // The backup is another one now, or used up.
@@ -4515,9 +4521,10 @@ function updateResetButtons(): void {
 async function resetAllSettings(): Promise<void> {
   if (presetDisabled() || !(await askBeforeReset())) return
   const before = structuredClone(config.launch)
-  if (!(await replaceSettings('reset_settings'))) return
+  const keys = [...graphicsResetFields(), ...upscalingTabFields, ...soundTabFields, ...advancedResetFields()]
+  if (!(await replaceSettings('reset_settings', undefined, keys.some(launchOptionChanged)))) return
   launchBeforeReset = before
-  for (const key of [...graphicsResetFields(), ...upscalingTabFields, ...soundTabFields, ...advancedResetFields()]) resetLaunchOption(key)
+  for (const key of keys) resetLaunchOption(key)
   drawSettingsTabContent()
   await saveConfig('All settings reset').catch(() => undefined)
 }
@@ -4627,11 +4634,21 @@ const advancedResetFields = (): string[] => [
   ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
 ]
 
-/** Puts a launch option back to its default. Whether `key` is one: a setting of the file is not. */
-function resetLaunchOption(key: string): boolean {
+/** Whether `key` is a launch option: a setting of the file is not. */
+function isLaunchOption(key: string): key is keyof LaunchOptions {
   const def = definitions.get(key)
-  if ((def && !def.launchOnly) || !(key in boot.defaultLaunch)) return false
-  Object.assign(config.launch, { [key]: boot.defaultLaunch[key as keyof LaunchOptions] })
+  return !(def && !def.launchOnly) && key in boot.defaultLaunch
+}
+
+/** Whether `key` is a launch option that is not at its default. */
+function launchOptionChanged(key: string): boolean {
+  return isLaunchOption(key) && JSON.stringify(config.launch[key]) !== JSON.stringify(boot.defaultLaunch[key])
+}
+
+/** Puts a launch option back to its default. Whether `key` is one. */
+function resetLaunchOption(key: string): boolean {
+  if (!isLaunchOption(key)) return false
+  Object.assign(config.launch, { [key]: boot.defaultLaunch[key] })
   return true
 }
 

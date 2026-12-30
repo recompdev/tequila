@@ -633,11 +633,20 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
 }
 
 /// Saves the current settings.ini to settings-old.ini, then puts every option the launcher or the native version's menu
-/// writes there back to its default. Other lines of the file are kept.
-pub fn reset(data_dir: &Path) -> Result<Values> {
+/// writes there back to its default. Other lines of the file are kept. `None`: there is nothing to reset, in the launch
+/// options neither (`launch_too`: there is), and both files stay as they are. The backup is then still the one of the
+/// reset before, with the player's own settings.
+pub fn reset(data_dir: &Path, launch_too: bool) -> Result<Option<Values>> {
     let values: Values =
         file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    let defaults = |text: &str| rewrite(&without_native_quality(text), &values);
+    if !launch_too {
+        let nothing = read_optional(&path(data_dir)).is_ok_and(|now| defaults(&now).is_ok_and(|after| after == now));
+        if nothing {
+            return Ok(None);
+        }
+    }
+    backup_and_write(data_dir, defaults).map(Some)
 }
 
 fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
@@ -1342,7 +1351,7 @@ mod tests {
             "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
         );
         atomic_write(&path(dir), own.as_bytes()).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().unwrap().values().all(|value| value == DEFAULT));
         let text = fs::read_to_string(path(dir)).unwrap();
         assert!(load(dir).unwrap().values().all(|value| value == DEFAULT), "{text}");
         assert!(!text.contains("rr_preset"), "{text}");
@@ -1351,11 +1360,31 @@ mod tests {
         }
         restore_settings_backup(dir).unwrap();
         assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
-        // Without a file there is nothing to put back.
+        // Without a file there is nothing to reset, and nothing to put back.
         fs::remove_file(path(dir)).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().is_none());
+        assert!(!path(dir).exists() && !backup_path(dir).exists());
+        // With launch options to reset, both are of that moment.
+        assert!(reset(dir, true).unwrap().unwrap().values().all(|value| value == DEFAULT));
         restore_settings_backup(dir).unwrap();
         assert!(load(dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_reset_leaves_the_players_own_settings_in_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = "; mine\r\n[picture]\r\nhdr = on\r\n";
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        assert!(reset(dir, false).unwrap().is_some());
+        let after = fs::read(path(dir)).unwrap();
+        for _ in 0..2 {
+            assert!(reset(dir, false).unwrap().is_none());
+            assert_eq!(fs::read_to_string(backup_path(dir)).unwrap(), own);
+            assert_eq!(fs::read(path(dir)).unwrap(), after);
+        }
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
     }
 
     #[test]
