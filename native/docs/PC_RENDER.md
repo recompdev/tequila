@@ -119,6 +119,12 @@ six frames after the last one went (frames that count, see below). It is card me
   the processor reads too, gets no copy here: the copy would be ordinary memory as well, and the card reads either over the bus
   (`LARP_PC_SPACE_DIRECT_TAIL=0`: a copy as before). On a card with local upload
   heaps the staging path stays off, including after an individual allocation falls back to L0.
+* **Where Windows does not leave them on the card.** With Windows Insider build 29728 more than 2 GiB lay in ordinary memory while 13 GiB of the
+  card were free, and the world ran at 0.5 to 3 frames a second (RTX 5090 Laptop; #381 has the same build). With the staging path above it ran at 26
+  to 37. `astray.rs` finds it: at least 512 MiB outside the card, 1 GiB that would stay free if they came back, and only frames of 100 ms and more,
+  for ten seconds. It is written to `%LOCALAPPDATA%\larp\upload-heaps-astray.txt` with the Windows build, the driver and the card, and the next start
+  stages without being asked. Another build, driver or card tries the heaps again. `LARP_PC_RENDER_GPU_UPLOAD=1` keeps them in any case, and
+  without the governor (`LARP_MEMORY_GOVERNOR=0`) nothing looks for it.
 * **Comparing buffer costs.** The ignored `render::space_cost` test measures sequential and scattered GPU reads and a round of 160 CPU writes
   totalling 18 MiB followed by a scattered 16 MiB read. Set `LARP_PC_RENDER_GPU_UPLOAD=0` and `LARP_CVV=0` to mask both local providers,
   then compare `LARP_PC_RENDER_SHARED=1` with `LARP_PC_RENDER_SHARED=bus` in separate test processes. These timings exclude game rendering.

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::astray::Astray;
 use super::residency::{self, Local};
 
 const MIB: u64 = 1 << 20;
@@ -91,6 +92,7 @@ struct Watch {
     last: Option<(Instant, Local)>,
     rule: Rule,
     look: Option<Look>,
+    astray: Astray,
 }
 
 impl Watch {
@@ -163,9 +165,25 @@ pub(super) fn frame(now: Instant, memory: Option<[u64; 2]>) {
         return;
     };
     watch.update(now, card.memory, memory, || residency::read(&card.device));
+    let outside = watch.look.map(|look| (look.local.demoted, look.free));
+    if watch.astray.step(now, outside) && super::cvv::by_windows(&card.device) && super::cvv::probe::may_give_up() {
+        gives_up_upload_heaps(card, outside.unwrap_or_default());
+    }
     TARGET.store(watch.look.map_or(u64::MAX, Look::target), Relaxed);
     TIGHT.store(watch.rule.tight, Relaxed);
     URGENT.store(watch.rule.urgent, Relaxed);
+}
+
+/// The next start does without the heaps that Windows does not leave on the card. (Those of this one are in use.)
+fn gives_up_upload_heaps(card: &super::Card, (away, free): (u64, u64)) {
+    let (away, free) = (away >> 20, free >> 20);
+    match super::cvv::probe::remember(&card.device) {
+        Ok(()) => {
+            tracing::warn!("PC renderer: Windows keeps {away} MiB of the card's memory outside it with {free} MiB free, and the game crawls. The next start copies buffers to the card instead of using GPU upload heaps (LARP_PC_RENDER_GPU_UPLOAD=1 keeps them)");
+            crate::panels::notice("Graphics memory", "Windows moved the game's memory off the graphics card. Restart the game: it then works around this.");
+        }
+        Err(why) => tracing::warn!("PC renderer: Windows keeps {away} MiB of the card's memory outside it with {free} MiB free, and that could not be written down ({why}). LARP_PC_RENDER_GPU_UPLOAD=0 with LARP_PC_RENDER_SHARED=1 works around it"),
+    }
 }
 
 /// The worker can see local growth between two frame samples.

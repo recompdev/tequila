@@ -12,6 +12,9 @@
 //! (After `space.rs` of LarpSandwich Native by MochaMishu, GPL-3.0-or-later, where it is what every such card gets.)
 //!
 //! `LARP_PC_RENDER_GPU_UPLOAD=0` does as if Windows had none, to try this on a card that has both.
+//!
+//! Where Windows moved such heaps out of the card although there was room (`astray.rs`), the next start stages the writes without being asked, until
+//! Windows, the driver or the card is another one. `LARP_PC_RENDER_GPU_UPLOAD=1` takes the heaps all the same.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
@@ -30,7 +33,7 @@ pub(crate) mod probe {
     use windows::Win32::Graphics::{Direct3D12::ID3D12Device, Dxgi::DXGI_ADAPTER_DESC1};
 
     pub(crate) fn shared() -> bool {
-        super::adapter::shared() || super::bus()
+        super::adapter::shared() || super::bus() || super::STAGES.load(super::Relaxed)
     }
 
     pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: bool) -> Result<(Can, Upload), String> {
@@ -55,6 +58,8 @@ const SEEN: u32 = 1;
 
 static ASKED: AtomicBool = AtomicBool::new(false);
 static USING_SHARED: AtomicBool = AtomicBool::new(false);
+/// The card that was chosen gets its buffers by copies because its upload heaps went astray.
+static STAGES: AtomicBool = AtomicBool::new(false);
 
 /// A successful L0 fallback, including one refused allocation on a local adapter.
 pub(super) fn using_shared_fallback() -> bool {
@@ -94,6 +99,7 @@ pub(super) fn select(upload: Upload, device: &ID3D12Device) {
             let _ = MAKES.set((identity(device), makes));
         }
         Upload::Shared if !bus() => tracing::info!("PC renderer: staging shared buffer writes to VRAM (LARP_PC_RENDER_SHARED=1)"),
+        Upload::Staged => STAGES.store(true, Relaxed),
         _ => {}
     }
 }
