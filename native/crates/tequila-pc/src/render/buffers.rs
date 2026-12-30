@@ -673,6 +673,88 @@ fn finish_page(mut blocks: u32, mut lines: u64, full: usize, tail: &[u8], rest: 
     (blocks, lines)
 }
 
+#[cfg(target_arch = "x86_64")]
+fn avx512_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::is_x86_feature_detected!("avx512f") && says("LARP_PC_AVX512"))
+}
+
+// Return the 256-byte block mask and, when requested, the 64-byte line mask.
+// Each 64-byte cache line fits in one AVX-512F register, halving loads/XORs vs AVX2.
+// Uses pure AVX-512F intrinsics (no AVX-512BW/VL).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_avx512<const LINES: bool>(source: &[u8], shadow: &mut [u8], ahead: Option<(&[u8], &[u8])>) -> (u32, u64) {
+    use std::arch::x86_64::{
+        _MM_HINT_T1, __m512i, _mm_prefetch, _mm512_loadu_si512, _mm512_or_si512, _mm512_storeu_si512,
+        _mm512_test_epi64_mask, _mm512_xor_si512,
+    };
+    const { assert!(CHUNK == 4 * size_of::<__m512i>() && LINE == size_of::<__m512i>()) };
+    let (blocks, tail) = source.as_chunks::<CHUNK>();
+    let (old, rest) = shadow.as_chunks_mut::<CHUNK>();
+    if let Some((next, previous)) = ahead {
+        for at in (0..PAGE / 4).step_by(64) {
+            _mm_prefetch::<_MM_HINT_T1>(next.as_ptr().wrapping_add(at).cast());
+            _mm_prefetch::<_MM_HINT_T1>(previous.as_ptr().wrapping_add(at).cast());
+        }
+    }
+    let (mut blocks_changed, mut lines) = (0, 0);
+    for (i, (src, dst)) in blocks.iter().zip(old).enumerate() {
+        // SAFETY: each chunk is exactly 4 * 64 = 256 bytes, loaded/stored unaligned.
+        unsafe {
+            let sp = src.as_ptr().cast::<__m512i>();
+            let dp = dst.as_mut_ptr().cast::<__m512i>();
+            let s0 = _mm512_loadu_si512(sp);
+            let s1 = _mm512_loadu_si512(sp.add(1));
+            let s2 = _mm512_loadu_si512(sp.add(2));
+            let s3 = _mm512_loadu_si512(sp.add(3));
+            let d0 = _mm512_loadu_si512(dp);
+            let d1 = _mm512_loadu_si512(dp.add(1));
+            let d2 = _mm512_loadu_si512(dp.add(2));
+            let d3 = _mm512_loadu_si512(dp.add(3));
+            let x0 = _mm512_xor_si512(s0, d0);
+            let x1 = _mm512_xor_si512(s1, d1);
+            let x2 = _mm512_xor_si512(s2, d2);
+            let x3 = _mm512_xor_si512(s3, d3);
+            let any = _mm512_or_si512(_mm512_or_si512(x0, x1), _mm512_or_si512(x2, x3));
+            if _mm512_test_epi64_mask(any, any) != 0 {
+                if LINES {
+                    let mut mask = 0u64;
+                    if _mm512_test_epi64_mask(x0, x0) != 0 {
+                        _mm512_storeu_si512(dp, s0);
+                        mask |= 1;
+                    }
+                    if _mm512_test_epi64_mask(x1, x1) != 0 {
+                        _mm512_storeu_si512(dp.add(1), s1);
+                        mask |= 2;
+                    }
+                    if _mm512_test_epi64_mask(x2, x2) != 0 {
+                        _mm512_storeu_si512(dp.add(2), s2);
+                        mask |= 4;
+                    }
+                    if _mm512_test_epi64_mask(x3, x3) != 0 {
+                        _mm512_storeu_si512(dp.add(3), s3);
+                        mask |= 8;
+                    }
+                    lines |= mask << (4 * i);
+                } else {
+                    _mm512_storeu_si512(dp, s0);
+                    _mm512_storeu_si512(dp.add(1), s1);
+                    _mm512_storeu_si512(dp.add(2), s2);
+                    _mm512_storeu_si512(dp.add(3), s3);
+                }
+                blocks_changed |= 1 << i;
+            }
+        }
+    }
+    if LINES {
+        finish_page(blocks_changed, lines, blocks.len(), tail, rest)
+    } else {
+        (blocks_changed | (update_scalar(tail, rest) << blocks.len()), 0)
+    }
+}
+
 /// Send contiguous dirty runs from the just-updated CPU shadow, even across page
 /// boundaries. The destination is never a comparison source.
 fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
@@ -688,6 +770,10 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
         if !buffer_simd_opt() {
             return unsafe { upload_avx2::<true>(source, shadow, send) };
         }
+        if avx512_opt() {
+            // SAFETY: AVX-512F checked above.
+            return unsafe { upload_runs_avx512(source, shadow, send) };
+        }
         // SAFETY: AVX2 checked above.
         return unsafe { upload_runs_avx2(source, shadow, send) };
     }
@@ -697,6 +783,13 @@ fn upload_dirty(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8])
         return upload_pages::<true>(source, shadow, |src, dst, _| unsafe { scan_sse2(src, dst) }, send);
     }
     upload_pages::<false>(source, shadow, |src, dst, _| (update_scalar(src, dst), 0), send)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn upload_runs_avx512(source: &[u8], shadow: &mut [u8], send: impl FnMut(usize, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    // SAFETY: the caller checked AVX-512F support.
+    upload_pages::<true>(source, shadow, |src, dst, ahead| unsafe { scan_avx512::<true>(src, dst, ahead) }, send)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1721,6 +1814,128 @@ mod tests {
                     assert_eq!(unsafe { update_avx2(src, &mut c[3..3 + n], None) }, mask);
                     assert_eq!(b, c);
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn avx512_matches_avx2_at_every_alignment_and_tail() {
+        if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2")) {
+            return;
+        }
+        let source: Vec<_> = (0..PAGE + 64).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let mut expected = vec![0xcc; PAGE + 128];
+        let mut actual = expected.clone();
+        for from in 0..64 {
+            for tail in (0..CHUNK).step_by(17).chain([CHUNK - 1]) {
+                let to = 1 + (from + tail) % 64;
+                let n = PAGE - CHUNK + tail;
+                let src = &source[from..from + n];
+                expected[to..to + n].copy_from_slice(src);
+                // Exercise 0, 1, 2, 3, and 4 dirty lines per 256-byte block.
+                for pattern in [0u8, 0b0001, 0b0101, 0b1011, 0b1111] {
+                    if pattern & 1 != 0 { expected[to + 3] ^= 1; }
+                    if pattern & 2 != 0 { expected[to + 64 + 5] ^= 2; }
+                    if pattern & 4 != 0 { expected[to + 128 + 7] ^= 4; }
+                    if pattern & 8 != 0 { expected[to + 192 + 9] ^= 8; }
+                    if tail > 0 { expected[to + n - 1] ^= 0x80; }
+                    actual.copy_from_slice(&expected);
+                    // SAFETY: AVX2 and AVX-512F checked above; equal-length slices.
+                    let (e_b, e_l) = unsafe { scan_avx2::<true>(src, &mut expected[to..to + n], None) };
+                    let (a_b, a_l) = unsafe { scan_avx512::<true>(src, &mut actual[to..to + n], None) };
+                    assert_eq!((a_b, a_l), (e_b, e_l), "from={from} tail={tail} pat={pattern:#b}");
+                    assert_eq!(actual, expected, "bytes mismatch from={from} tail={tail} pat={pattern:#b}");
+                    // Second pass must be clean.
+                    let (z_b, z_l) = unsafe { scan_avx512::<true>(src, &mut actual[to..to + n], None) };
+                    assert_eq!((z_b, z_l), (0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "AVX-512F vs AVX2 diff benchmark, run with --release --ignored --nocapture"]
+    #[cfg(target_arch = "x86_64")]
+    fn bench_diff_avx512_vs_avx2() {
+        if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2")) {
+            println!("AVX-512F or AVX2 unavailable");
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn run_avx2(source: &[u8], shadow: &mut [u8]) -> u64 {
+            let mut acc = 0u64;
+            for (page, src) in source.chunks(PAGE).enumerate() {
+                let base = page * PAGE;
+                let (dst, rest) = shadow[base..].split_at_mut(src.len());
+                let ahead = source.get(base + src.len()..base + src.len() + PAGE).zip(rest.get(..PAGE));
+                let (b, l) = unsafe { scan_avx2::<true>(src, dst, ahead) };
+                acc ^= u64::from(b) ^ l;
+            }
+            acc
+        }
+        #[target_feature(enable = "avx512f")]
+        unsafe fn run_avx512(source: &[u8], shadow: &mut [u8]) -> u64 {
+            let mut acc = 0u64;
+            for (page, src) in source.chunks(PAGE).enumerate() {
+                let base = page * PAGE;
+                let (dst, rest) = shadow[base..].split_at_mut(src.len());
+                let ahead = source.get(base + src.len()..base + src.len() + PAGE).zip(rest.get(..PAGE));
+                let (b, l) = unsafe { scan_avx512::<true>(src, dst, ahead) };
+                acc ^= u64::from(b) ^ l;
+            }
+            acc
+        }
+        use std::hint::black_box;
+        const RUNS: usize = 11;
+        for bytes in [64usize << 10, 256 << 10, 1 << 20, 4 << 20, 64 << 20] {
+            let iters = (64usize << 20) / bytes;
+            let mut src = vec![0x5au8; bytes];
+            let mut base_shadow = vec![0x5au8; bytes];
+            let mut shadow = vec![0u8; bytes];
+            for percent in [0u32, 1, 13, 100] {
+                for (i, block) in src.chunks_exact_mut(CHUNK).enumerate() {
+                    let dirty = (i as u32).wrapping_mul(0x9e37_79b9) % 100 < percent;
+                    block.fill(if dirty { 0xa5 } else { 0x5a });
+                    base_shadow[i * CHUNK..(i + 1) * CHUNK].fill(0x5a);
+                }
+                let mut times = [[0.0f64; RUNS]; 2];
+                for r in 0..RUNS {
+                    for which in [r % 2, 1 - r % 2] {
+                        if percent != 0 {
+                            shadow.copy_from_slice(&base_shadow);
+                        }
+                        let start = Instant::now();
+                        let mut acc = 0u64;
+                        for _ in 0..iters {
+                            if percent != 0 && iters > 1 {
+                                shadow.copy_from_slice(&base_shadow);
+                            }
+                            let res = unsafe {
+                                if which == 0 {
+                                    run_avx2(black_box(&src), black_box(&mut shadow))
+                                } else {
+                                    run_avx512(black_box(&src), black_box(&mut shadow))
+                                }
+                            };
+                            acc ^= res;
+                        }
+                        black_box(acc);
+                        times[which][r] = start.elapsed().as_secs_f64();
+                    }
+                }
+                for t in &mut times {
+                    t.sort_unstable_by(f64::total_cmp);
+                }
+                let total_gib = (bytes * iters) as f64 / (1u64 << 30) as f64;
+                let avx2 = total_gib / times[0][RUNS / 2];
+                let avx512 = total_gib / times[1][RUNS / 2];
+                println!(
+                    "diff {:>4} KiB | {:>3}% dirty | avx2={avx2:>6.2} GiB/s | avx512={avx512:>6.2} GiB/s ({:.2}x)",
+                    bytes >> 10,
+                    percent,
+                    avx512 / avx2,
+                );
             }
         }
     }
