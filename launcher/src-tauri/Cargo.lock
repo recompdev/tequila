@@ -3861,6 +3861,7 @@ version = "1.0.0"
 dependencies = [
  "ammonia",
  "anyhow",
+ "base64 0.22.1",
  "ego-tree",
  "feed-rs",
  "hex",

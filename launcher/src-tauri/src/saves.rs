@@ -129,7 +129,7 @@ fn walk(root: &Path, copy_to: Option<&Path>) -> Result<Stats> {
     Ok(stats)
 }
 
-fn live(data: &Path) -> PathBuf {
+pub(crate) fn live(data: &Path) -> PathBuf {
     data.join(TITLE).join("saves")
 }
 
@@ -503,6 +503,24 @@ fn replace(
 
 pub fn import_saves_universal(source: &Path, data: &Path) -> Result<String> {
     replace(&resolve_saves_dir(source)?, data, |from, to| {
+        move_folder(from, to, PATIENCE)
+    })
+}
+
+/// Changes a copy of the active saves, made in `work`, then puts the whole of it in their place
+/// like an import: they are backed up first, and stay if anything fails.
+pub(crate) fn change(
+    data: &Path,
+    work: &Path,
+    edit: impl FnOnce(&Path) -> Result<()>,
+) -> Result<String> {
+    let copy = tempfile::Builder::new().prefix("stage-").tempdir_in(work)?;
+    let active = live(data);
+    if directory(&active)? {
+        walk(&active, Some(copy.path())).context("Copying the active saves")?;
+    }
+    edit(copy.path())?;
+    replace(copy.path(), data, |from, to| {
         move_folder(from, to, PATIENCE)
     })
 }

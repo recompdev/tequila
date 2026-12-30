@@ -142,6 +142,7 @@ import { createTrophiesPage } from './trophies/trophies'
 import { createSettingsSearch, SETTING_ROWS } from './settings-search'
 import './debug-tab.css'
 import { createDebugTab } from './debug-tab'
+import { createXboxCloud } from './xbox-cloud'
 
 type Config = Omit<BaseConfig, 'launch'> & { launch: LaunchOptions }
 type Bootstrap = Omit<BaseBootstrap, 'config' | 'defaultLaunch'> & { config: Config; defaultLaunch: LaunchOptions }
@@ -3994,6 +3995,18 @@ const debugTab = createDebugTab({
   save: label => void saveConfig(label).catch(() => undefined),
 })
 
+const xboxCloud = createXboxCloud({
+  dataDir: () => config.paths.dataDir,
+  esc,
+  blocked: () => isBusyProcess() || gameRuns(),
+  render: () => {
+    if (tab === 'Setup') renderPane()
+  },
+  changed: () => {
+    if (tab === 'Setup') void refreshSetup()
+  },
+})
+
 const settingsSearch = createSettingsSearch({
   html: id => settingsTabHtml(id),
   about: key => {
@@ -4830,6 +4843,7 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       settingsRequest++
       values = {}
       hasSettingsBackup = false
+      xboxCloud.reset()
       await refreshSettings()
       if (previous) {
         setNotice(`Data folder changed. Existing saves in "${previous}" were not moved — use PC Setup → Import Saves if you want to copy them here.`)
@@ -6187,6 +6201,7 @@ function renderSetup(): string {
       ${renderWaterSparkleCallout()}
       <section class="card" aria-label="PC checks">${list}</section>
       ${renderNative()}
+      ${xboxCloud.render()}
       ${renderTequilaMigration()}
       ${renderVkMigration()}
       ${renderSaves()}
@@ -6227,6 +6242,7 @@ function selectTab(next: Tab, focus = false): void {
 async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   if (await modsPage.action(name)) return
   if (await trophiesPage.action(name)) return
+  if (await xboxCloud.action(name)) return
   switch (name) {
     case 'dismiss-notice':
       setNotice()
@@ -7123,6 +7139,7 @@ function wireEvents(): void {
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (marketPage.change(target)) return
+    if (xboxCloud.change(target)) return
     if (target.dataset.language !== undefined) {
       void setLanguage(target.value).then(shareLanguage)
     } else if (target.dataset.path) {
