@@ -45,6 +45,7 @@ mod share;
 mod support;
 mod trophies;
 mod updater;
+mod xbox_cloud;
 mod xemfg;
 
 use std::{
@@ -953,6 +954,47 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
     .await
 }
 
+/// Reads both sides. The game may run meanwhile: only the look at this PC's saves waits for others.
+#[tauri::command]
+async fn xbox_cloud_check(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+) -> Reply<xbox_cloud::Overview> {
+    let state = state.inner().clone();
+    let look = move || {
+        let found = xbox_cloud::look(&data_dir)?;
+        with_saves(&state, SaveAccess::Inspect, || found.compare(&data_dir))
+    };
+    async_runtime::spawn_blocking(move || reply(look()))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn xbox_cloud_copy(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    account: String,
+    choices: Vec<xbox_cloud::Choice>,
+) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        xbox_cloud::copy(&data_dir, &account, &choices)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn xbox_cloud_undo(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    account: String,
+) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        xbox_cloud::put_back(&data_dir, &account)
+    })
+    .await
+}
+
 // Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
 fn launcher_folder() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned))
@@ -1414,6 +1456,9 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            xbox_cloud_check,
+            xbox_cloud_copy,
+            xbox_cloud_undo,
             inspect_tequila_install,
             import_from_tequila,
             inspect_vk_profile,

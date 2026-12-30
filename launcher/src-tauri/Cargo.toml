@@ -13,6 +13,7 @@ ring = "0.17"
 hex = "0.4"
 ammonia = "4"
 anyhow = "1"
+base64 = "0.22"
 larp-modman = { path = "../../crates/larp-modman" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }

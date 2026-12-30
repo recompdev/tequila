@@ -2146,6 +2146,14 @@ button.fact-item:hover {
   text-wrap: balance;
 }
 
+.xbox-cloud-note {
+  padding: 12px 20px;
+}
+
+.runtime-actions > .select-wrap {
+  min-width: 200px;
+}
+
 /* Setup, Runtimes, Mods: heading and list are two boxes, joined into one sheet */
 .runtimes-header-bar {
   display: flex;

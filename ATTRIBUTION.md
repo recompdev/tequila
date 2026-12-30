@@ -178,6 +178,18 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **sikrohytv125** (`#314`): full 16:9 Ultrawide HUD, menus, films, credits, title cards, scopes/binoculars, mini-games (`larp-wide`), and `hud_placement`.
   - **RenoDX** (**clshortfuse**, `#191`), **dd-drs** (`#359` power cables), **MagdalenaBaie** (`#392` warm LIFO wakes, in-place barriers, batched view sweep, guarded RAM/priority policies), **onydhserf** (`Ememas07#42` low-RAM compute retention), **nbidal18** (`Ememas07#26` dusk matte light), **r3d** (`larp-more-better`), **808squigg** (`Fidelity`), **Rahkiin27**, **Ravan404**, **jorjanion**, **ardu01**, **schema-naps**, **linx** (**WaterFB**), and **VISE v1.2.1**.
 
+- **Xbox cloud saves** in the launcher (`launcher/src-tauri/src/xbox_cloud`):
+  - Based on Save Garage by NotHGM (https://github.com/NotHGM/save-garage), GPL version 3 with the additional terms in its NOTICE (`launcher/src-tauri/src/xbox_cloud/NOTICE`, in a release `licenses/Save-Garage-NOTICE.txt`). This is a modified version and not the official one. The two PowerShell scripts, the requests to Xbox cloud storage and the checks around a change are by **LotteWS** (`engine/xbox_cloud`, at `4113549`).
+  - The layout and the checksums of a story save (`asav.rs`) come from Save Garage's `engine/xboxsave.py`, there ported from **gta6-ps5-to-victory** by **Noamb15** (https://github.com/Noamb15/gta6-ps5-to-victory, `a930de4`) under the MIT License:
+
+    Copyright (c) 2026 Noamb15
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## AMD Anti-Lag 2 SDK
 
 Native uses `ffx_antilag2_dx12.h` from AMD under the MIT license.
