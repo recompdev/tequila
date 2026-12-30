@@ -224,24 +224,104 @@ pub(crate) fn ask_windows() {
     }
 }
 
+/// What `LARP_PC_RENDER_GPU_UPLOAD` says: `0` as if Windows had no such heaps, `1` to take them whatever was found before ([`remember`]).
+fn wanted(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Some(false),
+        "1" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+fn asked_for() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| wanted(std::env::var("LARP_PC_RENDER_GPU_UPLOAD").ok().as_deref()))
+}
+
+/// Where it is written down that Windows moves such heaps out of the card although there is room: one line, [`Pc::line`].
+fn note() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()).map(|dir| std::path::PathBuf::from(dir).join("larp").join("upload-heaps-astray.txt"))
+}
+
+/// What that was found with. With another Windows, driver or card the heaps get their chance again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pc {
+    build: u32,
+    driver: u64,
+    vendor: u32,
+    card: u32,
+}
+
+impl Pc {
+    fn of(device: &ID3D12Device) -> Option<Pc> {
+        // SAFETY: plain queries on a live device and on the adapter it was made of.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+            let said = adapter.GetDesc1().ok()?;
+            let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok()? as u64;
+            Some(Pc { build: windows_build()?, driver, vendor: said.VendorId, card: said.DeviceId })
+        }
+    }
+
+    fn line(&self) -> String {
+        format!("1 {} {:016x} {:04x}:{:04x}", self.build, self.driver, self.vendor, self.card)
+    }
+}
+
+/// Whether the note is about this device. It is read once: what is found during a game counts from the next start on.
+fn astray(device: &ID3D12Device) -> bool {
+    static NOTE: OnceLock<Option<String>> = OnceLock::new();
+    static KNOWN: std::sync::Mutex<Option<(u64, bool)>> = std::sync::Mutex::new(None);
+    let Some(note) = NOTE.get_or_init(|| std::fs::read_to_string(note()?).ok()) else { return false };
+    // SAFETY: a plain query on a live device.
+    let id = luid(unsafe { device.GetAdapterLuid() });
+    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match *known {
+        Some((of, is)) if of == id => is,
+        _ => known.insert((id, Pc::of(device).is_some_and(|pc| note.trim() == pc.line()))).1,
+    }
+}
+
+/// Writes down that Windows moves this device's upload heaps out of the card although there is room. From the next start on their work is done by
+/// copies ([`Upload::Staged`]).
+#[allow(dead_code)] // (The renderer's: the launcher's build only reads it.)
+pub(crate) fn remember(device: &ID3D12Device) -> Result<(), String> {
+    let (file, pc) = note().zip(Pc::of(device)).ok_or("the PC or its folder for such notes is not known")?;
+    let write = || {
+        std::fs::create_dir_all(file.parent().unwrap_or(&file))?;
+        std::fs::write(&file, pc.line())
+    };
+    write().map_err(|e: std::io::Error| format!("{}: {e}", file.display()))
+}
+
+/// Whether that may be looked for: not if the player wants these heaps.
+#[allow(dead_code)]
+pub(crate) fn may_give_up() -> bool {
+    asked_for() != Some(true)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowsUpload {
     Supported,
     Missing,
     QueryFailed(i32),
     Masked,
+    /// Windows has them, and moves them out of the card although there is room ([`remember`]).
+    Astray,
 }
 
 pub(crate) fn windows_upload(device: &ID3D12Device) -> WindowsUpload {
-    static MASKED: OnceLock<bool> = OnceLock::new();
-    if *MASKED.get_or_init(|| std::env::var("LARP_PC_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
+    if asked_for() == Some(false) {
         return WindowsUpload::Masked;
     }
     let mut said = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: the size and type match OPTIONS16.
     match unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut said).cast(), size_of_val(&said) as u32) } {
         Err(e) => WindowsUpload::QueryFailed(e.code().0),
-        Ok(()) if said.GPUUploadHeapSupported.as_bool() => WindowsUpload::Supported,
+        Ok(()) if said.GPUUploadHeapSupported.as_bool() => {
+            if may_give_up() && astray(device) { WindowsUpload::Astray } else { WindowsUpload::Supported }
+        }
         Ok(()) => WindowsUpload::Missing,
     }
 }
@@ -299,7 +379,7 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
         WindowsUpload::Missing => text.push_str("The device reports no GPU_UPLOAD support. "),
         WindowsUpload::QueryFailed(hr) => text.push_str(&format!("The GPU_UPLOAD feature query failed (OPTIONS16, {hr:#010x}). ")),
         WindowsUpload::Masked => text.push_str("GPU_UPLOAD is disabled by LARP_PC_RENDER_GPU_UPLOAD. "),
-        WindowsUpload::Supported => unreachable!(),
+        WindowsUpload::Supported | WindowsUpload::Astray => unreachable!(),
     }
     match why {
         Refusal::OtherVendor => text.push_str("Check Resizable BAR in the BIOS and the graphics driver."),
@@ -373,6 +453,8 @@ pub(crate) enum Upload {
     Windows,
     Nvidia((u64, CreateHeap)),
     Shared,
+    /// As with `Shared`, but nobody asked: the card's own memory in place did not stay on the card.
+    Staged,
 }
 
 impl Upload {
@@ -381,6 +463,7 @@ impl Upload {
             Self::Windows => "Windows GPU_UPLOAD".into(),
             Self::Nvidia((bytes, _)) => format!("NVIDIA CPU-visible VRAM ({} MiB)", bytes >> 20),
             Self::Shared => "shared system memory (very slow, asked for with LARP_PC_RENDER_SHARED=1)".into(),
+            Self::Staged => "copies to its own memory, as Windows moved GPU upload heaps out of it before (LARP_PC_RENDER_GPU_UPLOAD=1 takes them all the same)".into(),
         }
     }
 }
@@ -404,6 +487,10 @@ pub(crate) fn driver_allowed(value: Option<&str>) -> bool {
 fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() -> Result<(u64, CreateHeap), Refusal>) -> Result<Upload, Refusal> {
     if windows == WindowsUpload::Supported {
         return Ok(Upload::Windows);
+    }
+    // (Not NVIDIA's heaps either: Windows manages those too.)
+    if windows == WindowsUpload::Astray {
+        return Ok(Upload::Staged);
     }
     if vendor != NVIDIA {
         return Err(Refusal::OtherVendor);
@@ -612,6 +699,29 @@ pub(crate) mod tests {
         for windows in [WindowsUpload::Missing, WindowsUpload::Masked, WindowsUpload::QueryFailed(-1)] {
             let result = probe(windows, NVIDIA, true, || Err(Refusal::Status(-104)));
             assert!(matches!(result, Err(Refusal::Status(-104))));
+        }
+    }
+
+    #[test]
+    fn heaps_that_go_astray_are_replaced_by_copies_without_asking_the_driver() {
+        for vendor in [NVIDIA, 0x1002] {
+            assert!(matches!(probe(WindowsUpload::Astray, vendor, true, || panic!("unexpected NVAPI query")), Ok(Upload::Staged)));
+        }
+    }
+
+    #[test]
+    fn the_heaps_can_be_forced_on_and_off() {
+        assert!([None, Some(""), Some("x")].into_iter().all(|v| wanted(v).is_none()));
+        assert!([" 0 ", "off", "OFF"].into_iter().all(|v| wanted(Some(v)) == Some(false)));
+        assert!(["1", " On "].into_iter().all(|v| wanted(Some(v)) == Some(true)));
+    }
+
+    #[test]
+    fn the_note_is_for_one_windows_driver_and_card() {
+        let pc = Pc { build: 29728, driver: 0x0020_0000_0010_0863, vendor: NVIDIA, card: 0x2c58 };
+        assert_eq!(pc.line(), "1 29728 0020000000100863 10de:2c58");
+        for other in [Pc { build: 29800, ..pc }, Pc { driver: pc.driver + 1, ..pc }, Pc { card: 0x2c59, ..pc }] {
+            assert_ne!(pc.line(), other.line());
         }
     }
 
