@@ -7,7 +7,7 @@
 //!
 //! So those are lent. A job that records such lists is only taken by a thread that gets one with it ([`super::order`]), and before the thread takes its
 //! next job it gives that back ([`Beside::lend`], [`Beside::take_back`]). Which jobs need one goes by the function that records them and by the kinds of work
-//! that may go there ([`Beside::needs`]): of most it is known what they use it for, and any other is taken for one that cannot do without. That matters: with
+//! that may go there ([`Beside::loan_for`]): of most it is known what they use it for, and any other is taken for one that cannot do without. That matters: with
 //! only such jobs left and all contexts lent a thread has nothing to do, and the lighting alone is a sixth of a frame's recording.
 //!
 //! **In whose turn the lists are sent.** The engine sends them in the order of the frame's jobs, whichever is recorded first. Its sender has a place for
@@ -203,14 +203,28 @@ impl Beside {
     ///
     /// # Safety
     /// A record of the engine's.
+    #[cfg(test)]
     pub(super) unsafe fn needs(&self, record: usize) -> bool {
         // SAFETY: the caller's.
-        let job = unsafe { self.function(record) };
+        self.loan_for(record, unsafe { self.function(record) }, false).0
+    }
+
+    /// Returns (needs a context, recognised lighting wrapper). The title
+    /// checks both prepared and recorded masks. Keep that test even for a
+    /// recognised wrapper, including the frame when the mask changes.
+    #[inline]
+    pub(super) fn loan_for(&self, record: usize, rva: usize, inherit: bool) -> (bool, bool) {
+        let wrapper = if inherit && let Some(entry) = super::split::light_entry(record) {
+            if entry != self.base.wrapping_add(rva) { return (true, false); }
+            true
+        } else { false };
+        let job = if wrapper { super::split::LIGHT_RVA } else { rva };
         let uses = self.table.uses;
-        match uses.binary_search_by_key(&job, |u| u.0) {
+        let needs = match uses.binary_search_by_key(&job, |u| u.0) {
             Ok(k) => uses[k].1 & self.in_use() != 0,
             Err(_) => self.table.drawing.binary_search(&job).is_err(),
-        }
+        };
+        (needs, wrapper)
     }
 
     /// Lends the thread at `seat` a second context for the job it is about to take. `false`: there is none.
@@ -468,7 +482,7 @@ unsafe fn has_none(table: &subrender::Beside, block: usize) -> bool {
 }
 
 /// In place of the engine's question whether work without a kind of its own goes beside the drawing, where whoever asks records it into the thread's second
-/// context with a yes: a job that nobody knows to do so has none ([`Beside::needs`]). (Not where the same is asked for the marks between such work and the
+/// context with a yes: a job that nobody knows to do so has none ([`Beside::loan_for`]). (Not where the same is asked for the marks between such work and the
 /// drawing. Those who draw leave one for it, or wait for its, by the same answer, and need no second context for that.)
 extern "system" fn general_beside() -> u8 {
     let Some(b) = installed() else { return 0 };
@@ -655,6 +669,11 @@ pub(super) mod tests {
             may: vec![table.all_kinds, 0x40],
             turn: AtomicUsize::new(0),
         }))
+    }
+
+    pub(in super::super) fn set_test_masks(b: &Beside, masks: [u32; 2]) {
+        // SAFETY: the caller's private fake, before it queues anything.
+        unsafe { put_at(b.kinds_at, masks) };
     }
 
     #[test]

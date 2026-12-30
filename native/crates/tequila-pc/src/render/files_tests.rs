@@ -12,6 +12,58 @@ use super::*;
 /// A name the books give a texture.
 pub(in super::super) const NAME: u64 = HANDLE | 5;
 
+#[test]
+fn published_handle_wakes_before_descriptor_work_and_rechecks_after_collisions() {
+    let publications = Publications::new();
+    let slots = Completion::default();
+    let ready = AtomicBool::new(false);
+    let done = publications.bucket(NAME).get_or_init(Default::default);
+    assert!(!Files::wait_on(done, Duration::ZERO, || false));
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ready = &ready;
+        let waiter = s.spawn(move || Files::wait_on(done, Duration::from_secs(3), || {
+            tx.send(()).unwrap();
+            ready.load(std::sync::atomic::Ordering::Acquire)
+        }));
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        publications.ready(NAME + 64);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        publications.ready(NAME);
+        assert!(waiter.join().unwrap());
+        assert_eq!(*lock(&slots.0), 0);
+        notify_completion(&slots);
+        assert_eq!(*lock(&slots.0), 1);
+    });
+    // If notification preceded waiting, no second notification is necessary.
+    assert!(Files::wait_on(done, Duration::ZERO, || ready.load(Relaxed)));
+}
+
+#[test]
+fn cancelling_an_inflight_texture_notifies_the_handle_without_a_later_arrival() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let Some(publications) = &f.publications else { return };
+    for path in 0..3 {
+        let mut r = Record::new([0; 14], None, Kind::Whole);
+        r.flying = 1;
+        if path != 0 {
+            r.loaded = Some(Loading { named: false, told: true, objects: u32::from(path == 2), start: Default::default() });
+        }
+        let handle = f.books().insert(r).unwrap();
+        let bucket = publications.bucket(handle).get_or_init(Default::default);
+        let before = *lock(&bucket.0);
+        match path {
+            0 => f.release(handle),
+            1 => f.field_names(handle, false),
+            _ => f.object_gone(handle),
+        }
+        assert!(f.books().get(handle).is_none());
+        assert_eq!(*lock(&bucket.0), before + 1);
+    }
+}
+
 /// What slots were told: which, in which turn, the first level and number of levels it shows (`None`: nothing), and whether more is coming.
 type Said = (u32, u32, Option<(u32, u32)>, bool);
 

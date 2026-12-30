@@ -275,6 +275,24 @@ impl File {
         }
     }
 
+    /// Only the bounded hint worker calls this. Keep at least one handle for
+    /// real reads, never open one on a speculative miss. None means skipped.
+    pub(super) fn soon_if_open(&self, at: u64, bytes: u64) -> Option<bool> {
+        if self.ahead.try_cached(self.bytes, at, bytes)? {
+            return Some(true);
+        }
+        let handle = {
+            let mut free = self.free[0].try_lock().ok()?;
+            if free.len() < 2 {
+                return None;
+            }
+            free.pop()?
+        };
+        self.ahead.ask(handle.0, self.bytes, at, bytes);
+        self.free[0].lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        Some(false)
+    }
+
     /// Only the checkout and return take the lock. Drop failed handles so the retry gets a fresh one.
     fn with_handle<T>(&self, low: bool, read: impl FnOnce(HANDLE) -> io::Result<T>) -> io::Result<T> {
         let free = || self.free[usize::from(low)].lock().unwrap_or_else(|e| e.into_inner());

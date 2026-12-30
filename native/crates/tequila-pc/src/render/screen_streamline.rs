@@ -166,7 +166,7 @@ impl Flow {
         if sizes.is_some() && !eligible {
             does = Does::Alone(if seen.front { Why::Settling } else { Why::Behind });
         }
-        Turn { number: 0, count: seen.count, does, recompose: false, frame: None, earlier, previous: eligible.then_some(previous), tagged: false }
+        Turn { number: 0, count: seen.count, does, recompose: false, frame: None, earlier, previous: eligible.then_some(previous), tagged: false, paired: false }
     }
 
     fn decides(&mut self, of: Seen) -> Does {
@@ -393,6 +393,8 @@ pub(super) struct Turn {
     previous: Option<u8>,
     /// Set only after both Streamline calls succeed.
     tagged: bool,
+    /// The window RTV has already been drawn and remains in Target, even if the proxy then refuses the tags.
+    pub(super) paired: bool,
 }
 
 impl Turn {
@@ -456,6 +458,8 @@ pub(super) struct Record<'a> {
     pub(super) apart: bool,
     pub(super) keeps: &'a mut warp::Keeps,
     pub(super) holds: &'a mut Holds,
+    /// Optional second output in the Streamline list. The window owns this RTV until Present.
+    pub(super) target: Option<(&'a ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE, Option<f32>)>,
 }
 
 fn part([left, top]: [u32; 2], [width, height]: [u32; 2]) -> Extent {
@@ -579,14 +583,14 @@ impl Through {
         Turn { number, frame, ..turn }
     }
 
-    /// Tells Streamline of a frame that [`Turn::tells`], in the list that shows it, before the window's buffer is drawn into. What is shown in the place of
+    /// Tells Streamline of a frame that [`Turn::tells`] in the list that shows it. What is shown in the place of
     /// the picture, if anything: the same as Frame Warp turned it.
     ///
     /// # Safety
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds, ui, panes, sheets, done } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds, ui, panes, sheets, done, target } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -623,8 +627,22 @@ impl Through {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
                 if !direct {
                     barrier(list, &bare, Use::Home, Use::Target);
-                    let laid = Laid { under: picture, over: None, white, shines: None };
-                    let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
+                    let drawn = if let Some((buffer, view, shines)) = target {
+                        let laid = Laid { under: picture, over: ui, white, shines };
+                        barrier(list, buffer, Use::Shown, Use::Target);
+                        let result = pass.draw_targets(device, list, n as u32, view, Some(self.view), canvas, size, format, &laid);
+                        if result.is_ok() {
+                            turn.paired = true;
+                            static FIRST: std::sync::Once = std::sync::Once::new();
+                            FIRST.call_once(|| tracing::info!("frame generation: HDR and HUD-less outputs drawn together"));
+                        } else {
+                            barrier(list, buffer, Use::Target, Use::Shown);
+                        }
+                        result
+                    } else {
+                        let laid = Laid { under: picture, over: None, white, shines: None };
+                        pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid)
+                    };
                     barrier(list, &bare, Use::Target, Use::Home);
                     drawn?;
                 }

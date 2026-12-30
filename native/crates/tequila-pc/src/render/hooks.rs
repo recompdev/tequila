@@ -652,6 +652,13 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
+    fn lasting(&self, at: usize, bytes: usize) {
+        if let Some(c) = self.r.space.cached() {
+            // SAFETY: the same job and lifetime as copy(), with the engine's exact LASTING extent.
+            unsafe { c.written_back_lasting(at, bytes) };
+        }
+    }
+
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
     fn told(&self, count: u64) {
         // SAFETY: the engine's own variable: where the word is (0: nowhere yet).

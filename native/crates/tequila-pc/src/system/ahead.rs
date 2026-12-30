@@ -117,11 +117,32 @@ impl Ahead {
         } else {
             None
         };
+        Self::issue(size, at, bytes, |view| self.view(file, size, view));
+    }
+
+    /// A warm speculative hint needs no file checkout at all. Never hold the
+    /// views lock while talking to Windows. A partially covered request is
+    /// already useful; avoid issuing the same range a second time.
+    pub(super) fn try_cached(&self, size: u64, at: u64, bytes: u64) -> Option<bool> {
+        // A busy hint must not fall through to a handle checkout on the worker.
+        let _hint = if super::reads::dstorage_opt() { Some(self.hint.try_lock().ok()?) } else { None };
+        let mut busy = false;
+        let sent = Self::issue(size, at, bytes, |view| match self.views.try_lock() {
+            Ok(mut views) => Self::find(&mut views, view),
+            Err(_) => {
+                busy = true;
+                None
+            }
+        });
+        (sent || !busy).then_some(sent)
+    }
+
+    fn issue(size: u64, at: u64, bytes: u64, mut find: impl FnMut(u64) -> Option<Arc<View>>) -> bool {
         let mut there = [None, None];
         let mut ranges = [WIN32_MEMORY_RANGE_ENTRY::default(); 2];
         let mut n = 0;
         for (view, from, bytes) in stretches(size, at, bytes) {
-            let Some(shown) = self.view(file, size, view) else { continue };
+            let Some(shown) = find(view) else { continue };
             // SAFETY: within the view.
             ranges[n] = WIN32_MEMORY_RANGE_ENTRY { VirtualAddress: unsafe { shown.0.byte_add((from - view) as usize) }, NumberOfBytes: bytes as usize };
             there[n] = Some(shown);
@@ -131,6 +152,7 @@ impl Ahead {
             // SAFETY: ranges of views that stay for the call.
             unsafe { PrefetchVirtualMemory(GetCurrentProcess(), n, ranges.as_ptr(), 0) };
         }
+        n != 0
     }
 
     fn views(&self) -> MutexGuard<'_, VecDeque<(u64, Arc<View>)>> {
@@ -216,11 +238,28 @@ mod tests {
         let size = file.metadata().unwrap().len();
         let ahead = Ahead::default();
         let busy = ahead.hint.lock().unwrap();
+        assert_eq!(ahead.try_cached(size, 0, 4096), None);
         ahead.ask(file.as_raw_handle(), size, 0, 4096);
         assert!(ahead.section.get().is_none());
         drop(busy);
         ahead.ask(file.as_raw_handle(), size, 0, 4096);
         assert!(ahead.known(0).is_some());
+        let _busy = ahead.hint.lock().unwrap();
+        assert_eq!(ahead.try_cached(size, 0, 4096), None);
+    }
+
+    #[test]
+    fn cached_hints_leave_a_cold_or_contended_mapping_alone() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let size = file.metadata().unwrap().len();
+        let ahead = Ahead::default();
+        assert_eq!(ahead.try_cached(size, 0, 4096), Some(false));
+        assert!(ahead.section.get().is_none());
+        ahead.ask(file.as_raw_handle(), size, 0, 4096);
+        assert_eq!(ahead.try_cached(size, 0, 4096), Some(true));
+        let held = ahead.views();
+        assert_eq!(ahead.try_cached(size, 0, 4096), None);
+        assert_eq!(held.len(), 1);
     }
 
     #[test]

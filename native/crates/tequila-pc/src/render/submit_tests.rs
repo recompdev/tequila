@@ -195,6 +195,32 @@ impl Bench {
 }
 
 #[test]
+fn native_feed_submits_one_closed_prefix_and_retires_at_the_original_signal() {
+    let Some(mut b) = Bench::new() else { return };
+    Arc::get_mut(&mut b.s).unwrap().options.prefix = true;
+    b.put(&[37, 0, 0, 0, 0, 0, 0, 0]);
+    let done = Arc::new(Word::default());
+    let block = || (0..12).map(|i| b.copy(false, i % 7, i % 7 + 1)).collect();
+    b.s.go(0, block());
+    {
+        let g = lock(&b.s.cards[0].going);
+        assert!(g.prefix_sent);
+        assert_eq!((g.group.len(), g.batch.ran.len(), g.signalled), (8, 12, 0));
+    }
+    b.s.go(0, block());
+    assert_eq!(b.s.counts.prefixes.load(Relaxed), 1);
+    b.s.signal(0, &done, 1);
+    b.until("both parts of the prefix batch", || done.now() == 1);
+    assert_eq!(b.has(8), vec![37; 8]);
+    b.s.goes_on();
+    b.s.go_continued(0, (0..4).map(|i| b.copy(false, i, i+1)).collect(), 4);
+    assert_eq!(b.s.counts.prefixes.load(Relaxed), 2);
+    b.s.signal(0, &done, 2);
+    b.until("second frame", || done.now() == 2);
+    b.quiet();
+}
+
+#[test]
 fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     let Some(b) = Bench::new() else { return };
     b.put(&[5, 0, 0]);

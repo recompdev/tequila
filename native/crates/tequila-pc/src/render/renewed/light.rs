@@ -311,6 +311,21 @@ fn ours() -> &'static [u8] {
     super::RENEWED.iter().find(|r| r.0 == LIGHT).unwrap().1[0]
 }
 
+/// The title dispatches one group per four rows. Only the original pack program
+/// is dispatched with half as many groups by the renderer and the benchmarks.
+fn light_group(code: &[u8]) -> [u32; 3] {
+    let psv = super::part(code, b"PSV0").unwrap();
+    assert!(super::word(psv, 0).unwrap() >= 48);
+    [40, 44, 48].map(|offset| super::word(psv, offset).unwrap())
+}
+
+#[test]
+fn each_renewed_light_covers_four_rows_per_group() {
+    for code in [ours(), super::LIGHT_LEAVES, super::LIGHT_SHORT] {
+        assert_eq!(light_group(code), [8, 4, 1]);
+    }
+}
+
 /// The card, if its waves can be 32 wide.
 fn card() -> Option<Gpu> {
     let gpu = Gpu::get()?;
@@ -318,6 +333,95 @@ fn card() -> Option<Gpu> {
     // SAFETY: a plain query.
     unsafe { gpu.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.ok()?;
     (waves.WaveLaneCountMin <= 32 && waves.WaveLaneCountMax >= 32).then_some(gpu)
+}
+
+/// The centre of the revealed wall reprojects halfway between a foreground strip and
+/// a deeper surface. Only the two pixels on either side can supply the wall's light.
+#[test]
+fn disocclusion_needs_two_matching_samples_and_preserves_a_sharp_edge() {
+    let Some(gpu) = card() else { return };
+    let [x, y] = SIZE.map(|d| d / 2);
+    let at = (y * SIZE[0] + x) as usize;
+    for donors in [0, 1, 2] {
+        let mut wall = Wall::new(&gpu, ours(), 4, 0.5);
+        let matches = |i, j| j == y && ((donors >= 1 && i == x - 1) || (donors == 2 && i == x + 2));
+        let depth = lit(SIZE, |i, j| {
+            let z = if matches(i, j) {
+                FAR
+            } else if i <= x {
+                NEAR
+            } else {
+                1.5 * FAR
+            };
+            1.0 - FAR / (2.0 * z)
+        });
+        fill(&gpu, SIZE, &wall.read[0], false, &depth);
+        wall.draw(&lit(SIZE, |i, j| if matches(i, j) { 1.16 } else { 8.0 }));
+        fill(&gpu, SIZE, &wall.read[0], false, &lit(SIZE, |_, _| 0.5));
+        let light = wall.draw(&lit(SIZE, |i, j| if i == x && j == y { 1.0 } else { 4.0 }));
+        let centre = light.map(|v| v[at]);
+        println!("donors {donors}, centre {centre:?}");
+        if donors == 2 {
+            assert!((1.01..1.16).contains(&centre[0]), "{centre:?}");
+        } else {
+            assert!(centre.iter().all(|v| (v - 1.0).abs() < 0.001), "{centre:?}");
+        }
+        assert!(
+            centre.iter().all(|v| (0.999..1.16).contains(v)),
+            "{centre:?}"
+        );
+    }
+}
+
+/// Renormalising the last fraction of a tap would make a hidden, bright light cover the pixel.
+#[test]
+fn a_sliver_behind_a_foreground_object_cannot_supply_history() {
+    let Some(gpu) = card() else { return };
+    let [x, y] = SIZE.map(|d| d / 2);
+    let mut wall = Wall::new(&gpu, ours(), 4, 0.0005);
+    let depth = lit(SIZE, |i, _| {
+        1.0 - FAR / (2.0 * if i <= x { NEAR } else { FAR })
+    });
+    fill(&gpu, SIZE, &wall.read[0], false, &depth);
+    wall.draw(&lit(SIZE, |_, _| 8.0));
+    fill(&gpu, SIZE, &wall.read[0], false, &lit(SIZE, |_, _| 0.5));
+    let centre = wall
+        .draw(&lit(SIZE, |_, _| 1.0))
+        .map(|v| v[(y * SIZE[0] + x) as usize]);
+    assert!(centre.iter().all(|v| (v - 1.0).abs() < 0.001), "{centre:?}");
+}
+
+/// A saturated green donor and white receiver both fit under the tone map's asymptote.
+/// The mixed colour must also fit, or inverting the tone map produces a flash.
+#[test]
+fn borrowing_a_saturated_colour_cannot_increase_peak_radiance() {
+    let Some(gpu) = card() else { return };
+    let [x, y] = SIZE.map(|d| d / 2);
+    let mut wall = Wall::new(&gpu, ours(), 4, 0.5);
+    let depth = lit(SIZE, |i, _| {
+        if i == x || i == x + 1 {
+            1.0 - FAR / (2.0 * (1.5 * FAR))
+        } else {
+            0.5
+        }
+    });
+    fill(&gpu, SIZE, &wall.read[0], false, &depth);
+    wall.draw(&vec![
+        f([0.0, 4000.0, 0.0, 1.0]);
+        (SIZE[0] * SIZE[1]) as usize
+    ]);
+    fill(&gpu, SIZE, &wall.read[0], false, &lit(SIZE, |_, _| 0.5));
+    let centre = wall
+        .draw(&lit(SIZE, |_, _| 4000.0))
+        .map(|v| v[(y * SIZE[0] + x) as usize]);
+    assert!(
+        centre[0] < 3999.0,
+        "the donor must have been used: {centre:?}"
+    );
+    assert!(
+        centre.iter().all(|v| (0.0..=4001.0).contains(v)),
+        "{centre:?}"
+    );
 }
 
 /// The grain changes a patch by about 27 % from frame to frame.
@@ -375,7 +479,9 @@ fn what_is_no_number_does_not_stay() {
 fn packed_light() -> Vec<u8> {
     let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
     let code = pack.program(LIGHT, super::Stage::Compute).unwrap().code;
-    let old = if *code == *ours() { pack.alternate(LIGHT, super::Stage::Compute, &code).unwrap() } else { code };
+    let renewed = [ours(), super::LIGHT_LEAVES, super::LIGHT_SHORT].contains(&&code[..]);
+    let old = if renewed { pack.alternate(LIGHT, super::Stage::Compute, &code).unwrap() } else { code };
+    assert_eq!(light_group(&old), [8, 8, 1], "the comparison dispatches the pack program in eight-row groups");
     assert!(super::of_with(LIGHT, super::Stage::Compute, &old, false) == Some(ours()));
     old.to_vec()
 }

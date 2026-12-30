@@ -175,6 +175,11 @@ fn is_non_persistent_view_record(record: u64, persistent: u64) -> bool {
     record != 0 && record.wrapping_sub(persistent) / 32 >= u64::from(TITLE)
 }
 
+fn native_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_NATIVE_FAST").is_ok_and(|s| s.trim() == "1"))
+}
+
 const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 
 /// Only these verified DXIL binaries have been checked for the unconditional bounds test ahead of *all* stores.
@@ -360,6 +365,10 @@ pub(crate) struct Renderer {
     source_cache: bool,
     ready_runs: bool,
     single_decode: bool,
+    native_fast: bool,
+    queue_metrics: bool,
+    pipeline_peak_us: AtomicU64,
+    object_wait_peak_us: AtomicU64,
     clear_scratch: bool,
     copy_overwrite: bool,
     prefetch_views: bool,
@@ -433,6 +442,14 @@ counts! {
     /// Tables put together for a draw, their words, and ready ones that needed words of their own.
     tables,
     table_words,
+    shared_tables,
+    shared_words,
+    immediate_srvs,
+    pipeline_samples,
+    pipeline_sample_us,
+    object_waits,
+    object_wait_us,
+    object_yields,
     ready_copied,
     /// Tables the engine has made itself, bound anew.
     ready,
@@ -544,6 +561,10 @@ impl Renderer {
             source_cache: fast_lookup && super::dlss_inputs::says("LARP_PC_REC_SOURCE_CACHE"),
             ready_runs: fast_lookup && super::dlss_inputs::says("LARP_PC_REC_READY_RUNS"),
             single_decode: fast_lookup && super::dlss_inputs::says("LARP_PC_REC_SINGLE_DECODE"),
+            native_fast: native_fast(),
+            queue_metrics: super::screen::on("LARP_PC_QUEUE_METRICS"),
+            pipeline_peak_us: AtomicU64::default(),
+            object_wait_peak_us: AtomicU64::default(),
             clear_scratch: super::dlss_inputs::says("LARP_PC_RENDER_CLEAR_SCRATCH"),
             copy_overwrite: super::dlss_inputs::says("LARP_PC_RENDER_COPY_OVERWRITE"),
             prefetch_views: prefetch_views_word(std::env::var("LARP_PC_PREFETCH_VIEWS").ok().as_deref()),
@@ -728,7 +749,21 @@ impl Renderer {
             n(&c.entered),
             n(&c.handed),
             n(&c.trimmed_34fb)
-        ) + &self.shelf.line()
+        ) + &self.shelf.line() + &self.native_line()
+    }
+
+    fn native_line(&self) -> String {
+        if !self.queue_metrics {
+            return String::new();
+        }
+        let c = &self.counts;
+        let n = |v: &AtomicU64| v.load(Relaxed);
+        format!(
+            "; native fast={} shared_tables={} shared_words={} immediate_srvs={} pipeline_samples={} pipeline_sample_us={} pipeline_sample_peak_us={} object_waits={} object_wait_us={} object_wait_peak_us={} object_yields={}",
+            self.native_fast, n(&c.shared_tables), n(&c.shared_words), n(&c.immediate_srvs),
+            n(&c.pipeline_samples), n(&c.pipeline_sample_us), self.pipeline_peak_us.swap(0, Relaxed),
+            n(&c.object_waits), n(&c.object_wait_us), self.object_wait_peak_us.swap(0, Relaxed), n(&c.object_yields),
+        )
     }
 }
 
@@ -807,7 +842,32 @@ struct Table {
     /// First plan whose reads were recorded for this transient stamp, or zero.
     watched: usize,
     /// Words written for it: whether with raw views' shifts, for whose special entries (a plan's address; 0: nobody's), and where.
-    words: Vec<(bool, usize, u64)>,
+    words: Vec<WrittenTable>,
+}
+
+#[derive(Clone, Copy)]
+struct WrittenTable {
+    packed: bool,
+    whose: usize,
+    at: u64,
+    // Both representations are identical for this exact table stamp.
+    common: bool,
+}
+
+impl WrittenTable {
+    #[inline]
+    fn fits(self, packed: bool, whose: usize, allow_common: bool) -> bool {
+        self.whose == whose && (self.packed == packed || (allow_common && self.common))
+    }
+}
+
+/// Short addresses and absent entries ignore packing. For ordinary ring
+/// descriptors the packed form also proves the plain form if its value is
+/// exactly the slot. Never infer the packed form from a plain slot.
+#[inline]
+fn common_word(c: Cell, packed: bool, slot: u32, word: u32) -> bool {
+    c.short != 0 || (c.record == 0 && slot == NULL && word == NULL)
+        || (packed && slot == word && Views::draw_word_slot(slot))
 }
 
 // Nerr beef-71 cb9a35b and 19a856a (GPL-3.0-or-later). Build once per draw.
@@ -1173,6 +1233,8 @@ pub(crate) struct Recorder {
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
+    /// Persistent across lists so short lists are not sampled more frequently.
+    pipeline_tick: u32,
     program: Option<(usize, Arc<Program>)>,
     recent: super::programs::Recent,
     /// An already checked state for arguments().
@@ -1382,6 +1444,7 @@ impl Recorder {
             targets_of: None,
             bound: Vec::new(),
             object: 0,
+            pipeline_tick: 0,
             program: None,
             recent: Default::default(),
             wanted: 0,
@@ -1711,7 +1774,25 @@ impl Recorder {
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // (Which of them it writes nobody says.)
         // SAFETY: the caller's.
-        unsafe { self.aside_with(textures, None, &[], f) }
+        unsafe { self.aside_with(textures, None, &[], |open| f(&open.list)) }
+    }
+
+    /// Like aside, with optional internal timestamps on the very same list.
+    /// # Safety
+    /// The caller satisfies the contract of aside. Only the clock may append marks during this callback.
+    #[track_caller]
+    pub(super) unsafe fn aside_marked(
+        &mut self,
+        textures: &[Arc<Tex>],
+        f: impl FnOnce(&ID3D12GraphicsCommandList7, Option<(&clock::Clock, &mut Open)>),
+    ) -> bool {
+        // SAFETY: the caller's. Borrow the list directly when tracing is off.
+        unsafe {
+            self.aside_with(textures, None, &[], |open| match clock::running() {
+                Some(timer) => f(&open.list.clone(), Some((timer, open))),
+                None => f(&open.list, None),
+            })
+        }
     }
 
     /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
@@ -1729,11 +1810,11 @@ impl Recorder {
     #[track_caller]
     pub(super) unsafe fn aside_reading(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // SAFETY: the caller's.
-        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, f) }
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, |open| f(&open.list)) }
     }
 
     #[track_caller]
-    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&mut Open)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1764,9 +1845,9 @@ impl Recorder {
             }
         }
         self.release_for_write(None);
-        let Some(list) = commands(&self.open, None) else { return false };
-        self.tracker.emit(list);
-        f(list);
+        let Some(open) = self.open.as_mut().or_else(missing_list) else { return false };
+        self.tracker.emit(&open.list);
+        f(open);
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -2516,7 +2597,7 @@ impl Recorder {
             if let Some(role) = role {
                 // light_measured binds table 1, entry 3 by address as a root UAV.
                 // It can decode a buffer record even without creating a UAV view.
-                if role == Role::Measures && r.buffers.has_shadows()
+                if role == Role::Measures && (r.buffers.has_shadows() || r.space.tracks_lasting())
                     && let Some(record) = self.record_at(pipe, 1, 3)
                     && let Some((address, bytes)) = r.views.bytes_shown(record)
                 {
@@ -2954,15 +3035,45 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             let r = self.shared();
+            // This engine callback runs before Native can account for its own PSO.
+            // Take a 1/127 sample, avoiding a pair of clock reads for every draw.
+            let sample = if r.queue_metrics {
+                self.pipeline_tick = self.pipeline_tick.wrapping_add(1);
+                (self.pipeline_tick % 127 == 0).then(Instant::now)
+            } else {
+                None
+            };
             let object = r.engine.graphics_pipeline(self.ctx, bits, self.object);
+            if let Some(started) = sample {
+                let us = started.elapsed().as_micros() as u64;
+                self.tally.pipeline_samples += 1;
+                self.tally.pipeline_sample_us += us;
+                r.pipeline_peak_us.fetch_max(us, Relaxed);
+            }
             self.object = object;
             if object == 0 {
                 self.program_of(0)?;
             }
             if ctx!(self, at::PIPELINE_WAIT, u8) == 1 {
                 // The engine waits here for its own thread that makes the object.
+                let mut began = None;
+                let mut yields = 0u64;
                 while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
+                    if r.queue_metrics {
+                        began.get_or_insert_with(Instant::now);
+                        yields += 1;
+                    }
                     std::thread::yield_now();
+                }
+                if let Some(started) = began {
+                    let us = started.elapsed().as_micros() as u64;
+                    self.tally.object_waits += 1;
+                    self.tally.object_wait_us += us;
+                    self.tally.object_yields += yields;
+                    let previous = r.object_wait_peak_us.fetch_max(us, Relaxed);
+                    if us >= 1000 && us > previous {
+                        tracing::info!(frame = self.frame, list = self.number, us, yields, "PC renderer: engine pipeline object waited");
+                    }
                 }
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
@@ -3427,6 +3538,14 @@ impl Recorder {
 
     /// The entry of a table, looked up.
     unsafe fn cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        // SAFETY: the caller's.
+        unsafe { self.cell_for(n, i, entry, false) }
+    }
+
+    /// Only a call that immediately needs a slot can consume a snapshot cache
+    /// hit. Nothing is retained across a second resolution of an engine record.
+    #[inline]
+    unsafe fn cell_for(&mut self, n: usize, i: usize, entry: u32, want_slot: bool) -> Cell {
         let t = &self.tables[n][i];
         if t.run != NONE {
             let Some(place) = t.place(entry) else { return EMPTY };
@@ -3436,23 +3555,29 @@ impl Recorder {
             return Cell { record, slot, va, size, ..EMPTY };
         }
         // SAFETY: the caller's transient table.
-        unsafe { self.transient_cell(n, i, entry) }
+        unsafe { self.transient_cell_for(n, i, entry, want_slot) }
     }
 
     #[inline]
     unsafe fn transient_cell(&mut self, n: usize, i: usize, entry: u32) -> Cell {
+        // SAFETY: the caller's transient table.
+        unsafe { self.transient_cell_for(n, i, entry, false) }
+    }
+
+    #[inline]
+    unsafe fn transient_cell_for(&mut self, n: usize, i: usize, entry: u32, want_slot: bool) -> Cell {
         let Some(&c) = self.tables[n][i].cells.get(entry as usize) else { return EMPTY };
         if c.known {
             return c;
         }
         // SAFETY: the caller's: a record the engine wrote.
-        let c = unsafe { self.look_up(c.record) };
+        let c = unsafe { self.look_up(c.record, want_slot) };
         self.tables[n][i].cells[entry as usize] = c;
         c
     }
 
     #[inline]
-    unsafe fn look_up(&mut self, record: u64) -> Cell {
+    unsafe fn look_up(&mut self, record: u64, want_slot: bool) -> Cell {
         if record == 0 {
             return EMPTY;
         }
@@ -3463,10 +3588,10 @@ impl Recorder {
             return Cell { record, slot, va, size, ..EMPTY };
         }
         // SAFETY: the caller's record, outside the persistent heap.
-        unsafe { self.look_up_bytes(record) }
+        unsafe { self.look_up_bytes(record, want_slot) }
     }
 
-    unsafe fn look_up_bytes(&mut self, record: u64) -> Cell {
+    unsafe fn look_up_bytes(&mut self, record: u64, want_slot: bool) -> Cell {
         let r = self.shared();
         // Darner d0f9160 (GPL-3.0-or-later). Use one snapshot of the 32-byte record for
         // both decisions. Native's raw decoder also handles translated buffer addresses.
@@ -3478,6 +3603,18 @@ impl Recorder {
         };
         let bytes = match (constants, &snapshot) {
             (Some((address, size)), _) => Some((address, u64::from(size))),
+            (None, Some(words)) if want_slot && r.native_fast && r.views.optimize() => {
+                let (raw, slot) = r.views.draw_snapshot(words, &mut self.ring);
+                if let Some(slot) = slot {
+                    self.tally.immediate_srvs += 1;
+                    return Cell {
+                        record, slot, va: r.views.va(slot),
+                        len: raw.map_or(0, |(_, len)| len.min(u64::from(u32::MAX)) as u32),
+                        ..EMPTY
+                    };
+                }
+                raw
+            }
             (None, Some(words)) => r.views.raw_bytes_of(words),
             (None, None) => unsafe { r.views.raw_bytes(record) },
         };
@@ -3521,7 +3658,7 @@ impl Recorder {
         }
         // SAFETY: the caller's. Inline the transient lookup after testing run.
         let c = unsafe {
-            if self.recorder_opt && t.run == NONE { self.transient_cell(n, i, entry) } else { self.cell(n, i, entry) }
+            if self.recorder_opt && t.run == NONE { self.transient_cell_for(n, i, entry, true) } else { self.cell_for(n, i, entry, true) }
         };
         if c.slot != NONE {
             return c.slot;
@@ -3531,6 +3668,7 @@ impl Recorder {
     }
 
     unsafe fn make_slot(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
+        debug_assert_eq!(c.slot, NONE);
         // SAFETY: the engine's record of this draw.
         let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
@@ -3810,13 +3948,13 @@ impl Recorder {
     /// Resolving entries may itself allocate from room(). Reserve the upload
     /// only once all words have been resolved, in entry order.
     #[inline]
-    unsafe fn upload_words(&mut self, n: usize, i: usize, packed: bool, whose: Option<usize>, words: &[u32]) -> u64 {
+    unsafe fn upload_words(&mut self, n: usize, i: usize, packed: bool, whose: Option<usize>, common: bool, words: &[u32]) -> u64 {
         let (at, to) = self.room(words.len().max(1) as u64 * 4, 16);
         // SAFETY: one table fits in a piece, and the words are in local scratch.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
         self.tally.table_words += words.len() as u64;
         if let Some(whose) = whose {
-            self.tables[n][i].words.push((packed, whose, at));
+            self.tables[n][i].words.push(WrittenTable { packed, whose, at, common });
         }
         at
     }
@@ -3879,8 +4017,16 @@ impl Recorder {
             return Views::table(run, packed);
         }
         let whose = if special { std::ptr::from_ref(plan) as usize ^ halves.as_ptr() as usize } else { 0 };
-        if reusable && let Some(&(.., at)) = self.tables[n][i].words.iter().find(|w| w.0 == packed && w.1 == whose) {
-            return at;
+        // Only ordinary transient graphics tables are candidates. Ready tables
+        // can change underneath us. Watched and copied ranges need their own walk.
+        let ordinary = r.native_fast && run == NONE && reusable && !special && self.tables[n][i].ready == 0 && !self.has_touch();
+        let common = ordinary && n == 0;
+        if reusable && let Some(&hit) = self.tables[n][i].words.iter().find(|w| w.fits(packed, whose, common)) {
+            if hit.packed != packed {
+                self.tally.shared_tables += 1;
+                self.tally.shared_words += self.tables[n][i].cells.len() as u64;
+            }
+            return hit.at;
         }
         // Small transient tables with no overrides can keep their words on
         // the stack and leave the copy/half/number searches out of this loop.
@@ -3889,19 +4035,22 @@ impl Recorder {
         {
             let mut words = [0; 16];
             let count = self.tables[n][i].cells.len();
+            let mut identical = common;
             // SAFETY: the caller's transient cells and the upload reserved below.
             unsafe {
                 for (e, word) in words[..count].iter_mut().enumerate() {
-                    let c = self.transient_cell(n, i, e as u32);
+                    let c = self.transient_cell_for(n, i, e as u32, ordinary);
                     *word = match c.short_for(n == 1) {
                         0 => {
                             let slot = if c.slot != NONE { c.slot } else { self.make_slot(n, i, e as u32, c) };
-                            r.views.word(slot, packed)
+                            let value = r.views.word(slot, packed);
+                            identical = identical && common_word(c, packed, slot, value);
+                            value
                         }
                         short => short,
                     };
                 }
-                return self.upload_words(n, i, packed, Some(whose), &words[..count]);
+                return self.upload_words(n, i, packed, Some(whose), identical, &words[..count]);
             }
         }
         // SAFETY: the caller's.
@@ -3926,11 +4075,28 @@ impl Recorder {
             // Ordinary entries of a ready table need just the current
             // lender's word. Avoid building a Cell and resolving it twice.
             let direct = run != NONE && r.views.optimize2();
+            let mut identical = common;
+            if ordinary {
+                // No special, copied or ready entries here. Resolve each cell
+                // exactly once and use it immediately, even for an SRV miss.
+                for e in 0..count {
+                    let c = self.transient_cell_for(n, i, e, true);
+                    let (slot, word) = if let short @ 1.. = c.short_for(n == 1) {
+                        (c.slot, short)
+                    } else {
+                        let slot = if c.slot == NONE { self.make_slot(n, i, e, c) } else { c.slot };
+                        (slot, r.views.word(slot, packed))
+                    };
+                    identical = identical && common_word(c, packed, slot, word);
+                    words.push(word);
+                }
+            }
+            let remaining = if ordinary { 0 } else { count };
             // A transient cell keeps its resolved slot until the table is rebuilt.
             // Ready tables can change in place, so keep every original lookup there.
             let transient = self.record_opt && run == NONE;
             let mut next = 0;
-            for e in 0..count {
+            for e in 0..remaining {
                 let cell = if transient { Some(self.transient_cell(n, i, e)) } else if direct { None } else { Some(self.cell(n, i, e)) };
                 let slot = |rec: &mut Self| match cell {
                     Some(c) if transient && c.slot != NONE => c.slot,
@@ -3960,7 +4126,7 @@ impl Recorder {
                 };
                 words.push(word);
             }
-            let at = self.upload_words(n, i, packed, reusable.then_some(whose), &words);
+            let at = self.upload_words(n, i, packed, reusable.then_some(whose), identical, &words);
             if r.word_scratch {
                 words.clear();
                 self.word_scratch = words;
@@ -4168,7 +4334,7 @@ impl Recorder {
         // SAFETY: the caller's transient table. As in slot_of, only create a
         // descriptor if lookup did not already find one.
         let slot = unsafe {
-            let c = self.transient_cell(n, i, entry);
+            let c = self.transient_cell_for(n, i, entry, true);
             if c.slot == NONE { self.make_slot(n, i, entry, c) } else { c.slot }
         };
         self.bring(slot);
@@ -4358,6 +4524,26 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
 mod tests;
 #[cfg(test)]
 pub(super) use tests::assert_warns;
+
+#[test]
+fn shared_table_words_respect_packing_and_special_entries() {
+    let short = Cell { record: 1, slot: NONE, short: short_word(0x1000), ..EMPTY };
+    let ring = Views::ring_slot(0, 0);
+    let cell = Cell { record: 1, slot: ring, ..EMPTY };
+    for packed in [false, true] {
+        assert!(common_word(short, packed, NONE, short.short));
+        assert!(common_word(EMPTY, packed, NULL, NULL));
+        assert!(!common_word(cell, packed, 123, 123), "persistent slot");
+        assert!(!common_word(cell, packed, ring, ring | (1 << 28)), "raw shift");
+        assert_eq!(common_word(cell, packed, ring, ring), packed);
+        let w = WrittenTable { packed, whose: 0, at: 64, common: true };
+        assert!(w.fits(packed, 0, false));
+        assert!(w.fits(!packed, 0, true));
+        assert!(!w.fits(!packed, 0, false), "watched or special");
+        assert!(!w.fits(!packed, 3, true), "plan changed");
+        assert!(!WrittenTable { common: false, ..w }.fits(!packed, 0, true));
+    }
+}
 
 #[test]
 fn clean_graphics_arguments_require_the_same_live_inputs() {
@@ -4656,4 +4842,95 @@ fn prefetch_views_identifies_only_non_null_transient_records_and_honors_switch()
     assert!(!is_non_persistent_view_record(base + 32 * u64::from(TITLE - 1) + 31, base));
     assert!(is_non_persistent_view_record(base + 32 * u64::from(TITLE), base));
     assert!(is_non_persistent_view_record(base.wrapping_sub(32), base));
+}
+
+/// Isolate the two stage walks of Recorder::words. Cells have already been
+/// resolved. Shift loads and upload storage are local, with no D3D12 calls.
+#[cfg(test)]
+#[test]
+#[ignore = "CPU microbenchmark, run with optimized tequila-pc"]
+fn bench_native_shared_words() {
+    use std::hint::black_box;
+
+    #[derive(Default)]
+    struct Scratch {
+        written: Vec<WrittenTable>,
+        words: Vec<u32>,
+        upload: [u32; 32],
+    }
+
+    impl Scratch {
+        #[inline]
+        fn walk(&mut self, cells: &[Cell], shifts: &[u32], packed: bool, fast: bool) -> usize {
+            if let Some(hit) = self.written.iter().find(|w| w.fits(packed, 0, fast)) {
+                return hit.at as usize;
+            }
+            let mut common = fast;
+            self.words.clear();
+            for (&c, &shift) in cells.iter().zip(shifts) {
+                let word = if c.short != 0 { c.short } else if packed { c.slot | (shift << 28) } else { c.slot };
+                common = common && common_word(c, packed, c.slot, word);
+                self.words.push(word);
+            }
+            let at = cells.len() * self.written.len();
+            self.upload[at..at + cells.len()].copy_from_slice(&self.words);
+            self.written.push(WrittenTable { packed, whose: 0, at: at as u64, common });
+            at
+        }
+
+        fn pair(&mut self, cells: &[Cell], shifts: &[u32], packed_first: bool, fast: bool) -> [usize; 2] {
+            self.written.clear();
+            let first = self.walk(cells, shifts, packed_first, fast);
+            let second = self.walk(cells, shifts, !packed_first, fast);
+            [first, second]
+        }
+    }
+
+    const TIMES: usize = 20_000;
+    for len in [8, 16] {
+        for case in ["short", "mixed", "shifted", "persistent"] {
+            let mut cells = [EMPTY; 16];
+            let mut shifts = [0; 16];
+            for (i, c) in cells.iter_mut().enumerate() {
+                *c = Cell { record: 1 + i as u64, slot: NONE, short: short_word(4096 + 16 * i as u64), ..EMPTY };
+            }
+            if case != "short" {
+                cells[3] = Cell { record: 4, slot: if case == "persistent" { 123 } else { Views::ring_slot(0, 3) }, ..EMPTY };
+            }
+            if case == "shifted" {
+                shifts[3] = 2;
+            }
+            let cells = &cells[..len];
+            let mut reference = Scratch::default();
+            let mut scratch = Scratch::default();
+            for packed_first in [true, false] {
+                let old = reference.pair(cells, &shifts, packed_first, false);
+                let new = scratch.pair(cells, &shifts, packed_first, true);
+                for (a, b) in old.into_iter().zip(new) {
+                    assert_eq!(reference.upload[a..a + len], scratch.upload[b..b + len]);
+                }
+                assert_eq!(new[0] == new[1], case == "short" || case == "mixed" && packed_first);
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for pair in 0..35 {
+                for mode in [pair & 1, 1 - (pair & 1)] {
+                    let fast = black_box(mode == 1);
+                    let start = Instant::now();
+                    for _ in 0..TIMES {
+                        black_box(scratch.pair(black_box(cells), black_box(&shifts), true, fast));
+                        black_box(&scratch.upload);
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    if pair >= 4 {
+                        times[mode].push(elapsed);
+                    }
+                }
+            }
+            for (mode, mut samples) in times.into_iter().enumerate() {
+                samples.sort_unstable();
+                println!("shared_words len={len} case={case} fast={mode} median_ns={:.2} p95_ns={:.2}",
+                    samples[15] as f64 / TIMES as f64, samples[29] as f64 / TIMES as f64);
+            }
+        }
+    }
 }

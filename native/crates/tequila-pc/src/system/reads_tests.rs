@@ -5,6 +5,33 @@ fn read_from(from: Source, stored: usize, packing: Packing, out: &mut [u8]) -> R
     Read { from, stored: stored as u32, packing, to: out.as_mut_ptr() as usize, bytes: out.len() as u32 }
 }
 
+#[test]
+fn full_or_stale_hints_do_not_delay_or_replace_the_current_read() {
+    let folder = Folder::new("hints-full");
+    let file = folder.file("next.bin", &bytes(4096, 5)).file();
+    let start = Instant::now();
+    let mut out = [0u8; 64];
+    let later = read_from(Source::File(file, 0), 64, Packing::None, &mut out);
+    let hint = Hint::for_read(later, start).unwrap();
+    assert!(hint.fresh(start));
+    assert!(!hint.fresh(start + Hint::FRESH));
+    let source = [37u8; 64];
+    let now = read_from(Source::Memory(source.as_ptr() as usize), 64, Packing::None, &mut out);
+    assert!(Hint::for_read(now, start).is_none());
+    let (tx, rx) = sync_channel(1);
+    assert!(tx.try_send(hint).is_ok());
+    let mut tasks = Reads::new(None, ReaderShield::Full);
+    tasks.async_hints = true;
+    assert!(tasks.hints.set(tx).is_ok());
+    let left = Arc::new(Left::default());
+    left.add(1);
+    tasks.finish(Underway::new(now, left.clone()), &mut Room::default(), Some(later));
+    assert!(left.none());
+    assert_eq!(out, source);
+    assert_eq!(rx.try_recv().unwrap().since, start);
+    assert!(rx.try_recv().is_err());
+}
+
 /// What is urgent goes first, and nothing waits for ever.
 #[test]
 fn every_kind_gets_its_share() {

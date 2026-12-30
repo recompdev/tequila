@@ -47,10 +47,37 @@ fn says_vertices() -> bool {
 
 /// Pipelines made with fewer outputs.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
+static DEPTH_CHECKED: AtomicU64 = AtomicU64::new(0);
+static DEPTH_REWRITTEN: AtomicU64 = AtomicU64::new(0);
+static DEPTH_STATES: AtomicU64 = AtomicU64::new(0);
+static DEPTH_RETRIES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn depth_allowed() -> bool {
+    below() != 0 && !says_vertices()
+}
+
+/// Count distinct stock programs in a pack (including negative results), separately
+/// from actual pipeline creations. Neither counter implies a draw was submitted.
+pub(super) fn depth_program(mesh: &[u8]) -> Option<Vec<u8>> {
+    DEPTH_CHECKED.fetch_add(1, Relaxed);
+    let result = position_only(mesh)?;
+    DEPTH_REWRITTEN.fetch_add(1, Relaxed);
+    Some(result)
+}
+
+pub(super) fn depth_state(used: bool) {
+    (if used { &DEPTH_STATES } else { &DEPTH_RETRIES }).fetch_add(1, Relaxed);
+}
 
 /// How many pipelines took part, for the log.
 pub(super) fn line() -> String {
-    format!("{} mesh pipelines without outputs that nothing reads", TRIMMED.load(Relaxed))
+    let mut line = format!("{} mesh pipelines without outputs that nothing reads", TRIMMED.load(Relaxed));
+    let checked = DEPTH_CHECKED.load(Relaxed);
+    if checked != 0 {
+        line.push_str(&format!(", ms_only={}/{checked} ms_only_states={} ms_only_fallback={}",
+            DEPTH_REWRITTEN.load(Relaxed), DEPTH_STATES.load(Relaxed), DEPTH_RETRIES.load(Relaxed)));
+    }
+    line
 }
 
 /// Two in five of the title's mesh pipelines hold eight groups (a position, a texture coordinate, a colour): most of what `all` compiles anew.
@@ -384,6 +411,58 @@ fn trimmed(mesh: &[u8], pixel: &[u8], below: u32) -> Option<[Vec<u8>; 2]> {
         }
     }
     Some([m.without(&keep)?, p.without(&keep_inputs)?])
+}
+
+/// The MS-only path has no consumer for vertex interpolants. Narrow this to
+/// the native 6.6 layout verified on the card. Do not invent a dummy PS, pass
+/// through an unknown semantic, or remove any system or primitive attribute.
+/// The module edit only drops storeVertexOutput records; compare the remaining
+/// calls verbatim, including positions, primitive indices and UAV operations.
+fn position_only(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mesh = Container::parse(bytes)?;
+    if word(part(&mesh, DXIL)?, 0)? != 0xD_0066
+        || word(part(&mesh, PSV0)?, 16)? != (128 | 128 << 16)
+        || !rows(part(&mesh, PSG1)?)?.is_empty()
+    {
+        return None;
+    }
+    let outputs = rows(part(&mesh, OSG1)?)?;
+    let (position, rest) = outputs.split_first()?;
+    if rest.is_empty() || rest.len() > 7 || !position.name.eq_ignore_ascii_case(b"SV_Position")
+        || position.system() != 1 || position.index() != 0 || position.mask() != 15
+        || !outputs.iter().enumerate().all(|(i, row)| {
+            row.register() == Some(i) && row.at(0) == 0 && row.at(16) == 3 && row.used() == 0
+        })
+        || !rest.iter().all(|r| r.system() == 0 && (r.name.eq_ignore_ascii_case(b"TEXCOORD") || r.name.eq_ignore_ascii_case(b"COLOR")))
+    {
+        return None;
+    }
+    let original = Program::read(&mesh, 1, &outputs)?;
+    // Keep position at slot zero so none of its operands can change. Declaring
+    // a typed output function without any remaining calls is invalid DXIL.
+    if !original.elements.iter().enumerate().all(|(i, &(_, row))| i == row)
+        || !original.uses.iter().all(|u| original.uses.iter().any(|v| v.element == 0 && v.function == u.function))
+    {
+        return None;
+    }
+    let mut keep = vec![0; outputs.len()];
+    keep[0] = 15;
+    let changed = original.without(&keep)?;
+    let result = Container::parse(&changed)?;
+    let rewritten = rows(part(&result, OSG1)?)?;
+    let [single] = &rewritten[..] else { return None };
+    if single.name != position.name || single.bytes[..4] != position.bytes[..4] || single.bytes[8..] != position.bytes[8..] {
+        return None;
+    }
+    let after = Program::read(&result, 1, &rewritten)?;
+    let mut removed = original.uses.iter().filter(|u| u.element != 0).map(|u| u.item).peekable();
+    let preserved = original.calls.iter().filter_map(|&(item, _)| {
+        if removed.next_if_eq(&item).is_some() { None } else { Some(original.module.record(item)) }
+    });
+    if !preserved.eq(after.calls.iter().map(|&(item, _)| after.module.record(item))) || removed.next().is_some() {
+        return None;
+    }
+    Some(changed)
 }
 
 fn word(data: &[u8], at: usize) -> Option<u32> {
@@ -1491,7 +1570,7 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     enum Node {
@@ -1665,6 +1744,44 @@ mod tests {
             (PSV0, validation.into()),
             (DXIL, dxil.into()),
         ])
+    }
+
+    fn depth_layout(elements: &[Element], primitive: &[u8]) -> Vec<u8> {
+        let bytes = program(1, elements, vec![]);
+        let mesh = Container::parse(&bytes).unwrap();
+        let mut dxil = part(&mesh, DXIL).unwrap().to_vec();
+        put(&mut dxil, 0, 0xD_0066);
+        whole(&[
+            (OSG1, part(&mesh, OSG1).unwrap().into()),
+            (PSG1, primitive.into()),
+            (PSV0, part(&mesh, PSV0).unwrap().into()),
+            (DXIL, dxil.into()),
+        ])
+    }
+
+    pub(in super::super) fn depth_sample() -> Vec<u8> {
+        depth_layout(&OUTPUTS[..3], &words(&[0, 8]))
+    }
+
+    #[test]
+    fn ms_only_keeps_the_position_and_declines_unknown_interfaces() {
+        let src = depth_sample();
+        let changed = position_only(&src).unwrap();
+        assert_ne!(src[4..20], changed[4..20]);
+        assert_eq!(changed[4..20], digest(&changed));
+        let after = Container::parse(&changed).unwrap();
+        let signature = rows(part(&after, OSG1).unwrap()).unwrap();
+        assert_eq!(signature.len(), 1);
+        assert_eq!(signature[0].name, b"SV_Position");
+        assert_eq!(Program::read(&after, 1, &signature).unwrap().uses.len(), 4);
+        assert!(position_only(&changed).is_none());
+        assert!(position_only(&src[..src.len() - 1]).is_none());
+        let empty = words(&[0, 8]);
+        for extra in [OUTPUTS[5], ("SV_ClipDistance", 0, 2, 1, 15, 15), ("COLOR", 0, 0, 2, 15, 15)] {
+            assert!(position_only(&depth_layout(&[OUTPUTS[0], extra], &empty)).is_none());
+        }
+        let other = Container::parse(&src).unwrap();
+        assert!(position_only(&depth_layout(&OUTPUTS[..3], part(&other, OSG1).unwrap())).is_none());
     }
 
     /// What `reference` says, with all it leads to.

@@ -276,7 +276,7 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
 #define STEADY_CLIP_REL 0.1f
 #define STEADY_CLIP_MIN 5.0f
 
-// Only foliage can recover a missed match from neighbours in the previous frame.
+// Foliage can use a wide history search. Solid surfaces need two matching samples on their own plane.
 // The material's sway bit (8) and the class stored in history are distinct.
 static const uint FOLIAGE_CLASS = 3u;
 
@@ -347,6 +347,71 @@ float3 steady_fill(Texture2D<float4> diffTex, Texture2D<float4> zTex, Texture2D<
     float  n;
     steady_moments(diffTex, zTex, matTex, at, last, centre, z, zParams, cls, scale, mean, spread, n, plane);
     return steady_expand(mean);
+}
+
+// Solid surfaces use a tighter fallback than foliage. Require two samples
+// on the receiver plane in the previous camera, then take the closest fit.
+// Age is not evidence that a different point belongs to this surface.
+bool partial_search(int2 base, float2 at, int2 last, float z, float3 N, uint cls,
+                    float depthScale, float depthBias, float3 clipXYW, float2 invScreen,
+                    uint roughBin, bool writesSpec,
+                    out int2 found, out float foundRelDz, out float foundNdot, out uint foundMeta)
+{
+    found = base;
+    foundRelDz = 0.0f;
+    foundNdot = 0.0f;
+    foundMeta = 0u;
+    // The projected centre is (clipXYW.xy / clipXYW.z, 1) times clip W.
+    // Dotting the ray basis with N first keeps all comparisons scalar.
+    float3 rayN = N.x * asfloat(cbMain_d[21].xyz) + N.y * asfloat(cbMain_d[22].xyz)
+                + N.z * asfloat(cbMain_d[23].xyz);
+    float receiver = dot(rayN, clipXYW);
+    float best = 0.0f;
+    uint support = 0u;
+    [loop]
+    for (int i = 0; i < 16; ++i)
+    {
+        int2 p = base + int2(i & 3, i >> 2) - 1;
+        float2 delta = float2(p) - at;
+        float dist2 = dot(delta, delta);
+        if (any(p < 0) | any(p > last) | (dist2 > 4.0f)) continue;
+        float signedZ = prevDepthTex.Load(int3(p, 0)).x;
+        float d = abs(signedZ);
+        uint m = asuint(prevMetaTex.Load(int3(p, 0)).x);
+        // The sign records whether this donor actually wrote specular history.
+        if (!(d > 0.0f) | ((signedZ < 0.0f) != writesSpec) | ((m >> 6u) != cls) | ((m & 15u) == 0u)) continue;
+        if (abs(int((m >> 4u) & 3u) - int(roughBin)) > 1) continue;
+
+        float2 ndc = ((float2(p) + 0.5f) * invScreen - 0.5f) * float2(2.0f, -2.0f);
+        float planeError = abs(dot(rayN, float3(ndc, 1.0f)) * d - receiver);
+        float rel = min(abs(d - z), abs((d - z) + depthBias)) / max(z, 1.0e-5f);
+        if (!((abs(d - clipXYW.z) < 0.01f * clipXYW.z) &
+              (planeError < 0.0015f * clipXYW.z) & (rel * depthScale < 1.0f))) continue;
+        float ndot = dot(decode_oct(mad(prevNormTex.Load(int3(p, 0)).xy, 2.0f, -1.0f)), N);
+        if (!(ndot >= 0.95f)) continue;
+        ++support;
+        float score = ndot / (1.0f + dist2 + 512.0f * planeError / clipXYW.z);
+        if (score > best)
+        {
+            best = score;
+            found = p;
+            foundRelDz = rel;
+            foundNdot = ndot;
+            foundMeta = m;
+        }
+    }
+    return (support >= 2u) & (best > 0.0f);
+}
+
+// Two points can agree on geometry while lying on opposite sides of a
+// lighting edge. Bound the borrowed colour in the corresponding blend space.
+float3 limit_borrowed(float3 current, float3 previous)
+{
+    // Keep the result on the line between the two valid colours. Independent
+    // RGB clamps can cross the inverse tone map's luminance asymptote.
+    float3 room = 0.3f * max(current, 0.0f) + 0.0001f;
+    float3 ratio = room / max(abs(previous - current), 1.0e-6f);
+    return lerp(current, previous, saturate(min(ratio.x, min(ratio.y, ratio.z))));
 }
 
 // With none of the reprojection's four taps on this pixel's surface, the last frame's pixels around
@@ -610,7 +675,11 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
                 nearbyMotion = true;
                 if (overMoves)
                 {
-                    beside = max(beside, (ownLenSq >= fast * fast) ? 2u : 1u);
+                    // While panning, reserve the immediate contact reset for a
+                    // distinct foreground object. Keep the veto on borrowing
+                    // beside any independently moving surface.
+                    bool fastForeground = (ownLenSq >= fast * fast) & (SHORT_HISTORY | rests | (there < z * 0.98f));
+                    beside = max(beside, fastForeground ? 2u : 1u);
                 }
                 else if (inner)
                 {
@@ -1151,6 +1220,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float4 reprojW = 0.0f;
     float3 diffOut = curDiff;
     bool   steadyBlended = false;
+    bool   partialHistory = false;
+    bool   panSupported = false;
+    // Spatial colour filling remains useful for thin, swaying cover. Solid
+    // surfaces retain their own sample even if all previous taps are lost.
+    const bool useFill = sways;
+    const bool solid = (matFlags & 8u) == 0u;
     bool   held = false;
     bool   beside = false;
     bool   besideFast = false;
@@ -1218,7 +1293,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         view.cam8 = cam8; view.cam24 = cam24; view.cam40 = cam40;
         view.r0 = r0; view.r1 = r1; view.r2 = r2; view.r3 = r3;
         [branch]
-        if (held & ((matFlags & 8u) == 0u))
+        if (held & solid)
         {
             uint moves = hold_beside(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
                                      viewStep, linearZ, metre, holdRests, view, ownStep, false, nearbyMotion);
@@ -1240,7 +1315,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float normalRejParam = asfloat(cbMain128.z);
 
         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
-        int2 basePos = int2(prevPixF);
+        int2 basePos = int2(SHORT_HISTORY ? prevPixF : floor(prevPixF));
         int2 maxCoordI = int2(maxCoord);
         bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
         bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
@@ -1282,36 +1357,36 @@ void main(uint3 dtid : SV_DispatchThreadID)
         reprojW = select(tapValid, bilinW * (1.0f - disocc), 0.0f);
 
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
-        // Fidelity bbc8af0 + c1687b4: a nearer foreground rejected for its class or normal still
-        // passed depth near contact; do not keep a sliver of background or revive it via search.
+        // Keep the foreground veto near moving objects. During a camera pan,
+        // fractional coverage alone does not invalidate surviving direct taps.
         bool4 nearer = and(tapValid, and(gPrevDepth < linearZ, disocc >= 1.0f));
         float covered = dot(select(nearer, bilinW, 0.0f), 1.0f);
-        bool solid = (matFlags & 8u) == 0u;
         if (held & solid & nearbyMotion)
         {
             covered = dot(select(and(tapValid, gPrevDepth < linearZ), bilinW * disocc, 0.0f), 1.0f);
         }
-        if (receiver & solid & (covered > 1.0f - covered))
+        bool blocked = covered > 1.0f - covered;
+        bool motionRisk = beside | (nearbyMotion & holdRests);
+        // Never promote a vanishing sliver of history to full weight.
+        bool occluded = covered >= 0.999f;
+        bool uncovered = solid & (covered > 0.0f);
+        if (solid & ((SHORT_HISTORY | asTitle) ? (receiver & blocked) : (occluded | (blocked & motionRisk))))
         {
             wSum = 0.0f;
         }
-        bool uncovered = (covered > 0.0f) & solid;
         if (nearbyMotion & held & solid)
         {
             plane = float3(dot(float3(cam8.z, cam24.y, cam40.x), N) * (2.0f * screenParams.z),
                            dot(float3(cam8.w, cam24.z, cam40.y), N) * (-2.0f * screenParams.w), dot(rayDir, N));
         }
-        // None of the four taps is this surface: the pixels around them are looked through
-        // (steady_search). The one found stands in for the taps: the gathers below move to it with
-        // all their weight on it, so the diffuse, specular and translucent histories and the
-        // history's length are all that pixel's own.
+        // Foliage retains the wide search, with a donor per quadrant at rest.
         bool searched = false;
         // Not while the view moves on (driving): the road a car has just uncovered would take
         // the history of the shade beside it, and the shade would trail behind the car.
         // Under the hold the like pixels of all four quarters stand in for the taps (hold_search): the gathers below
         // read these four pixels, weighed by their scores.
         // Neither beside something that moves: what it has just uncovered would take the shade next to it.
-        // Both history searches are foliage-only. Keep the existing
+        // Both wide history searches are foliage-only. Keep the existing
         // foreground veto for class-3 surfaces without the sway bit.
         bool canSearch = foliage & !asTitle & !beside & !uncovered & (wSum <= 0.0f) & (normalRejParam > 0.0f);
         [branch]
@@ -1337,15 +1412,33 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 negMaxPrevDepth = min(negMaxPrevDepth, -1.0f);
             }
         }
+        // With no surviving taps, look for a short history on the same plane.
+        // Refuse complete occlusion, motion of the object or a nearby caster.
+        bool partial = !sways & !motionRisk & held & !occluded &
+                       (dot(ownStep, ownStep) < 0.25f) & (clipXYW.z > 0.0f);
         [branch]
-        if (!SHORT_HISTORY & !(held & holdRests) & canSearch & (STEADY_MOTION < STEADY_STILL))
+        if (!SHORT_HISTORY & (partial | (canSearch & !(held & holdRests))) & (wSum <= 0.0f) &
+            (normalRejParam > 0.0f) & (STEADY_MOTION < STEADY_STILL))
         {
             int2  foundAt;
             float foundRelDz;
             float foundNdot;
             uint  foundMeta;
-            searched = steady_search(prevDepthTex, prevNormTex, prevMetaTex, basePos, prevPixF, maxCoordI, linearZ, N, surfaceClass,
-                                     depthRejScale, depthBias, foundAt, foundRelDz, foundNdot, foundMeta);
+            [branch]
+            if (partial)
+            {
+                uint roughBin = (uint)(0.428571463f * (float)roughBits3);
+                bool writesSpec = (asuint(giFlagsTex.Load(int3(pix, 0)).y) & 4u) != 0u;
+                searched = partial_search(basePos, prevPixF, maxCoordI, linearZ, N, surfaceClass, depthRejScale,
+                                          depthBias, clipXYW, screenParams.zw, roughBin, writesSpec,
+                                          foundAt, foundRelDz, foundNdot, foundMeta);
+                partialHistory = searched;
+            }
+            else
+            {
+                searched = steady_search(prevDepthTex, prevNormTex, prevMetaTex, basePos, prevPixF, maxCoordI, linearZ, N, surfaceClass,
+                                         depthRejScale, depthBias, foundAt, foundRelDz, foundNdot, foundMeta);
+            }
             if (searched)
             {
                 gatherUV = (float2(foundAt) + 1.0f) * screenParams.zw;
@@ -1360,6 +1453,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 negMaxPrevDepth = min(negMaxPrevDepth, -1.0f);
             }
         }
+        // A whole, matching footprint can filter grain during a pan without
+        // carrying the stationary hold across silhouettes. Keep the contact
+        // checks below for fast foreground objects even during a pan.
+        panSupported = !sways & held & !holdRests & !nearbyMotion & all(tapValid) & all(disocc < 0.02f);
+        bool continuous = (wSum > 0.5f) & !partialHistory & !blocked;
+        held = held & (sways | (continuous & (holdRests | besideFast)));
         if (wSum > 0.0f)
         {
             float invWSum = 1.0f / wSum;
@@ -1475,6 +1574,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             effHistCount = select(asTitle, effHistCount, max(effHistCount, min(histCount, steady)));
             // A history the search found is a pixel or two off: the floor's frames of it at most.
             effHistCount = select(searched, min(effHistCount, STEADY_FRAMES), effHistCount);
+            // A solid donor cannot transfer its long hold or change counter.
+            if (partialHistory)
+                effHistCount = min(effHistCount, 3);
             // The floor holds only a history that still matches this frame's light. The title shortens
             // the history where the light changes, and on the road a moving car's shade has just left
             // the floor kept the old shade as a trail: the road is still while the car drives on, so
@@ -1490,16 +1592,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float3 spread;
                 float  n;
                 steady_moments(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy, surfaceClass, expCur.x,
-                               mean, spread, n);
+                               mean, spread, n, plane);
                 float3 prevC = steady_comp(prevDiff);
                 float3 room = mad(STEADY_CLIP * rsqrt(n), spread, mad(STEADY_CLIP_REL, mean, 9.99999975e-05f));
+                // Patch noise may be coherent across the entire 3x3 neighbourhood.
+                // With full reprojection support, require a larger change to drop the floor.
+                if (panSupported) room = max(room, 0.5f * mean);
                 if (floorUp & (n >= STEADY_CLIP_MIN) & any(abs(prevC - mean) > room))
                 {
                     effHistCount = titleHist;
                     prevUse = steady_expand(clamp(prevC, mean - room, mean + room));
                 }
                 // With next to no history even so, the gather is averaged over its neighbours.
-                if (effHistCount <= STEADY_FILL)
+                if (useFill & (effHistCount <= STEADY_FILL))
                 {
                     curUse = steady_expand(mean);
                 }
@@ -1672,6 +1777,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 holdLong = (effHistCount >= HOLD_COUNT) & !eased;
                 prevUse = brought ? steady_expand(steady_comp(prevDiff) * toNew) : prevDiff;
                 // With next to no history the gather is averaged over its neighbours, as above.
+                // Only a directly reprojected, continuous solid footprint reaches the hold.
+                // The wide filter can safely suppress grain there without filling a revealed edge.
                 bool few = (effHistCount <= STEADY_FILL) | contact;
                 [branch]
                 if (few & !nearbyMotion)
@@ -1701,6 +1808,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 prevComp = select(prevUse  > 1.0f, sqrt(prevUse),  prevUse);
             float3 curComp  = select(curUse   > 1.0f, sqrt(curUse),   curUse);
+            if (partialHistory) prevComp = limit_borrowed(curComp, prevComp);
             float3 blended  = lerp(curComp, prevComp, blendFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
 
@@ -1713,9 +1821,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // No history at all (off screen last frame, or just uncovered): the same average.
+    // Only thin cover uses a spatial average when no history survives.
     [branch]
-    if (!SHORT_HISTORY & !asTitle & !steadyBlended)
+    if (!SHORT_HISTORY & !asTitle & !steadyBlended & useFill)
     {
         diffOut = steady_fill(curDiffTex, depthTex, gbufMatTex, int2(pix), int2(maxCoord), curDiff, linearZ, cam8.xy, surfaceClass, expCur.x, plane);
     }
@@ -1790,7 +1898,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                                   steadyBlended & !nearbyMotion, (holdStored < HOLD_WHOLE) | (secondaryReset > 0), specBeside);
         }
         [branch]
-        if (!gloss & holdGloss & (effHistCount <= STEADY_FILL) & (holdMask != 0u))
+        if (useFill & !gloss & holdGloss & (effHistCount <= STEADY_FILL) & (holdMask != 0u))
         {
             tmSpec = hold_fill(curSpecTex, int2(pix), int2(maxCoord), tmSpec, holdMask, expCur.x, tonemapScale);
         }
@@ -1815,7 +1923,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 // Under a wide lobe as long as the matte light, else until the view has turned by HOLD_LAG.
                 float glossFrames = clamp(HOLD_LAG / max(viewTurn, 0.0000099999997f), 1.0f, (float)HOLD_MOVING_FRAMES);
                 float glossKeep = select(rough4 >= HOLD_ROUGH, blendFactor, min(blendFactor, 1.0f - 1.0f / glossFrames));
-                specKeep = select(holdGloss & !besideFast, max(specKeep, glossKeep * viewAlign), specKeep);
+                specKeep = select((holdGloss | panSupported) & !besideFast, max(specKeep, glossKeep * viewAlign), specKeep);
+                if (partialHistory) tmPrevSpec = limit_borrowed(tmSpec, tmPrevSpec);
                 tmSpec = lerp(tmSpec, tmPrevSpec, specKeep);
             }
         }
@@ -1846,7 +1955,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         transDice = hold_dice(uint2(pix), transVal, linearZ);
 
         [branch]
-        if (held & (effHistCount <= STEADY_FILL) & (holdMask != 0u) & (blendFactor > 0.0f))
+        if (useFill & held & (effHistCount <= STEADY_FILL) & (holdMask != 0u) & (blendFactor > 0.0f))
         {
             transVal = tonemap_inv(hold_fill(curTransTex, int2(pix), int2(maxCoord), tonemap_fwd(transVal, tonemapScale), holdMask,
                                              expCur.x, tonemapScale), tonemapScale);
@@ -1868,8 +1977,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     float3 tmTrans     = tonemap_fwd(transVal, tonemapScale);
                     float3 tmPrevTrans = finite_or(tonemap_fwd(prevTransRaw * prevExp, tonemapScale), tmTrans);
+                    if (partialHistory) tmPrevTrans = limit_borrowed(tmTrans, tmPrevTrans);
                     float transKeep = (select(secondaryReset > 0, blendFactor, holdBlend) * specHistFactor) * viewAlign;
-                    tmTrans = lerp(tmTrans, tmPrevTrans, select(held & !besideFast, max(transKeep, blendFactor * viewAlign), transKeep));
+                    tmTrans = lerp(tmTrans, tmPrevTrans, select((held | panSupported) & !besideFast, max(transKeep, blendFactor * viewAlign), transKeep));
                     transVal = tonemap_inv(tmTrans, tonemapScale);
                 }
             }
@@ -1911,7 +2021,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             halfKept = (was != 0.0f) & (abs(was - linearZ) < 0.0500000007f * linearZ) &
                        ((asuint(prevMetaTex.Load(int3(writer, 0)).x) >> 6u) == surfaceClass);
         }
-        if (halfKept)
+        // The half-size writer is independent of the full-size donor.
+        if (halfKept & !partialHistory)
         {
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(
