@@ -8,6 +8,7 @@
 pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
+mod dlss5_bar;
 pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
 mod figures;
@@ -235,6 +236,27 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    // F2 DLSS 5 PRO card takes priority over mod_key() when F10 menu is closed.
+    if ours && !open() && matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && wparam == F2 {
+        if !again {
+            tracing::info!("panels: F2 pressed (theirs={})", tequila::others());
+            dlss5_bar::toggle();
+            tell(Event::Changed);
+        }
+        return true;
+    }
+    if ours && dlss5_bar::is_open() {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN) && dlss5_bar::handle_key(wparam) {
+            tell(Event::Changed);
+            return true;
+        }
+        if matches!(message, WM_KEYUP | WM_SYSKEYUP) && matches!(wparam, 0x09 | 0x0D | 0x1B | 0x20 | 0x25..=0x28 | 0x45 | 0x51 | 0x53 | 0x71) {
+            return true;
+        }
+    }
+    if ours && !open() && matches!(message, WM_KEYUP | WM_SYSKEYUP) && wparam == F2 {
+        return true;
+    }
     // Let both key edges reach the mod, including system key messages.
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
         && ours && !open()
