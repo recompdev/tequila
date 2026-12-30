@@ -10,7 +10,7 @@
 //!
 //! With the mode on the tick is held by us as a rule and not by the driver ([`super::tickhold`]), whose own mode is off then: its sleep has no margin,
 //! and with it on a present stands until the card is nearly done. The markers go on. The driver has the ticks where the screen's refresh holds the
-//! presents, where more than one picture is generated to a frame (but on an RTX 40 with its gate opened: [`paced_as`]), and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver
+//! presents, for multi-frame generation except an unlocked RTX 40 ([`paced_as`]) or Native's measured 3x path ([`pacing_class`]), and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
@@ -190,10 +190,17 @@ fn kept(xemfg: bool, each: u32, useful: bool, given_up: bool, blind: bool) -> (u
 }
 
 /// How the ticks are held with `each` pictures to a frame, on a card that makes `itself` of them with nothing unlocked. An RTX 40 with its gate opened is
-/// held in 3x and 4x like in its own 2x. What an RTX 50 makes above 2x stays the driver's to pace, and so does what the INT8 proxy makes. From Tequila's
+/// held in 3x and 4x like in its own 2x. On an RTX 50, pacing_class can also choose the hold at 3x. The INT8 proxy keeps driver pacing. From Tequila's
 /// `crates/larp-gpu/src/reflex.rs`.
 const fn paced_as(each: u32, itself: u32, proxy: bool) -> u32 {
     if itself == 1 && each > 1 && !proxy { 1 } else { each }
+}
+
+/// Only substitute the *pacing policy* of native 2x. Keep the actual multiplier
+/// and the Streamline markers. Let the usual refusal, proxy, refresh, minimum
+/// interval and stuck-present guards win. Explicit user policies are untouched.
+fn pacing_class(policy: Holder, each: u32, native_dlss: bool, enabled: bool, ready: bool) -> u32 {
+    if each == 2 && policy == Holder::Auto && native_dlss && enabled && ready { 1 } else { each }
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
@@ -323,8 +330,17 @@ fn meant() -> (u8, u32) {
     let streamline = super::streamline::active();
     let policy = holder();
     let xemfg = dlss && xemfg();
-    let alike = if streamline && dlss { paced_as(each, super::generate::by_itself(), super::unlock::proxy()) } else { each };
-    let (counted, useful, given_up) = kept(xemfg, alike, super::tickhold::useful(), super::tickhold::given_up(), super::tickhold::blind());
+    let (alike, native_mfg) = if streamline && dlss {
+        let itself = super::generate::by_itself();
+        let proxy = super::unlock::proxy();
+        (paced_as(each, itself, proxy), each == 2 && itself >= each && !proxy && !xemfg)
+    } else {
+        (each, false)
+    };
+    static MFG: OnceLock<bool> = OnceLock::new();
+    let mfg = native_mfg && *MFG.get_or_init(|| super::dlss_inputs::native_feed() && super::dlss_inputs::says("LARP_PC_FEED_MFG"));
+    let class = pacing_class(policy, alike, native_mfg, mfg, mfg && super::tickhold::mfg_ready());
+    let (counted, useful, given_up) = kept(xemfg, class, super::tickhold::useful(), super::tickhold::given_up(), super::tickhold::blind());
     let left = FG_REFUSED.load(Relaxed) || HALVED.load(Relaxed);
     let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, cap_holds(), || !xemfg && alike == each && super::generate::unlocked());
     // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
@@ -436,7 +452,7 @@ fn give() {
                 Err(_) => false,
             };
             if !changed && wanted & GENERATES != 0 && holder() == Holder::Auto {
-                tracing::warn!("Reflex: cannot turn off the driver's hold behind Streamline, leaving 2x pacing to the driver");
+                tracing::warn!("Reflex: cannot turn off the driver's hold behind Streamline, leaving DLSS pacing to the driver");
                 FG_REFUSED.store(true, Relaxed);
                 wanted &= !OWN;
             }
@@ -905,6 +921,23 @@ pub(super) mod tests {
             }
         }
         assert_eq!(least_of((None, Limit::None), 33_333, 1, true), 0);
+    }
+
+    #[test]
+    fn feed_pacing_respects_streamline_guards_and_explicit_modes() {
+        for policy in [Holder::Auto, Holder::Driver, Holder::Nobody, Holder::Hold] {
+            for each in 0..=4 {
+                for flags in 0..8 {
+                    let class = pacing_class(policy, each, flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    assert_eq!(class, if each == 2 && policy == Holder::Auto && flags == 7 { 1 } else { each });
+                }
+            }
+        }
+        let class = pacing_class(Holder::Auto, 2, true, true, true);
+        for flags in 0..64 {
+            let paced = driver_paces(class, flags & 1 == 0, flags & 2 != 0, flags & 32 != 0, || flags & 4 != 0);
+            assert_eq!(own_hold(Holder::Auto, class, true, flags & 8 != 0, flags & 16 != 0, paced), flags == 0);
+        }
     }
 
     #[test]

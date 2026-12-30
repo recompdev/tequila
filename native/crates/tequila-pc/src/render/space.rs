@@ -414,6 +414,7 @@ pub(super) struct Near {
 /// Retired addresses and the unused tail, in granules. A fragmented reservation can have
 /// thousands of gaps. Find the shortest fit without walking all of them under the backing lock.
 /// Adapted from VODKA Continued a8aa6760 / tikD1337 Darner #1237 (GPL-3.0-or-later).
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct ShortRanges {
     /// Keep the free tail out of the tree so linear growth and rollback need no tree changes.
     tail: u32,
@@ -477,6 +478,39 @@ impl ShortRanges {
     }
 }
 
+/// A slot in the low reservation belongs to just one range. The same source
+/// granule can have many such slots, even in overlapping ranges. Index by slot.
+#[derive(Clone, Copy, Default)]
+struct ShortOwner {
+    offset: u16,
+    count: u16,
+}
+
+const _: () = assert!(SHORT / GRANULE <= u16::MAX as u64);
+
+/// Frame-end releases while holding Backing. Times cover the whole sweep of
+/// leaving tiles, including those with no short addresses. Reset per report.
+#[derive(Default)]
+struct SweepStats {
+    frames: u64,
+    active: u64,
+    single: u64,
+    multi: u64,
+    pages: u64,
+    peak_ranges: u64,
+    elapsed_ns: u64,
+    peak_ns: u64,
+    wait_ns: u64,
+    peak_wait_ns: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Forgotten {
+    single: u32,
+    multi: u32,
+    pages: u64,
+}
+
 /// Second addresses, below [`SHORT`].
 struct Second {
     /// Our stretch of addresses: its beginning and its granules.
@@ -486,6 +520,8 @@ struct Second {
     of: HashMap<(u64, u32), u32>,
     /// All of them that show a granule.
     at: HashMap<u64, Vec<u32>>,
+    /// Only entries in `at` are live. At most 64 KiB for the 1 GiB reservation.
+    owners: Option<Box<[ShortOwner]>>,
     /// Contiguous runs in granules, shared by aliases and permanent copies.
     free: ShortRanges,
 }
@@ -596,6 +632,7 @@ impl<const N: usize> TilePool<N> {
 #[derive(Default)]
 struct Backing {
     second: Option<Second>,
+    sweep: SweepStats,
     heaps: Vec<Tiles>,
     /// Numbers of heaps that are gone.
     vacant: BTreeSet<u32>,
@@ -986,6 +1023,7 @@ pub(crate) struct Space {
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
+    sweep_metrics: bool,
     frame: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
@@ -1115,7 +1153,7 @@ fn low_addresses() -> Option<Second> {
         if at != 0 {
             // (Reservations begin on granules.)
             let granules = (bytes / GRANULE) as u32;
-            return Some(Second::new(at, granules));
+            return Some(Second::new(at, granules, super::screen::on("LARP_PC_NATIVE_FAST")));
         }
     }
     None
@@ -1133,7 +1171,7 @@ impl Drop for Space {
 impl Drop for Second {
     fn drop(&mut self) {
         if self.from == 0 {
-            return;
+            return; // A synthetic reservation in tests.
         }
         // SAFETY: our own reservation, with nothing committed in it.
         let _ = unsafe { VirtualFree(self.from as *mut _, 0, MEM_RELEASE) };
@@ -1141,12 +1179,15 @@ impl Drop for Second {
 }
 
 impl Second {
-    fn new(from: u64, granules: u32) -> Self {
+    fn new(from: u64, granules: u32, indexed: bool) -> Self {
+        assert!(granules <= u32::from(u16::MAX));
+        let owners = indexed.then(|| vec![ShortOwner::default(); granules as usize].into_boxed_slice());
         Self {
             from,
             granules,
             of: HashMap::new(),
             at: HashMap::new(),
+            owners,
             free: ShortRanges::new(granules),
         }
     }
@@ -1155,26 +1196,52 @@ impl Second {
         self.free.take(count.try_into().ok()?)
     }
 
+    #[cfg(test)]
     fn name(&mut self, first: u64, count: u32) -> Option<u32> {
+        self.assign(first, count, |_, _| {})
+    }
+
+    /// The caller already checked `of`. Keep the reverse index under the
+    /// same lock as the forward maps and let ShortRanges split/rejoin runs.
+    fn assign(&mut self, first: u64, count: u32, mut show: impl FnMut(u64, u32)) -> Option<u32> {
         let n = self.free.take(count)?;
-        self.of.insert((first, count), n);
-        for k in 0..count {
-            self.at.entry(first + u64::from(k)).or_default().push(n + k);
+        for offset in 0..count {
+            let g = first + u64::from(offset);
+            let slot = n + offset;
+            if let Some(owners) = &mut self.owners {
+                owners[slot as usize] = ShortOwner { offset: offset as u16, count: count as u16 };
+            }
+            self.at.entry(g).or_default().push(slot);
+            show(g, slot);
         }
+        let old = self.of.insert((first, count), n);
+        debug_assert!(old.is_none());
         Some(n)
     }
 
-    /// The memory behind a granule is gone: so are the second addresses with it. How many granules of them.
-    fn forget(&mut self, granule: u64) -> u64 {
-        let mut gone = 0;
+    fn owner(&self, granule: u64, n: u32) -> Option<(u64, u32, u32)> {
+        if let Some(owners) = &self.owners {
+            let ShortOwner { offset, count } = owners[n as usize];
+            debug_assert!(offset < count);
+            return Some((granule - u64::from(offset), u32::from(count), n - u32::from(offset)));
+        }
+        self.of.iter().find_map(|(&(first, count), &from)| {
+            ((from..from + count).contains(&n) && (first..first + u64::from(count)).contains(&granule)).then_some((first, count, from))
+        })
+    }
+
+    /// Remove each whole range containing the granule, even when it leaves in
+    /// the middle. An index entry not referenced by `at` is never read again
+    /// before `assign` overwrites it.
+    fn forget(&mut self, granule: u64) -> Forgotten {
+        let mut gone = Forgotten::default();
         while let Some(&n) = self.at.get(&granule).and_then(|all| all.last()) {
-            let Some((&(first, count), &from)) = self.of.iter().find(|((first, count), from)| {
-                (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
-            }) else {
+            let Some((first, count, from)) = self.owner(granule, n) else {
                 self.at.remove(&granule);
                 break;
             };
-            self.of.remove(&(first, count));
+            let old = self.of.remove(&(first, count));
+            debug_assert_eq!(old, Some(from));
             self.free.give(from, count);
             for (k, g) in (first..first + u64::from(count)).enumerate() {
                 if let Some(all) = self.at.get_mut(&g) {
@@ -1184,7 +1251,9 @@ impl Second {
                     }
                 }
             }
-            gone += u64::from(count);
+            gone.single += u32::from(count == 1);
+            gone.multi += u32::from(count != 1);
+            gone.pages += u64::from(count);
         }
         gone
     }
@@ -1205,6 +1274,7 @@ impl Space {
             staged,
             opt: super::dlss_inputs::says("LARP_PC_SPACE_OPT"),
             second_from: second.as_ref().map_or(0, |s| s.from),
+            sweep_metrics: super::screen::on("LARP_PC_QUEUE_METRICS"),
             device: device.clone(),
             local_upload: !staged && cvv::on_card(device),
             benches: Mutex::default(),
@@ -1459,6 +1529,23 @@ impl Space {
     /// The part of the frames' data the processor reads too.
     pub(crate) fn cached(&self) -> Option<&Cached> {
         self.arena.get()?.cached.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn tracks_lasting(&self) -> bool {
+        self.cached().is_some_and(Cached::tracks_lasting)
+    }
+
+    /// Alias the title interval into the arena's CPU mapping, including writers
+    /// starting before the arena. Only the cached tail can hold LASTING.
+    #[inline]
+    pub(super) fn lasting_writer(&self, address: u64, len: u64) {
+        let Some(arena) = self.arena.get() else { return };
+        let start = address.max(arena.address);
+        let end = address.saturating_add(len).min(arena.address + arena.len);
+        if start < end && let Some(cache) = &arena.cached {
+            cache.external_writer((arena.cpu + (start - arena.address)) as usize, (end - start) as usize);
+        }
     }
 
     /// The bytes at a title address are in the block of [`Self::arena`].
@@ -2041,7 +2128,10 @@ impl Space {
         });
         limit::publish_room_left(self.placement.spill && self.local_room.fits(self.bytes_on_card()));
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        let asked = self.sweep_metrics.then(Instant::now);
         let mut b = self.lock();
+        let began = asked.map(|_| Instant::now());
+        let mut removed = Forgotten::default();
         while let Some(&(since, g)) = b.leaving.front()
             && since + FRAMES <= now
         {
@@ -2064,10 +2154,31 @@ impl Space {
                         p.second[(g % PER) as usize].store(0, Release);
                     }
                     let gone = second.forget(g);
-                    self.counts.second.fetch_sub(gone, Relaxed);
+                    removed.single += gone.single;
+                    removed.multi += gone.multi;
+                    removed.pages += gone.pages;
                 }
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
+        }
+        if removed.pages != 0 {
+            self.counts.second.fetch_sub(removed.pages, Relaxed);
+        }
+        if let (Some(asked), Some(began)) = (asked, began) {
+            let elapsed = began.elapsed().as_nanos() as u64;
+            let wait = began.duration_since(asked).as_nanos() as u64;
+            let ranges = u64::from(removed.single) + u64::from(removed.multi);
+            let stats = &mut b.sweep;
+            stats.frames += 1;
+            stats.active += u64::from(ranges != 0);
+            stats.single += u64::from(removed.single);
+            stats.multi += u64::from(removed.multi);
+            stats.pages += removed.pages;
+            stats.peak_ranges = stats.peak_ranges.max(ranges);
+            stats.elapsed_ns += elapsed;
+            stats.peak_ns = stats.peak_ns.max(elapsed);
+            stats.wait_ns += wait;
+            stats.peak_wait_ns = stats.peak_wait_ns.max(wait);
         }
         let mut reserve = Reserve::current(self.stock_pressure());
         // Do not dismantle the worker's startup stock while it is still preparing the first world.
@@ -2663,14 +2774,14 @@ impl Space {
             return place(n);
         }
         self.window(window).ok()?;
-        let n = second.name(first, count)?;
         let mut runs = Vec::new();
-        for (k, g) in (first..first + u64::from(count)).enumerate() {
+        let places = &b.places;
+        let n = second.assign(first, count, |g, slot| {
             // (Without memory yet: it is shown here too as soon as it has some.)
-            if let Some(&(heap, tile)) = b.places.get(&g) {
-                runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + n + k as u32, heap, from: tile, tiles: 1 });
+            if let Some(&(heap, tile)) = places.get(&g) {
+                runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + slot, heap, from: tile, tiles: 1 });
             }
-        }
+        })?;
         self.counts.second.fetch_add(u64::from(count), Relaxed);
         if !runs.is_empty() {
             self.map(b, runs).ok()?;
@@ -3017,16 +3128,24 @@ impl Space {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let mib = |v: &AtomicU64| v.load(Relaxed) >> 20;
-        let (for_good, (dealt, empty, half, shared)) = {
-            let b = self.lock();
+        let (for_good, (dealt, empty, half, shared), released) = {
+            let mut b = self.lock();
             let of = b.heaps.iter().filter(|t| !t.shows.is_empty()).filter_map(|t| Some((t.used, t.heap.as_ref()?)));
             let heaps = of.fold((0, 0, 0, 0), |(n, empty, half, shared), (tiles, heap)| {
                 let used = u64::from(tiles) * GRANULE;
                 let fallback = !heap.local && !heap.spill;
                 (n + (HEAP >> 20), empty + u64::from(used == 0), half + u64::from(used != 0 && used < HEAP / 2), shared + u64::from(fallback) * (HEAP >> 20))
             });
-            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps)
+            let released = self.sweep_metrics.then(|| {
+                let indexed = b.second.as_ref().is_some_and(|s| s.owners.is_some());
+                (indexed, std::mem::take(&mut b.sweep))
+            });
+            (b.meant.values().filter(|m| m.named.is_some()).count(), heaps, released)
         };
+        let sweep = released.map_or_else(String::new, |(indexed, s)| {
+            format!("; short_release indexed={indexed} frames={} active={} single={} multi={} pages={} peak_ranges={} sweep_us={} peak_sweep_us={} lock_wait_us={} peak_lock_wait_us={}",
+                s.frames, s.active, s.single, s.multi, s.pages, s.peak_ranges, s.elapsed_ns / 1000, s.peak_ns / 1000, s.wait_ns / 1000, s.peak_wait_ns / 1000)
+        });
         format!(
             "space: {} MiB behind addresses, {} MiB in heaps ({dealt} of them dealt out in pieces: {empty} heaps empty, {half} not half full; {} made ahead, {} \
              when needed at once; at most {}; {} went back; {} mappings, {} ms, {} granules over a seam), {} writes with {} MiB, {} outside; title memory shown in place: {} blocks, {} MiB, {} opened by their address, {} refused; {} granules of it got the card's instead, {} are named by addresses alone, {} buffers of the card's lay there with others",
@@ -3071,6 +3190,7 @@ impl Space {
             + if self.staged { "; staged buffers" } else if cvv::using_shared_fallback() { "; shared fallback in use" } else { "" }
             + "; "
             + &self.mapper.line()
+            + &sweep
     }
 }
 
@@ -3140,6 +3260,99 @@ mod tests {
         drop(space);
         assert_eq!(seen.try_recv().unwrap(), worker.unwrap_or_else(|| std::thread::current().id()));
         assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn short_owner_removes_overlapping_ranges_from_the_middle_and_reuses_slots() {
+        assert_eq!(std::mem::size_of::<ShortOwner>(), 4);
+        for indexed in [false, true] {
+            let mut s = Second::new(0, 14, indexed);
+            assert_eq!(s.permanent(2), Some(0)); // The permanent low addresses are not reusable.
+            let base = SPAN / GRANULE - 16;
+            let mut shown = Vec::new();
+            assert_eq!(s.assign(base, 4, |g, n| shown.push((g, n))), Some(2));
+            assert_eq!(shown, [(base, 2), (base + 1, 3), (base + 2, 4), (base + 3, 5)]);
+            assert_eq!(s.assign(base + 1, 1, |_, _| {}), Some(6));
+            assert_eq!(s.assign(base + 1, 3, |_, _| {}), Some(7));
+            assert_eq!(s.assign(base + 2, 4, |_, _| {}), Some(10));
+            assert!(s.assign(base + 6, 1, |_, _| unreachable!()).is_none());
+            assert_eq!(s.forget(base + 1), Forgotten { single: 1, multi: 2, pages: 8 });
+            assert_eq!(s.forget(base + 1), Forgotten::default());
+            assert_eq!(s.of.len(), 1);
+            assert_eq!(s.at.len(), 4);
+            assert_eq!(s.at[&(base + 2)], [10]);
+            assert_eq!(s.at[&(base + 3)], [11]);
+            assert_eq!(s.assign(90, 4, |_, _| {}), Some(2));
+            assert_eq!(s.assign(20, 1, |_, _| {}), Some(6));
+            assert_eq!(s.assign(21, 3, |_, _| {}), Some(7));
+            assert_eq!(s.forget(base + 4).pages, 4);
+            assert_eq!(s.forget(93).pages, 4);
+            assert_eq!(s.forget(20).single, 1);
+            assert_eq!(s.forget(21).multi, 1);
+            assert!(s.of.is_empty() && s.at.is_empty());
+        }
+    }
+
+    #[test]
+    fn short_owner_matches_linear_lookup_during_churn() {
+        let mut a = Second::new(0, 512, false);
+        let mut b = Second::new(0, 512, true);
+        for i in 0..5000u32 {
+            let g = u64::from((i * 73 + i / 13) % 97);
+            let count = 1 + (i * 11 + i / 17) % 9;
+            if i % 3 == 2 {
+                assert_eq!(a.forget(g), b.forget(g));
+            } else if !a.of.contains_key(&(g, count)) {
+                assert_eq!(a.assign(g, count, |_, _| {}), b.assign(g, count, |_, _| {}));
+            }
+            if i % 53 == 0 {
+                assert!(a.of == b.of && a.at == b.at && a.free == b.free);
+            }
+        }
+        for g in 0..106 {
+            assert_eq!(a.forget(g), b.forget(g));
+        }
+        assert!(b.of.is_empty() && b.at.is_empty() && a.free == b.free);
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and one test thread"]
+    fn bench_second_forget_index() {
+        use std::hint::black_box;
+        // Exercise the production allocator, including the cost of indexing on
+        // insertion. Measure after three warmup pairs, alternating the order.
+        for (live, count) in [(7279u32, 1u32), (1819, 4)] {
+            for burst in [64u32, 256] {
+                let mut samples = [Vec::new(), Vec::new()];
+                let mut creation = [Vec::new(), Vec::new()];
+                for trial in 0..43u32 {
+                    for indexed in [trial % 2 == 0, trial % 2 != 0] {
+                        let mut s = Second::new(0, 16384, indexed);
+                        let begin = Instant::now();
+                        for k in 0..live {
+                            assert_eq!(s.assign(u64::from(k) * 8, count, |_, _| {}), Some(k * count));
+                        }
+                        let setup = begin.elapsed().as_nanos();
+                        let keys: Vec<u64> = (0..burst).map(|k| u64::from((trial * 37 + k * 101) % live * 8 + count / 2)).collect();
+                        let begin = Instant::now();
+                        let pages: u64 = black_box(&keys).iter().map(|&g| s.forget(g).pages).sum();
+                        let elapsed = begin.elapsed().as_nanos();
+                        assert_eq!(pages, u64::from(burst * count));
+                        assert_eq!(black_box(&s).of.len(), (live - burst) as usize);
+                        if trial >= 3 {
+                            creation[usize::from(indexed)].push(setup);
+                            samples[usize::from(indexed)].push(elapsed);
+                        }
+                    }
+                }
+                for (indexed, (mut setup, mut values)) in creation.into_iter().zip(samples).enumerate() {
+                    setup.sort_unstable();
+                    values.sort_unstable();
+                    println!("SECOND_FORGET live={live} len={count} burst={burst} indexed={indexed} assign_all_us={:.2} p50_us={:.2} p95_us={:.2}",
+                        setup[19] as f64 / 1000., values[19] as f64 / 1000., values[37] as f64 / 1000.);
+                }
+            }
+        }
     }
 
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
@@ -5093,17 +5306,17 @@ mod tests {
 
     #[test]
     fn short_ranges_join_and_split_without_moving_live_addresses() {
-        let mut s = Second::new(0, 5);
+        let mut s = Second::new(0, 5, true);
         assert_eq!(s.name(9, 1), Some(0));
         assert_eq!(s.name(20, 1), Some(1));
         assert_eq!(s.name(30, 1), Some(2));
         assert_eq!(s.name(40, 2), Some(3));
         assert_eq!(s.free.take(1), None);
-        assert_eq!(s.forget(30), 1);
-        assert_eq!(s.forget(20), 1);
+        assert_eq!(s.forget(30).pages, 1);
+        assert_eq!(s.forget(20).pages, 1);
         assert_eq!(s.free.take(3), None);
         assert_eq!(s.free.take(2), Some(1));
-        assert_eq!(s.forget(41), 2);
+        assert_eq!(s.forget(41).pages, 2);
         assert_eq!(s.free.take(1), Some(3));
         assert_eq!(s.free.take(1), Some(4));
         assert_eq!(s.free.take(1), None);
@@ -5112,13 +5325,13 @@ mod tests {
 
     #[test]
     fn short_ranges_fit_kept_copies_after_the_tail_runs_out() {
-        let mut s = Second::new(0, 65);
+        let mut s = Second::new(0, 65, true);
         assert_eq!(s.permanent(1), Some(0));
         for g in 0..64 {
             assert!(s.name(g, 1).is_some());
         }
         for g in 0..64 {
-            assert_eq!(s.forget(g), 1);
+            assert_eq!(s.forget(g).pages, 1);
         }
         assert_eq!(s.permanent(64), Some(1));
         assert_eq!(s.free.take(1), None);
@@ -5126,36 +5339,36 @@ mod tests {
 
     #[test]
     fn short_ranges_recover_all_space_after_repeated_passes() {
-        let mut s = Second::new(0, 16);
+        let mut s = Second::new(0, 16, true);
         for _ in 0..256 {
             assert_eq!(s.name(10, 4), Some(0));
             assert_eq!(s.name(12, 1), Some(4));
             assert_eq!(s.name(20, 8), Some(5));
-            assert_eq!(s.forget(12), 5);
-            assert_eq!(s.forget(12), 0);
+            assert_eq!(s.forget(12).pages, 5);
+            assert_eq!(s.forget(12).pages, 0);
             assert!(!s.at.contains_key(&10));
             assert_eq!(s.free.take(6), None);
-            assert_eq!(s.forget(22), 8);
+            assert_eq!(s.forget(22).pages, 8);
             assert!(s.at.is_empty() && s.of.is_empty());
             assert_eq!(s.name(50, 16), Some(0));
             assert_eq!(s.free.take(1), None);
-            assert_eq!(s.forget(50), 16);
+            assert_eq!(s.forget(50).pages, 16);
         }
     }
 
     #[test]
     fn short_ranges_choose_the_smallest_fit_and_return_a_failed_reservation() {
-        let mut s = Second::new(0, 10);
+        let mut s = Second::new(0, 10, true);
         assert_eq!(s.name(1, 4), Some(0));
         assert_eq!(s.name(5, 1), Some(4));
         assert_eq!(s.name(6, 2), Some(5));
         assert_eq!(s.name(8, 1), Some(7));
-        assert_eq!(s.forget(1), 4);
-        assert_eq!(s.forget(6), 2);
+        assert_eq!(s.forget(1).pages, 4);
+        assert_eq!(s.forget(6).pages, 2);
         let at = s.permanent(2).unwrap();
         assert_eq!(at, 5);
-        assert_eq!(s.forget(5), 1);
-        assert_eq!(s.forget(8), 1);
+        assert_eq!(s.forget(5).pages, 1);
+        assert_eq!(s.forget(8).pages, 1);
         assert_eq!(s.permanent(6), None);
         s.free.give(at, 2);
         assert_eq!(s.permanent(10), Some(0));
@@ -5164,11 +5377,11 @@ mod tests {
 
     #[test]
     fn short_ranges_reject_oversized_requests_without_losing_room() {
-        let mut s = Second::new(0, 16);
+        let mut s = Second::new(0, 16, true);
         assert_eq!(s.permanent(1), Some(0));
         assert_eq!(s.free.take(u32::MAX), None);
         assert_eq!(s.permanent(u64::MAX), None);
-        assert_eq!(Second::new(0, 0).permanent(1), None);
+        assert_eq!(Second::new(0, 0, true).permanent(1), None);
         assert_eq!(s.free.take(0), None);
         assert_eq!(s.free.take(15), Some(1));
     }

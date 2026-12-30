@@ -9,6 +9,7 @@ use crate::render::decode;
 use super::{Acquire, Card, Going, Instant, Landing, Open, Order, Relaxed, Release, Submission, lock, overlap};
 
 pub(super) struct Options {
+    pub(super) prefix: bool,
     pub(super) reuse: bool,
     pub(super) fences: bool,
     pub(super) idle_fences: bool,
@@ -23,6 +24,7 @@ impl Options {
     pub(super) fn new() -> Self {
         let on = super::super::dlss_inputs::says;
         Self {
+            prefix: super::super::dlss_inputs::native_feed() && on("LARP_PC_FEED_PREFIX"),
             reuse: on("LARP_PC_SUBMIT_REUSE"),
             fences: on("LARP_PC_SUBMIT_FENCES"),
             idle_fences: on("LARP_PC_SUBMIT_IDLE_FENCES"),

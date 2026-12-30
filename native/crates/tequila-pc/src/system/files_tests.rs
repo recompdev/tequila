@@ -35,6 +35,29 @@ pub(in crate::system) fn went_bad(kept: &Path, drive: &Path) -> &'static File {
 
 /// Any part of a file is had from the drive as it is from memory, and what is behind its end is not.
 #[test]
+fn hints_do_not_open_handles_or_take_the_last_one() {
+    let folder = Folder::new("prefetch-spare");
+    let all = bytes(8192, 1);
+    let file = folder.file("data.bin", &all).file();
+    assert_eq!(file.free[0].lock().unwrap().len(), 1);
+    assert_eq!(file.soon_if_open(0, 256), None);
+    let held = file.free[0].lock().unwrap();
+    assert_eq!(file.soon_if_open(0, 256), None);
+    drop(held);
+    // Two simultaneous real reads populate a spare. A subsequent warm
+    // hint must not need either handle, even while the pool lock is taken.
+    file.with_handle(false, |_| file.with_handle(false, |_| Ok(()))).unwrap();
+    assert_eq!(file.soon_if_open(0, 256), Some(false));
+    let held = file.free[0].lock().unwrap();
+    assert_eq!(held.len(), 2);
+    assert_eq!(file.soon_if_open(0, 256), Some(true));
+    drop(held);
+    let mut out = vec![0u8; all.len()];
+    file.read(0, &mut out).unwrap();
+    assert_eq!(out, all);
+}
+
+#[test]
 fn the_drive_gives_the_same_bytes() {
     let folder = Folder::new("drive");
     let all = bytes(20_000, 3);

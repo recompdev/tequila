@@ -647,6 +647,77 @@ fn ui_coverage_matches_the_composited_interface() {
     assert!(gpu.complaints().is_empty());
 }
 
+/// The two RTVs must agree with the separate passes, including a panel over the window after Streamline tagging.
+#[test]
+fn paired_hdr_keeps_both_the_window_and_the_hudless_picture() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [64, 32]; // No row padding in the comparison.
+    const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let device = &gpu.device;
+    let canvas = Canvas::of(SIZE, None);
+    let textures = Textures::new(device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |x, y| 0xc000_0000 | (16 * x) | ((32 * y) << 10) | (500 << 20));
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, y| [0, 0x8040_2020, 0xffff_ffff][(x + y) as usize % 3]);
+    let mut pass = Pass::new(device).unwrap();
+    pass.wanted = || PLAIN;
+    FAIL_NEXT_PIPELINE.set(Some(Draw::Pair));
+    assert!(pass.pipeline(device, FORMAT, Draw::Pair).is_err());
+    assert!(!pass.pair_ready(FORMAT));
+    let pane = Arc::new(panel([3, 5], [12, 4], 13));
+    let sheet = Sheet::new(device, &pane).unwrap();
+    let desc = generate::plain(SIZE, FORMAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    let targets = [0, 1].map(|_| generate::texture(device, &desc).unwrap());
+    // SAFETY: all resources and views live through synchronous runs on the test device.
+    unsafe {
+        let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default()
+        }).unwrap();
+        let view = [0usize, 1].map(|i| {
+            let mut handle = views.GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += i * device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            device.CreateRenderTargetView(&targets[i], None, handle);
+            handle
+        });
+        for shines in [None, Some(250.0)] {
+            let both = Laid {
+                under: Part { texture: &under.resource, bright: true, format: FORMAT },
+                over: Some(Part { texture: &over.resource, bright: false, format: DXGI_FORMAT_R8G8B8A8_UNORM }),
+                white: 150.0,
+                shines,
+            };
+            let scene = Laid { under: both.under, over: None, white: both.white, shines: None };
+            let [separate, paired] = [false, true].map(|pair| {
+                let mut read = Vec::new();
+                gpu.run(|l| {
+                    for t in &targets {
+                        barrier(l, t, Use::Home, Use::Target);
+                    }
+                    if pair {
+                        pass.draw_targets(device, l, 0, view[0], Some(view[1]), canvas, SIZE, FORMAT, &both).unwrap();
+                        pass.resume_panels(l, view[0], canvas);
+                    } else {
+                        pass.draw(device, l, IN_THE_AIR as u32, view[1], canvas, SIZE, FORMAT, &scene).unwrap();
+                        pass.draw(device, l, 0, view[0], canvas, SIZE, FORMAT, &both).unwrap();
+                    }
+                    pass.lay(device, l, FORMAT, &pane, sheet.buffer.GetGPUVirtualAddress(), both.white).unwrap();
+                    for t in &targets {
+                        barrier(l, t, Use::Target, Use::CopiedFrom);
+                        read.push(read_back(device, l, t).unwrap().0);
+                        barrier(l, t, Use::CopiedFrom, Use::Home);
+                    }
+                });
+                read.iter().map(|r| mapped(r).unwrap()).collect::<Vec<_>>()
+            });
+            assert!(paired[0] != paired[1]);
+            assert!(separate[0] == paired[0], "window changed with {shines:?}");
+            assert!(separate[1] == paired[1], "HUD-less picture changed with {shines:?}");
+        }
+    }
+    assert!(pass.pair_ready(FORMAT));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// The radar's corner gets smaller, larger or goes to the edge; the rest of the interface stays where it is.
 #[test]
 fn the_radar_has_a_size_and_a_place_of_its_own() {

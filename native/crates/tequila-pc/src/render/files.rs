@@ -930,6 +930,47 @@ struct Counts {
     alone: AtomicU64,
 }
 
+type Completion = (Mutex<u64>, Condvar);
+
+/// A texture can be used via its handle as soon as Books makes it visible.
+/// A persistent descriptor is ready only after tell() has finished. Keep the
+/// two predicates and wakeups independent. Lazy buckets cost no locks when
+/// nothing has ever needed a blocking lookup.
+struct Publications([OnceLock<Completion>; 64]);
+
+impl Publications {
+    fn new() -> Self {
+        Self(std::array::from_fn(|_| OnceLock::new()))
+    }
+
+    fn bucket(&self, handle: u64) -> &OnceLock<Completion> {
+        &self.0[(handle ^ (handle >> 32)) as usize % self.0.len()]
+    }
+
+    fn ready(&self, handle: u64) {
+        // The caller dropped Books before this call. A waiter racing the first
+        // initialization checks Books again under the bucket lock.
+        if let Some(done) = self.bucket(handle).get() {
+            notify_completion(done);
+        }
+    }
+}
+
+fn notify_completion(done: &Completion) {
+    *lock(&done.0) += 1;
+    done.1.notify_all();
+}
+
+#[derive(Default)]
+struct WaitStats {
+    calls: AtomicU64,
+    micros: AtomicU64,
+    peak: AtomicU64,
+    expired: AtomicU64,
+    callbacks: AtomicU64,
+    callback_peak: AtomicU64,
+}
+
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
@@ -941,7 +982,9 @@ pub(crate) struct Files {
     layouts: Mutex<Map<(Key, u32), Option<Arc<Layout>>>>,
     tell: OnceLock<Weak<dyn Shows>>,
     /// Goes up with every texture the card is through with.
-    done: (Mutex<u64>, Condvar),
+    done: Completion,
+    publications: Option<Box<Publications>>,
+    wait_stats: Option<Box<WaitStats>>,
     loads: (Mutex<VecDeque<Load>>, Condvar),
     staged: AtomicUsize,
     /// When somebody looked after the textures in the title's memory, and where he stopped.
@@ -1147,6 +1190,8 @@ impl Files {
             layouts: Mutex::default(),
             tell: OnceLock::new(),
             done: Default::default(),
+            publications: super::screen::on("LARP_PC_NATIVE_FAST").then(|| Box::new(Publications::new())),
+            wait_stats: super::screen::on("LARP_PC_QUEUE_METRICS").then(Box::default),
             loads: Default::default(),
             staged: AtomicUsize::new(0),
             round: Mutex::new((Instant::now(), 0)),
@@ -1771,9 +1816,14 @@ impl Files {
                 if r.shown.is_some() || r.own.is_some() { r.asks() } else { Asks::default() }
             })
         };
+        self.publish_handle(handle);
+        let began = (self.wait_stats.is_some() && (told.one.is_some() || !told.rest.is_empty())).then(Instant::now);
         self.tell(handle, told);
-        *lock(&self.done.0) += 1;
-        self.done.1.notify_all();
+        notify_completion(&self.done);
+        if let (Some(began), Some(stats)) = (began, &self.wait_stats) {
+            stats.callbacks.fetch_add(1, Relaxed);
+            stats.callback_peak.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+        }
     }
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
@@ -2003,6 +2053,14 @@ impl Files {
         if all.is_empty() { "of nobody's".into() } else { all.join("; ") }
     }
 
+    // Both arrival and cancellation satisfy now(). Never take the bucket
+    // lock under Books: the predicate in wait_on takes them in reverse.
+    fn publish_handle(&self, handle: u64) {
+        if let Some(publications) = &self.publications {
+            publications.ready(handle);
+        }
+    }
+
     /// What a handle shows with these words right now, for work that is about to read it: one that is on its way is waited for.
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
         let mut first = None;
@@ -2015,8 +2073,20 @@ impl Files {
             enough || r.flying == 0 || r.shown.as_ref().is_some_and(|t| !r.coming(words, t))
         };
         if !ready() {
+            let began = self.wait_stats.as_ref().map(|_| Instant::now());
             let _now = self.card.hurry(handle);
-            self.wait(limit, ready);
+            let done = self.publications.as_ref().map_or(&self.done, |p| p.bucket(handle).get_or_init(Default::default));
+            let arrived = Self::wait_on(done, limit, ready);
+            if let (Some(began), Some(stats)) = (began, &self.wait_stats) {
+                let us = began.elapsed().as_micros() as u64;
+                stats.calls.fetch_add(1, Relaxed);
+                stats.micros.fetch_add(us, Relaxed);
+                stats.peak.fetch_max(us, Relaxed);
+                stats.expired.fetch_add(u64::from(!arrived), Relaxed);
+                if us >= 2000 {
+                    tracing::info!(handle, us, arrived, frame = self.frame.load(Relaxed), "Native texture handle wait");
+                }
+            }
         }
         let tex = self.books().get(handle)?.shown.clone()?;
         shown(&tex, words)
@@ -2028,9 +2098,13 @@ impl Files {
     }
 
     /// Waits until something is so that textures which arrive make so. Whether it is.
-    pub(crate) fn wait(&self, limit: Duration, mut so: impl FnMut() -> bool) -> bool {
+    pub(crate) fn wait(&self, limit: Duration, so: impl FnMut() -> bool) -> bool {
+        Self::wait_on(&self.done, limit, so)
+    }
+
+    fn wait_on(signal: &Completion, limit: Duration, mut so: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + limit;
-        let mut done = lock(&self.done.0);
+        let mut done = lock(&signal.0);
         loop {
             if so() {
                 return true;
@@ -2039,7 +2113,7 @@ impl Files {
             if left.is_zero() {
                 return false;
             }
-            done = self.done.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
+            done = signal.1.wait_timeout(done, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -2086,11 +2160,16 @@ impl Files {
         };
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
+        let waits = self.wait_stats.as_ref().map_or_else(String::new, |s| format!(
+            "; handle_wait early={} calls={} total_us={} window_peak_us={} expired={} published_with_slots={} window_slots_peak_us={}",
+            self.publications.is_some(), n(&s.calls), n(&s.micros), s.peak.swap(0, Relaxed),
+            n(&s.expired), n(&s.callbacks), s.callback_peak.swap(0, Relaxed),
+        ));
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {} dynamic picture rechecks; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure; {} loaded neighbours grouped, {} reused after read{}",
+             forgotten; {} dynamic picture rechecks; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure; {} loaded neighbours grouped, {} reused after read{}{waits}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -2235,6 +2314,9 @@ impl Files {
         let gone = self.books().remove(handle, self.frame.load(Relaxed));
         match gone {
             Some(r) => {
+                if r.flying != 0 {
+                    self.publish_handle(handle);
+                }
                 self.counts.released.fetch_add(1, Relaxed);
                 if r.changes.iter().any(|c| c.open > 0) {
                     self.odd("given up with reads on their way", || format!("{handle:#x}"));
@@ -2291,7 +2373,9 @@ impl Files {
             (l.named, l.told) = (names, true);
             let gone = self.unnamed(&mut books, handle);
             drop(books);
-            drop(gone);
+            if gone.as_ref().is_some_and(|r| r.flying != 0) {
+                self.publish_handle(handle);
+            }
         }
     }
 
@@ -2349,7 +2433,9 @@ impl Files {
             l.objects = l.objects.saturating_sub(1);
             let gone = self.unnamed(&mut books, handle);
             drop(books);
-            drop(gone);
+            if gone.as_ref().is_some_and(|r| r.flying != 0) {
+                self.publish_handle(handle);
+            }
         }
     }
 

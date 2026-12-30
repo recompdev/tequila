@@ -7,6 +7,7 @@
 //! What is damaged in memory is taken from the drive ([`Reads::from_drive`]): from Darner 6c3248b9 (GPL-3.0-or-later).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -47,6 +48,32 @@ pub(super) struct Read {
     pub(super) packing: Packing,
     pub(super) to: usize,
     pub(super) bytes: u32,
+}
+
+/// File metadata only. The actual request may have finished and the engine
+/// may already be reusing its destination by the time the hint is consumed.
+struct Hint {
+    file: &'static File,
+    at: u64,
+    stored: u32,
+    bytes: u32,
+    packing: Packing,
+    since: Instant,
+}
+
+impl Hint {
+    const LIMIT: usize = 8;
+    const FRESH: Duration = Duration::from_millis(2);
+
+    fn for_read(read: Read, since: Instant) -> Option<Self> {
+        let Source::File(file, at) = read.from else { return None };
+        (read.bytes != 0 && read.stored != 0 && read.to != 0)
+            .then_some(Self { file, at, stored: read.stored, bytes: read.bytes, packing: read.packing, since })
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < Self::FRESH
+    }
 }
 
 /// How many reads somebody waits for are still on their way.
@@ -420,6 +447,16 @@ struct Counts {
     queue_us: [AtomicU64; 3],
     blocked: AtomicU64,
     prefetch_us: AtomicU64,
+    hints_sent: AtomicU64,
+    hints_full: AtomicU64,
+    hints_stale: AtomicU64,
+    hints_kept: AtomicU64,
+    hints_cached: AtomicU64,
+    hints_cold: AtomicU64,
+    hints_skipped: AtomicU64,
+    hint_worker_us: AtomicU64,
+    inline: AtomicU64,
+    inline_us: AtomicU64,
     to_decode_us: AtomicU64,
     zlib_us: AtomicU64,
     bcpack_us: AtomicU64,
@@ -440,6 +477,8 @@ struct Reads {
     group: bool,
     lazy_places: bool,
     guard: bool,
+    async_hints: bool,
+    hints: OnceLock<SyncSender<Hint>>,
     unpin: bool,
     shield: ReaderShield,
 }
@@ -519,6 +558,11 @@ pub(super) fn enabled(name: &str) -> bool {
 pub(super) fn dstorage_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled("LARP_PC_DSTORAGE_OPT"))
+}
+
+pub(super) fn queue_metrics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_QUEUE_METRICS").is_ok_and(|v| v.trim() == "1"))
 }
 
 pub(super) fn pool_opt() -> bool {
@@ -609,6 +653,8 @@ impl Reads {
             group,
             lazy_places: enabled("LARP_PC_READ_PLACES"),
             guard: enabled("LARP_PC_PREFETCH_GUARD"),
+            async_hints: std::env::var("LARP_PC_NATIVE_FAST").is_ok_and(|v| v.trim() == "1"),
+            hints: OnceLock::new(),
             unpin: shield::on(std::env::var("LARP_PC_READ_UNPIN").ok().as_deref(), false),
             shield,
         }
@@ -707,7 +753,19 @@ impl Reads {
         let Underway { read, landing, left, number, queued, .. } = underway;
         if let Some(read) = behind {
             let began = Instant::now();
-            self.soon(&read);
+            if self.async_hints {
+                if let Some(tx) = self.hints.get() && let Some(hint) = Hint::for_read(read, began) {
+                    // This is a hint for another request. A full queue must
+                    // never block the current read or lead to a sync fallback.
+                    let sent = tx.try_send(hint).is_ok();
+                    if queue_metrics() {
+                        let count = if sent { &self.counts.hints_sent } else { &self.counts.hints_full };
+                        count.fetch_add(1, Relaxed);
+                    }
+                }
+            } else {
+                self.soon(&read);
+            }
             self.counts.prefetch_us.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         }
         let there = matches!(landing, Landing::There);
@@ -734,6 +792,42 @@ impl Reads {
         };
         if !kept && read.bytes != 0 && read.to != 0 {
             file.soon(at, read.stored.into());
+        }
+    }
+
+    /// Only the hint worker checks the store, takes views or calls Windows in
+    /// this mode. It is not a producer of real reads and owns no landing slot.
+    fn hint(&self, hint: Hint) {
+        let metrics = queue_metrics();
+        let count = |counter: &AtomicU64| {
+            if metrics {
+                counter.fetch_add(1, Relaxed);
+            }
+        };
+        let began = Instant::now();
+        if !hint.fresh(began) {
+            count(&self.counts.hints_stale);
+            return;
+        }
+        let key = |format| Key::new(hint.file, hint.at, hint.stored, hint.bytes, format);
+        let kept = match (hint.packing, &self.store) {
+            (Packing::Blocks(format), Some(store)) => store.has(&key(format)),
+            (Packing::Stream, _) if self.warm.takes(hint.bytes as usize) => self.warm.has(&warm::Key::File(key(0))),
+            _ => false,
+        };
+        if kept {
+            count(&self.counts.hints_kept);
+        } else if !hint.fresh(Instant::now()) {
+            count(&self.counts.hints_stale);
+        } else {
+            count(match hint.file.soon_if_open(hint.at, u64::from(hint.stored)) {
+                Some(true) => &self.counts.hints_cached,
+                Some(false) => &self.counts.hints_cold,
+                None => &self.counts.hints_skipped,
+            });
+        }
+        if metrics {
+            self.counts.hint_worker_us.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         }
     }
 
@@ -963,8 +1057,13 @@ pub(super) fn now(all: Vec<Read>) -> bool {
         left.ask();
         start(URGENT, all);
     }
+    let inline = (!mine.is_empty() && queue_metrics()).then(Instant::now);
     for read in mine {
         ROOM.with_borrow_mut(|room| reads().finish(read, room, None));
+    }
+    if let Some(start) = inline {
+        reads().counts.inline.fetch_add(1, Relaxed);
+        reads().counts.inline_us.fetch_max(start.elapsed().as_micros() as u64, Relaxed);
     }
     left.wait();
     left.failed.load(SeqCst) == 0
@@ -981,10 +1080,21 @@ pub(super) fn line() -> String {
     let take = |count: &AtomicU64| count.swap(0, Relaxed);
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(Queue::len).sum();
+    let extra = if queue_metrics() {
+        let [early, total, peak] = super::streams::take_waits();
+        format!(
+            " handoff_early={early} handoff_total_us={total} handoff_max_us={peak} inline_batches={} inline_max_us={} \
+             hints_sent={} hints_full={} hints_stale={} hints_kept={} hints_cached={} hints_cold={} hints_skipped={} hint_worker_max_us={}",
+            take(&counts.inline), take(&counts.inline_us), take(&counts.hints_sent), take(&counts.hints_full), take(&counts.hints_stale),
+            take(&counts.hints_kept), take(&counts.hints_cached), take(&counts.hints_cold), take(&counts.hints_skipped), take(&counts.hint_worker_us)
+        )
+    } else {
+        String::new()
+    };
     format!(
         "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}; \
          urgent={} soon={} background={} urgent_queue_max_us={} soon_queue_max_us={} background_queue_max_us={} caller_wait_max_us={} \
-         prefetch_max_us={} to_decode_max_us={} zlib_max_us={} bcpack_max_us={} {}",
+         prefetch_max_us={} to_decode_max_us={} zlib_max_us={} bcpack_max_us={} {}{extra}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -1014,10 +1124,24 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
     }
     let workers = workers(threads, logical, scale, shared_behind, std::env::var("LARP_PC_READ_WORKERS").ok().as_deref());
     let config = reads();
+    if config.async_hints && super::ahead::on() {
+        let (tx, rx) = sync_channel(Hint::LIMIT);
+        let worker = std::thread::Builder::new().name("pc-read-hints".into()).spawn(move || {
+            crate::engine::placement::behind(true);
+            for hint in rx {
+                config.hint(hint);
+            }
+        });
+        match worker {
+            Ok(_) => { let _ = config.hints.set(tx); }
+            Err(error) => tracing::warn!(%error, "files: skipping prefetch hints because their worker could not start"),
+        }
+    }
     let background = background(workers, enabled("LARP_PC_FILES_OPT2"));
     lock(&config.lanes).most = background;
     tracing::info!(
         workers, logical, base = threads, frame_threads, shared_behind, scale, background, dstorage_opt = config.opt,
+        async_hints = config.hints.get().is_some(),
         batch = config.group, rebase = lock(&config.lanes).rebase, lazy_places = config.lazy_places, prefetch_guard = config.guard, unpin = config.unpin,
         shield = !matches!(shield, ReaderShield::Late { .. }), "files: the threads that read for a waiting frame are {}",
         match shield {

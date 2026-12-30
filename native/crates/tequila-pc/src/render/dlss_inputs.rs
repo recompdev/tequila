@@ -11,7 +11,9 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held, retired};
+#[cfg(test)]
+use super::dlss::GONE;
+use super::dlss::{held, retired};
 use super::passes::{Batch, Is, Pass, plain, texture, turn, turn_batch, turn_pair};
 use super::textures::Tex;
 
@@ -40,6 +42,12 @@ fn nr_force(value: Option<&str>) -> bool {
 pub(super) fn rr_gpu_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| says("LARP_PC_RR_GPU_OPT"))
+}
+
+/// Opt in from the Native profiles. A direct launcher start keeps its original policy.
+pub(super) fn native_feed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_NATIVE_FEED").is_ok_and(|s| s.trim() == "1"))
 }
 
 /// Common rollback for the renderer's idle VRAM and streaming changes.

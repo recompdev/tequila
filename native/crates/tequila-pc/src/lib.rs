@@ -40,3 +40,11 @@ pub mod title;
 // (Its rows are for the menu to call.)
 #[allow(dead_code)]
 pub(crate) mod trainer;
+
+/// Opt in as a unit. The stock launcher and the previous Native Feed profile
+/// must not pick up a single optimisation through a per-feature override.
+pub(crate) fn native_next() -> bool {
+    static NEXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEXT.get_or_init(|| ["LARP_PC_NATIVE_FEED", "LARP_PC_NATIVE_NEXT"].iter()
+        .all(|key| std::env::var(key).is_ok_and(|s| s.trim() == "1")))
+}

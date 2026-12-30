@@ -466,6 +466,10 @@ pub(crate) struct Counts {
     pub(super) copied: AtomicU64,
     /// Recorder calls by route. Several eligible calls can share a list, or be drained inline before it closes.
     pub(super) eligible: AtomicU64,
+    pub(super) bench_reused: AtomicU64,
+    pub(super) bench_new: AtomicU64,
+    pub(super) bench_us: AtomicU64,
+    pub(super) bench_peak_us: AtomicU64,
     pub(super) on_compute: AtomicU64,
     pub(super) disabled: AtomicU64,
     pub(super) listed: AtomicU64,
@@ -1342,7 +1346,7 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; scratch reused={} new={} create_us={} peak_us={}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1375,6 +1379,7 @@ impl Rays {
             n(&c.repeated_files),
             n(&c.indices_reused[0]),
             n(&c.indices_reused[1]),
+            n(&c.bench_reused), n(&c.bench_new), n(&c.bench_us), n(&c.bench_peak_us),
         )
     }
 }

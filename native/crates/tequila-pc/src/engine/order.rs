@@ -28,6 +28,10 @@
 //!
 //! LARP_PC_JOB_ORDER=0 disables promotion. When lending, a worker can still take the oldest drawing job if all compute contexts are busy.
 //! With split recording and lent contexts, `LARP_PC_ORDER_V2=0` restores the full queue scans under the worker lock.
+//! With LARP_PC_NATIVE_FEED=1 the last promotion credit can instead serve the ready submission prefix.
+//! LARP_PC_PREFIX_ORDER=0 keeps the previous selection policy while still measuring the prefix.
+//! Native Next shares the source lighting loan policy and separate split work estimates.
+//! LARP_PC_NEXT_LOANS=0 and LARP_PC_NEXT_ROLES=0 independently restore the previous choices.
 //!
 //! Async context lending and ordered completion adapted from larp-nerr 7.1 (7c50a66), GPL-3.0-or-later.
 use std::cell::Cell;
@@ -79,6 +83,8 @@ struct Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Took {
     kind: usize,
+    /// One of the first two workers' worth of jobs in original submission order.
+    prefix: bool,
     /// Others were before it.
     ahead: bool,
     /// One of those older jobs also needed a second context.
@@ -87,6 +93,8 @@ struct Took {
     speaks_for: Option<u32>,
     /// Where the job is, if it went ahead with pages it was lent ([`Pages::lend`]).
     lent: Option<usize>,
+    /// First observed ready for job 14, relative to the frame start (trace only).
+    ready14: Option<u32>,
 }
 
 enum Comes {
@@ -104,6 +112,8 @@ thread_local! {
 struct Tally {
     frames: u32,
     jobs: u64,
+    prefix_us: u64,
+    prefix_peak: u32,
     /// How many were done within each tenth of a millisecond.
     done: [u32; 600],
     /// Until the next frame's first job was queued, all together (microseconds).
@@ -142,6 +152,8 @@ struct Side {
     over: AtomicU64,
     frames: AtomicU32,
     jobs: AtomicU64,
+    prefix_us: AtomicU64,
+    prefix_peak: AtomicU32,
     done: [AtomicU32; 600],
     rest: AtomicU64,
     last: [AtomicU32; KINDS],
@@ -153,6 +165,8 @@ impl Default for Side {
             over: AtomicU64::new(0),
             frames: AtomicU32::new(0),
             jobs: AtomicU64::new(0),
+            prefix_us: AtomicU64::new(0),
+            prefix_peak: AtomicU32::new(0),
             done: [const { AtomicU32::new(0) }; 600],
             rest: AtomicU64::new(0),
             last: [const { AtomicU32::new(0) }; KINDS],
@@ -165,11 +179,15 @@ impl Tallies {
     const SIDE: u32 = 63;
 
     /// A frame of so many jobs was done after `done` microseconds, `rest` before the next one began, and a job of the kind `last` ended it.
-    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize) {
+    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize, prefix: u32) {
         // (Acquire: what a line took from this side before is nought here.)
         let side = &self.sides[(self.began.fetch_add(1, Acquire) >> Self::SIDE) as usize];
         side.frames.fetch_add(1, Relaxed);
         side.jobs.fetch_add(u64::from(jobs), Relaxed);
+        if prefix != 0 {
+            side.prefix_us.fetch_add(u64::from(prefix), Relaxed);
+            side.prefix_peak.fetch_max(prefix, Relaxed);
+        }
         side.done[(done as usize / 100).min(side.done.len() - 1)].fetch_add(1, Relaxed);
         side.rest.fetch_add(rest, Relaxed);
         side.last[last % KINDS].fetch_add(1, Relaxed);
@@ -197,6 +215,8 @@ impl Tallies {
         Tally {
             frames: side.frames.swap(0, Relaxed),
             jobs: side.jobs.swap(0, Relaxed),
+            prefix_us: side.prefix_us.swap(0, Relaxed),
+            prefix_peak: side.prefix_peak.swap(0, Relaxed),
             done: std::array::from_fn(|i| side.done[i].swap(0, Relaxed)),
             rest: side.rest.swap(0, Relaxed),
             last: std::array::from_fn(|i| side.last[i].swap(0, Relaxed)),
@@ -217,6 +237,7 @@ struct State {
     /// What a job that goes ahead gets its pages from (`None`: it goes without).
     pages: Option<Pages>,
     needs: [AtomicBool; beside::COUNT],
+    observed14: [AtomicU32; beside::COUNT],
     passed: AtomicU32,
     /// Whether anything is changed.
     on: bool,
@@ -232,7 +253,50 @@ struct State {
     last: AtomicU32,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
+    loan_retries: AtomicU64,
+    loan_retry_us: AtomicU64,
+    loan_retry_peak_us: AtomicU64,
+    repicks: AtomicU64,
+    feed: bool,
+    inherit_loans: bool,
+    role_weights: bool,
+    probe: bool,
+    pressure: Pressure,
+    prefix_order: bool,
+    first_number: AtomicU32,
+    prefix_done: AtomicU32,
+    prefix_changes: AtomicU64,
     tally: Tallies,
+}
+
+/// Trace-only event counters. A loan shortage may take a sleep token or
+/// bypass a ready compute task without a single retry of the lock loop.
+#[derive(Default)]
+struct Pressure {
+    inherited: AtomicU64,
+    saved: AtomicU64,
+    sleeps: AtomicU64,
+    bypasses: AtomicU64,
+    ready_sleeps: AtomicU64,
+    ready_bypasses: AtomicU64,
+    hits14: AtomicU64,
+    starts14: AtomicU64,
+    delay14: AtomicU64,
+    peak14: AtomicU64,
+    wave_ns: AtomicU64,
+    retire_ns: AtomicU64,
+    producer: AtomicU64,
+}
+
+impl Pressure {
+    fn line(&self) -> String {
+        let take = |counter: &AtomicU64| counter.swap(0, Relaxed);
+        format!(" light_wrappers={} light_saved={} pool_sleep={} pool_bypass={} pool_ready_sleep={} pool_ready_bypass={} pool_ready14={} \
+            ready14_n={} ready14_us={} ready14_peak_us={} wave_wait_us={} retire_draw_us={} role_redirects={}",
+            take(&self.inherited), take(&self.saved), take(&self.sleeps), take(&self.bypasses), take(&self.ready_sleeps),
+            take(&self.ready_bypasses), take(&self.hits14), take(&self.starts14), take(&self.delay14), take(&self.peak14),
+            take(&self.wave_ns) / 1000, take(&self.retire_ns) / 1000, take(&self.producer))
+    }
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
@@ -268,6 +332,48 @@ fn ahead_limit(threads: u32, tune: bool) -> u32 {
         5..=8 if tune => threads.div_ceil(2),
         0..=8 => threads / 2,
         _ => 0,
+    }
+}
+
+/// The two minima required after split reordered the wave. Find them once
+/// rather than repeatedly scanning while the engine's queue lock is held.
+#[derive(Clone, Copy)]
+struct Heads {
+    oldest: usize,
+    compute: Option<usize>,
+}
+
+fn split_heads(waits: &[Waits]) -> Heads {
+    // Keep comparisons independent of earlier loads. Low bits break ties
+    // in ring order. Even u32::MAX is a valid task number.
+    let (mut oldest, mut compute) = (u64::MAX, u64::MAX);
+    for (i, w) in waits.iter().enumerate() {
+        let key = (u64::from(w.number) << 32) | i as u64;
+        oldest = oldest.min(key);
+        compute = compute.min(if w.needs { key } else { u64::MAX });
+    }
+    Heads { oldest: oldest as u32 as usize, compute: (compute != u64::MAX).then_some(compute as u32 as usize) }
+}
+
+/// Keep all except the last promotion credit for long jobs. The first
+/// two workers' worth of tasks get one more FIFO worker only while the
+/// absolute oldest task is ready. This can only *reduce* the number of
+/// promoted jobs. Never skip a blocked compute head to claim this slot.
+#[inline]
+fn prefix_pick(
+    wait: impl Fn(usize) -> Waits, chosen: usize, oldest: usize, first: u32, threads: u32, ahead: u32, free: bool,
+    ordinary_ready: impl FnOnce(usize) -> bool,
+) -> usize {
+    if !(5..=8).contains(&threads) || ahead != ahead_limit(threads, true) - 1
+        || wait(chosen).number.wrapping_sub(first) < 2 * threads
+    {
+        return chosen;
+    }
+    let w = wait(oldest);
+    if w.number.wrapping_sub(first) < 2 * threads && (!w.needs || free) && ordinary_ready(oldest) {
+        oldest
+    } else {
+        chosen
     }
 }
 
@@ -320,10 +426,14 @@ fn choice(waits: &[Waits], threads: u32, long: u32) -> usize {
 /// already reordered the wave, so there we use task numbers to find its FIFO head
 /// and first compute job, while still allowing longest-ready promotion when the
 /// head was not explicitly promoted by the split scheduler.
-fn lent_choice(waits: &[Waits], threads: u32, contexts: u32, free: bool, passes: bool, promote: bool, split: bool, tune: bool, long: u32) -> Option<usize> {
+fn lent_choice(waits: &[Waits], threads: u32, contexts: u32, free: bool, passes: bool, promote: bool, split: Option<Heads>, tune: bool, long: u32) -> Option<usize> {
     let can = |w: &Waits| !w.needs || free;
-    let oldest = if split {
-        waits.iter().enumerate().filter(|(_, w)| can(w)).min_by_key(|(_, w)| w.number).map(|(i, _)| i)?
+    let oldest = if let Some(h) = split {
+        if can(waits.get(h.oldest)?) {
+            h.oldest
+        } else {
+            waits.iter().enumerate().filter(|(_, w)| !w.needs).min_by_key(|(_, w)| w.number).map(|(i, _)| i)?
+        }
     } else {
         waits.iter().position(can)?
     };
@@ -333,14 +443,14 @@ fn lent_choice(waits: &[Waits], threads: u32, contexts: u32, free: bool, passes:
     // With no loan, only drawing jobs qualify and the compute fallback is disabled.
     let first = if !free {
         None
-    } else if split {
-        waits.iter().enumerate().filter(|(_, w)| w.needs).min_by_key(|(_, w)| w.number).map(|(i, _)| i)
+    } else if let Some(h) = split {
+        h.compute
     } else {
         waits.iter().position(|w| w.needs)
     };
-    if split {
+    if let Some(h) = split {
         let head = waits.first()?;
-        let split_promoted = waits.iter().skip(1).any(|w| w.number < head.number);
+        let split_promoted = h.oldest != 0;
         if split_promoted && can(head) && (!head.needs || passes || first == Some(0)) {
             return Some(0);
         }
@@ -441,6 +551,7 @@ impl State {
             beside,
             pages: None,
             needs: [const { AtomicBool::new(false) }; beside::COUNT],
+            observed14: [const { AtomicU32::new(u32::MAX) }; beside::COUNT],
             passed: AtomicU32::new(0),
             on,
             tune: on && tune,
@@ -452,6 +563,19 @@ impl State {
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
+            loan_retries: AtomicU64::new(0),
+            loan_retry_us: AtomicU64::new(0),
+            loan_retry_peak_us: AtomicU64::new(0),
+            repicks: AtomicU64::new(0),
+            feed: false,
+            inherit_loans: false,
+            role_weights: false,
+            probe: false,
+            pressure: Pressure::default(),
+            prefix_order: false,
+            first_number: AtomicU32::new(0),
+            prefix_done: AtomicU32::new(0),
+            prefix_changes: AtomicU64::new(0),
             tally: Tallies::default(),
         }
     }
@@ -469,12 +593,13 @@ impl State {
     fn begins(&self) {
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
+        let prefix = if self.feed { self.prefix_done.swap(0, Relaxed) } else { 0 };
         let done = last / 256;
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
         }
-        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256);
+        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256, prefix);
     }
 
     /// Whether the job at `task` may go ahead of its turn, for which it is lent its pages.
@@ -490,7 +615,47 @@ impl State {
     }
 
     fn use_split_choice(&self) -> bool {
-        self.order_v2 && self.tune && self.split_pick.is_some() && self.ring.len == MOST
+        self.order_v2 && !self.probe && self.tune && self.split_pick.is_some() && self.ring.len == MOST
+    }
+
+    // The full scan observes blocked dependencies for diagnostics. Both selectors
+    // use the same phase weights and the same final choice before borrowing pages.
+    unsafe fn weight(&self, task: usize, pid: usize) -> u32 {
+        if self.role_weights && matches!(pid, 1 | 11) {
+            // SAFETY: the phase belongs to a live task in the locked ring.
+            if let Some(us) = super::split::loan_weight(unsafe { (task as *const usize).read() }, pid as u32) {
+                return us;
+            }
+        }
+        self.kinds[pid].takes.load(Relaxed)
+    }
+
+    /// # Safety
+    /// The first n slots are live tasks in the caller's locked queue.
+    unsafe fn feed_choice(
+        &self, mut i: usize, h: Heads, n: usize, job: impl Fn(usize) -> usize, wait: impl Fn(usize) -> Waits,
+        threads: u32, ahead: u32, free: bool, passes: bool,
+    ) -> usize {
+        let phase = |j| unsafe { (job(j) as *const usize).read() };
+        // A producer can replace a second-pass promotion, never a split pick
+        // or the oldest task. Preserve the final context for the first compute.
+        if self.role_weights && i != 0 && i != h.oldest
+            && unsafe { ((job(i) + self.ring.task_id) as *const u32).read() } == 1
+            && let Some(producer) = super::split::loan_producer(phase(i), |wanted| {
+                (0..n).find(|&j| {
+                    phase(j) == wanted && (!wait(j).needs || free && (passes || h.compute == Some(j))) && unsafe { ready_now(job(j)) }
+                })
+            })
+        {
+            if self.probe { self.pressure.producer.fetch_add(1, Relaxed); }
+            i = producer;
+        }
+        if !self.prefix_order { return i; }
+        let pick = prefix_pick(wait, i, h.oldest, self.first_number.load(Relaxed), threads, ahead, free, |oldest| {
+            super::split::ordinary(phase(i)) && super::split::ordinary(phase(oldest)) && unsafe { ready_now(job(oldest)) }
+        });
+        if pick != i { self.prefix_changes.fetch_add(1, Relaxed); }
+        pick
     }
 
     /// The tuned, split case of [`lent_choice`]. Look up submission order first. Neither a FIFO
@@ -500,7 +665,7 @@ impl State {
     /// # Safety
     /// As [`Self::take`]. The nonempty ring has MOST slots and the first is a job.
     unsafe fn split_choice(
-        &self, b: &Beside, slots: *const usize, read: usize, count: usize, promote: bool, took: &mut Took,
+        &self, b: &Beside, slots: *const usize, read: usize, count: usize, promote: bool, threads: u32, ahead: u32, took: &mut Took,
     ) -> Result<usize, usize> {
         // SAFETY: the queue is locked. Stop at the first sleep token, including across wrap.
         let job = |i: usize| unsafe { slots.add((read + 1 + i) % MOST).read() };
@@ -522,7 +687,8 @@ impl State {
         let hoisted = oldest.0 < head;
         // A split draw is already the winner if no page loan is required. In that case
         // and for an in-turn draw, avoid the context pool mutex inside the queue lock.
-        if promote && hoisted && !needs(head) && self.pages.is_none() {
+        if promote && hoisted && !needs(head) && self.pages.is_none() && !self.prefix_order {
+            took.prefix = self.feed && head.wrapping_sub(self.first_number.load(Relaxed)) < 2 * threads.min(8);
             took.ahead = true;
             took.speaks_for = Some(head);
             return Ok(0);
@@ -544,12 +710,20 @@ impl State {
                     let task = job(i);
                     // SAFETY: the first n slots are live tasks under the same lock.
                     let kind = unsafe { ((task + self.ring.task_id) as *const u32).read() };
-                    let takes = self.kinds[(kind as usize).min(KINDS - 1)].takes.load(Relaxed);
+                    let takes = unsafe { self.weight(task, (kind as usize).min(KINDS - 1)) };
                     if takes > best && can(i, number(task)) && unsafe { ready_now(task) } {
                         best = takes;
                         chosen = i;
                     }
                 }
+            }
+            if self.feed {
+                let heads = Heads { oldest: oldest.1, compute: (compute != none).then_some(compute.1) };
+                let wait = |j| {
+                    let number = number(job(j));
+                    Waits { number, needs: needs(number), ..Waits::default() }
+                };
+                chosen = unsafe { self.feed_choice(chosen, heads, n, job, wait, threads, ahead, free, passes) };
             }
             // Only the original FIFO choice is allowed after a refused loan.
             if chosen != fifo.1 && !unsafe { self.goes_ahead(job(chosen), took) } {
@@ -557,6 +731,7 @@ impl State {
             }
         }
         let id = number(job(chosen));
+        took.prefix = self.feed && id.wrapping_sub(self.first_number.load(Relaxed)) < 2 * threads.min(8);
         took.ahead = oldest.0 < id;
         if needs(id) {
             took.passed = compute.0 < id;
@@ -587,13 +762,14 @@ impl State {
                 return Comes::Rest;
             }
             let threads = (self.threads as *const u32).read_volatile();
-            let promote = self.on && self.ahead.load(Relaxed) < ahead_limit(threads, self.tune);
+            let ahead = self.ahead.load(Relaxed);
+            let promote = self.on && ahead < ahead_limit(threads, self.tune);
             // Never look past a sleep sentinel. Only the worker queue moves, not the submission array.
             let jobs = (0..count.min(MOST)).map(job).take_while(|&task| task != 0);
             let mut took = Took::default();
             let chosen = if let Some(b) = self.beside {
                 let pick = if self.use_split_choice() {
-                    self.split_choice(b, slots, read, count, promote, &mut took)
+                    self.split_choice(b, slots, read, count, promote, threads, ahead, &mut took)
                 } else {
                     let mut waits = [std::mem::MaybeUninit::uninit(); MOST];
                     let mut n = 0;
@@ -601,12 +777,17 @@ impl State {
                     let split = self.split_pick.is_some();
                     for task in jobs {
                         let number = ((task + b.table.number) as *const u32).read();
-                        let needs = self.needs[number as usize % beside::COUNT].load(Relaxed);
+                        let slot = number as usize % beside::COUNT;
+                        let needs = self.needs[slot].load(Relaxed);
                         has_compute |= needs;
+                        if self.probe && kind(task) == 14 && self.observed14[slot].load(Relaxed) == u32::MAX && ready_now(task) {
+                            self.observed14[slot].store(self.now(), Relaxed);
+                        }
                         // A FIFO pick only needs submission order and loan eligibility.
                         let (takes, ready) = if promote {
-                            let k = &self.kinds[kind(task).min(KINDS - 1)];
-                            let takes = k.takes.load(Relaxed);
+                            let pid = kind(task).min(KINDS - 1);
+                            let k = &self.kinds[pid];
+                            let takes = self.weight(task, pid);
                             let ready = if self.tune { takes >= self.long && ready_now(task) } else { k.ready.load(Relaxed) <= now };
                             (takes, ready)
                         } else {
@@ -620,24 +801,63 @@ impl State {
                     // free() takes the context pool mutex inside the queue lock.
                     let passes = has_compute && promote && self.passed.load(Relaxed) + 1 < b.contexts();
                     let free = has_compute && b.free() != 0;
-                    let choice = |promote| lent_choice(waits, threads, b.contexts(), free, passes, promote, split, self.tune, self.long);
-                    let mut chosen = choice(promote);
-                    if promote && let Some(i) = chosen {
-                        let in_turn = choice(false);
-                        if in_turn != chosen && !self.goes_ahead(job(i), &mut took) {
-                            chosen = in_turn;
+                    let heads = split.then(|| split_heads(waits));
+                    let choice = lent_choice(waits, threads, b.contexts(), free, passes, promote, heads, self.tune, self.long);
+                    if self.probe && has_compute && !free && (choice.is_some() || n < count) {
+                        // Count a bypass only if a free context would actually
+                        // change the decision. A preferred draw is not a stall.
+                        let with_loan = lent_choice(waits, threads, b.contexts(), true, passes, promote, heads, self.tune, self.long);
+                        let p = &self.pressure;
+                        if with_loan.is_some_and(|j| waits[j].needs) {
+                            let (events, ready) = if choice.is_none() { (&p.sleeps, &p.ready_sleeps) } else { (&p.bypasses, &p.ready_bypasses) };
+                            events.fetch_add(1, Relaxed);
+                            let mut any = false;
+                            for (j, w) in waits.iter().enumerate() {
+                                if w.needs && ready_now(job(j)) {
+                                    any = true;
+                                    if kind(job(j)) == 14 {
+                                        p.hits14.fetch_add(1, Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            if any { ready.fetch_add(1, Relaxed); }
                         }
                     }
-                    if let Some(i) = chosen {
-                        let w = waits[i];
-                        if w.needs {
-                            took.passed = waits.iter().any(|other| other.needs && other.number < w.number);
-                        } else {
-                            took.speaks_for = Some(w.number);
+                    let Some(mut i) = choice else {
+                        if n == count {
+                            return Comes::Later;
                         }
-                        took.ahead = if split { waits.iter().any(|other| other.number < w.number) } else { i != 0 };
+                        // Only compute work remains in this wave. Return this worker's own sleep token.
+                        put_first(slots, r.len, read, n);
+                        return Comes::Rest;
+                    };
+                    if self.feed && promote && let Some(h) = heads {
+                        i = self.feed_choice(i, h, n, job, |j| waits[j], threads, ahead, free, passes);
                     }
-                    chosen.ok_or(n)
+                    if promote && self.pages.is_some() {
+                        let fifo = lent_choice(waits, threads, b.contexts(), free, passes, false, heads, self.tune, self.long)
+                            .expect("an eligible job implies a FIFO pick");
+                        if i != fifo && !self.goes_ahead(job(i), &mut took) {
+                            i = fifo;
+                        }
+                    }
+                    let w = waits[i];
+                    took.prefix = self.feed && w.number.wrapping_sub(self.first_number.load(Relaxed)) < 2 * threads.min(8);
+                    if self.probe && kind(job(i)) == 14 {
+                        let observed = self.observed14[w.number as usize % beside::COUNT].load(Relaxed);
+                        took.ready14 = (observed != u32::MAX).then_some(observed);
+                    }
+                    if w.needs {
+                        took.passed = match heads {
+                            Some(h) => h.compute.is_some_and(|j| waits[j].number < w.number),
+                            None => waits.iter().any(|other| other.needs && other.number < w.number),
+                        };
+                    } else {
+                        took.speaks_for = Some(w.number);
+                    }
+                    took.ahead = heads.map_or(i != 0, |h| waits[h.oldest].number < w.number);
+                    Ok(i)
                 };
                 let i = match pick {
                     Ok(i) => i,
@@ -671,6 +891,12 @@ impl State {
             };
             let chosen = if chosen > 0 && self.beside.is_none() && !self.goes_ahead(job(chosen), &mut took) { 0 } else { chosen };
             if chosen > 0 {
+                if self.split_pick.is_some() && self.beside.is_some() {
+                    if self.feed {
+                        super::split::changed_pick();
+                    }
+                    self.repicks.fetch_add(1, Relaxed);
+                }
                 put_first(slots, r.len, read, chosen);
                 if self.beside.is_none() {
                     took.ahead = true;
@@ -694,6 +920,12 @@ impl State {
     fn record<T>(&self, took: Took, f: impl FnOnce() -> T) -> T {
         let kind = &self.kinds[took.kind];
         let began = self.now();
+        if let Some(ready) = took.ready14 {
+            let delay = u64::from(began.saturating_sub(ready));
+            self.pressure.starts14.fetch_add(1, Relaxed);
+            self.pressure.delay14.fetch_add(delay, Relaxed);
+            self.pressure.peak14.fetch_max(delay, Relaxed);
+        }
         if !self.tune {
             kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         }
@@ -705,8 +937,12 @@ impl State {
             unsafe { pages.give_back(job) };
         }
         if let (Some(b), Some(number)) = (self.beside, took.speaks_for) {
+            let start = self.probe.then(Instant::now);
             // SAFETY: even a draw-only job can leave marks, so retire it strictly after recording.
             unsafe { b.nothing(number) };
+            if let Some(start) = start {
+                self.pressure.retire_ns.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+            }
         }
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
@@ -715,6 +951,9 @@ impl State {
             }
         }
         let ended = self.now();
+        if took.prefix {
+            self.prefix_done.fetch_max(ended, Relaxed);
+        }
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
@@ -744,7 +983,14 @@ impl State {
         long.sort_by_key(|(_, k)| std::cmp::Reverse(k.takes.load(Relaxed)));
         let long: Vec<_> = long.iter().take(6).map(|(n, k)| format!("{} {:.1} ms from {:.1}", self.name(*n), ms(&k.takes), ms(&k.begins))).collect();
         let loans = self.beside.map_or_else(String::new, |b| {
-            let line = format!(", {} async contexts, kinds {:#x}, {} dispatches kept on graphics", b.contexts(), b.may(), b.stayed());
+            let mut line = format!(", {} async contexts, kinds {:#x}, {} dispatches kept on graphics; split_repicks={} loan_retry_episodes={} retry_us={} peak_us={}",
+                b.contexts(), b.may(), b.stayed(), self.repicks.swap(0, Relaxed), self.loan_retries.swap(0, Relaxed),
+                self.loan_retry_us.swap(0, Relaxed), self.loan_retry_peak_us.swap(0, Relaxed));
+            if self.feed {
+                line.push_str(&format!(" prefix_order={} prefix_changes={} prefix_mean_us={} prefix_peak_us={}",
+                    self.prefix_order, self.prefix_changes.swap(0, Relaxed), t.prefix_us / u64::from(t.frames), t.prefix_peak));
+            }
+            if self.probe { line.push_str(&self.pressure.line()); }
             b.stretch_ends();
             line
         });
@@ -769,6 +1015,15 @@ pub(crate) fn line() -> Option<String> {
     STATE.get()?.line()
 }
 
+#[inline]
+pub(super) fn wave_wait(wait: impl FnOnce() -> usize) -> usize {
+    let Some(s) = STATE.get().filter(|s| s.probe) else { return wait() };
+    let start = Instant::now();
+    let result = wait();
+    s.pressure.wave_ns.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    result
+}
+
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.
 extern "system" fn made(job: usize, record: usize, number: u32, index: u32, count: u32) {
     // SAFETY: the function this stands in for, with its arguments.
@@ -777,12 +1032,26 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
         if index == 0 {
             super::object_room::look();
             s.begins();
+            if s.feed {
+                s.first_number.store(number, Relaxed);
+            }
         }
         s.jobs.fetch_add(1, Relaxed);
         if let Some(b) = s.beside {
             // SAFETY: the engine has initialized this phase but has not yet queued it.
-            let needs = b.on() && unsafe { b.needs(record) };
-            s.needs[number as usize % beside::COUNT].store(needs, Relaxed);
+            let slot = number as usize % beside::COUNT;
+            let (needs, wrapper) = if b.on() {
+                // SAFETY: the title just initialized this live phase.
+                b.loan_for(record, unsafe { b.function(record) }, s.inherit_loans)
+            } else { (false, false) };
+            if s.probe {
+                s.observed14[slot].store(u32::MAX, Relaxed);
+                if wrapper {
+                    s.pressure.inherited.fetch_add(1, Relaxed);
+                    if !needs { s.pressure.saved.fetch_add(1, Relaxed); }
+                }
+            }
+            s.needs[slot].store(needs, Relaxed);
         }
     }
 }
@@ -803,12 +1072,14 @@ extern "system" fn comes(ring: usize, seat: usize) -> usize {
         unsafe { b.take_back(seat) };
     }
     let mut retries = 0;
+    let mut delayed = None;
     TOOK.set(loop {
         // SAFETY: the calling worker's seat, with the ring locked.
         match unsafe { s.take(ring, seat) } {
             Comes::Job(took) => break Some(took),
             Comes::Rest => break None,
             Comes::Later => {
+                delayed.get_or_insert_with(Instant::now);
                 // No sentinel yet. Let the producer enqueue more jobs and other workers return loans.
                 call(s.unlock);
                 if retries < 64 {
@@ -821,6 +1092,12 @@ extern "system" fn comes(ring: usize, seat: usize) -> usize {
             }
         }
     });
+    if let Some(start) = delayed {
+        let us = start.elapsed().as_micros() as u64;
+        s.loan_retries.fetch_add(1, Relaxed);
+        s.loan_retry_us.fetch_add(us, Relaxed);
+        s.loan_retry_peak_us.fetch_max(us, Relaxed);
+    }
     answer
 }
 
@@ -876,6 +1153,18 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             state.split_pick = Some(beside::goes_to(base, &take));
         }
     }
+    state.feed = state.split_pick.is_some() && beside.is_some() && tune
+        && std::env::var("LARP_PC_NATIVE_FEED").is_ok_and(|s| s.trim() == "1");
+    state.prefix_order = state.feed && tune_enabled(std::env::var("LARP_PC_PREFIX_ORDER").ok().as_deref());
+    let prefix_order = state.prefix_order;
+    let next = state.feed && crate::native_next();
+    let inherit_loans = next && tune_enabled(std::env::var("LARP_PC_NEXT_LOANS").ok().as_deref());
+    let role_weights = next && tune_enabled(std::env::var("LARP_PC_NEXT_ROLES").ok().as_deref());
+    let probe = state.feed && ["LARP_PC_RENDER_TIMES", "LARP_PC_QUEUE_METRICS"].iter()
+        .any(|k| std::env::var(k).is_ok_and(|s| s.trim() == "1"));
+    state.inherit_loans = inherit_loans;
+    state.role_weights = role_weights;
+    state.probe = probe;
     let order_v2 = state.use_split_choice();
     STATE.set(state).map_err(|_| format!("{WHAT}: already installed"))?;
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
@@ -885,7 +1174,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         larp_loader::call_site(base + take.rva, &take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
     }
-    tracing::info!(tune, long_us = long, five, pages_lent = lends && on, order_v2, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
+    tracing::info!(tune, long_us = long, five, pages_lent = lends && on, order_v2, prefix_order, inherit_loans, role_weights, probe, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
 }
 
@@ -1071,6 +1360,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn probe_lighting_pressure_counts_only_an_actual_bypass() {
+        for (compute_us, draw_us, expected) in [(4000, 100, 1), (100, 4000, 0)] {
+            let mut ring = Ring::with_workers(127, true, true, 7);
+            ring.state.beside = Some(beside::tests::fake(0, vec![]));
+            ring.state.split_pick = Some(0);
+            ring.state.probe = true;
+            ring.queue(&[Some(14), Some(2), None]);
+            ring.state.needs[0].store(true, Relaxed);
+            ring.takes(&[(14, compute_us), (2, draw_us)]);
+            // SAFETY: private ring, neither contexts nor loans are available.
+            let pick = unsafe { ring.state.take(ring.lock(), 0) };
+            assert!(matches!(pick, Comes::Job(Took { kind: 2, .. })));
+            let p = &ring.state.pressure;
+            assert_eq!(p.bypasses.load(Relaxed), expected);
+            assert_eq!(p.ready_bypasses.load(Relaxed), expected);
+            assert_eq!(p.hits14.load(Relaxed), expected);
+            assert_eq!(p.sleeps.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn probe_lighting_loans_native() {
+        use super::super::split;
+        const BASE: usize = 0x1_4000_0000;
+        let parts = split::light_records();
+        let entries = parts.map(|p| split::light_entry(p).unwrap().wrapping_sub(BASE));
+        let b = beside::tests::fake(BASE, vec![]);
+        // Sweep every possible switch in both positions, including a change
+        // either side of the current Native mask. Never mutate the shared
+        // split statics, which other tests may also be inspecting.
+        for mask in 0..=0xffff {
+            for pair in [[mask, 0], [0, mask], [mask, 0x5c43], [0x5c43, mask]] {
+                beside::tests::set_test_masks(b, pair);
+                let expected = (pair[0] | pair[1]) & 0x820c != 0;
+                assert_eq!(b.loan_for(0x1234, split::LIGHT_RVA, true), (expected, false));
+                for (p, entry) in parts.into_iter().zip(entries) {
+                    assert_eq!(b.loan_for(p, entry, true), (expected, true));
+                    assert_eq!(b.loan_for(p, entry, false), (true, false));
+                }
+            }
+        }
+        beside::tests::set_test_masks(b, [0x5c43; 2]);
+        assert_eq!(b.loan_for(parts[0], entries[1], true), (true, false));
+        assert_eq!(b.loan_for(parts[0], 0x135_3D40, true), (true, false));
+        assert_eq!(b.loan_for(0x1234, entries[0], true), (true, false));
+        let rvas = [split::LIGHT_RVA, entries[0], entries[1], entries[2], 0x0130_4DD0, 0x0093_CD10, 0x0125_8AD0];
+        for (inherit, roles) in [(false, false), (true, false), (true, true)] {
+            for trained in [true, false] {
+                let mut contexts = vec![vec![0usize; 0x2500]; 11];
+                let mut seats = [[0usize; 8]; 7];
+                for (seat, ctx) in seats.iter_mut().zip(&mut contexts) {
+                    seat[5] = ctx.as_mut_ptr() as usize;
+                }
+                let b = beside::tests::fake(BASE, contexts[7..].iter_mut().map(|ctx| ctx.as_mut_ptr() as usize).collect());
+                beside::tests::set_test_masks(b, [0x5c43; 2]);
+                let mut ring = Ring::with_workers(126, true, true, 7);
+                ring.state.beside = Some(b);
+                ring.state.split_pick = Some(0);
+                ring.state.feed = true;
+                ring.state.prefix_order = true;
+                ring.state.inherit_loans = inherit;
+                ring.state.role_weights = roles;
+                ring.state.probe = true;
+                if trained { ring.takes(&[(1, 2000), (14, 1100), (78, 3700), (11, 3800)]); }
+                ring.queue(&[1, 1, 1, 1, 14, 78, 11].map(Some).into_iter().chain([None; 7]).collect::<Vec<_>>());
+                for (i, task) in ring.jobs.iter_mut().enumerate() {
+                    if (1..=3).contains(&i) { task.phase = parts[i - 1]; }
+                    let (needs, _) = b.loan_for(task.phase, rvas[i], ring.state.inherit_loans);
+                    ring.state.needs[i].store(needs, Relaxed);
+                }
+                let mut launched = Vec::new();
+                let r = ring.state.ring;
+                for seat in &mut seats {
+                    let at = (ring.at(r.read_at) as usize + 1) % r.len;
+                    // SAFETY: private ring with no concurrent writer, and a fresh worker.
+                    let pick = unsafe { ring.state.take(ring.lock(), seat.as_mut_ptr() as usize) };
+                    let task = ring.words[at];
+                    match pick {
+                        Comes::Later => panic!("sleep tokens follow the wave"),
+                        Comes::Rest => assert_eq!(task, 0),
+                        Comes::Job(took) => {
+                            // SAFETY: the ring's selected job remains live.
+                            let number = unsafe { (*(task as *const Job)).number };
+                            launched.push((number, took));
+                        }
+                    }
+                    ring.set(r.read_at, at as u32);
+                    ring.set(r.count_at, ring.at(r.count_at) - 1);
+                }
+                let ids = launched.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+                let p = &ring.state.pressure;
+                let sleeps = p.ready_sleeps.load(Relaxed);
+                println!("light_probe trained={trained} inherit={inherit} roles={roles} picks={ids:?} free={} ready_sleeps={sleeps}", b.free());
+                if inherit {
+                    assert_eq!((ids.len(), b.free(), sleeps), (7, 1, 0));
+                    for (n, took) in launched.into_iter().rev() {
+                        ring.state.record(took, || ());
+                        if took.speaks_for.is_none() {
+                            // SAFETY: the test stands in for the title retiring a borrowed context.
+                            unsafe { b.nothing(n) };
+                        }
+                    }
+                    assert!(beside::tests::frame_ends(b, 7));
+                    assert_eq!((ring.state.ahead.load(Relaxed), ring.state.passed.load(Relaxed)), (0, 0));
+                    assert_eq!(p.starts14.load(Relaxed), 1);
+                } else {
+                    assert_eq!((ids.len(), b.free(), sleeps), (5, 0, 2));
+                    assert_eq!(ids.iter().filter(|&&id| (1..=3).contains(&id)).count(), if trained { 2 } else { 3 });
+                    if trained {
+                        assert!(!ids.contains(&4) && !ids.contains(&3));
+                        assert_eq!(p.hits14.load(Relaxed), 2);
+                    }
+                }
+                for seat in &mut seats {
+                    // SAFETY: all simulated workers have finished.
+                    unsafe { b.take_back(seat.as_mut_ptr() as usize) };
+                }
+                assert_eq!(b.free(), 4);
+            }
+        }
+    }
+
     /// Simulate the engine with command memory withheld until every older task has retired.
     /// A scheduler that gives every loan to a later task can deadlock under this constraint.
     #[test]
@@ -1092,6 +1504,10 @@ mod tests {
                 ring.state.beside = Some(b);
                 let split = round % 3 == 0;
                 ring.state.split_pick = split.then_some(0);
+                ring.state.feed = split && ring.state.tune;
+                ring.state.prefix_order = ring.state.feed && round % 4 == 0;
+                ring.state.role_weights = ring.state.feed;
+                ring.state.probe = ring.state.feed;
                 let jobs = 80;
                 let kinds: Vec<_> = (0..jobs).map(|i| i as u32 + if random() % 10 < round % 11 { 100 } else { 0 }).collect();
                 for &kind in &kinds {
@@ -1187,7 +1603,7 @@ mod tests {
                         (true, true) => (14, 1),
                         (true, false) => (25, 2),
                     };
-                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), lent: None };
+                    let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), ..Took::default() };
                     assert_eq!(ring.take(), (Some(kind as u32), Some(took)));
                 }
             }
@@ -1224,6 +1640,36 @@ mod tests {
     }
 
     #[test]
+    fn prefix_keeps_the_first_submission_runnable_across_wrap_without_crossing_a_sentinel() {
+        for enabled in [false, true] {
+            for value in [-1, 0] {
+                let mut ring = Ring::with_workers(126, true, true, 7);
+                ring.state.beside = Some(beside::tests::fake(0, vec![]));
+                ring.state.split_pick = Some(0);
+                ring.state.feed = true;
+                ring.state.prefix_order = enabled;
+                ring.state.ahead.store(3, Relaxed);
+                let mut jobs: Vec<_> = (0..16).map(Some).collect();
+                jobs.extend([None, Some(99)]);
+                ring.queue(&jobs);
+                let dep = AtomicI32::new(value);
+                ring.jobs[0].dep = dep.as_ptr() as usize;
+                ring.takes(&[(15, 2_500), (99, 10_000)]);
+                // SAFETY: simulate the split lock hook moving the late heavy task to the front.
+                unsafe { put_first(ring.words.as_mut_ptr(), ring.state.ring.len, 126, 15) };
+                let (kind, took) = ring.take();
+                let early = enabled && value < 0;
+                assert_eq!(kind, Some(if early { 0 } else { 15 }));
+                let took = took.unwrap();
+                assert_eq!((took.prefix, took.ahead), (early, !early));
+                assert_eq!(dep.load(Relaxed), value);
+                assert_eq!(ring.state.prefix_changes.load(Relaxed), u64::from(early));
+                assert_eq!(ring.state.ahead.load(Relaxed), if early { 3 } else { 4 });
+            }
+        }
+    }
+
+    #[test]
     fn split_picks_match_the_original_with_and_without_contexts() {
         let mut seed = 0x61fa_54d3u32;
         let mut random = || {
@@ -1247,6 +1693,8 @@ mod tests {
             let b = if random() % 3 == 0 { busy } else { free };
             ring.state.beside = Some(b);
             ring.state.split_pick = Some(0);
+            ring.state.feed = case % 2 == 0;
+            ring.state.prefix_order = ring.state.feed;
             let n = 1 + random() as usize % MOST;
             let jobs = (0..n).map(|i| Some(i as u32)).chain(std::iter::repeat_n(None, (MOST - n).min(random() as usize % 4))).collect::<Vec<_>>();
             ring.queue(&jobs);
@@ -1408,6 +1856,125 @@ mod tests {
     }
 
     #[test]
+    fn split_heads_match_fifo_and_first_compute_even_at_the_maximum_number() {
+        let mut waits = ready(&[100, 200, 300, 400]);
+        for (w, n) in waits.iter_mut().zip([u32::MAX, 7, 9, 2]) {
+            w.number = n;
+        }
+        for mask in 0..16 {
+            for (i, w) in waits.iter_mut().enumerate() {
+                w.needs = mask & (1 << i) != 0;
+            }
+            let h = split_heads(&waits);
+            assert_eq!(h.oldest, 3);
+            assert_eq!(h.compute, (0..4).filter(|&j| waits[j].needs).min_by_key(|&j| waits[j].number));
+            for free in [false, true] {
+                let expected = (0..4).filter(|&j| free || !waits[j].needs).min_by_key(|&j| waits[j].number);
+                assert_eq!(lent_choice(&waits, 7, 4, free, true, false, Some(h), true, LONG), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_reserves_just_the_last_credit_and_keeps_context_and_dependency_rules() {
+        let mut waits = ready(&[3_000, 300, 400]);
+        for (w, n) in waits.iter_mut().zip([130, 103, 105]) {
+            w.number = n;
+        }
+        let check = |waits: &[Waits], ahead, free, allowed| {
+            prefix_pick(|i| waits[i], 0, split_heads(waits).oldest, 100, 7, ahead, free, |i| { assert_eq!(i, 1); allowed })
+        };
+        assert_eq!(check(&waits, 2, true, true), 0);
+        assert_eq!(check(&waits, 3, true, false), 0);
+        assert_eq!(check(&waits, 3, true, true), 1);
+        waits[1].needs = true;
+        assert_eq!(check(&waits, 3, false, true), 0);
+        assert_eq!(check(&waits, 3, true, true), 1);
+        waits[0].number = 113;
+        assert_eq!(check(&waits, 3, true, true), 0, "an LPT pick within the prefix stands");
+        waits[0].number = 130;
+        waits[1].number = 114;
+        waits[2].number = 115;
+        assert_eq!(check(&waits, 3, true, true), 0, "the prefix is finite");
+    }
+
+    /// Simulate seven recording workers after the initial ready-heavy sort.
+    /// Durations here are synthetic CPU service times. The model includes
+    /// loan limits, no secondary dynamic hoists, no driver or GPU effects.
+    #[test]
+    fn prefix_scheduling_model() {
+        const WORKERS: u32 = 7;
+        const LOANS: u32 = 4;
+        fn run(mut jobs: Vec<Waits>, enable: bool) -> (u32, u32, usize) {
+            let mut active = Vec::new();
+            let (mut now, mut prefix, mut last, mut changes) = (0, 0, 0, 0);
+            while !jobs.is_empty() {
+                active.retain(|&(done, _, _, _)| done > now);
+                let count = |index| active.iter().filter(|&&(_, a, c, p)| [a, c, p][index]).count() as u32;
+                let ahead = count(0);
+                let free = count(1) < LOANS;
+                let promote = ahead < ahead_limit(WORKERS, true);
+                let heads = split_heads(&jobs);
+                if active.len() < WORKERS as usize
+                    && let Some(i) = lent_choice(&jobs, WORKERS, LOANS, free, count(2) + 1 < LOANS, promote, Some(heads), true, LONG)
+                {
+                    let pick = if enable && promote {
+                        prefix_pick(|j| jobs[j], i, heads.oldest, 0, WORKERS, ahead, free, |j| jobs[j].ready)
+                    } else { i };
+                    changes += usize::from(i != pick);
+                    let w = jobs.remove(pick);
+                    let done = now + w.takes;
+                    if w.number < 2 * WORKERS {
+                        prefix = prefix.max(done);
+                    }
+                    last = last.max(done);
+                    let out_of_order = jobs.iter().any(|o| o.number < w.number);
+                    let passed = w.needs && jobs.iter().any(|o| o.number < w.number && o.needs);
+                    active.push((done, out_of_order, w.needs, passed));
+                    assert!(count_after(&active) <= LOANS);
+                } else {
+                    now = active.iter().map(|t| t.0).min().expect("a worker must be able to progress");
+                }
+            }
+            (prefix, last, changes)
+        }
+        fn count_after(active: &[(u32, bool, bool, bool)]) -> u32 {
+            active.iter().filter(|t| t.2).count() as u32
+        }
+        let mut seed = 0x321f_f285u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        const N: usize = 1024;
+        let mut totals = [0usize; 5];
+        for _ in 0..N {
+            let mut wave: Vec<_> = (0..60 + random() % 16).map(|number| {
+                let takes = 100 + random() % 680;
+                Waits { takes, number, ready: true, needs: random() % 3 == 0 }
+            }).collect();
+            for _ in 0..7 {
+                let i = random() as usize % wave.len();
+                wave[i].takes = LONG + random() % 2_500;
+            }
+            for j in 0..6 {
+                let Some(k) = (j..wave.len()).filter(|&k| wave[k].takes >= LONG).max_by_key(|&k| wave[k].takes) else { break };
+                wave[j..=k].rotate_right(1);
+            }
+            let (a, b, _) = run(wave.clone(), false);
+            let (c, d, changes) = run(wave, true);
+            for (sum, us) in totals.iter_mut().zip([a as usize, b as usize, c as usize, d as usize, changes]) {
+                *sum += us;
+            }
+        }
+        let [a, b, c, d, changes] = totals;
+        eprintln!("synthetic {N} waves: prefix {} -> {} us, whole {} -> {} us, {changes} changed picks", a / N, c / N, b / N, d / N);
+        assert!(changes > 0);
+        assert!(c < a);
+        assert!(d * 100 < b * 103);
+    }
+
+    #[test]
     fn a_split_compute_head_cannot_take_the_oldest_jobs_last_loan() {
         let mut waits = ready(&[11_000, 100, 5_200]);
         // A split hoist moved a later compute job ahead of a draw and the first compute job.
@@ -1416,14 +1983,14 @@ mod tests {
             w.needs = number != 0;
         }
         for tune in [false, true] {
-            let pick = |free, passes, promote| lent_choice(&waits, 7, 4, free, passes, promote, true, tune, LONG);
+            let pick = |free, passes, promote| lent_choice(&waits, 7, 4, free, passes, promote, Some(split_heads(&waits)), tune, LONG);
             assert_eq!(pick(true, true, true), Some(0));
             assert_eq!(pick(true, false, true), Some(2));
             assert_eq!(pick(true, true, false), Some(1));
             for passes in [false, true] {
                 assert_eq!(pick(false, passes, true), Some(1));
                 assert_eq!(pick(false, passes, false), Some(1));
-                assert_eq!(lent_choice(&waits[..1], 7, 4, false, passes, true, true, tune, LONG), None);
+                assert_eq!(lent_choice(&waits[..1], 7, 4, false, passes, true, Some(split_heads(&waits[..1])), tune, LONG), None);
             }
         }
     }
@@ -1444,7 +2011,7 @@ mod tests {
                     ring.takes(&[(1, 100), (14, us), (3, 200)]);
                     assert_eq!(ring.take().0, Some(first));
                     let waits = ready(&[100, us, 200]);
-                    assert_eq!(lent_choice(&waits, 5, 3, true, true, true, false, tune, long), Some(usize::from(first == 14)));
+                    assert_eq!(lent_choice(&waits, 5, 3, true, true, true, None, tune, long), Some(usize::from(first == 14)));
                 }
             }
         }
@@ -1738,7 +2305,7 @@ mod tests {
             for (kind, (done, _)) in DONE.into_iter().enumerate() {
                 let (tallies, over) = (&tallies, &over);
                 scope.spawn(move || {
-                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind));
+                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind, 0));
                     over.fetch_add(1, Release);
                 });
             }

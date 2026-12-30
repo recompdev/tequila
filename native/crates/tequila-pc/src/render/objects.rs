@@ -345,7 +345,7 @@ extern "system" fn runs(this: &Queue, count: u32, lists: *const usize) {
         if let Some(list) = unsafe { List::at(lists.add(i).read()) } {
             let orders = list.take();
             if !orders.is_empty() {
-                this.submission.go(this.which, orders);
+                this.submission.go_continued(this.which, orders, count as usize - i - 1);
             }
         }
     }

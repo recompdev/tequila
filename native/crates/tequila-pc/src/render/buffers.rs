@@ -1088,6 +1088,7 @@ impl Buffers {
     /// change, including neighbouring objects and aliases that start earlier.
     #[inline]
     pub(crate) fn invalidate(&self, address: u64, len: u64) {
+        self.space.lasting_writer(address, len);
         if let Some(shadows) = &self.space.shadows {
             shadows.invalidate(address, len);
         }
@@ -1102,7 +1103,7 @@ impl Buffers {
     /// the window, including bytes after an arena allocation.
     #[inline]
     pub(super) fn root_uav(&self, address: u64) {
-        if address != 0 && self.has_shadows() {
+        if address != 0 && (self.has_shadows() || self.space.tracks_lasting()) {
             self.invalidate(address, self.space.room(address));
         }
     }

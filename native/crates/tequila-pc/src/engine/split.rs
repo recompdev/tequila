@@ -634,6 +634,16 @@ static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
 static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
 static WEIGHT_REVISION: CacheLine<AtomicU64> = CacheLine(AtomicU64::new(0));
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
+
+/// The segment bound excludes the winner left at the head by our lock hook.
+/// A context loan or an early FIFO pick can replace that winner before pop.
+/// Called only under the title queue lock, before rotating the queue again.
+#[inline]
+pub(super) fn changed_pick() {
+    if SEGMENT_BOUND.load(Ordering::Relaxed) != 0 {
+        SEGMENT_BOUND.store(0, Ordering::Relaxed);
+    }
+}
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
 /// A switch that is on unless explicitly opted out (`0`/`off`/`false`/`no`).
@@ -736,6 +746,13 @@ impl LightingOrder {
 
     fn is_consumer(&self, phase: usize) -> bool {
         (self.before_b && phase == PART_B_PHASE.addr()) || (self.before_c && phase == PART_C_PHASE.addr())
+    }
+
+    fn loan_pick(&self, consumer: usize, mut eligible: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
+        if self.is_consumer(consumer) && let Some(index) = eligible(self.producer) {
+            return Some(index);
+        }
+        if consumer == PART_C_PHASE.addr() { self.a1.and_then(eligible) } else { None }
     }
 
     /// Returns true only if a ready producer came from outside the hoisted prefix.
@@ -1294,6 +1311,66 @@ fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
     }
 }
 
+/// An early FIFO preference may not displace a lighting/P11 producer or
+/// advance a consumer whose extra dependency isn't visible on the semaphore.
+#[inline]
+pub(super) fn ordinary(phase: usize) -> bool {
+    phase != 0 && phase_seed_kind(phase) == PhaseSeedKind::Normal
+}
+
+/// The three wrappers always enter the original lighting body. Require BOTH
+/// identities when looking up their async capability. A second instance of
+/// the same function in another record must keep the conservative fallback.
+#[inline]
+pub(super) fn light_entry(phase: usize) -> Option<usize> {
+    if phase == PART_A2_PHASE.addr() {
+        Some(lighting_part_a2_entry as *const () as usize)
+    } else if phase == PART_B_PHASE.addr() {
+        Some(lighting_part_b_entry as *const () as usize)
+    } else if phase == PART_C_PHASE.addr() {
+        Some(lighting_part_c_entry as *const () as usize)
+    } else {
+        None
+    }
+}
+
+pub(super) const LIGHT_RVA: usize = 0x015B_4AA0;
+
+/// Reuse the dynamic worker's individual estimates in the context-aware
+/// second pick. The shared job-ID mean includes producer waits and mixes
+/// different roles. Duplicates of the title's unsplit phases retain it.
+#[inline]
+pub(super) fn loan_weight(phase: usize, pid: u32) -> Option<u32> {
+    let kind = phase_seed_kind(phase);
+    let rva = match (pid, kind) {
+        (1, PhaseSeedKind::LightA | PhaseSeedKind::LightA2 | PhaseSeedKind::LightB | PhaseSeedKind::LightC) => LIGHT_RVA,
+        (11, PhaseSeedKind::P11B) if !P11_READY_FAST.load(Ordering::Acquire) => return Some(0),
+        (11, PhaseSeedKind::P11A | PhaseSeedKind::P11B) => 0x0125_8AD0,
+        _ => return None,
+    };
+    Some(recording_weight(kind, matches!(lpt_mode(), LptMode::Dynamic | LptMode::All), pid, rva))
+}
+
+/// Recheck the same producer constraints as worker_pick if the context
+/// scheduler would promote a *different* B or C. Producers already taken
+/// need no special treatment. The caller retains all loan/credit checks.
+#[inline]
+pub(super) fn loan_producer(consumer: usize, eligible: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
+    if consumer != PART_B_PHASE.addr() && consumer != PART_C_PHASE.addr() {
+        return None;
+    }
+    let order = LightingOrder::current(
+        SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+        SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+    )?;
+    order.loan_pick(consumer, eligible)
+}
+
+#[cfg(test)]
+pub(super) fn light_records() -> [usize; 3] {
+    [PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr()]
+}
+
 /// Retires the first `len` buffered wakes and makes each of them, once.
 fn take_wakes(len: &AtomicUsize, events: &[AtomicUsize], mut wake: impl FnMut(usize)) -> usize {
     // Only Render consumes this prefix. Resetting the length already
@@ -1402,7 +1479,7 @@ extern "system" fn lpt_wave_wait(event: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x1784d0` is the byte-verified wait the call named.
     let wait: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + WAVE_WAIT_RVA) };
-    wait(event)
+    super::order::wave_wait(|| wait(event))
 }
 
 /// Replaces `0x43c407a: call 0x5930` (`SetEvent(worker[i].start_event)` on the
@@ -2086,13 +2163,47 @@ static P11_58_RESUME: AtomicUsize = AtomicUsize::new(0);
 static P11_6D_RESUME: AtomicUsize = AtomicUsize::new(0);
 
 // Lightweight optional profiler counters (`LARP_LIGHTING_PROF=1`)
-static LIGHT_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_A_US: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_A2_US: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_B_US: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_C_US: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_B_WAIT_US: AtomicU64 = AtomicU64::new(0);
-static LIGHT_PROF_C_WAIT_US: AtomicU64 = AtomicU64::new(0);
+// Parts complete in any order. Sample elapsed and wait together, using each
+// part's own denominator. An unsplit invocation is not a sample of A1.
+#[derive(Clone, Copy, Default)]
+struct PartTimes {
+    count: u64,
+    elapsed: u64,
+    blocked: u64,
+}
+
+impl PartTimes {
+    const EMPTY: Self = Self { count: 0, elapsed: 0, blocked: 0 };
+
+    fn sample(&mut self, elapsed: u64, blocked: u64) -> Option<(f64, f64)> {
+        self.count += 1;
+        self.elapsed += elapsed;
+        self.blocked += blocked;
+        if self.count < 120 {
+            return None;
+        }
+        let total = std::mem::take(self);
+        let scale = total.count as f64 * 1000.0;
+        Some((total.elapsed as f64 / scale, total.blocked as f64 / scale))
+    }
+}
+
+static LIGHT_TIMES: [Mutex<PartTimes>; 5] = [const { Mutex::new(PartTimes::EMPTY) }; 5];
+
+fn profile_light_part(kind: u8, elapsed: u64) {
+    let (index, label, blocked) = match kind {
+        1 => (0, "partA1", 0),
+        5 => (1, "partA2", 0),
+        2 => (2, "partB", TLS_B_BLOCKED_US.with(Cell::get)),
+        3 => (3, "partC", TLS_C_BLOCKED_US.with(Cell::get)),
+        4 => (4, "unsplit", 0),
+        _ => return,
+    };
+    let report = LIGHT_TIMES[index].lock().unwrap_or_else(|e| e.into_inner()).sample(elapsed, blocked);
+    if let Some((ms, wait)) = report {
+        tracing::info!("LIGHTING_SPLIT_PROF (120 samples): {label}={ms:.3}ms wait={wait:.3}ms");
+    }
+}
 // Part B's reflection passes (`light_at_62eb`): the frames, its waits before
 // them.
 static LIGHT_PROF_REFLECTION_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -2246,15 +2357,8 @@ fn light_wait(role: usize, need: u8, timeout: Option<std::time::Duration>) {
         tracing::warn!(epoch, need, "lighting split: timed out waiting for Part C's producers");
     }
     let elapsed = light_prof_now_us().saturating_sub(start);
-    let (blocked, total) = if role == WAITER_B {
-        (&TLS_B_BLOCKED_US, &LIGHT_PROF_B_WAIT_US)
-    } else {
-        (&TLS_C_BLOCKED_US, &LIGHT_PROF_C_WAIT_US)
-    };
+    let blocked = if role == WAITER_B { &TLS_B_BLOCKED_US } else { &TLS_C_BLOCKED_US };
     blocked.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-    if lighting_prof_enabled() {
-        total.fetch_add(elapsed, Ordering::Relaxed);
-    }
 }
 
 fn light_wait_past_46() {
@@ -2384,7 +2488,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
             return (false, false, false);
         }
 
-        let target_fn = base + 0x015B_4AA0;
+        let target_fn = base + LIGHT_RVA;
         let part_a2_addr = PART_A2_PHASE.addr();
         let part_b_addr = PART_B_PHASE.addr();
         let part_c_addr = PART_C_PHASE.addr();
@@ -3717,28 +3821,8 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             release_split_part(&LIGHT_IN_FLIGHT, light_part);
         }
 
-        if lighting_prof_enabled() && dt >= 1000 {
-            if light_kind == 5 {
-                LIGHT_PROF_A2_US.fetch_add(dt, Ordering::Relaxed);
-            } else if light_kind == 2 {
-                LIGHT_PROF_B_US.fetch_add(dt, Ordering::Relaxed);
-            } else if light_kind == 3 {
-                LIGHT_PROF_C_US.fetch_add(dt, Ordering::Relaxed);
-            } else {
-                LIGHT_PROF_A_US.fetch_add(dt, Ordering::Relaxed);
-                let fr = LIGHT_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                if fr % 120 == 0 {
-                    let a_ms = LIGHT_PROF_A_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let a2_ms = LIGHT_PROF_A2_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let b_ms = LIGHT_PROF_B_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let c_ms = LIGHT_PROF_C_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let wb_ms = LIGHT_PROF_B_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    let wc_ms = LIGHT_PROF_C_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
-                    tracing::info!(
-                        "LIGHTING_SPLIT_PROF (120fr): partA1={a_ms:.2}ms partA2={a2_ms:.2}ms partB={b_ms:.2}ms(wait={wb_ms:.2}ms) partC={c_ms:.2}ms(wait4e={wc_ms:.2}ms)"
-                    );
-                }
-            }
+        if lighting_prof_enabled() && t0 != 0 {
+            profile_light_part(light_kind, dt);
         }
     } else if p11_kind != 0 {
         TLS_P11_ROLE.with(|c| c.set(0));
@@ -4091,6 +4175,25 @@ unsafe fn install_sites(base: usize, sites: &[(CallSitePatch, SiteHook)]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_profile_includes_short_jobs_and_counts_each_part_separately() {
+        let mut a = PartTimes::default();
+        let mut b = PartTimes::default();
+        for i in 0..119 {
+            assert_eq!(a.sample(250, 0), None);
+            if i % 2 == 0 {
+                assert_eq!(b.sample(500, 100), None);
+            }
+        }
+        assert_eq!(a.sample(250, 0), Some((0.25, 0.0)));
+        assert_eq!((a.count, a.elapsed, a.blocked), (0, 0, 0));
+        assert_eq!(b.count, 60);
+        for _ in 0..59 {
+            assert_eq!(b.sample(1500, 300), None);
+        }
+        assert_eq!(b.sample(1500, 300), Some((1.0, 0.2)));
+    }
 
     #[test]
     fn lighting_defaults_to_six_or_more_discrete_lending_workers_and_honours_overrides() {
@@ -4774,6 +4877,25 @@ mod tests {
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
         assert!(order_lighting_producer(&mut tasks, 10, 22));
         assert_eq!(tasks, [13, 12, 17, 10, 93]);
+    }
+
+    #[test]
+    fn probe_lighting_producers_keep_their_loan_constraints() {
+        let [a2, b, c] = light_records();
+        let a1 = 0x1234;
+        let four = || LightingOrder::new(true, true, a1, true, true, ThreeWaySync::Past46).unwrap();
+        assert_eq!(four().loan_pick(b, Some), Some(a2));
+        assert_eq!(four().loan_pick(c, Some), Some(a2));
+        assert_eq!(four().loan_pick(c, |p| (p == a1).then_some(7)), Some(7));
+        assert_eq!(four().loan_pick(b, |p| (p == a1).then_some(7)), None);
+        assert_eq!(four().loan_pick(c, |_| None), None);
+        assert_eq!(four().pending(true, true).unwrap().loan_pick(c, Some), Some(a1));
+        assert_eq!(four().pending(true, true).unwrap().loan_pick(b, Some), None);
+        let three = LightingOrder::new(true, false, a1, false, false, ThreeWaySync::Past46).unwrap();
+        assert_eq!(three.loan_pick(c, Some), Some(a1));
+        assert_eq!(three.loan_pick(b, Some), None);
+        assert_eq!(loan_weight(0, 1), None);
+        assert_eq!(loan_weight(b, 11), None);
     }
 
     #[test]

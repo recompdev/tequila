@@ -1630,7 +1630,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // (Now without the copies.)
         lists(&mut used);
     }
-    let record = |list: &ID3D12GraphicsCommandList7| {
+    let record = |list: &ID3D12GraphicsCommandList7, mut timing: Option<(&super::clock::Clock, &mut super::recorder::Open)>| {
         let batch = Batch::new(list);
         if let Some(context) = &mut asked.other {
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()].map(|t| t.map(|t| &t.resource));
@@ -1740,7 +1740,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                         asked.rays = Some(feature(ngx, list.as_raw(), request, true)?);
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
-                    tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask))
+                    if let Some((clock, open)) = &mut timing {
+                        clock.mark(open, super::clock::RR_EVAL, || "Ray Reconstruction evaluation".into());
+                    }
+                    let result = tell_guides(f, found, &guides, || make(f, asked.last != Some(true) || raw::begins(), guides.mask));
+                    if let Some((clock, open)) = &mut timing {
+                        let kind = if result.is_ok() { super::clock::RR_TAIL } else { super::clock::ASIDE };
+                        clock.mark(open, kind, || if result.is_ok() { "after RR: sharpen and FG inputs".into() } else { "lists of our own".into() });
+                    }
+                    result
                 })();
                 match made {
                     Ok(()) => {
@@ -1826,7 +1834,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         done = Some(made);
     };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside_marked(&used, record) };
     done_with(&mut asked.used, used);
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);

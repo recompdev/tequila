@@ -348,6 +348,10 @@ impl TwinLists {
 /// What goes out with the next call, and what is told of with the next signal.
 #[derive(Default)]
 struct Going {
+    // At most one extra direct-queue call between presents.
+    prefix_sent: bool,
+    // Profiling only. The first regular direct list after an engine wait.
+    after_word: bool,
     group: Vec<Option<ID3D12CommandList>>,
     batch: Batch,
     /// Graphics copies that run ahead have their own signal, separate from the engine's batch.
@@ -424,6 +428,7 @@ struct Card {
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
+    prefixes: AtomicU64,
     ran: [AtomicU64; CARDS],
     calls: [AtomicU64; CARDS],
     coalesced: AtomicU64,
@@ -546,12 +551,25 @@ impl Submission {
     }
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
+    #[cfg(test)]
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
+        self.go_continued(which, orders, 0)
+    }
+
+    /// `more` is a scheduling hint only. The remaining lists in the same engine
+    /// call may turn out to be empty. It never allows an order to be skipped.
+    pub(super) fn go_continued(&self, which: usize, orders: Vec<Order>, more: usize) {
         let card = &self.cards[which];
+        let probe = if which == 0 { clock::running() } else { None };
+        let taken = probe.map_or(0, |_| clock::stamp());
+        if matches!(orders.first(), Some(Order::Run(_) | Order::Beside(_) | Order::Late(_) | Order::Alone(_))) {
+            self.mapper.anticipate();
+        }
         // (In front of the lock: these go when that is free again. What the queue is given stays under it, for the lock's order is the queue's.)
         let mut touched = TOUCHED.take();
         let mut orders = orders.into_iter();
         let mut g = lock(&card.going);
+        let acquired = probe.map_or(0, |_| clock::stamp());
         // Only examine an idle compute queue. Notes land on the CPU and a wait
         // decides below whether it needs a new completion point.
         if g.idle_since.is_some() && orders.as_slice().iter().any(|o| !self.coalesce || !matches!(o, Order::Wait { .. } | Order::Note { .. })) {
@@ -618,9 +636,28 @@ impl Submission {
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
+                            if std::mem::take(&mut g.after_word) && !g.end && let Some(clock) = clock::running() {
+                                clock.following_word(open.number);
+                            }
+                            if let Some(clock) = probe && !open.marks.is_empty() {
+                                clock.grouped(open.number, taken, acquired);
+                            }
                             g.group.push(Some(list.take(open.list)));
                             g.batch.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
+                            // Send only a complete prefix, never an open split. Keep
+                            // all ownership in batch until the original signal. A
+                            // word or a wait immediately following already flushes.
+                            if self.options.prefix && which == 0 && !g.prefix_sent && !g.end
+                                && g.led.is_none() && g.beside == 0 && g.late.is_empty()
+                                && g.ahead.ran.is_empty() && g.group.len() >= 4
+                                && (orders.len() == 0 && more >= 4
+                                    || matches!(orders.as_slice(), [Order::Run(_), Order::Run(_), Order::Run(_), Order::Run(_), ..]))
+                            {
+                                g.prefix_sent = true;
+                                self.counts.prefixes.fetch_add(1, Relaxed);
+                                self.flush_group(which, &mut g, true);
+                            }
                         }
                         _ => {
                             without = open.name;
@@ -643,6 +680,7 @@ impl Submission {
                     if self.signals.wait(&card.queue, also, address, value, one) {
                         g.idle_since = None;
                     }
+                    g.after_word = which == 0 && !g.end && clock::running().is_some();
                 }
                 Order::Write { address, value } => {
                     if which == 0 {
@@ -746,9 +784,9 @@ impl Submission {
         drop(end);
         labels::went("beside", BESIDE, open.name, n);
         b.group.push(Some(list.take(open.list)));
+        b.batch.ran.push((open.number, open.marks));
         self.flush(BESIDE, &mut b);
         self.counts.ran[BESIDE].fetch_add(1, Relaxed);
-        b.batch.ran.push((open.number, open.marks));
         card.enqueue(&mut b.batch, Landing { n, ..Default::default() }, self.options.reuse);
         card.signal(n, self.options.idle_fences);
         g.beside = n;
@@ -817,9 +855,9 @@ impl Submission {
         }
         labels::went("alone", ALONE, open.name, n);
         a.group.push(Some(list.take(open.list)));
+        a.batch.ran.push((open.number, open.marks));
         self.flush(ALONE, &mut a);
         self.counts.ran[ALONE].fetch_add(1, Relaxed);
-        a.batch.ran.push((open.number, open.marks));
         card.enqueue(&mut a.batch, Landing { n, ..Default::default() }, self.options.reuse);
         card.signal(n, self.options.idle_fences);
         // SAFETY: as above.
@@ -875,14 +913,23 @@ impl Submission {
             g.group.push(Some(list.take(open.list)));
             g.ahead.ran.push((open.number, open.marks));
         }
-        let _ = self.mapper.before(&card.queue);
+        if self.mapper.before(&card.queue).unwrap_or(false)
+            && let Some(clock) = clock::running()
+            && let Some((number, _)) = g.ahead.ran.iter().find(|(_, marks)| !marks.is_empty())
+        {
+            clock.following_mapping(*number);
+        }
+        let lists = g.group.len();
+        if let Some(clock) = clock::running() {
+            clock.resolve_direct(&mut g.group, &mut g.ahead.ran);
+        }
         // SAFETY: closed graphics lists kept until this signal lands.
         unsafe { card.queue.ExecuteCommandLists(&g.group) };
         card.enqueue(&mut g.ahead, Landing { n, ..Default::default() }, self.options.reuse);
         card.signal(n, self.options.idle_fences);
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { self.cards[LAST].queue.Wait(&card.done, n) };
-        self.counts.ran[0].fetch_add(g.group.len() as u64, Relaxed);
+        self.counts.ran[0].fetch_add(lists as u64, Relaxed);
         g.group.clear();
         self.counts.calls[0].fetch_add(1, Relaxed);
     }
@@ -1040,6 +1087,7 @@ impl Submission {
     /// The engine's queue goes on behind the end that was begun, as if there had been one queue. Without one: this frame had no such end.
     pub(super) fn goes_on(&self) {
         let mut g = lock(&self.cards[0].going);
+        g.prefix_sent = false;
         if g.end {
             return self.rejoin(&mut g);
         }
@@ -1131,6 +1179,10 @@ impl Submission {
     }
 
     fn flush(&self, which: usize, g: &mut Going) {
+        self.flush_group(which, g, false);
+    }
+
+    fn flush_group(&self, which: usize, g: &mut Going, prefix: bool) {
         if !g.copies.is_empty() {
             self.send_copies(g, None);
         }
@@ -1140,12 +1192,32 @@ impl Submission {
         let queue = &self.cards[if which == 0 && g.end { LAST } else { which }].queue;
         let began = Instant::now();
         let _held = slow::Held::now();
+        let probe = if which == 0 && !g.end { clock::running() } else { None };
         // (If that fails the device is gone, and the next call says it.)
-        let _ = self.mapper.before(queue);
+        if self.mapper.before(queue).unwrap_or(false) && which == 0 && !g.end
+            && let Some(clock) = clock::running()
+            && let Some(first) = g.batch.ran.len().checked_sub(g.group.len())
+            && let Some((number, _)) = g.batch.ran[first..].iter().find(|(_, marks)| !marks.is_empty())
+        {
+            clock.following_mapping(*number);
+        }
+        let mapped = probe.map_or(0, |_| clock::stamp());
+        // Keep profiler lists out of the engine's batch indices, labels and
+        // counters. Even the direct queue for the end of a frame uses these
+        // same fences. Compute lists resolve inline unless recorded as direct.
+        let lists = g.group.len();
+        if (which == 0 || which == LAST || self.dispatch_type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+            && let Some(clock) = clock::running()
+        {
+            clock.resolve_direct(&mut g.group, &mut g.batch.ran);
+        }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        if let Some(clock) = probe && let Some(first) = g.batch.ran.len().checked_sub(lists) {
+            clock.flushed(&g.batch.ran[first..], super::tickhold::us(began), mapped, clock::stamp(), prefix);
+        }
         if labels::on() {
-            labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
+            labels::went("called", which, began.elapsed().as_micros() as u64, lists as u64);
         }
         g.group.clear();
         let elapsed = began.elapsed();
@@ -1501,7 +1573,7 @@ impl Submission {
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} torn from the one they go on from; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all; {} times all but the end of a frame was through first; {} adjacent copies combined; \
-             {} empty compute batches shared a signal; compute calls at wait+write+send+signal: {}",
+             {} empty compute batches shared a signal; compute calls at wait+write+send+signal: {}; early_prefixes={}",
             all(&c.ran),
             all(&c.calls),
             n(&c.joined),
@@ -1526,6 +1598,7 @@ impl Submission {
             n(&c.coalesced),
             n(&c.shared_signals),
             all(&c.compute_flushes),
+            n(&c.prefixes),
         )
     }
 }
@@ -1583,6 +1656,9 @@ impl Lists for Submission {
     }
 
     fn send(&self, open: Open, token: usize) {
+        if !open.marks.is_empty() && let Some(clock) = clock::running() {
+            clock.posted(open.number);
+        }
         // SAFETY: the list a context of the engine's has open.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
@@ -1730,6 +1806,9 @@ struct Signals {
     waits: AtomicU64,
     completed_waits: AtomicU64,
     ordered_waits: AtomicU64,
+    sample_waits: bool,
+    observed_ready: AtomicU64,
+    observed_pending: AtomicU64,
     writes: AtomicU64,
     told: AtomicU64,
     /// Waits for words nobody was seen to write; writes of less than was there; words whose memory was gone.
@@ -1756,6 +1835,9 @@ impl Signals {
             waits: AtomicU64::new(0),
             completed_waits: AtomicU64::new(0),
             ordered_waits: AtomicU64::new(0),
+            sample_waits: super::screen::on("LARP_PC_QUEUE_METRICS"),
+            observed_ready: AtomicU64::new(0),
+            observed_pending: AtomicU64::new(0),
             writes: AtomicU64::new(0),
             told: AtomicU64::new(0),
             strange: AtomicU64::new(0),
@@ -1842,11 +1924,18 @@ impl Signals {
                 continue;
             }
             // SAFETY: a plain query. Never count device removal as completion.
-            let complete = self.opt2 && stable && {
+            let may_skip = self.opt2 && stable;
+            let satisfied = (may_skip || self.sample_waits) && {
                 let done = unsafe { fence.GetCompletedValue() };
+                if self.sample_waits && done != u64::MAX {
+                    // This is the CPU's observation at submission, not the
+                    // duration of a GPU stall. A rewinding fence still waits.
+                    let samples = if done >= value { &self.observed_ready } else { &self.observed_pending };
+                    samples.fetch_add(1, Relaxed);
+                }
                 done != u64::MAX && done >= value
             };
-            if complete {
+            if may_skip && satisfied {
                 self.completed_waits.fetch_add(1, Relaxed);
                 // A new GPU dependency can be complete before look() has copied
                 // its word to memory. Don't attach it to an older landing that
@@ -1968,7 +2057,7 @@ impl Signals {
         let known = lock(&self.all).len();
         format!(
             "{known} words between the queues: {} waits, {} writes of the card's, {} of the processor's; {} waits for one nobody was seen to write, {} \
-             writes of less than was there, {} words whose memory was gone; {} waits already complete; {} waits already ordered",
+             writes of less than was there, {} words whose memory was gone; {} waits already complete; {} waits already ordered; at enqueue ready={} pending={}",
             n(&self.waits),
             n(&self.writes),
             n(&self.told),
@@ -1977,6 +2066,7 @@ impl Signals {
             n(&self.gone),
             n(&self.completed_waits),
             n(&self.ordered_waits),
+            n(&self.observed_ready), n(&self.observed_pending),
         )
     }
 }

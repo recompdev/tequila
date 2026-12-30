@@ -720,6 +720,7 @@ impl Renderer {
                 if trace {
                     counts.bench_hits.fetch_add(1, Relaxed);
                 }
+                self.rays.counts.bench_reused.fetch_add(1, Relaxed);
                 return Ok(bench);
             }
         }
@@ -727,11 +728,16 @@ impl Renderer {
             counts.bench_misses.fetch_add(1, Relaxed);
         }
         let bytes = bytes.next_power_of_two().max(BENCH);
+        let start = Instant::now();
         let buffer = rays::own_buffer(&self.device, bytes)?;
         if trace {
             counts.bench_allocated.fetch_add(1, Relaxed);
             counts.bench_allocated_bytes.fetch_add(bytes, Relaxed);
         }
+        let us = start.elapsed().as_micros() as u64;
+        self.rays.counts.bench_new.fetch_add(1, Relaxed);
+        self.rays.counts.bench_us.fetch_add(us, Relaxed);
+        self.rays.counts.bench_peak_us.fetch_max(us, Relaxed);
         // SAFETY: a plain query.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
         Ok(Bench { buffer, va, bytes, used: 0 })

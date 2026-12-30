@@ -161,6 +161,7 @@ struct Way {
     /// When its tick began, and had it ready for the render thread (0: did
     /// not say).
     began: i64,
+    driver: (i64, i64),
     built: i64,
     /// When the render thread took it.
     taken: i64,
@@ -219,6 +220,7 @@ impl Hitches {
 #[derive(Clone, Copy)]
 struct Flown {
     number: u64,
+    sent: i64,
     /// When the card was done with it.
     done: i64,
     /// By how much it was sent before the card was done with the one ahead.
@@ -227,6 +229,7 @@ struct Flown {
 
 #[derive(Default)]
 struct Hold {
+    mfg: MfgWindow,
     ways: VecDeque<Way>,
     flown: VecDeque<Flown>,
     /// How long before the card is free each of the last frames had to
@@ -319,6 +322,8 @@ struct Counts {
     pressed: u32,
     dry: u32,
     dry_us: i64,
+    phases: [i64; 5],
+    driver_overlap: i64,
     /// The sum of every frame's least slack.
     slack_us: i64,
     /// From the ticks' beginnings to the card being done with their frames.
@@ -784,7 +789,7 @@ impl Hold {
         // not before it was sent.
         let ahead = if self.free == 0 { sent } else { self.free };
         self.free = now;
-        keep(&mut self.flown, Flown { number, done: now, slack: ahead - sent }, FLIGHTS);
+        keep(&mut self.flown, Flown { number, sent, done: now, slack: ahead - sent }, FLIGHTS);
         self.finish();
     }
 
@@ -799,6 +804,12 @@ impl Hold {
             let least = self.flown.iter().take(end + 1).map(|f| f.slack).min();
             let dry: i64 = self.flown.iter().take(end + 1).map(|f| (-f.slack).max(0)).sum();
             let ahead = self.last;
+            let mut gaps = GapTimes::default();
+            if dry > 0 {
+                for f in self.flown.iter().take(end + 1).filter(|f| f.slack < 0) {
+                    gaps.add(&way, f.sent + f.slack, f.sent);
+                }
+            }
             self.flown.drain(..=end);
             self.last = Some(way);
             let (Some(least), Some(ahead)) = (least, ahead) else { continue };
@@ -838,9 +849,57 @@ impl Hold {
             if least < 0 {
                 c.dry += 1;
                 c.dry_us += dry;
+                for (sum, us) in c.phases.iter_mut().zip(gaps.phases) {
+                    *sum += us;
+                }
+                c.driver_overlap += gaps.driver_overlap;
             }
         }
     }
+}
+
+/// Partition estimated direct queue starvation by CPU milestones. These are
+/// overlaps, not causal attributions. Other queues may still have work.
+#[derive(Default)]
+struct GapTimes {
+    phases: [i64; 5],
+    driver_overlap: i64,
+}
+
+impl GapTimes {
+    fn add(&mut self, w: &Way, start: i64, end: i64) {
+        let overlap = |lo: i64, hi: i64| (end.min(hi) - start.max(lo)).max(0);
+        self.driver_overlap += overlap(w.driver.0, w.driver.1);
+        self.phases[0] += (end.min(w.began) - start).max(0);
+        if w.built == 0 || w.built < w.began {
+            self.phases[4] += (end - start.max(w.began)).max(0);
+            return;
+        }
+        self.phases[1] += overlap(w.began, w.built);
+        if w.taken == 0 || w.taken < w.built {
+            self.phases[4] += (end - start.max(w.built)).max(0);
+            return;
+        }
+        self.phases[2] += overlap(w.built, w.taken);
+        self.phases[3] += (end - start.max(w.taken)).max(0);
+    }
+}
+
+#[test]
+fn queue_gap_phases_conserve_time() {
+    let mut w = Way { began: 20, built: 35, taken: 40, driver: (8, 19), ..Way::default() };
+    for (taken, expected) in [(40, [10, 15, 5, 6, 0]), (0, [10, 15, 0, 0, 11]), (32, [10, 15, 0, 0, 11])] {
+        w.taken = taken;
+        let mut gaps = GapTimes::default();
+        gaps.add(&w, 10, 24);
+        gaps.add(&w, 24, 46);
+        assert_eq!(gaps.phases, expected);
+        assert_eq!(gaps.driver_overlap, 9);
+    }
+    w.built = 0;
+    let mut gaps = GapTimes::default();
+    gaps.add(&w, 18, 30);
+    assert_eq!(gaps.phases, [2, 0, 0, 0, 10]);
 }
 
 /// `LARP_TICK_HOLD_TIMES=<file>`: a line there for every frame the card is done
@@ -885,7 +944,7 @@ fn origin() -> Instant {
     *ORIGIN.get_or_init(Instant::now)
 }
 
-fn us(at: Instant) -> i64 {
+pub(super) fn us(at: Instant) -> i64 {
     // One more, so that no time is 0.
     at.saturating_duration_since(origin()).as_micros() as i64 + 1
 }
@@ -974,12 +1033,11 @@ fn window_focused() -> bool {
     pid == std::process::id()
 }
 
-/// Whether the ticks are the world's: neither a loading screen's nor the front
-/// end's, nor while another program's window is in front.
-fn of_the_world() -> bool {
+/// Whether the hold counts these ticks as the world's. The loading-screen
+/// override does not make them eligible for the native DLSS window.
+fn of_the_world(in_world: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING"))
-        || super::frames::world_drawn() && !tequila_input::on_loading_screen() && window_focused()
+    !*ON.get_or_init(|| by_default("LARP_TICK_HOLD_LOADING")) || in_world
 }
 
 /// How long the hold gives up for the `n`th time (from 0).
@@ -1033,6 +1091,50 @@ pub(super) fn useful() -> bool {
     }
 }
 
+/// The legacy usefulness sample spans menus and generation mode changes.
+/// Require a fresh window in the world before borrowing native DLSS 3x.
+#[derive(Default)]
+struct MfgWindow {
+    samples: u32,
+    long: u32,
+    ready: bool,
+}
+
+impl MfgWindow {
+    fn observe(&mut self, eligible: bool, held: i64) -> bool {
+        if !eligible {
+            *self = Self::default();
+            return false;
+        }
+        let (needed, least) = if self.ready { KEEPS } else { TAKES };
+        self.samples += 1;
+        self.long += u32::from(held >= least);
+        if self.samples == LOOKS {
+            self.ready = self.long >= needed;
+            self.samples = 0;
+            self.long = 0;
+        }
+        self.ready
+    }
+}
+
+#[test]
+fn feed_mfg_needs_fresh_headroom_after_menu_or_mode_change() {
+    let mut m = MfgWindow::default();
+    assert!((1..LOOKS).all(|_| !m.observe(true, 10_000)));
+    assert!(!m.observe(false, 10_000));
+    assert!((1..LOOKS).all(|_| !m.observe(true, 10_000)));
+    assert!(m.observe(true, 10_000));
+    assert!((1..LOOKS).all(|_| m.observe(true, 0)));
+    assert!(!m.observe(true, 0));
+}
+
+static MFG_READY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn mfg_ready() -> bool {
+    MFG_READY.load(Relaxed) && USEFUL.load(Relaxed) && useful()
+}
+
 /// The refresh of the screen the title is on, with V-Sync on.
 pub(super) fn synced_to(refresh: Option<Duration>) {
     REFRESH_US.store(refresh.map_or(0, |r| r.as_micros().try_into().unwrap_or(0)), Relaxed);
@@ -1052,7 +1154,9 @@ pub(super) fn roomy() -> bool {
 pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     let ready = Instant::now();
     let before = us(ready);
-    let world = of_the_world();
+    let focused = window_focused();
+    let in_world = focused && super::frames::world_drawn() && !tequila_input::on_loading_screen();
+    let world = of_the_world(in_world);
     if RESTS.lock().unwrap_or_else(PoisonError::into_inner).seen(world) {
         hold().stuck = 0;
         if REST_UNTIL.swap(0, Relaxed) > now_ms() {
@@ -1061,14 +1165,16 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     }
     static TRANSITIONS: OnceLock<bool> = OnceLock::new();
     let transitions = *TRANSITIONS.get_or_init(|| by_default("LARP_PC_TICKHOLD_TRANSITIONS"));
-    let each = super::generate::wanted().unwrap_or(0);
+    let requested = super::generate::asked();
+    let each = super::generate::wanted_by(requested).unwrap_or(0);
+    let feed = super::dlss_inputs::native_feed();
+    let eligible = in_world && each == 2 && requested.1 == super::generate::Generator::Dlss;
     let mut state = hold();
     if transitions {
         state.cadence(each, super::vblanks::frame_us());
     } else {
         state.generated(each);
     }
-    let focused = window_focused();
     let at = if keep {
         // (With XeMFG the driver would not do better, but far worse: `reflex::xemfg`.)
         if focused && state.stuck() && !super::reflex::xemfg() {
@@ -1089,6 +1195,9 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     let held = if at.is_some() { now - before } else { 0 };
     let look = if keep { held } else { state.would(frame, before - slept as i64) };
     USEFUL.store(state.useful(look), Relaxed);
+    if feed {
+        MFG_READY.store(state.mfg.observe(eligible, look), Relaxed);
+    }
     LENDS.store(state.lend.tick(look), Relaxed);
     state.began(frame, now, held);
     if each == 1 && focused && world && state.halved(held) {
@@ -1096,6 +1205,7 @@ pub(super) fn tick(frame: u64, keep: bool, slept: u64) -> u64 {
     }
     if let Some(way) = state.ways.back_mut().filter(|way| way.frame == frame) {
         way.slept = slept as i64;
+        way.driver = (before - slept as i64, before);
     }
     let refresh = REFRESH_US.load(Relaxed);
     if refresh != 0 {
@@ -1248,6 +1358,9 @@ pub(super) fn line() -> Option<String> {
     let ms = |us: i64, n: u32| us as f64 / 1e3 / f64::from(n.max(1));
     let (motion, card): (Vec<_>, Vec<_>) = strays.into_iter().unzip();
     let ([motion, motion95], [card, card95]) = (spread(motion), spread(card));
+    let [before_tick, simulation, ready, render, unknown] = c.phases.map(|us| ms(us, c.frames));
+    let driver = ms(c.driver_overlap, c.frames);
+    tracing::info!("native_queue_gap frames={} ms_per_frame before_tick={before_tick:.4} simulation={simulation:.4} ready={ready:.4} after_take={render:.4} unknown={unknown:.4} reflex_overlap={driver:.4}", c.frames);
     Some(format!(
         "tick hold since the last line: {} of {} ticks held, {:.1} ms each, the longest {:.1} ms; {} frames, {} behind a present that \
          stood, from the tick to the card being done {:.1} ms each; the most urgent submission early by {:.1} ms on average; the card without work in {} frames, \

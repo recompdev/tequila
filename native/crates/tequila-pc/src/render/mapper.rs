@@ -189,7 +189,15 @@ pub(crate) struct Mapper {
     stream: bool,
     /// A successful queue Wait orders all later submissions to that same queue. Keep the COM reference
     /// with its high-water mark so a new queue at a recycled address cannot inherit it.
-    ordered: [OnceLock<(ID3D12CommandQueue, AtomicU64)>; 4],
+    ordered: [OnceLock<(ID3D12CommandQueue, AtomicU64)>; super::submit::CARDS],
+    fast: bool,
+    /// Highest generation published by either producer. This is not a
+    /// completed fence. Only completed or ordered can satisfy it.
+    requested: AtomicU64,
+    metrics: bool,
+    early: AtomicU64,
+    hot: AtomicU64,
+    unsignalled: AtomicU64,
     completed: AtomicU64,
     repeated: AtomicU64,
     /// Somebody is in [`Mapper::work`].
@@ -320,6 +328,12 @@ impl Mapper {
             sources: Mutex::default(),
             stream: super::files::stream_opt(),
             ordered: Default::default(),
+            fast: super::screen::on("LARP_PC_NATIVE_FAST") && super::files::stream_opt(),
+            requested: AtomicU64::new(0),
+            metrics: super::screen::on("LARP_PC_QUEUE_METRICS"),
+            early: AtomicU64::new(0),
+            hot: AtomicU64::new(0),
+            unsignalled: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             repeated: AtomicU64::new(0),
             told: AtomicU64::new(0),
@@ -343,6 +357,23 @@ impl Mapper {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Publish every kind of batch before releasing the producer lock. A
+    /// grouped mapping can be the only work for this fence. Leaving requested
+    /// at the previous value would let before() skip the mapping entirely.
+    #[inline]
+    fn publish(&self, mut p: MutexGuard<'_, Pending>, rows: usize) {
+        debug_assert!(!p.batch.is_empty());
+        self.requested.store(p.value, Release);
+        let asleep = std::mem::take(&mut p.asleep);
+        drop(p);
+        if rows != 0 {
+            self.asked.fetch_add(rows as u64, Relaxed);
+        }
+        if asleep {
+            self.some.notify_one();
+        }
+    }
+
     /// Shows tiles of a heap in a reserved buffer, for lists that are submitted from now on. Without a heap nothing is there: it reads as noughts, and what
     /// is written there is lost.
     pub(super) fn map(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -362,12 +393,7 @@ impl Mapper {
             batch.sources.append(&mut extra);
             batch.rows.extend((first..).zip(rows.iter().copied()));
         }
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        self.asked.fetch_add(rows.len() as u64, Relaxed);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, rows.len());
     }
 
     /// Resolve and retain the entire request before taking pending. No queue can
@@ -396,12 +422,7 @@ impl Mapper {
         let base = p.batch.sources.len();
         p.batch.sources.append(&mut sources);
         p.batch.rows.extend(rows.iter().map(|&(index, row)| (base + index, row)));
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        self.asked.fetch_add(rows.len() as u64, Relaxed);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, rows.len());
         Ok(())
     }
 
@@ -427,11 +448,7 @@ impl Mapper {
             }
             p.batch.copies.push(c);
         }
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, 0);
     }
 
     /// Fence value behind all mappings and copies requested so far.
@@ -659,18 +676,46 @@ impl Mapper {
         Ok(n)
     }
 
-    /// Lists sent to `queue` from now on find all memory that was asked for before.
-    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// End the 200 us gathering window before preparing the command lists.
+    /// This hint never waits, seals a batch or replaces the final check.
+    pub(super) fn anticipate(&self) {
+        if !self.fast || !self.works.load(Acquire) || self.requested.load(Acquire) <= self.told.load(Acquire) {
+            return;
+        }
+        let Ok(mut p) = self.pending.try_lock() else { return };
+        if p.wanted || p.batch.is_empty() {
+            return;
+        }
+        p.wanted = true;
+        p.asleep = false;
+        drop(p);
+        self.some.notify_one();
+        if self.metrics {
+            self.early.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// True exactly when this invocation enqueued a mapping Wait. The
+    /// acquire pairs with publication under pending, including copy-only
+    /// batches. A producer in progress may linearize after the check just
+    /// as it could acquire pending immediately after hurried returned.
+    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
+        if self.fast && self.completed.load(Acquire) >= self.requested.load(Acquire) {
+            if self.metrics {
+                self.hot.fetch_add(1, Relaxed);
+            }
+            return Ok(false);
+        }
         let n = self.hurried()?;
         if self.stream && self.completed.load(Relaxed) >= n {
-            return Ok(());
+            return Ok(false);
         }
         let done = self.done();
         if done >= n {
             if self.stream {
                 self.completed.fetch_max(done, Relaxed);
             }
-            return Ok(());
+            return Ok(false);
         }
         // Bounded to the regular queues. Any others still wait normally. Racing callers may both wait,
         // but none can observe an order until the driver's Wait has succeeded on this exact queue.
@@ -684,7 +729,10 @@ impl Mapper {
         };
         if ordered.is_some_and(|v| v.load(Acquire) >= n) {
             self.repeated.fetch_add(1, Relaxed);
-            return Ok(());
+            return Ok(false);
+        }
+        if self.metrics && self.told.load(Acquire) < n {
+            self.unsignalled.fetch_add(1, Relaxed);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
@@ -693,7 +741,7 @@ impl Mapper {
         if let Some(value) = ordered {
             value.fetch_max(n, Release);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn line(&self) -> String {
@@ -701,6 +749,10 @@ impl Mapper {
         let mut line = format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits));
         if n(&self.copied) != 0 {
             line.push_str(&format!("; {} copies to the card with {} MiB", n(&self.copied), n(&self.copied_bytes) >> 20));
+        }
+        if self.metrics {
+            line.push_str(&format!("; map_fast={} anticipations={} hot_completed={} waits_before_signal={}",
+                self.fast, n(&self.early), n(&self.hot), n(&self.unsignalled)));
         }
         format!(
             "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={} space_opt={}",
@@ -882,6 +934,7 @@ pub(super) mod tests {
         let bytes = |at, len| Bytes { from: from.clone(), to: to.clone(), at, len };
         m.copy([bytes(0, 0)]);
         assert_eq!(m.sent(), 0);
+        assert_eq!(m.requested.load(Acquire), 0);
         m.copy([bytes(1, 3), bytes(4, 4), bytes(9, 1)]);
         assert_eq!(m.pending().batch.copies.len(), 2);
         assert_eq!(m.sent(), 1);
@@ -898,7 +951,12 @@ pub(super) mod tests {
         m.copy([bytes(8, 1)]);
         let signal = m.sent();
         assert_eq!(signal, 2);
-        m.before(&gpu.queue).unwrap();
+        assert_eq!(m.requested.load(Acquire), signal);
+        m.anticipate();
+        if m.fast {
+            assert!(m.pending().wanted);
+        }
+        assert!(m.before(&gpu.queue).unwrap());
         assert!(m.pending().wanted);
         assert!(m.done() < signal);
         drop(telling);
@@ -910,6 +968,14 @@ pub(super) mod tests {
         }
         worker.join().unwrap();
         m.settle();
+        assert!(!m.before(&gpu.queue).unwrap());
+        if m.fast {
+            // A completed generation must be usable without taking the
+            // producer lock. A new copy subsequently invalidates this path.
+            let _guard = m.pending();
+            assert_eq!(m.completed.load(Acquire), signal);
+            assert!(!m.before(&gpu.queue).unwrap());
+        }
         assert!(m.telling.lock().unwrap().copier.under_way.is_empty());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
@@ -1047,6 +1113,13 @@ pub(super) mod tests {
         }
         m.settle();
         assert_eq!([24, 25, 26].map(seen), [5, 2, 4]);
+        // A grouped update on its own must invalidate the completed fast
+        // path. No preceding map() or following settle() may do it for us.
+        let previous = m.sent();
+        let groups = [[row(24, 0, 1)], [row(25, 9, 1)]];
+        m.map_groups(2, groups.into_iter().map(|rows| Ok((&buffer, &heap, rows.into_iter())))).unwrap();
+        assert_eq!(m.requested.load(Acquire), previous + 1);
+        assert_eq!([24, 25].map(seen), [1, 5]);
         // A thread that does nothing else takes it there soon.
         let worker = m.clone();
         let worker = std::thread::spawn(move || worker.work());

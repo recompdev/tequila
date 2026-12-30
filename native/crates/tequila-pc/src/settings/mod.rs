@@ -2196,9 +2196,17 @@ mod tests {
                 assert_eq!(o.value(), wants, "{name}: {key} = {value}");
                 let goes = match o.def.target {
                     Target::Field { at, .. } => {
-                        // (Whatever the engine has there by itself, the preset's value is not held back.)
+                        // The stored value above must always match the launcher.
+                        // Only the queue boost profile reads "off" as "automatic"
+                        // at runtime. Check that against the actual automatic path.
+                        let queue_auto = key == "async_compute_enabled" && value == "off"
+                            && std::env::var("LARP_PC_QUEUE_BOOST").is_ok_and(|s| s.trim() == "1");
                         for own in [0.0, 1.0, 3.0] {
-                            assert!(wants.is_none() || counts(o.def.key, wants, own, None) == wants, "{name}: {key} = {value} is held back");
+                            if queue_auto {
+                                assert_eq!(counts(o.def.key, wants, own, None), counts(o.def.key, None, own, None), "{name}: {key} must follow automatic");
+                            } else {
+                                assert!(wants.is_none() || counts(o.def.key, wants, own, None) == wants, "{name}: {key} = {value} is held back");
+                            }
                         }
                         format!("the engine's settings, {at:#x}")
                     }

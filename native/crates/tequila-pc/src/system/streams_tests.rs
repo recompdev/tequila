@@ -3,7 +3,119 @@ use super::*;
 
 fn count(stream: *mut Stream) -> (u32, bool) {
     // SAFETY: a stream of the test's.
-    unsafe { ((*stream).count, (*stream).handed_in) }
+    unsafe { ((*stream).count.load(Relaxed), (*stream).handed_in.load(Acquire)) }
+}
+
+#[test]
+fn early_wait_is_signalled_for_empty_and_reused_streams() {
+    threads();
+    let s = make(0, 0x100, 0, 2, 1);
+    let address = s as usize;
+    let source = [0xabu8; 64];
+    let mut out = [0u8; 64];
+    let piece = word(2, Piece { stored: 64, step: 64, bytes: 64, packed: false });
+    for pass in 0..16 {
+        if pass != 0 {
+            // A poll leaves handed_in true. The waiter must wait for the new
+            // batch instead of consuming the old publication.
+            hand_in(0, s);
+            assert_eq!(done(0, s), 1);
+            out.fill(0);
+            read(0, s, source.as_ptr() as usize, 0, out.as_mut_ptr() as usize, 0, piece, 2);
+            assert_eq!(done(0, s), 0);
+        }
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(move || wait(0, address as *mut Stream));
+            let limit = Instant::now() + std::time::Duration::from_secs(5);
+            // SAFETY: the stream stays alive until both threads have returned.
+            let stream = unsafe { stream(s) };
+            while stream.pending().waiters == 0 && !waiter.is_finished() && Instant::now() < limit {
+                std::thread::yield_now();
+            }
+            let parked = stream.pending().waiters;
+            hand_in(0, s);
+            assert_eq!(waiter.join().unwrap(), 1);
+            assert_eq!(parked, 1);
+        });
+        if pass != 0 {
+            assert_eq!(out, source);
+        }
+        assert_eq!(count(s), (0, false));
+    }
+    end(0, s);
+}
+
+/// Alternating control and production waits, with the same empty submission
+/// and acknowledgement in each arm. Measure from just before hand_in until
+/// wait returns. No files, read workers, or game image are needed.
+#[test]
+#[ignore = "isolated Native stream publication benchmark"]
+fn bench_native_handoff() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+    struct Timer;
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            // SAFETY: balances the successful call below.
+            unsafe { timeEndPeriod(1) };
+        }
+    }
+    // SAFETY: same temporary timer resolution as system/threads.rs.
+    assert_eq!(unsafe { timeBeginPeriod(1) }, 0);
+    let _timer = Timer;
+    let s = make(0, 0x100, 0, 2, 1);
+    let address = s as usize;
+    // SAFETY: end follows both actors, which share only the stream's methods.
+    let shared = unsafe { stream(s) };
+    let (wake, start) = sync_channel::<u64>(1);
+    let (stamp, published) = sync_channel(1);
+    let delays = [50u64, 200];
+    let mut samples = delays.map(|_| [Vec::new(), Vec::new()]);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for delay in start {
+                let begin = Instant::now();
+                while begin.elapsed() < Duration::from_micros(delay) {
+                    std::hint::spin_loop();
+                }
+                let sent = Instant::now();
+                hand_in(0, address as *mut Stream);
+                stamp.send(sent).unwrap();
+            }
+        });
+        for pair in 0..270 {
+            for (i, delay) in delays.into_iter().enumerate() {
+                for mode in [pair & 1, 1 - (pair & 1)] {
+                    wake.send(delay).unwrap();
+                    if mode == 0 {
+                        // Keep the old polling cadence with an atomic load.
+                        while !shared.handed_in.load(Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    assert_eq!(wait(0, s), 1);
+                    let end = Instant::now();
+                    let begin = published.recv().unwrap();
+                    assert_eq!(count(s), (0, false));
+                    if pair >= 20 {
+                        samples[i][mode].push(end.duration_since(begin).as_nanos());
+                    }
+                }
+            }
+        }
+        drop(wake);
+    });
+    end(0, s);
+    for (us, modes) in delays.into_iter().zip(samples) {
+        for (name, mut times) in ["sleep1", "native"].into_iter().zip(modes) {
+            times.sort_unstable();
+            let n = times.len();
+            let quantile = |p: usize| times[(p * n).div_ceil(100) - 1] as f64 / 1000.0;
+            println!("handoff delay_us={us} method={name} n={n} p50_us={:.2} p95_us={:.2} p99_us={:.2}", quantile(50), quantile(95), quantile(99));
+        }
+    }
 }
 
 /// Parts of files, as the engine's streaming asks for them: queued, handed in, asked about until they are there.

@@ -446,6 +446,22 @@ struct Shown {
 struct ReadyWrites {
     own: AtomicU64,
     borrowed: AtomicU64,
+    recent_copy: AtomicU64,
+    same_copy: AtomicU64,
+}
+
+// A diagnostic only. This never elides a publication: a changed lender can
+// require another update even if all 32 bytes of the record remained equal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecentCopy {
+    owner: usize,
+    place: u32,
+    address: u64,
+    words: Words,
+}
+
+thread_local! {
+    static RECENT_COPY: std::cell::Cell<Option<RecentCopy>> = const { std::cell::Cell::new(None) };
 }
 
 const WRITERS: usize = 32;
@@ -646,6 +662,7 @@ impl Options {
 /// See the module.
 pub(crate) struct Views {
     options: Options,
+    queue_metrics: bool,
     device: ID3D12Device,
     visible: Visible,
     deferred: Option<Box<Deferred>>,
@@ -905,6 +922,12 @@ impl Views {
         self.options.opt2
     }
 
+    /// Only a recorder's own ring can supply an immutable transient slot.
+    #[inline]
+    pub(super) fn draw_word_slot(slot: u32) -> bool {
+        (RING..SLOTS).contains(&slot)
+    }
+
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
     pub(crate) fn new(
         device: &ID3D12Device,
@@ -929,6 +952,7 @@ impl Views {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let mut v = Views {
             device: device.clone(),
+            queue_metrics: super::screen::on("LARP_PC_QUEUE_METRICS"),
             visible: Visible::new(device)?,
             deferred: None,
             plain: Heap::new(device, kind, SLOTS, false)?,
@@ -1377,6 +1401,8 @@ impl Views {
         let guard = if v.unordered && count != 0 {
             let address = v.address;
             let len = u64::from(count) * element;
+            // The arena has separate lifetime rules from disposable buffer shadows.
+            self.space.lasting_writer(address, len);
             if self.guards.is_none() {
                 self.space.unordered_view(address, len);
                 None
@@ -1686,9 +1712,17 @@ impl Views {
     /// # Safety
     /// As [`Self::read`].
     pub(crate) unsafe fn entry(&self, place: u32, record: u64) {
+        let last = if self.queue_metrics && self.options.optimize { RECENT_COPY.take() } else { None };
         // SAFETY: the caller's.
         let borrowed = unsafe { self.write_entry(place, record) };
         let counts = self.counts.ready_writes(self.options.optimize);
+        if let Some(copy) = last && copy.owner == std::ptr::from_ref(self) as usize && copy.place == place && copy.address == record {
+            counts.recent_copy.fetch_add(1, Relaxed);
+            // SAFETY: the same stable record as write_entry above.
+            if copy.words == unsafe { get::<Words>(record as usize) } {
+                counts.same_copy.fetch_add(1, Relaxed);
+            }
+        }
         if borrowed { &counts.borrowed } else { &counts.own }.fetch_add(1, Relaxed);
     }
 
@@ -2429,23 +2463,55 @@ impl Views {
         if !records::may_be_raw_shader(record) {
             return None;
         }
+        let (v, _) = self.read_srv(record)?;
+        raw_range(v)
+    }
+
+    /// Decode from this call's words, including the object's live turn. For
+    /// object SRVs draw_buffer uses the original memory, so a redirected address
+    /// must keep the original two-step path. Placed SRVs always use title_address.
+    #[inline]
+    fn read_srv(&self, record: &Words) -> Option<(BufferView, bool)> {
         if self.options.lighting && placed_srv(record) {
-            let v = self.placed_buffer(record)?;
-            return raw_range(v);
+            return Some((self.placed_buffer(record)?, true));
         }
-        let (words, memory) = match records::read(&self.shapes, record)? {
+        let (words, memory, placed) = match records::read(&self.shapes, record)? {
             Says::Shader { resource, desc } => match resource.what()? {
-                What::Buffer { address, bytes } => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address),
+                What::Buffer { address, bytes } => (desc.unwrap_or_else(|| whole_buffer(bytes, false)), address, false),
                 What::Texture { .. } => return None,
             },
             Says::Placed { unordered: false, resource, desc } if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
                 let (words, memory) = placed_view(&desc);
-                (*words, memory)
+                (*words, memory, true)
             }
             _ => return None,
         };
-        let v = decode::buffer(&words, false, self.space.title_address(memory)).ok()?;
-        raw_range(v)
+        let address = self.space.title_address(memory);
+        Some((decode::buffer(&words, false, address).ok()?, placed || address == memory))
+    }
+
+    /// The caller immediately materializes this transient cell. A cached SRV
+    /// with identical backing already accounts for the complete byte range.
+    /// Aligned raw reads must still try a short address before taking a slot.
+    #[inline]
+    pub(super) fn draw_snapshot(&self, record: &Words, ring: &mut DrawViews) -> (Option<(u64, u64)>, Option<u32>) {
+        let Some((v, same_address)) = self.read_srv(record) else { return (None, None) };
+        let raw = raw_range(v);
+        if !same_address || v.address >= super::space::SPAN || matches!(v.form, Form::Typed { texel: 12, .. })
+            || raw.is_some_and(|(address, _)| v.shift == 0 || address != self.space.title_address(address))
+        {
+            return (raw, None);
+        }
+        let key = ReadKey::of(&v);
+        let index = key.index(self.options.optimize && self.options.opt2, matches!(ring.recent, Recent::Four(_)));
+        if ring.valid & (1 << index) != 0
+            && let Some(slot) = ring.recent.find(index, key)
+            && self.same_buffer(slot, &v, v.own_bytes())
+        {
+            ring.reused += 1;
+            return (raw, Some(slot));
+        }
+        (raw, None)
     }
 
     /// The bytes a view shows, whatever its kind and format: their address and number. None of a texture.
@@ -3021,7 +3087,13 @@ impl Views {
             tops,
             named,
             self.scenes.shown.load(Relaxed),
-        )
+        ) + &if self.queue_metrics {
+            let recent: u64 = c.ready.iter().map(|w| w.recent_copy.load(Relaxed)).sum();
+            let same: u64 = c.ready.iter().map(|w| w.same_copy.load(Relaxed)).sum();
+            format!("; ready_after_single_copy={recent} same_record_bytes={same}")
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -3183,6 +3255,16 @@ impl Writer {
         unsafe {
             std::ptr::copy(from as *const Words, to as *mut Words, count as usize);
             let first = get::<u64>(self.first);
+            if self.views.queue_metrics && self.views.optimize() {
+                let place = to.wrapping_sub(first) / 32;
+                let copy = (count == 1 && first != 0 && place < u64::from(TITLE)).then(|| RecentCopy {
+                    owner: std::ptr::from_ref(&*self.views) as usize,
+                    place: place as u32,
+                    address: to,
+                    words: get::<Words>(to as usize),
+                });
+                RECENT_COPY.set(copy);
+            }
             if first == 0 {
                 return;
             }
@@ -4073,6 +4155,51 @@ mod tests {
         let writes = u64::from(writes);
         assert_eq!([&v.counts.transient, &v.counts.buffers, &v.counts.reused].map(|n| n.load(Relaxed)), [writes, writes, 11 - writes]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fresh_srv_snapshot_matches_live_object_and_ring_only() {
+        use crate::render::resources::tests::buffer;
+        let Some(gpu) = Gpu::get() else { return };
+        let d = &gpu.device;
+        let space = Arc::new(Space::new(d).unwrap());
+        let textures = Arc::new(Textures::new(d).unwrap());
+        let tables = Arc::new(Mapped::new(d, WORDS + 65536).unwrap());
+        let v = Views::new(d, space.clone(), textures, tables, Files::new(d).unwrap()).unwrap();
+        let mut ring = DrawViews::new();
+        let address = 0x2ff3_0000;
+        space.hold(address, 65536).unwrap();
+        let object = buffer(address, 65536);
+        let name = Name::of(object);
+        let record = |first| {
+            let mut desc = whole_buffer(64, false);
+            desc[4] = first;
+            records::of_object(false, name, Some(&desc), records::NOWHERE).unwrap()
+        };
+        let shifted = record(1);
+        let expected = v.raw_bytes_of(&shifted);
+        assert!(expected.is_some());
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring), (expected, None));
+        // SAFETY: this test owns both the record and the ring.
+        let slot = unsafe { v.draw_slot(&mut ring, shifted.as_ptr() as u64) };
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring), (expected, Some(slot)));
+        assert_eq!(v.draw_snapshot(&record(2), &mut ring).1, None);
+        let aligned = record(0);
+        // SAFETY: this test owns both the record and the ring.
+        unsafe { v.draw_slot(&mut ring, aligned.as_ptr() as u64) };
+        assert_eq!(v.draw_snapshot(&aligned, &mut ring).1, None, "aligned reads still try short addresses");
+        // SAFETY: repopulate the shifted descriptor in either cache mode.
+        let current = unsafe { v.draw_slot(&mut ring, shifted.as_ptr() as u64) };
+        v.va_of[current as usize].store(0, Relaxed);
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring), (expected, None));
+        ring.begin(false);
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring), (expected, None));
+        // SAFETY: a last valid hit before the object goes away.
+        let fresh = unsafe { v.draw_slot(&mut ring, shifted.as_ptr() as u64) };
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring).1, Some(fresh));
+        assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
+        assert_eq!(v.draw_snapshot(&shifted, &mut ring), (None, None), "expired object");
+        space.let_go(address, 65536);
     }
 
     #[test]

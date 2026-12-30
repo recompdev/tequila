@@ -77,7 +77,7 @@ pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> 
     if key == "async_compute_enabled" {
         let on = preferred();
         TOLD.store(on.into(), Relaxed);
-        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), automatic(on, checked_policy()));
+        return async_compute(queue_choice(chosen), crate::engine::threads::expanded(), has_queues(), automatic(on, checked_policy()));
     }
     if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
         // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
@@ -108,6 +108,26 @@ pub(super) fn tex_upgrades_turn() -> bool {
 /// Whether the title computes beside the graphics queue where the player says nothing, and the end of a frame does not run beside the next one
 /// ([`ours`]). It takes the title's own five recording threads, so this also settles how many there are: [`begins_async`].
 const ASYNC_BY_ITSELF: bool = true;
+
+/// Session-only opt-in. The launcher can preset async_compute_enabled=off even with
+/// compute queues available. Treat that preset as automatic throughout this run,
+/// including worker selection before the renderer starts. Keep an explicit on,
+/// all hardware and context guards, and yield to actual end-of-frame overlap.
+fn queue_choice(chosen: Option<f64>) -> Option<f64> {
+    static BOOST: OnceLock<bool> = OnceLock::new();
+    let boost = *BOOST.get_or_init(|| {
+        let enabled = std::env::var("LARP_PC_QUEUE_BOOST").is_ok_and(|s| s.trim() == "1");
+        if enabled {
+            tracing::info!("Native queue boost: treating async_compute_enabled=off as automatic for this session");
+        }
+        enabled
+    });
+    profiled_choice(chosen, boost)
+}
+
+fn profiled_choice(chosen: Option<f64>, boost: bool) -> Option<f64> {
+    chosen.filter(|&value| !boost || value != 0.0)
+}
 
 /// `LARP_PC_ASYNC_POLICY=0` restores the settings-only startup prediction and the old RR preference during play.
 fn checked_policy() -> bool {
@@ -141,7 +161,7 @@ pub(super) fn async_turns() -> bool {
         return false;
     }
     let now = preferred();
-    if !turned(TOLD.swap(now.into(), Relaxed), now) || super::value_of("async_compute_enabled").is_some() {
+    if !turned(TOLD.swap(now.into(), Relaxed), now) || queue_choice(super::value_of("async_compute_enabled")).is_some() {
         return false;
     }
     let waits = async_waits();
@@ -174,7 +194,7 @@ fn at_start(chosen: Option<f64>, queues: bool, by_itself: bool) -> bool {
 /// Whether the title is to begin with asynchronous compute. That is settled together with the number of its recording threads, before it runs: with
 /// more than its own five there are no places for the contexts of it.
 pub(crate) fn begins_async() -> bool {
-    at_start(super::value_of("async_compute_enabled"), has_queues(), ours(ASYNC_BY_ITSELF, crate::render::will_end_beside()))
+    at_start(queue_choice(super::value_of("async_compute_enabled")), has_queues(), ours(ASYNC_BY_ITSELF, crate::render::will_end_beside()))
 }
 
 /// Why a change of that setting does not count in this run, if it does not.
@@ -313,6 +333,24 @@ mod tests {
             let words = matches!(rule.free, "LARP_SSS_ABOVE_OFF" | "LARP_VRS_ALLOW" | "LARP_TREE_TESSELLATION_ALLOW" | "LARP_VOLUMETRICS_UNCLAMPED_ALLOW");
             for value in ["yes", " ON ", "true"] {
                 assert_eq!(opted_in(rule.free, value), words, "{}", rule.free);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_boost_keeps_startup_and_runtime_in_step_and_respects_context_guards() {
+        let off = Some(0.0);
+        assert_eq!(profiled_choice(off, false), off);
+        assert_eq!(profiled_choice(Some(1.0), true), Some(1.0));
+        assert_eq!(profiled_choice(None, true), None);
+        let choice = profiled_choice(off, true);
+        for queues in [false, true] {
+            for overlap in [false, true] {
+                let on = ours(true, overlap);
+                let expected = queues && !overlap;
+                assert_eq!(at_start(choice, queues, on), expected);
+                assert_eq!(async_compute(choice, false, queues, automatic(on, true)), Some(if expected { 1.0 } else { 0.0 }));
+                assert_eq!(async_compute(choice, true, queues, automatic(on, true)), off);
             }
         }
     }

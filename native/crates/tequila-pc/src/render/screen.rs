@@ -91,6 +91,7 @@ const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
 const TEXEL_WORDS: usize = 23;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
+const PAIR: &[u8] = include_bytes!("../../shaders/screen_pair.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
 #[cfg(test)]
@@ -137,8 +138,47 @@ pub(crate) struct Shot {
 
 pub(crate) struct Screen(Arc<Mutex<State>>);
 
+// Measure the CPU path that has to remain on the engine queue for
+// Streamline's VALID_UNTIL_PRESENT tags. This is not a GPU idle estimate.
+#[derive(Default)]
+struct ProxyTimes {
+    frames: u32,
+    rr: u32,
+    generated: u32,
+    sum: [u64; 5],
+    peak: [u64; 5],
+}
+
+impl ProxyTimes {
+    fn add(&mut self, times: [u64; 5], rr: bool, generated: bool) -> Option<Self> {
+        self.frames += 1;
+        self.rr += u32::from(rr);
+        self.generated += u32::from(generated);
+        for (i, us) in times.into_iter().enumerate() {
+            self.sum[i] += us;
+            self.peak[i] = self.peak[i].max(us);
+        }
+        (self.frames == 120).then(|| std::mem::take(self))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_times_separate_present_from_recording_and_reset() {
+    let mut times = ProxyTimes::default();
+    for _ in 0..119 {
+        assert!(times.add([1, 3, 5, 7, 9], true, false).is_none());
+    }
+    let sample = times.add([2, 1, 4, 10, 0], false, true).unwrap();
+    assert_eq!((sample.frames, sample.rr, sample.generated), (120, 119, 1));
+    assert_eq!(sample.sum, [121, 358, 599, 843, 1071]);
+    assert_eq!(sample.peak, [2, 3, 5, 10, 9]);
+    assert_eq!((times.frames, times.sum, times.peak), (0, [0; 5], [0; 5]));
+}
+
 struct State {
     _antilag: Option<Arc<super::antilag::Driver>>,
+    proxy_times: Option<ProxyTimes>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// The one the window's buffers belong to, if that is not the engine's: a present waits for all that its queue was given before, and with pictures
@@ -187,6 +227,7 @@ impl Screen {
         over: fn([u32; 2]) -> Vec<Arc<Pane>>,
     ) -> Result<Screen, String> {
         Ok(Screen(Arc::new(Mutex::new(State {
+            proxy_times: on("LARP_PC_QUEUE_METRICS").then(ProxyTimes::default),
             device: device.clone(),
             queue,
             presents: None,
@@ -494,6 +535,9 @@ impl State {
                 if let Err(why) = self.pass.prewarm(&self.device, shown, &mut self.sheets) {
                     tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
                 }
+                if hands == Hands::Streamlines {
+                    self.pass.prepare_pair(&self.device, shown);
+                }
                 let make = |owner| Chain::new(&self.device, queue, window, size, shown, owner, dlss);
                 self.chain = Some(make_chain(hands, make, streamline::leave)?);
                 window
@@ -560,11 +604,14 @@ impl State {
         if !self.air.beside.is_empty() && super::dlss_inputs::vram_trim() {
             self.generated.trim_idle(super::card::short());
         }
+        let measure = self.proxy_times.is_some() && self.chain.as_ref().is_some_and(|c| c.streamline.is_some()) && !looked;
+        let start = measure.then(Instant::now);
         let _its = lock(&turn);
         self.waits_for_what_it_shows()?;
         let whose = self.windows();
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         let n = self.air.open(&self.device)?;
+        let opened = measure.then(Instant::now);
         let done = self.air.done(whose);
         let flight = &mut self.air.all[n];
         let list = flight.list.clone();
@@ -594,13 +641,16 @@ impl State {
             let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
             let white = chain.white();
             let ui = over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright });
+            let shines = hdr::laid_as_light(chain.bright, picture_is);
             let turned = match (&mut chain.streamline, &mut told) {
                 (Some(through), Some(told)) if told.tells() => {
                     let picture = Part { texture, format: format_of_it, bright };
                     let (device, pass, warp, keeps, holds) = (&self.device, &mut self.pass, &mut self.warp, &mut flight.keeps, &mut flight.holds);
+                    let target = (!looked && apart && bright && white > 0.0 && pass.pair_ready(shown))
+                        .then_some((buffer, *view, shines));
                     through.records(told, Record {
                         device, list: &list, n, pass, warp, picture, size: picture_is, canvas, format: shown, white, apart, keeps, holds,
-                        ui, panes: &panes, sheets: &mut self.sheets, done,
+                        ui, panes: &panes, sheets: &mut self.sheets, done, target,
                     })
                 }
                 _ if self.generated.on() || chain.intel.is_some() => None,
@@ -625,14 +675,13 @@ impl State {
                     hold(&mut flight.holds.copies, &mut flight.keeps, kept.copies);
                 }
             }
-            barrier(&list, buffer, Use::Shown, Use::Target);
-            let laid = Laid {
-                under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
-                over: ui,
-                white,
-                shines: hdr::laid_as_light(chain.bright, picture_is),
-            };
-            self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            if !told.as_ref().is_some_and(|t| t.paired) {
+                barrier(&list, buffer, Use::Shown, Use::Target);
+                let laid = Laid { under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright }, over: ui, white, shines };
+                self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            } else if !panes.is_empty() {
+                self.pass.resume_panels(&list, *view, canvas);
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -715,6 +764,15 @@ impl State {
             more = through.presented(told, done.is_ok());
         }
         done?;
+        if let (Some(start), Some(opened), Some(times)) = (start, opened, &mut self.proxy_times) {
+            let us = |a: Instant, b: Instant| b.saturating_duration_since(a).as_micros() as u64;
+            let costs = [us(start, opened), us(opened, sent), us(sent, began), took, (began.elapsed().as_micros() as u64).saturating_sub(took)];
+            if let Some(sample) = times.add(costs, super::rr::on(), makes) {
+                let mean = sample.sum.map(|sum| sum / u64::from(sample.frames));
+                tracing::info!(frames = sample.frames, rr = sample.rr, fg_requested = sample.generated, mean_us = ?mean, peak_us = ?sample.peak,
+                    "PC renderer: Streamline engine queue, CPU stages [turn+open, record+tags, submit+reflex, present, feedback]");
+            }
+        }
         frames::given_with(more);
         self.shown += 1;
         Ok(true)
@@ -1413,6 +1471,9 @@ impl Chain {
             through.changes();
         }
         // Generation is off and all lists using the old format have finished.
+        if self.streamline.is_some() {
+            pass.prepare_pair(device, format);
+        }
         if let Err(why) = pass.prewarm(device, format, sheets) {
             tracing::warn!(why, "PC renderer: overlay prewarm failed; falling back to lazy init");
         }
@@ -1582,6 +1643,7 @@ impl PanelSlots {
 enum Draw {
     Picture,
     Coverage,
+    Pair,
     Panel,
     InlinePanel,
 }
@@ -1603,6 +1665,19 @@ struct Pass {
 }
 
 impl Pass {
+    /// Only create the optional two-RTV pipeline at a safe chain boundary. On failure, stay with the two regular draws.
+    fn prepare_pair(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) {
+        if format == DXGI_FORMAT_R10G10B10A2_UNORM && super::dlss_inputs::native_feed() && super::dlss_inputs::says("LARP_PC_HDR_PAIR")
+            && let Err(why) = self.pipeline(device, format, Draw::Pair)
+        {
+            tracing::warn!(why, "PC renderer: keeping separate HDR and HUD-less draws");
+        }
+    }
+
+    fn pair_ready(&self, format: DXGI_FORMAT) -> bool {
+        self.made.iter().any(|(key, _)| *key == (format, Draw::Pair))
+    }
+
     /// Called only at chain creation or after all queues have settled for a resize.
     /// The HUD-less draw uses the window's RTV format too. Keep only this format's
     /// pipelines; the upload page and root signatures belong to the device.
@@ -1739,6 +1814,7 @@ impl Pass {
         let pixel: &[u8] = match draw {
             Draw::Coverage => include_bytes!("../../shaders/screen_ui_alpha.dxil"),
             Draw::Picture => TEXEL,
+            Draw::Pair => PAIR,
             _ if format == DXGI_FORMAT_R8_UNORM => include_bytes!("../../shaders/screen_ui_pane.dxil"),
             _ => PANE,
         };
@@ -1755,6 +1831,11 @@ impl Pass {
             ..Default::default()
         };
         desc.RTVFormats[0] = format;
+        if draw == Draw::Pair {
+            desc.NumRenderTargets = 2;
+            desc.RTVFormats[1] = format;
+            // IndependentBlendEnable is false, so both outputs use target zero's write mask.
+        }
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         if pane {
@@ -1775,6 +1856,19 @@ impl Pass {
         let made = made.map_err(err("the present's pipeline"))?;
         self.made.push(((format, draw), made.clone()));
         Ok(made)
+    }
+
+    /// Tagging can change graphics state. Restore what lay inherits from draw and only bind the window for panel writes.
+    /// # Safety
+    /// The same open list and live window target as draw_targets, with the window still in Target.
+    unsafe fn resume_panels(&self, list: &ID3D12GraphicsCommandList7, target: D3D12_CPU_DESCRIPTOR_HANDLE, canvas: Canvas) {
+        // SAFETY: the caller's. Each lay sets its own scissor, root signature, parameters and PSO.
+        unsafe {
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+        }
     }
 
     /// Lays a panel over what [`Self::draw`] has drawn; its texels are at `sheet` for the card. `white`: as [`Laid::white`].
@@ -1841,6 +1935,25 @@ impl Pass {
         format: DXGI_FORMAT,
         laid: &Laid,
     ) -> Result<(), String> {
+        // SAFETY: the caller's single live target.
+        unsafe { self.draw_targets(device, list, n, target, None, canvas, picture, format, laid) }
+    }
+
+    /// # Safety
+    /// As for draw. The optional second target is a disjoint live RTV of identical size, sample count and format.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_targets(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList7,
+        n: u32,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        bare: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        canvas: Canvas,
+        picture: [u32; 2],
+        format: DXGI_FORMAT,
+        laid: &Laid,
+    ) -> Result<(), String> {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
@@ -1850,7 +1963,8 @@ impl Pass {
         const RENODX: u32 = 64;
         const LUT_GRADED: u32 = 128;
         let coverage = format == DXGI_FORMAT_R8_UNORM;
-        let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
+        let draw = if coverage { Draw::Coverage } else if bare.is_some() { Draw::Pair } else { Draw::Picture };
+        let pipeline = self.pipeline(device, format, draw)?;
         let beside_the_window = coverage || n >= IN_THE_AIR as u32;
         if !beside_the_window {
             // Both the ordinary and generated present call draw once before all their lay calls.
@@ -1931,8 +2045,15 @@ impl Pass {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);
-            list.OMSetRenderTargets(1, Some(&target), false, None);
+            if let Some(bare) = bare {
+                list.OMSetRenderTargets(2, Some([target, bare].as_ptr()), false, None);
+            } else {
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+            }
             list.DrawInstanced(3, 1, 0, 0);
+            if bare.is_some() {
+                list.OMSetRenderTargets(0, None, false, None);
+            }
         }
         Ok(())
     }
