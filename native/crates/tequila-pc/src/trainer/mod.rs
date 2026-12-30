@@ -461,6 +461,14 @@ pub fn spawn_vehicle(key: u64) {
     }
 }
 
+/// Explosions asked for by a scene: where, which kind and how strong.
+static BLASTS: Mutex<Vec<([f32; 3], u64, f32)>> = Mutex::new(Vec::new());
+
+/// An explosion there at the next script update, for a test scene.
+pub(crate) fn blast(at: [f32; 3], kind: u64, scale: f32) {
+    BLASTS.lock().unwrap_or_else(|e| e.into_inner()).push((at, kind, scale));
+}
+
 /// Asks for weapon `id` (`WEAPON_CLASSES`) to be given to the player.
 pub fn give_weapon(id: u32) {
     if !locked() {
@@ -1477,6 +1485,7 @@ pub(crate) fn tick() {
     let give = GIVE.swap(0, Ordering::Relaxed);
     let loadout = LOADOUT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let pick = WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed);
+    let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
     hold_rain();
     hold_wind();
     hold_time();
@@ -1484,7 +1493,7 @@ pub(crate) fn tick() {
     hold_sea();
     let t = guard.get_or_insert_with(Thread::default);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX && blasts.is_empty() {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1516,6 +1525,10 @@ pub(crate) fn tick() {
         }
         if give != 0 {
             note(direct::give_weapon(give).to_owned());
+        }
+        for &(at, kind, scale) in &blasts {
+            let p = v3(at);
+            call(N::AddExplosion, &[p[0], p[1], kind, f(scale), 1, 0, f(0.5)]);
         }
         if loadout {
             give_loadout_step();

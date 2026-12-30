@@ -79,6 +79,28 @@ static STOP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicUsize = AtomicUsize::new(0);
 static STOPS: AtomicU32 = AtomicU32::new(0);
 static OURS: Mutex<Option<Ours>> = Mutex::new(None);
+/// How often the title took the picture from the scene's camera, since the scene began.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// A picture from further off (metres) is not the scene's camera's; and it is only believed after so many ticks together, for a camera that has
+/// just been made or put elsewhere shows a frame or two later.
+const OFF_M: f32 = 10.0;
+const OFF_TICKS: i32 = 4;
+const LATE_TICKS: i32 = 10;
+
+pub(super) fn times_taken() -> u32 {
+    TAKEN.load(Ordering::Relaxed)
+}
+
+fn metres(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Whether the title has taken the picture: the camera is gone, or what is shown has been from elsewhere for a while.
+fn taken(off: &mut i32, there: bool, away: f32) -> bool {
+    *off = if away > OFF_M { *off + 1 } else { 0 };
+    !there || *off >= OFF_TICKS
+}
 
 struct Ours {
     base: usize,
@@ -86,6 +108,10 @@ struct Ours {
     camera: i32,
     /// How often it was shown again because something else had stopped it.
     again: u32,
+    /// For how many ticks the picture has been from elsewhere (below 0: so many more are let pass, after a jump).
+    off: i32,
+    /// Where it was put last.
+    at: [f32; 3],
 }
 
 /// The same prologue as [`MAKE`]'s, then on to `body`, which is behind its check.
@@ -160,7 +186,7 @@ impl Ours {
         if camera < 0 {
             return Err("the title made no camera".into());
         }
-        let ours = Ours { base, director, camera, again: 0 };
+        let ours = Ours { base, director, camera, again: 0, off: -LATE_TICKS, at: pose.at };
         ours.place(n, pose);
         n.call(Native::SetCamActive, &mut cells(&[camera as u32 as u64, 1]), 2, 0);
         STOPS.store(0, Ordering::Relaxed);
@@ -183,6 +209,20 @@ impl Ours {
     }
 }
 
+impl Ours {
+    /// # Safety
+    /// The camera is one this director made. (Nothing happens for one it does not have any more.)
+    unsafe fn away(&self) {
+        KEPT.store(0, Ordering::Release);
+        // SAFETY: by contract; compared at install.
+        unsafe {
+            self.on_or_off(STOP);
+            let destroy: extern "C" fn(usize, i32) = std::mem::transmute(self.base + DESTROY);
+            locked(self.base, || destroy(self.director, self.camera));
+        }
+    }
+}
+
 fn locked<R>(base: usize, f: impl FnOnce() -> R) -> R {
     // SAFETY: both compared at install, and the instruction that names the lock.
     let [enter, leave] = [ENTER, LEAVE].map(|at| unsafe { std::mem::transmute::<usize, extern "C" fn(usize)>(base + at) });
@@ -194,10 +234,10 @@ fn locked<R>(base: usize, f: impl FnOnce() -> R) -> R {
 
 /// Shows the picture from there. To be asked on every tick of the title's script thread.
 pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
-    let mut ours = OURS.lock().unwrap_or_else(PoisonError::into_inner);
-    let ours = match &mut *ours {
+    let mut kept = OURS.lock().unwrap_or_else(PoisonError::into_inner);
+    let ours = match &mut *kept {
         Some(o) => o,
-        None => ours.insert(Ours::new(n, pose)?),
+        None => kept.insert(Ours::new(n, pose)?),
     };
     ours.place(n, pose);
     // SAFETY: a word of the live director.
@@ -210,25 +250,53 @@ pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
         // SAFETY: as in `new`.
         unsafe { ours.on_or_off(SHOW) };
     }
+    // The title does away with a camera now and then (with the hour, a script of its own that ends), says nothing, and shows the player's view.
+    let there = n.call(Native::DoesCamExist, &mut cells(&[u64::from(ours.camera as u32)]), 1, 1).0[0] & 0xFF != 0;
+    let r = n.call(Native::GetFinalRenderedCamCoord, &mut cells(&[]), 0, 2);
+    let shown = [r.0[0] as u32, (r.0[0] >> 32) as u32, r.0[1] as u32].map(f32::from_bits);
+    let away = metres(shown, pose.at);
+    if metres(ours.at, pose.at) > OFF_M {
+        ours.off = -LATE_TICKS;
+    }
+    ours.at = pose.at;
+    if taken(&mut ours.off, there, away) {
+        if there {
+            // SAFETY: as in `end`.
+            unsafe { ours.away() };
+        }
+        *kept = Some(Ours::new(n, pose)?);
+        let times = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let how = if there { "showed something else" } else { "had done away with it" };
+        tracing::warn!("scene: the title had taken the picture from the scene's camera ({how}, {away:.0} m off); given back, {times} time(s) now");
+    }
     Ok(())
 }
 
 /// Hands the picture back to the title's cameras.
 pub(super) fn end() {
     let Some(ours) = OURS.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-    KEPT.store(0, Ordering::Release);
     // SAFETY: as in `new`; the camera is one this director made.
-    unsafe {
-        ours.on_or_off(STOP);
-        let destroy: extern "C" fn(usize, i32) = std::mem::transmute(ours.base + DESTROY);
-        locked(ours.base, || destroy(ours.director, ours.camera));
-    }
+    unsafe { ours.away() };
     tracing::info!("scene: the title's cameras again; {} stops of ours left out, shown again {} times", STOPS.load(Ordering::Relaxed), ours.again);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_from_elsewhere_is_taken_back_after_a_few_ticks_and_a_camera_that_is_gone_at_once() {
+        let mut off = 0;
+        assert!(!taken(&mut off, true, 0.3) && taken(&mut off, false, 0.3));
+        // One frame from elsewhere is none, and a picture that is right in between begins the count again.
+        let mut off = 0;
+        assert!((0..OFF_TICKS - 1).all(|_| !taken(&mut off, true, 4000.0)));
+        assert!(!taken(&mut off, true, 0.3) && !taken(&mut off, true, 4000.0));
+        let after = |mut off: i32| (0..100).position(|_| taken(&mut off, true, 4000.0));
+        assert_eq!(after(0), Some(OFF_TICKS as usize - 1));
+        // One that was just made, or put 4 km further, shows some frames later: that is no theft.
+        assert_eq!(after(-LATE_TICKS), Some((LATE_TICKS + OFF_TICKS) as usize - 1));
+    }
 
     #[test]
     fn only_the_stop_of_every_frame_is_left_out_and_only_while_ours_is_up() {

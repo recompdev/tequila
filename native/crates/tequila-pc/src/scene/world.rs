@@ -83,6 +83,50 @@ pub(super) trait World {
         Ok(())
     }
     fn title_cameras(&self) {}
+    /// The title loads the world around there, not around the player, for a view that moves with `speed` (metres a second). Asked on every
+    /// tick; `load_around_player` ends it.
+    fn load_around(&self, _at: [f32; 3], _speed: [f32; 3]) {}
+    fn load_around_player(&self) {}
+    /// The ped stays where it is, whether there is ground under it or not.
+    fn pin(&self, _ped: Ped, _on: bool) {}
+    /// The weather now and the next, by the hash of its name, at once.
+    fn weather_is(&self, _hash: u32) {}
+    /// Every pedestrian and the traffic on the roads go.
+    fn clear_population(&self) {}
+    /// The title's random generators go on from a seed; false: they are not where they should be.
+    fn seed(&self, _seed: u64) -> bool {
+        true
+    }
+    /// Pedestrians and vehicles as many as the place wants, at once; and whether that is done.
+    fn fill_population(&self) {}
+    fn population_filled(&self) -> bool {
+        true
+    }
+    /// So many times the pedestrians and vehicles the title would have, for this frame.
+    fn density(&self, _times: f32) {}
+    /// False: the title has the screen dark, or on its way there or back.
+    fn shown(&self) -> bool {
+        true
+    }
+}
+
+/// The title's random generator (multiply with carry), by its first bytes, and the three states the crowd and the traffic are drawn from: the main
+/// one, the pedestrians' own and one of the vehicles'. (Read in 1.0.2.1 for larp frontier's flown benchmark.)
+const RANDOM: (usize, [u8; 20]) = (
+    0x4D0_3380,
+    [0x48, 0x8B, 0x05, 0x21, 0x09, 0xEC, 0x05, 0x89, 0xC1, 0x48, 0xC1, 0xE8, 0x20, 0x48, 0x69, 0xC9, 0xA7, 0xFA, 0xDC, 0x5C],
+);
+const RANDOM_STATES: [usize; 3] = [0x6DF_5B88, 0xAB7_EF38, 0xAB4_E7C0];
+
+/// The states written for a seed: none has a half that is 0, for such a generator would stay there.
+fn states(seed: u64) -> [u64; 3] {
+    std::array::from_fn(|i| {
+        let mut v = seed ^ 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(i as u64 + 1);
+        v ^= v >> 31;
+        v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v ^= v >> 29;
+        v | u64::from(v as u32 == 0) | u64::from(v >> 32 == 0) << 32
+    })
 }
 
 /// How far the picture's camera is from the player, in metres.
@@ -212,6 +256,60 @@ impl World for Natives<'_> {
     fn title_cameras(&self) {
         camera::end();
     }
+    /// Two vectors, of two cells each.
+    fn load_around(&self, at: [f32; 3], speed: [f32; 3]) {
+        let (a, v) = (vector(at), vector(speed));
+        self.call(Native::SetFocusPosAndVel, &mut cells(&[a[0], a[1], v[0], v[1]]), 4, 0);
+    }
+    fn load_around_player(&self) {
+        self.call(Native::ClearFocus, &mut cells(&[]), 0, 0);
+    }
+    fn pin(&self, ped: Ped, on: bool) {
+        self.call(Native::FreezeEntityPosition, &mut cells(&[ped[0], ped[1], u64::from(on)]), 3, 0);
+    }
+    /// (Three flags; nothing.)
+    fn clear_population(&self) {
+        self.call(Native::ClearAllPedPopulation, &mut cells(&[1, 1, 1]), 3, 0);
+        self.call(Native::ClearAmbientRoadPopulation, &mut cells(&[]), 0, 0);
+    }
+    fn seed(&self, seed: u64) -> bool {
+        // SAFETY: inside the image of the one build these places are for (`natives.rs` compares its hash).
+        let there = unsafe { std::slice::from_raw_parts((self.base() + RANDOM.0) as *const u8, RANDOM.1.len()) };
+        if there != RANDOM.1 {
+            return false;
+        }
+        for (state, value) in RANDOM_STATES.iter().zip(states(seed)) {
+            // SAFETY: eight bytes of the title's data, on eight bytes, that its own threads write at any time as well.
+            unsafe { ((self.base() + state) as *mut u64).write_volatile(value) };
+        }
+        true
+    }
+    fn fill_population(&self) {
+        self.call(Native::FillPedPopulation, &mut cells(&[]), 0, 0);
+        self.call(Native::FillVehiclePopulation, &mut cells(&[]), 0, 0);
+    }
+    fn population_filled(&self) -> bool {
+        self.call(Native::IsPedPopulationFilled, &mut cells(&[]), 0, 1).0[0] & 0xFF != 0
+    }
+    fn shown(&self) -> bool {
+        self.call(Native::IsScreenFadedIn, &mut cells(&[]), 0, 1).0[0] & 0xFF != 0
+    }
+    fn density(&self, times: f32) {
+        for native in [
+            Native::SetPedDensityThisFrame,
+            Native::SetScenarioPedDensityThisFrame,
+            Native::SetWanderingPedDensityThisFrame,
+            Native::SetVehicleDensityThisFrame,
+            Native::SetRandomVehicleDensityThisFrame,
+            Native::SetParkedVehicleDensityThisFrame,
+        ] {
+            self.call(native, &mut cells(&[u64::from(times.to_bits())]), 1, 0);
+        }
+    }
+    /// One weather, the other, how much of the other, a flag.
+    fn weather_is(&self, hash: u32) {
+        self.call(Native::SetCurrWeatherState, &mut cells(&[u64::from(hash), u64::from(hash), 0, 1]), 4, 0);
+    }
 }
 
 /// A world for tests: the player stands where the last teleport put it, the
@@ -230,6 +328,8 @@ pub(super) struct Fake {
     pub(super) follows_after: std::cell::Cell<u32>,
     pub(super) idle: std::cell::Cell<bool>,
     pub(super) saves: std::cell::Cell<bool>,
+    /// For so many looks the screen is still dark.
+    pub(super) dark: std::cell::Cell<u32>,
     /// The title makes no camera for the scene.
     pub(super) no_camera: std::cell::Cell<bool>,
 }
@@ -276,6 +376,36 @@ impl World for Fake {
     fn title_cameras(&self) {
         self.did.borrow_mut().push("title cameras".into());
     }
+    fn load_around(&self, at: [f32; 3], speed: [f32; 3]) {
+        self.did.borrow_mut().push(format!("around {:.1} {:.1} at {:.1}", at[0], at[1], speed[0]));
+    }
+    fn load_around_player(&self) {
+        self.did.borrow_mut().push("around the player".into());
+    }
+    fn pin(&self, _ped: Ped, on: bool) {
+        self.did.borrow_mut().push(format!("pin {on}"));
+    }
+    fn weather_is(&self, hash: u32) {
+        self.did.borrow_mut().push(format!("weather is {hash}"));
+    }
+    fn clear_population(&self) {
+        self.did.borrow_mut().push("nobody".into());
+    }
+    fn seed(&self, seed: u64) -> bool {
+        self.did.borrow_mut().push(format!("seed {seed}"));
+        true
+    }
+    fn fill_population(&self) {
+        self.did.borrow_mut().push("fill".into());
+    }
+    fn density(&self, times: f32) {
+        self.did.borrow_mut().push(format!("density {times}"));
+    }
+    fn shown(&self) -> bool {
+        let dark = self.dark.get();
+        self.dark.set(dark.saturating_sub(1));
+        dark == 0
+    }
     fn press(&self, _control: u32, _value: f32) {
         self.presses.set(self.presses.get() + 1);
         // One step forward a press.
@@ -320,6 +450,16 @@ mod tests {
         assert_eq!(f32::from_bits((xy >> 32) as u32), -2.0);
         assert_eq!(f32::from_bits(z as u32), 30.25);
         assert_eq!(z >> 32, 0);
+    }
+
+    #[test]
+    fn a_seed_gives_the_same_states_and_none_that_a_generator_stays_in() {
+        assert_eq!(states(7), states(7));
+        for seed in 0..10_000 {
+            let of = states(seed);
+            assert!(of.iter().all(|v| *v as u32 != 0 && v >> 32 != 0), "{seed}");
+            assert!(of[0] != of[1] && of[1] != of[2] && of != states(seed + 1), "{seed}");
+        }
     }
 
     #[test]

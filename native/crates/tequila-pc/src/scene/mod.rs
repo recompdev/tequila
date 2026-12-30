@@ -44,7 +44,7 @@ mod world;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use camera::Pose;
 use go::{CAMERA_M, Go, Height, Stop};
@@ -82,11 +82,77 @@ enum Step {
     HidePlayer(bool),
     /// Pictures are taken from there; none: from the title's camera, as after every `go`.
     Camera(Option<Pose>),
+    /// The scene's camera goes there (X Y Z PITCH HEADING) in so many milliseconds, evenly, from where it stands; without a field of view that
+    /// stays as it is. A flight is one of these after another.
+    Fly(u128, [f32; 5], Option<f32>),
+    /// A touch hands the controls to the player (as it does without this step), or not: a flight that is measured is not begun again.
+    Touch(bool),
+    /// The world is loaded around the scene's camera, wherever it is, or around the player.
+    Focus(bool),
+    /// What the log calls the flights from here on.
+    Zone(String),
+    /// Who is in the streets.
+    Population(Population),
     /// A key is pressed so many times, as if the player did (for our panels, which keep it from the title once they are open).
     Key(u8, u32),
     /// One of the player's settings gets another value; their file does not hear of it.
     Set(String, String),
+    /// Explosions from here on, beside the steps that follow.
+    Explode(Blasts),
+    /// A control of the title's is held at a value for so long, beside the steps that follow.
+    Hold(String, f32, u128),
+    /// A switch of the trainer's, or an action of its (then whatever is said).
+    Trainer(String, bool),
+    Weapon(u32),
 }
+
+/// Explosions of one kind, one every so many milliseconds for so long, so far in front of the picture (or around the player).
+#[derive(Debug, Clone, PartialEq)]
+struct Blasts {
+    kind: u64,
+    scale: f32,
+    ms: u128,
+    every: u128,
+    near: f32,
+    far: f32,
+    down: f32,
+    /// When it began, and how many there were.
+    since: Option<u128>,
+    count: u32,
+}
+
+impl Blasts {
+    /// Where the next one is, if its time has come: always the same places in the same order. None: not yet. `pose`: what the picture is taken from.
+    fn next(&mut self, now: u128, pose: Option<Pose>, player: [f32; 3]) -> Option<[f32; 3]> {
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) < u128::from(self.count) * self.every {
+            return None;
+        }
+        self.count += 1;
+        let part = |by: f32| (self.count as f32 * by).fract();
+        let far = self.near + (self.far - self.near) * part(0.618_034);
+        let (from, turn) = match pose {
+            Some(pose) => (pose.at, (pose.heading + (part(0.754_877_7) - 0.5) * 40.0).to_radians()),
+            None => (player, part(0.754_877_7) * std::f32::consts::TAU),
+        };
+        Some([from[0] - turn.sin() * far, from[1] + turn.cos() * far, from[2] - self.down])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Population {
+    /// Whom the title puts there.
+    Natural,
+    /// Nobody.
+    Off,
+    /// The same as in the last run with this seed, as near as it can be had: all go, the title's random numbers begin at the seed, and the streets are
+    /// filled at once. (After that everybody goes their way, by the time that passes.)
+    Fixed(u64),
+}
+
+/// Before the streets are filled whoever was there has this long to go; and the filling is waited for at most so long.
+const GONE_MS: u128 = 1_000;
+const FILLED_MOST_MS: u128 = 11_000;
 
 /// The keys a scene can press, by name.
 const KEYS: [(&str, u8); 15] = [
@@ -203,6 +269,9 @@ fn step(words: &[&str]) -> Result<Step, String> {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("weather `{name}` is not a name"));
             }
+            if name.bytes().all(|b| b.is_ascii_digit()) && name.parse::<u32>().is_err() {
+                return Err(format!("weather {name}: no hash of a weather's name is so large"));
+            }
             Ok(Step::Weather(name.to_ascii_lowercase()))
         }
         "wait" => {
@@ -256,6 +325,41 @@ fn step(words: &[&str]) -> Result<Step, String> {
             }))),
             _ => Err("`camera` takes X Y Z PITCH HEADING [FIELD-OF-VIEW], or off".into()),
         },
+        "fly" => match rest {
+            [seconds, x, y, z, pitch, heading, fov @ ..] if fov.len() <= 1 => {
+                let seconds = number(seconds, "seconds")?;
+                if !(0.0..=3600.0).contains(&seconds) {
+                    return Err(format!("fly: {seconds} seconds, want 0 to 3600"));
+                }
+                let to = [number(x, "x")?, number(y, "y")?, number(z, "z")?, number(pitch, "pitch")?, number(heading, "heading")?];
+                Ok(Step::Fly((f64::from(seconds) * 1000.0).round() as u128, to, fov.first().map(|f| number(f, "field of view")).transpose()?))
+            }
+            _ => Err("`fly` takes SECONDS X Y Z PITCH HEADING [FIELD-OF-VIEW]".into()),
+        },
+        "touch" => match rest {
+            ["on"] => Ok(Step::Touch(true)),
+            ["off"] => Ok(Step::Touch(false)),
+            _ => Err("`touch` takes on or off".into()),
+        },
+        "focus" => match rest {
+            ["on"] => Ok(Step::Focus(true)),
+            ["off"] => Ok(Step::Focus(false)),
+            _ => Err("`focus` takes on or off".into()),
+        },
+        "zone" => {
+            let name = one("NAME")?;
+            if !word_name(name) {
+                return Err(format!("zone `{name}`: want letters, digits, _, - and ."));
+            }
+            Ok(Step::Zone(name.into()))
+        }
+        "population" => match rest {
+            ["natural"] => Ok(Step::Population(Population::Natural)),
+            ["off"] => Ok(Step::Population(Population::Off)),
+            ["fixed"] => Ok(Step::Population(Population::Fixed(1))),
+            ["fixed", seed] => Ok(Step::Population(Population::Fixed(seed.parse().map_err(|_| format!("population: the seed `{seed}` is no whole number"))?))),
+            _ => Err("`population` takes natural, off or fixed [SEED]".into()),
+        },
         "empty" => match rest {
             [] | ["on"] => Ok(Step::Empty(true)),
             ["off"] => Ok(Step::Empty(false)),
@@ -276,7 +380,40 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        "explode" => match rest {
+            [kind, scale, seconds, every, near, far, down] => {
+                let every = number(every, "seconds between")?;
+                if every < 0.02 {
+                    return Err(format!("explode: one every {every} seconds is too often"));
+                }
+                Ok(Step::Explode(Blasts {
+                    kind: kind.parse().map_err(|_| format!("explode: the kind `{kind}` is no whole number"))?,
+                    scale: number(scale, "scale")?,
+                    ms: (number(seconds, "seconds")?.max(0.0) * 1000.0) as u128,
+                    every: (every * 1000.0) as u128,
+                    near: number(near, "near")?,
+                    far: number(far, "far")?,
+                    down: number(down, "down")?,
+                    since: None,
+                    count: 0,
+                }))
+            }
+            _ => Err("`explode` takes KIND SCALE SECONDS EVERY NEAR FAR DOWN".into()),
+        },
+        "hold" => match rest {
+            [control, value, seconds] if word_name(control) => Ok(Step::Hold((*control).into(), number(value, "value")?, (number(seconds, "seconds")?.max(0.0) * 1000.0) as u128)),
+            _ => Err("`hold` takes CONTROL VALUE SECONDS".into()),
+        },
+        "trainer" => match rest {
+            [key] | [key, "on"] if crate::trainer::action_index(key).is_some() => Ok(Step::Trainer((*key).into(), true)),
+            [key, "off"] if crate::trainer::action_index(key).is_some() => Ok(Step::Trainer((*key).into(), false)),
+            _ => Err("`trainer` takes one of the trainer's KEYS [on|off]".into()),
+        },
+        "weapon" => {
+            let id = one("ID, in hexadecimal")?;
+            u32::from_str_radix(id.trim_start_matches("0x"), 16).map(Step::Weapon).map_err(|_| format!("weapon `{id}` is no hexadecimal number"))
+        }
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, camera, fly, touch, focus, zone, population, freeze, empty, player, key, set, explode, hold, trainer or weapon")),
     }
 }
 
@@ -332,6 +469,10 @@ enum Doing {
     Go(Box<Go>),
     Wait { until_ms: u128 },
     Measure { name: String, ms: u128, until_ms: u128 },
+    /// The streets are filled: since when, with which seed, and whether it was asked for.
+    Fill { since_ms: u128, seed: u64, asked: bool },
+    /// One leg of a flight: the camera is on its way.
+    Fly { from: Pose, to: Pose, began_ms: u128, ms: u128 },
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
@@ -361,24 +502,135 @@ struct Scene {
     theirs: bool,
     /// A measure they touched is thrown away and begins again, with what settles the world before it.
     resettles: bool,
+    /// `touch off`: a touch hands nothing over.
+    deaf: bool,
+    /// When the last leg of a flight was over, by the file.
+    flown_ms: Option<u128>,
+    /// A flight is under way: when it began, and its legs so far.
+    flight: Option<(u128, u32)>,
+    /// What the log calls the flights, if not by the last `go`.
+    zone: Option<String>,
+    score: Score,
     bench: Option<bench::Bench>,
+    /// What goes on beside the steps: explosions, and controls held until a time.
+    blasts: Vec<Blasts>,
+    held: Vec<(u32, f32, u128)>,
+}
+
+/// The frames of the flights, as the title's scripts see them: one tick a frame.
+#[derive(Default)]
+struct Score {
+    last: Option<Instant>,
+    /// Of the flight under way, in milliseconds; and of all before it, and how many those were.
+    frames: Vec<f32>,
+    all: Vec<f32>,
+    flights: u32,
+    /// How often the title had taken the picture when the flight began.
+    taken: u32,
+}
+
+impl Score {
+    fn frame(&mut self, flying: bool) {
+        let now = Instant::now();
+        let was = self.last.replace(now);
+        if let Some(was) = was.filter(|_| flying) {
+            self.add((now - was).as_secs_f32() * 1000.0);
+        }
+    }
+
+    fn add(&mut self, ms: f32) {
+        self.frames.push(ms);
+    }
+
+    /// The flight is over: what is said of it.
+    fn ends(&mut self) -> String {
+        let said = numbers(&self.frames);
+        self.all.append(&mut self.frames);
+        self.flights += 1;
+        said
+    }
+}
+
+/// What the frames of a flight say. "1 % low": the frames a second of the slowest hundredth of the frames, together (and the slowest thousandth).
+fn numbers(frames: &[f32]) -> String {
+    if frames.is_empty() {
+        return "no frames".into();
+    }
+    let mut slowest_first = frames.to_vec();
+    slowest_first.sort_by(|a, b| b.total_cmp(a));
+    let (count, whole) = (frames.len(), frames.iter().map(|&ms| f64::from(ms)).sum::<f64>().max(0.001));
+    let low = |part: usize| {
+        let n = count.div_ceil(part);
+        n as f64 * 1000.0 / slowest_first[..n].iter().map(|&ms| f64::from(ms)).sum::<f64>().max(0.001)
+    };
+    format!(
+        "{count} frames in {:.1} s, {:.1} fps, 1% low {:.1}, 0.1% low {:.1}, median {:.1} ms, 99th percentile {:.1} ms, longest {:.1} ms, over 25 ms: {}",
+        whole / 1000.0,
+        count as f64 * 1000.0 / whole,
+        low(100),
+        low(1000),
+        slowest_first[count / 2],
+        slowest_first[(count / 100).min(count - 1)],
+        slowest_first[0],
+        frames.iter().filter(|&&ms| ms > 25.0).count()
+    )
+}
+
+/// How evenly the pictures of the last `whole` milliseconds came: an eye sees by how much one takes longer than the one before, whatever the rate.
+fn steps(times: &[f32], whole: f32) -> String {
+    let mut gone = 0.0;
+    let count = times.iter().rev().take_while(|&&ms| { gone += ms; gone <= whole }).count();
+    let of = &times[times.len() - count..];
+    if of.is_empty() {
+        return "nothing".into();
+    }
+    let steps: Vec<f32> = of.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    let mean = steps.iter().sum::<f32>() / steps.len().max(1) as f32;
+    let large = steps.iter().filter(|&&ms| ms > 5.0).count();
+    format!("{mean:.1} ms from one to the next, {large} times more than 5 ms; {}", numbers(of))
 }
 
 impl Scene {
     fn new(steps: Vec<Step>, shots: &Path, pictures: Box<dyn Pictures>, ms: fn() -> u128, touched: fn() -> Option<Duration>) -> Self {
         let shots = shots.to_path_buf();
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, resettles: true, bench: None }
+        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, resettles: true, deaf: false, flown_ms: None, flight: None, zone: None, score: Score::default(), bench: None, blasts: Vec::new(), held: Vec::new() }
+    }
+
+    /// What the log calls the place the scene is at.
+    fn here(&self) -> String {
+        self.zone.clone().or_else(|| self.place.as_ref().map(|stop| stop.name.to_string())).unwrap_or_default()
+    }
+
+    /// Another leg follows. (The hour and the weather change under way: neither ends a flight.)
+    fn flies_on(&self) -> bool {
+        let mut next = self.steps.get(self.next..).unwrap_or_default().iter();
+        next.find(|s| !matches!(s, Step::Clock(..) | Step::Weather(_))).is_some_and(|s| matches!(s, Step::Fly(..)))
     }
 
     /// The scene is over, and nobody plays.
     fn may_end(&self) -> bool {
-        matches!(self.doing, Doing::Done) && (self.touched)().is_none_or(|ago| ago >= STAYS)
+        matches!(self.doing, Doing::Done) && (self.deaf || (self.touched)().is_none_or(|ago| ago >= STAYS))
+    }
+
+    /// What goes on beside the steps.
+    fn beside(&mut self, world: &dyn World) {
+        let now = (self.ms)();
+        let pose = self.hold.camera();
+        for blasts in &mut self.blasts {
+            if let Some(at) = blasts.next(now, pose, world.coords(world.player())) {
+                crate::trainer::blast(at, blasts.kind, blasts.scale);
+            }
+        }
+        self.blasts.retain(|b| b.since.is_none_or(|since| now.saturating_sub(since) < b.ms));
+        self.held.iter().for_each(|&(control, value, _)| world.press(control, value));
+        self.held.retain(|&(_, _, until)| now < until);
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
     fn tick(&mut self, frame: u32, ped_exists: bool, world: &dyn World) -> Option<End> {
+        self.score.frame(self.flight.is_some());
         // (The scripts that start tests read these two lines: a game that is played in is not closed.)
-        let theirs = (self.touched)().is_some_and(|ago| ago < THEIRS);
+        let theirs = !self.deaf && (self.touched)().is_some_and(|ago| ago < THEIRS);
         if theirs != self.theirs {
             tracing::info!("scene: the player {} the controls, {}", if theirs { "takes" } else { "has left" }, stamp(frame));
             self.theirs = theirs;
@@ -395,15 +647,10 @@ impl Scene {
             return None;
         }
         self.ready = self.ready.saturating_add(1);
-        if self.ready == 1 && matches!(self.doing, Doing::World(0)) {
-            tracing::info!("scene: player present, checking for {READY_TICKS} ticks, {}", stamp(frame));
-        }
         if self.ready < READY_TICKS {
             return None;
         }
-        if self.ready == READY_TICKS && matches!(self.doing, Doing::World(0)) {
-            tracing::info!("scene: player present for {READY_TICKS} ticks, {} ticks of settling begin, {}", AFTER_TICKS, stamp(frame));
-        }
+        self.beside(world);
         self.come_back(frame, world);
         self.hold.set_theirs(theirs || self.returns);
         let held = self.hold.tick(world);
@@ -466,6 +713,9 @@ impl Scene {
                 }
                 Doing::Next => {
                     let Some(step) = self.steps.get(self.next).cloned() else {
+                        if self.score.flights > 0 {
+                            tracing::info!("scene: score all: {}; {} flight(s)", numbers(&self.score.all), self.score.flights);
+                        }
                         tracing::info!("scene: done, {}", stamp(frame));
                         return Some(End::Done);
                     };
@@ -479,7 +729,71 @@ impl Scene {
                             self.doing = Doing::Go(Box::new(Go::new(stop, self.ms)));
                         }
                         Step::Camera(from) => self.hold.set_camera(from),
+                        Step::Fly(ms, to, fov) => {
+                            let Some(from) = self.hold.camera() else {
+                                return Some(End::Lost("fly: the scene has no camera of its own to fly (a `camera` step comes first)".into()));
+                            };
+                            let to = Pose { at: [to[0], to[1], to[2]], pitch: to[3], heading: to[4], fov: fov.unwrap_or(from.fov) };
+                            // (A leg begins when the one before it was over by the file, not a frame later, however long that frame was: a flight
+                            // takes as long as its legs say, and after a long frame the camera is as far on as the time is.)
+                            let began_ms = match (self.flight, self.flown_ms.take()) {
+                                (Some(_), Some(over)) => over,
+                                (None, Some(over)) if now.saturating_sub(over) <= LEG_LATE_MS => over,
+                                _ => now,
+                            };
+                            if self.flight.is_none() {
+                                tracing::info!("scene: a flight begins at {}, {}", self.here(), stamp(frame));
+                                self.score.taken = camera::times_taken();
+                                self.flight = Some((began_ms, 0));
+                            }
+                            self.doing = Doing::Fly { from, to, began_ms, ms };
+                        }
+                        Step::Touch(on) => {
+                            tracing::info!("scene: a touch hands the controls over: {on}, {}", stamp(frame));
+                            self.deaf = !on;
+                        }
+                        Step::Focus(on) => {
+                            self.hold.set_follows(on);
+                            // (The scene is where its camera is from now on: the player's place says nothing about a picture.)
+                            self.went &= !on;
+                        }
+                        Step::Population(Population::Natural) => self.hold.set_density(None),
+                        Step::Population(Population::Off) => {
+                            world.clear_population();
+                            self.hold.set_density(Some(0.0));
+                            tracing::info!("scene: nobody in the streets, {}", stamp(frame));
+                        }
+                        Step::Population(Population::Fixed(seed)) => {
+                            world.clear_population();
+                            if !world.seed(seed) {
+                                return Some(End::Lost("population: the title's random generator is not where it should be".into()));
+                            }
+                            self.hold.set_density(Some(1.0));
+                            self.doing = Doing::Fill { since_ms: now, seed, asked: false };
+                        }
+                        Step::Zone(name) => {
+                            tracing::info!("scene: zone {name}, {}", stamp(frame));
+                            self.zone = Some(name);
+                        }
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
+                        Step::Explode(blasts) => {
+                            tracing::info!("scene: explosions of kind {} for {:.0} s, one every {} ms, {}", blasts.kind, blasts.ms as f64 / 1000.0, blasts.every, stamp(frame));
+                            self.blasts.push(blasts);
+                        }
+                        Step::Hold(control, value, ms) => {
+                            tracing::info!("scene: {control} is held at {value} for {:.0} s, {}", ms as f64 / 1000.0, stamp(frame));
+                            self.held.push((joaat(&control), value, now + ms));
+                        }
+                        Step::Trainer(key, on) => {
+                            if let Some(i) = crate::trainer::action_index(&key) {
+                                tracing::info!("scene: trainer: {key} {on}, {}", stamp(frame));
+                                if crate::trainer::ACTIONS[i].toggle { crate::trainer::set_on(i, on) } else { crate::trainer::fire(i) }
+                            }
+                        }
+                        Step::Weapon(id) => {
+                            tracing::info!("scene: weapon {id:#x} for the player, {}", stamp(frame));
+                            crate::trainer::give_weapon(id);
+                        }
                         Step::Set(key, value) => {
                             if let Err(why) = crate::settings::try_out(&key, &value) {
                                 return Some(End::Lost(format!("set {key} {value}: {why}")));
@@ -492,7 +806,11 @@ impl Scene {
                             tracing::info!("scene: clock set to {h:02}:{m:02}, reads {nh:02}:{nm:02}, {}", stamp(frame));
                         }
                         Step::Weather(name) => {
-                            world.set_weather(joaat(&name));
+                            // (A number is the hash itself, as a route of the earlier layer's benchmark has it.)
+                            match name.parse::<u32>() {
+                                Ok(hash) => world.weather_is(hash),
+                                Err(_) => world.set_weather(joaat(&name)),
+                            }
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
@@ -526,6 +844,15 @@ impl Scene {
                                 // A picture of another place than the one the scene went to measures nothing.
                                 if self.went && m > CAMERA_M && !self.theirs {
                                     return Some(End::Lost(format!("shot {name}: the camera is {m:.1} m from the player")));
+                                }
+                            }
+                            // Nor does one that the scene's own camera did not take.
+                            if let (Some(own), Some(shown), false) = (self.hold.camera(), world.camera(), self.theirs)
+                                && self.hold.follows()
+                            {
+                                let m = (0..3).map(|i| (own.at[i] - shown[i]).powi(2)).sum::<f32>().sqrt();
+                                if m > CAMERA_M {
+                                    return Some(End::Lost(format!("shot {name}: the picture is from {m:.1} m beside the scene's camera")));
                                 }
                             }
                             let path = self.shots.join(format!("{name}.png"));
@@ -569,16 +896,66 @@ impl Scene {
                     }
                     self.doing = Doing::Next;
                 }
+                Doing::Fill { since_ms, seed, asked } => {
+                    let went = (self.ms)().saturating_sub(*since_ms);
+                    if !*asked {
+                        if went >= GONE_MS {
+                            // (Once more: whoever went and came meanwhile drew from the same numbers.)
+                            world.seed(*seed);
+                            world.fill_population();
+                            *asked = true;
+                        }
+                        return None;
+                    }
+                    let filled = world.population_filled();
+                    if !filled && went < FILLED_MOST_MS {
+                        return None;
+                    }
+                    let how = if filled { "" } else { " (not said to be done; on all the same)" };
+                    tracing::info!("scene: the streets are filled from seed {seed} after {:.1} s{how}, {}", went as f64 / 1000.0, stamp(frame));
+                    self.doing = Doing::Next;
+                }
+                Doing::Fly { from, to, began_ms, ms } => {
+                    let (from, to, ends, ms) = (*from, *to, *began_ms + *ms, *ms);
+                    let now = (self.ms)();
+                    let speed = speed(&from, &to, ms);
+                    if now < ends {
+                        self.hold.fly_camera(between(&from, &to, 1.0 - (ends - now) as f32 / ms as f32), speed);
+                        return None;
+                    }
+                    let flies_on = self.flies_on();
+                    if flies_on {
+                        self.hold.fly_camera(to, speed);
+                    } else {
+                        self.hold.set_camera(Some(to));
+                    }
+                    self.flown_ms = Some(ends);
+                    if let Some((_, legs)) = &mut self.flight {
+                        *legs += 1;
+                    }
+                    if !flies_on
+                        && let Some((began, legs)) = self.flight.take()
+                    {
+                        tracing::info!("scene: the flight ends: {legs} leg(s) in {:.3} s, {}", (ends - began) as f64 / 1000.0, stamp(frame));
+                        let (here, taken) = (self.here(), camera::times_taken() - self.score.taken);
+                        let whole: f32 = self.score.frames.iter().sum();
+                        tracing::info!("scene: score {here}: {}; picture taken back {taken} time(s)", self.score.ends());
+                        tracing::info!("scene: shown {here}: {}", steps(&crate::render::frames::last_minute(), whole));
+                    }
+                    self.doing = Doing::Next;
+                }
                 Doing::Ready { until_ms, since_ms } => {
                     let (now, waiting) = ((self.ms)(), crate::render::pipelines_waiting());
-                    let since = if waiting == 0 { *since_ms.get_or_insert(now) } else { now };
-                    if waiting != 0 {
+                    let shown = world.shown();
+                    let since = if waiting == 0 && shown { *since_ms.get_or_insert(now) } else { now };
+                    if waiting != 0 || !shown {
                         *since_ms = None;
                     }
                     if now < *until_ms && now - since < STILL_MS {
                         return None;
                     }
-                    tracing::info!("scene: {waiting} pipelines still to be made, {}", stamp(frame));
+                    let dark = if shown { "" } else { ", and the title has the screen dark" };
+                    tracing::info!("scene: {waiting} pipelines still to be made{dark}, {}", stamp(frame));
                     self.doing = Doing::Next;
                 }
                 Doing::Shot { name, path, since_ms } => match self.pictures.answer(path) {
@@ -596,6 +973,22 @@ impl Scene {
             }
         }
     }
+}
+
+/// A flight that follows another at once (a `zone` between the two) begins when that one was over, if that is no longer ago than this; else now.
+const LEG_LATE_MS: u128 = 250;
+
+/// How fast a leg is flown, in metres a second. (Faster than anything drives or flies here is a jump, and no speed.)
+fn speed(from: &Pose, to: &Pose, ms: u128) -> [f32; 3] {
+    let by = [0, 1, 2].map(|i| (to.at[i] - from.at[i]) / (ms.max(1) as f32 / 1000.0));
+    if by.iter().any(|v| v.abs() > 150.0) { [0.0; 3] } else { by }
+}
+
+/// The pose `part` of the way (0 to 1) from one to the other; the heading turns the short way round.
+fn between(from: &Pose, to: &Pose, part: f32) -> Pose {
+    let mix = |a: f32, b: f32| a + (b - a) * part;
+    let turn = (to.heading - from.heading + 540.0).rem_euclid(360.0) - 180.0;
+    Pose { at: [0, 1, 2].map(|i| mix(from.at[i], to.at[i])), pitch: mix(from.pitch, to.pitch), heading: from.heading + turn * part, fov: mix(from.fov, to.fov) }
 }
 
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
@@ -786,15 +1179,6 @@ mod tests {
         let rain = joaat("am_rain");
         assert_eq!(did, ["go 10 20".to_owned(), "clock 21:30".into(), format!("weather {rain:#x}"), "go 40 50".into()]);
         assert_eq!(shots, [Path::new("/shots").join("dock-night.png"), Path::new("/shots").join("pier.png")]);
-    }
-
-    #[test]
-    fn a_measure_is_of_the_last_frames() {
-        assert_eq!(latest(&[50.0, 20.0, 30.0, 10.0], 45.0), [30.0, 10.0]);
-        assert_eq!((latest(&[], 10.0), latest(&[5.0], 10.0)), (vec![], vec![5.0]));
-        assert_eq!(parse("measure city 10").unwrap(), [Step::Measure("city".into(), 10_000)]);
-        assert!(parse("measure city").is_err() && parse("measure city 600").is_err() && parse("decide").is_err());
-        assert_eq!(run("wait 1\nmeasure a 2\nclock 6:00", 1, false).0, End::Done);
     }
 
     #[test]
@@ -1074,6 +1458,143 @@ mod tests {
         for text in ["camera", "camera on", "camera 1 2 3 4", "camera 1 2 3 4 5 6 7", "camera 1 2 3 4 north"] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_flight_takes_as_long_as_its_legs_say_and_a_touch_does_not_begin_it_again_when_told_so() {
+        assert_eq!(parse("fly 2.5 1 2 3 -4 90").unwrap(), [Step::Fly(2500, [1.0, 2.0, 3.0, -4.0, 90.0], None)]);
+        assert!(parse("fly 1 2 3").is_err() && parse("touch maybe").is_err() && parse("fly -1 1 2 3 0 0").is_err());
+        assert!(matches!(run("go dock 10 20 3\nfly 1 1 2 3 0 0", 1, false).0, End::Lost(_)), "no camera to fly");
+        // Two legs of a second and two of a twentieth, which is less than a frame here: 2.1 s, not a frame more for every leg.
+        let text = "go dock 10 20 3\ncamera 0 0 5 0 170\ntouch off\nfly 1 10 0 5 0 -170\nfly 1 10 10 5 0 -170\nfly 0.05 10 10.5 5 0 -170\nfly 0.05 10 11 5 0 -170 70";
+        let (mut scene, _) = scene(text, 1, false);
+        let world = Fake::default();
+        let (mut began, mut over) = (None, None);
+        for frame in 0..10_000 {
+            // (One frame of 0.6 s in the middle of the flight: the camera is further on after it, and the flight is no longer.)
+            let long = began.is_some_and(|began: u128| now() == began + 700);
+            NOW_MS.with(|c| c.set(c.get() + if long { 600 } else { 100 }));
+            let end = scene.tick(frame, true, &world);
+            if began.is_none() && matches!(scene.doing, Doing::Fly { .. }) {
+                began = Some(now());
+            }
+            if let Some(began) = began {
+                if now() == began + 300 {
+                    TOUCH_MS.with(|c| c.set(Some(now())));
+                }
+                if now() == began + 500 {
+                    // (From 170 to -170 through 180, not back through 0.)
+                    let pose = scene.hold.camera().unwrap();
+                    assert!((pose.heading - 180.0).abs() < 0.01 && (pose.at[0] - 5.0).abs() < 0.01, "{pose:?}");
+                }
+                assert!(!scene.theirs, "a touch hands nothing over");
+            }
+            if end.is_some() {
+                assert_eq!(end, Some(End::Done));
+                over = Some(now());
+                break;
+            }
+        }
+        assert_eq!(over.unwrap() - began.unwrap(), 2100);
+    }
+
+    #[test]
+    fn a_flight_far_from_the_player_has_the_world_loaded_around_it_and_an_hour_does_not_end_it() {
+        assert_eq!(parse("focus on\nfocus off\nzone city-loop").unwrap(), [Step::Focus(true), Step::Focus(false), Step::Zone("city-loop".into())]);
+        assert!(parse("focus").is_err() && parse("zone a/b").is_err() && parse("weather 99999999999").is_err());
+        // The camera ends 2 km from the player, who has not moved, and its picture is taken all the same.
+        let text = "touch off\nfocus on\nzone far\ncamera 0 0 5 0 0\nfly 20 1000 0 5 0 0\nclock 22:00\nweather 1632247697\nfly 20 2000 0 5 0 0\nwait 1\nshot end";
+        let (mut scene, asked) = scene(text, 1, false);
+        let world = Fake::default();
+        let (mut end, mut flights, mut under_way) = (None, 0, false);
+        for frame in 0..10_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            end = scene.tick(frame, true, &world);
+            flights += u32::from(scene.flight.is_some() && !under_way);
+            under_way = scene.flight.is_some();
+            if end.is_some() {
+                break;
+            }
+        }
+        assert_eq!((end, asked.lock().unwrap().len(), flights), (Some(End::Done), 1, 1));
+        let did = world.did.take();
+        for want in ["around 500.0 0.0 at 50.0", "around 1500.0 0.0 at 50.0", "around 2000.0 0.0 at 0.0", "clock 22:0", "weather is 1632247697"] {
+            assert!(did.iter().any(|d| d == want), "{want} is not in it");
+        }
+        assert!(!did.iter().any(|d| d.starts_with("go ")), "nobody is teleported");
+        assert_eq!(did[did.len() - 2..], ["around the player", "pin false"]);
+    }
+
+    #[test]
+    fn a_picture_the_scenes_camera_did_not_take_loses_the_run() {
+        let (mut scene, asked) = scene("touch off\nfocus on\ncamera 0 0 5 0 0\nwait 1\nshot a", 1, false);
+        let world = Fake::default();
+        world.camera.set(Some([900.0, 0.0, 0.0]));
+        world.follows_after.set(u32::MAX);
+        let end = (0..10_000).find_map(|frame| {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            scene.tick(frame, true, &world)
+        });
+        assert!(matches!(&end, Some(End::Lost(why)) if why.contains("beside the scene's camera")), "{end:?}");
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_crowd_begins_at_its_seed_twice_and_is_held_until_the_scene_ends() {
+        let of = |p| Step::Population(p);
+        assert_eq!(
+            parse("population natural\npopulation off\npopulation fixed\npopulation fixed 7").unwrap(),
+            [of(Population::Natural), of(Population::Off), of(Population::Fixed(1)), of(Population::Fixed(7))]
+        );
+        assert!(parse("population").is_err() && parse("population fixed many").is_err() && parse("population some").is_err());
+        let (end, did, _) = run("population fixed 7\nwait 1", 1, false);
+        assert_eq!(end, End::Done);
+        let but_density: Vec<_> = did.iter().filter(|d| !d.starts_with("density")).collect();
+        assert_eq!(but_density, ["nobody", "seed 7", "seed 7", "fill"]);
+        // Held in every tick from the next on: the second until all have gone, the filling, and the wait.
+        assert!(did.iter().filter(|d| *d == "density 1").count() >= 20, "{did:?}");
+        let (_, did, _) = run("population off\nwait 1\npopulation natural\nwait 1", 1, false);
+        assert_eq!((did.iter().filter(|d| *d == "density 0").count(), did[0].as_str()), (10, "nobody"), "{did:?}");
+    }
+
+    #[test]
+    fn ready_waits_until_the_title_shows_the_world() {
+        let ticks = |dark: u32| {
+            let (mut scene, _) = scene("ready 60", 1, false);
+            let world = Fake::default();
+            world.dark.set(dark);
+            (0..10_000).position(|frame| {
+                NOW_MS.with(|c| c.set(c.get() + 100));
+                scene.tick(frame, true, &world).is_some()
+            })
+        };
+        let (at_once, later, never) = (ticks(0).unwrap(), ticks(50).unwrap(), ticks(u32::MAX).unwrap());
+        assert!(later == at_once + 50 && never > later && never <= at_once + 600, "{at_once} {later} {never}");
+    }
+
+    #[test]
+    fn a_score_counts_every_frame_and_its_lows_are_the_slowest_ones() {
+        let mut score = Score::default();
+        // 990 frames of 10 ms, and the slowest hundredth at 50: 9.9 s and 0.5 s.
+        (0..1000).for_each(|i| score.add(if i % 100 == 99 { 50.0 } else { 10.0 }));
+        let said = score.ends();
+        assert_eq!(said, "1000 frames in 10.4 s, 96.2 fps, 1% low 20.0, 0.1% low 20.0, median 10.0 ms, 99th percentile 10.0 ms, longest 50.0 ms, over 25 ms: 10");
+        assert_eq!((score.frames.len(), score.all.len(), score.flights), (0, 1000, 1));
+        assert_eq!(numbers(&[]), "no frames");
+        assert!(numbers(&[20.0]).starts_with("1 frames in 0.0 s, 50.0 fps, 1% low 50.0"));
+        // Between flights nothing counts.
+        score.frame(false);
+        score.frame(false);
+        score.frame(true);
+        assert_eq!(score.frames.len(), 1);
+    }
+
+    #[test]
+    fn how_evenly_pictures_come_is_said_of_the_flight_alone() {
+        // (The two in front came before it.)
+        let said = steps(&[90.0, 10.0, 10.0, 20.0, 10.0, 20.0, 20.0], 85.0);
+        assert!(said.starts_with("7.5 ms from one to the next, 3 times more than 5 ms; 5 frames in 0.1 s, 62.5 fps, 1% low 50.0"), "{said}");
+        assert_eq!(steps(&[], 10.0), "nothing");
     }
 
     #[test]
