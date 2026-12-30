@@ -151,11 +151,6 @@ pub(super) fn offers() -> (Result<u32, String>, u32) {
     (DLSS.offers(), BY_ITSELF.load(Relaxed))
 }
 
-/// How many pictures to a frame the card makes with nothing unlocked (0: none, or not known yet).
-pub(super) fn by_itself() -> u32 {
-    BY_ITSELF.load(Relaxed)
-}
-
 /// DLSS's pictures are made past what the driver offers for the card.
 pub(super) fn unlocked() -> bool {
     let (count, who) = asked();

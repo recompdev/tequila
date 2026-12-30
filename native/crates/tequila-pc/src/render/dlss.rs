@@ -768,6 +768,19 @@ fn is_older(name: &str) -> bool {
     !newer && ["RTX 30", "RTX 20", "RTX A", "QUADRO RTX", "TITAN RTX"].into_iter().any(has)
 }
 
+/// Whether a card of this name is an RTX 40 or a workstation card of that time (Ada), which makes one picture to a frame by itself. (What the driver offers
+/// does not tell: where it has no number an RTX 30 says one too.) From Tequila's `crates/larp-gpu/src/framewarp/mfg.rs`.
+fn is_ada(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA") || name.contains("L40") || name.contains("RTX 40") && !name.contains("QUADRO")
+}
+
+/// [`is_ada`] of the card in use.
+pub(super) fn on_ada() -> bool {
+    static ADA: OnceLock<bool> = OnceLock::new();
+    *ADA.get_or_init(|| super::figures::card_name().is_some_and(|name| is_ada(&name)))
+}
+
 /// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
 /// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
 /// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
@@ -2246,6 +2259,9 @@ mod tests {
         assert!(["NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 2070", "NVIDIA RTX A4000", "Quadro RTX 4000"].into_iter().all(is_older));
         let newer = ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 5070", "NVIDIA RTX 2000 Ada Generation", "AMD Radeon RX 9070"];
         assert!(!newer.into_iter().any(is_older));
+        assert_eq!(newer.map(is_ada), [true, false, true, false]);
+        assert!(!["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 2070", "Quadro RTX 4000", "NVIDIA RTX PRO 6000 Blackwell"].into_iter().any(is_ada));
+        assert!(["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA L40S"].into_iter().all(is_ada));
         let asked = |model| [(false, true), (true, true), (true, false)].map(|(performance, has_f)| rays_model(model, performance, has_f));
         assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[5, 6, 5], [6, 6, 5], [4, 4, 4]]);
     }

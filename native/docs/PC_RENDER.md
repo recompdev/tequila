@@ -1043,10 +1043,10 @@ frame heaps and the thread that draws to the one that feeds the card. The settin
 how often and how long the driver slept, and how many presents had a tick's number. While DLSS generates frames the driver gets On
 even if the saved choice is Off. That choice takes effect again when generation stops.
 
-`tickhold.rs`: with no generated pictures or one a frame (up to three on an RTX 40 with its gate opened), and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
+`tickhold.rs`: with no generated pictures or one a frame (up to three on an RTX 40 with its gate opened, unless the INT8 proxy makes them), and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
 `1` leaves it to the driver). It follows on a fence when the card is done with each submission, and lets a tick begin just so early that its lists come as the card runs out of work.
-Where a limit of the frame rate holds the pictures, a tick begins as much later as they wait for its clock (`LARP_TICK_HOLD_CAP=0`: not, and
-the driver may take the ticks there). `LARP_TICK_HOLD_...` are Tequila's switches for trying. Where presents stand however late the ticks begin, the hold gives up for half a minute, twice as
+Where a limit of the frame rate holds the pictures in 3x and 4x (with XeMFG in 2x too), the ticks begin later over some frames until the pictures hardly wait for its clock
+(`LARP_TICK_HOLD_CAP=0`: not, and the driver may take the ticks there but with XeMFG, as with `LARP_TICK_HOLD_STEADY=0` or `LARP_PC_TICKHOLD_TRANSITIONS=0`). `LARP_TICK_HOLD_...` are Tequila's switches for trying. Where presents stand however late the ticks begin, the hold gives up for half a minute, twice as
 long each time. On a loading screen or in the front end that says nothing of the world, so there it ends as the world comes and makes no later one longer
 (`LARP_TICK_HOLD_LOADING=0`: it does not; after COROQ 1.5.1).
 

@@ -127,8 +127,9 @@ fn smooth() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SMOOTH_FRAME_PACING").is_ok_and(|v| v == "1"))
 }
 
-/// Reflex's tick hold estimates GPU headroom. It cannot see the queue of frames
-/// waiting for the engine's flip clock while the GPU is idle. Report sustained
+/// Reflex's tick hold estimates GPU headroom. Except in 3x and 4x and
+/// with XeMFG ([`super::tickhold::flipped`]) it cannot see the queue of frames waiting for
+/// the engine's flip clock while the GPU is idle. Report sustained
 /// waits without changing the clock, the base FPS cap or the driver's limit.
 static CAPPED: AtomicBool = AtomicBool::new(false);
 
