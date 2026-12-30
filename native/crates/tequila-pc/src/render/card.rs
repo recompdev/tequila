@@ -19,6 +19,8 @@ use crate::d3d::err;
 use cvv::probe::{cards, check, in_turn, listed, name_of, named};
 pub(super) use cvv::probe::{ADAPTER_LUID, luid};
 
+#[path = "astray.rs"]
+mod astray;
 #[path = "governor.rs"]
 pub(super) mod governor;
 #[path = "residency.rs"]
