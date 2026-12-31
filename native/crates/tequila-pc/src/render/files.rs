@@ -73,6 +73,26 @@ const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+/// So much of the card's memory stays free beside the textures nobody shows, before more of them are kept than [`KEPT_CAP_TRIM`].
+const KEPT_FREE: u64 = 2560 << 20;
+
+/// `LARP_PC_KEPT_BY_ROOM=0`: as before, a fixed cap by the card's size, and [`KEPT_CAP_TRIM`] at once where less than [`KEPT_FREE`] is free.
+fn kept_by_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_KEPT_BY_ROOM"))
+}
+
+/// What may be kept on a card that gives `room`, of which `used` is in use and `kept` of that by textures nobody shows, so that
+/// [`KEPT_FREE`] stays free: [`KEPT_CAP_TRIM`] at the least, [`KEPT_CAP_LARGE`] at the most.
+///
+/// The fixed caps took a card's size for its room. A card of 16 GB that gives 14.2 GiB kept 768 MiB with 2.9 GiB free and let go of
+/// 152,741 textures in 208 s of one street driven up and down four times, to read 10.8 GiB of them again; with 1,536 MiB kept it
+/// let go of 76,173 and read 6.1 GiB. And it went by what is free with the kept ones counted: where they themselves took the card
+/// under [`KEPT_FREE`], all but [`KEPT_CAP_TRIM`] went at once, were kept anew, and went again. Counted without them the cap moves
+/// with the room and there is nothing to go back and forth between.
+fn kept_fitting(room: u64, used: u64, kept: u64) -> u64 {
+    room.saturating_sub(used.saturating_sub(kept)).saturating_sub(KEPT_FREE).clamp(KEPT_CAP_TRIM, KEPT_CAP_LARGE)
+}
 
 // Nerr / beef-71 ab44cbd (GPL-3.0-or-later). The first sixteenth is typically stranded in live heaps.
 fn reclaimable(all: u64, spare: u64, adaptive: bool) -> u64 {
@@ -124,15 +144,22 @@ impl Recycle {
     /// Allow the tuned 8 GiB tier to exceed the general 320 MiB trim cap only while both
     /// the upload worker and frame thread have room. Explicit caps still replace all tiers.
     fn limit(&self, budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
+        self.limit_by(budget, spare, kept, beside, manual_mb, kept_by_room())
+    }
+
+    /// `by_room`: see [`kept_by_room`].
+    fn limit_by(&self, budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>, by_room: bool) -> u64 {
         let automatic = manual_mb.and_then(|s| s.trim().parse::<u64>().ok()).is_none();
         if automatic && !self.short && self.pressure != Pressure::Tight && budget.is_some_and(|(room, _)| limit::tuned(room)) {
             return kept_room(budget, spare, kept, beside).min(KEPT_CAP_SMALL);
         }
         let most = kept_most(budget, spare, kept, beside, manual_mb);
-        if automatic && self.trim && budget.is_some_and(|(room, used)| room <= 12 << 30 || room.saturating_sub(used) < 2560 << 20) {
-            most.min(KEPT_CAP_TRIM)
-        } else {
-            most
+        match budget {
+            Some((room, _)) if automatic && self.trim && room <= 12 << 30 => most.min(KEPT_CAP_TRIM),
+            // By the room there is ([`kept_fitting`]); the reserve of [`kept_room`] holds as before.
+            Some((room, used)) if automatic && self.trim && by_room => kept_room(budget, spare, kept, beside).min(kept_fitting(room, used, kept)),
+            Some((room, used)) if automatic && self.trim && room.saturating_sub(used) < KEPT_FREE => most.min(KEPT_CAP_TRIM),
+            _ => most,
         }
     }
 }
@@ -2860,7 +2887,7 @@ mod pressure_tests {
             let room = gib << 30;
             let budget = Some((room, room - free));
             Recycle { pressure: Pressure::sample(room, room - free, false, false).0, short: false, trim }
-                .limit(budget, 0, 2048 * MIB, 0, manual)
+                .limit_by(budget, 0, 2048 * MIB, 0, manual, false)
         };
         assert_eq!(cap(8, 3 << 30, None, true), if limit::trims().tune_8gb { KEPT_CAP_SMALL } else { KEPT_CAP_GUARDED });
         for gib in [10, 11, 12] {
@@ -2873,6 +2900,45 @@ mod pressure_tests {
             assert_eq!(cap(gib, 2560 * MIB, None, true), kept_ceiling(Some(gib << 30), None));
         }
         assert_eq!(Recycle { pressure: Pressure::Normal, short: false, trim: true }.limit(None, 0, 0, 0, None), UNTOLD);
+    }
+
+    #[test]
+    fn what_is_kept_goes_by_the_room_without_itself() {
+        const MIB: u64 = 1 << 20;
+        // `free`: of the card's memory, with `kept` of textures nobody shows on it.
+        let cap = |gib: u64, free: u64, kept: u64, manual, trim, by_room| {
+            let room = gib << 30;
+            let budget = Some((room, room - free));
+            Recycle { pressure: Pressure::sample(room, room - free, false, false).0, short: false, trim }
+                .limit_by(budget, 0, kept, 0, manual, by_room)
+        };
+        for gib in [16, 24] {
+            // With nothing kept yet: as much as leaves 2,560 MiB free, 320 MiB at the least and 1,536 at the most.
+            assert_eq!(cap(gib, 2560 * MIB, 0, None, true, true), KEPT_CAP_TRIM);
+            assert_eq!(cap(gib, 3000 * MIB, 0, None, true, true), 440 * MIB);
+            assert_eq!(cap(gib, 3328 * MIB, 0, None, true, true), KEPT_CAP_MIDDLE);
+            assert_eq!(cap(gib, 3727 * MIB, 0, None, true, true), 1167 * MIB);
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, true), KEPT_CAP_LARGE);
+            // What is kept does not count against itself: the same room gives the same answer whatever is kept of it, where
+            // the fixed rule went from its cap to 320 MiB and back.
+            for kept in [0, 320, 440, 768] {
+                assert_eq!(cap(gib, (3000 - kept) * MIB, kept * MIB, None, true, true), 440 * MIB, "{gib} GiB, {kept} MiB kept");
+            }
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, false), kept_ceiling(Some(gib << 30), None));
+            assert_eq!(cap(gib, (3000 - 768) * MIB, 768 * MIB, None, true, false), KEPT_CAP_TRIM);
+            // A cap of the player's, and a renderer told not to trim, are as they were.
+            assert_eq!(cap(gib, 6 << 30, 0, Some("512"), true, true), 512 * MIB);
+            assert_eq!(cap(gib, 6 << 30, 0, None, false, true), kept_ceiling(Some(gib << 30), None));
+        }
+        // Small cards keep their own rules.
+        for gib in [10, 11, 12] {
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, true), KEPT_CAP_TRIM);
+        }
+        // The reserve for the driver, ray tracing and frame generation still bounds it: 2 GiB of 16.
+        let room = 16u64 << 30;
+        let calm = Recycle { pressure: Pressure::Normal, short: false, trim: true };
+        assert_eq!(calm.limit_by(Some((room, room - 4096 * MIB)), 0, 0, 3000 * MIB, None, true), 0);
+        assert_eq!(kept_fitting(14_210 * MIB, 11_300 * MIB, 742 * MIB), (14_210 - 11_300 + 742 - 2560) * MIB);
     }
 
     #[test]
