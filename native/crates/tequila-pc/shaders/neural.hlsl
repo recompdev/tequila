@@ -27,6 +27,7 @@ cbuffer Params : register(b0) {
     float g_white;     // HDR10: the nits that are 1.0 (paper white)
     float g_max_ratio; // HDR10: the most a pixel's light is raised
     float g_colour;    // resolve: how much of the model's change in colour counts, 0 to 1
+    float g_lights;    // resolve: the least of a light's own brightness that stays, 0 to 1 (0: as the model has it)
 };
 
 static Texture2D<float4> g_src = ResourceDescriptorHeap[g_first];         // the engine's picture
@@ -123,6 +124,20 @@ float3 to_proxy(float3 lin) {
     return m > 1e-6 ? lin * rsqrt(m * m + 1.0) : lin;
 }
 
+// The model turns what is bright in a dark scene grey: lamps, signs, beacons. What is bright as shown (from `LIT_FROM` on, wholly from `LIT_FULL`)
+// keeps `g_lights` of each of its colours: the result goes toward the picture as it was by the smallest share that is enough. What the model does
+// not darken stays as it made it. The rule and its numbers are Coroq's (`nr/shader.hlsl`, GPL-3.0-or-later).
+static const float LIT_FROM = 0.6;
+static const float LIT_FULL = 0.9;
+
+float3 keep_lights(float3 before, float3 result) {
+    float3 seen = linear_to_srgb(to_proxy(before));
+    float level = max(seen.r, max(seen.g, seen.b));
+    float3 least = before * (g_lights * smoothstep(LIT_FROM, LIT_FULL, level));
+    float3 part = select(result < least, (least - result) / max(before - result, 1e-6), 0.0);
+    return lerp(result, before, max(part.r, max(part.g, part.b)));
+}
+
 float4 load_src(int2 at) {
     int2 q = clamp(at, int2(0, 0), int2((int)g_src_w - 1, (int)g_src_h - 1));
     return g_src.Load(int3(q, 0));
@@ -204,6 +219,9 @@ void resolve_pass(uint2 tid) {
     }
     if (g_colour < 1.0) {
         result = lerp(in_old_colours(before, result), result, g_colour);
+    }
+    if (g_lights > 0.0) {
+        result = keep_lights(before, result);
     }
     // Colour outside BT.709, which the proxy cannot hold, is kept as it was.
     result += min(original, 0.0);

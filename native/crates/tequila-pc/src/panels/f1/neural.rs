@@ -31,6 +31,11 @@ const ROWS: &[(&str, &str, &str)] = &[
         "How much the model may lighten or darken parts of the picture area by area to balance contrast, for example a face in shadow next to a bright window. Higher gives more even, punchier lighting; lower keeps the game's own lighting. At 0% no local tone changes are made. Default: 0%.",
     ),
     (
+        "lights",
+        "Keep Bright Lights",
+        "DLSS 5 can turn bright lamps, signs and HDR highlights dimmer and greyer. On: what is bright keeps at least 95% of its own brightness and its color; the rest of the picture stays as DLSS 5 made it. Off: DLSS 5's result is shown as it is. Default: On.",
+    ),
+    (
         "structure",
         "NR Local Structure",
         "How much the model may restore and sharpen fine detail such as textures, edges, hair and fabric. Higher is crisper; too high can look crunchy or over-sharpened. Lower is softer and closer to plain DLSS. At 0% no detail changes are made. Skin has its own row below. Default: 100%.",
@@ -65,7 +70,7 @@ fn choices(k: &str) -> Vec<String> {
         "preset" => larp_game::settings::NR_PRESET_NAMES.iter().map(|name| (*name).into()).collect(),
         "style" => vec!["Standard".into(), "Natural".into(), "Cinematic".into(), "Style 3".into()],
         "enabled" => vec!["Off".into(), "On".into(), "Force on".into()],
-        "mask" | "ui" => vec!["Off".into(), "On".into()],
+        "lights" | "mask" | "ui" => vec!["Off".into(), "On".into()],
         _ => {
             let mut result = Vec::new();
             if k == "skin" {
@@ -111,6 +116,7 @@ fn get(o: Options, k: &str) -> usize {
         "style" => o.style as usize,
         "intensity" => level(o.intensity),
         "tone" => level(o.tone),
+        "lights" => o.lights as usize,
         "structure" => level(o.structure),
         "skin" => {
             if o.skin < 0. {
@@ -135,6 +141,7 @@ fn put(o: &mut Options, k: &str, i: usize) -> bool {
         "style" => o.style = i as u32,
         "intensity" => o.intensity = v,
         "tone" => o.tone = v,
+        "lights" => o.lights = i == 1,
         "structure" => o.structure = v,
         "skin" => o.skin = if i == 0 { -1. } else { (i - 1) as f32 / 20. },
         "mask" => o.mask = i == 1,
