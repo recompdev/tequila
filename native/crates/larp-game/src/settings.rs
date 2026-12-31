@@ -607,6 +607,19 @@ pub struct Setting {
     pub env: Option<&'static str>,
 }
 
+/// The names of DLSS 5's model presets, by their numbers (`nr_preset`, `DLSSNR.Hint.Render.Preset`): 0 leaves the
+/// choice to the DLL, 1 and 2 are NVIDIA's presets A and B, 3 has no name.
+pub const NR_PRESET_NAMES: [&str; 4] = ["Auto", "A", "B", "3"];
+
+/// The number of the preset `value` names (any case); any other value as it is.
+pub fn nr_preset_number(value: &str) -> &str {
+    let v = value.trim();
+    match NR_PRESET_NAMES.iter().position(|name| name.eq_ignore_ascii_case(v)) {
+        Some(i) => ["0", "1", "2", "3"][i],
+        None => v,
+    }
+}
+
 impl Setting {
     /// Whether the text in the file means that nothing is chosen.
     pub fn is_default_value(&self, value: &str) -> bool {
@@ -1292,7 +1305,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "nr_preset",
         page: Page::Picture,
         label: "NR Preset",
-        about: "DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default. Reloads the model.",
+        about: "DLSS 5 model: Auto (the DLL's choice), A (first model), B (newer, faster) or 3. A missing preset falls back to the DLL default. Reloads the model.",
         target: Target::NrPreset,
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)],
         when: When::Now,

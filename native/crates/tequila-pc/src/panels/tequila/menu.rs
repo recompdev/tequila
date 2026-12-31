@@ -400,6 +400,8 @@ fn text(o: &Shown, pick: Pick) -> String {
         Some(i) if target == Target::Hdr => ["Off", "HDR10", "RenoDX HDR"][i].into(),
         Some(i) if target == Target::NrStyle => ["Standard", "Natural", "Cinematic", "Style 3"].get(i).copied().unwrap_or(o.def.choices[i].text).into(),
         None if target == Target::NrStyle => "default (Standard)".into(),
+        Some(i) if target == Target::NrPreset => larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(o.def.choices[i].text).into(),
+        None if target == Target::NrPreset => "default (Auto)".into(),
         Some(i) => o.def.choices[i].text.into(),
         None if o.usual.is_empty() => "title".into(),
         None if target.in_block() => format!("title ({})", o.usual),

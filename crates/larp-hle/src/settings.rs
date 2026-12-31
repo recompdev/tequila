@@ -123,6 +123,11 @@ impl Opt {
                 let named = larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"));
                 if pick.is_some() { named } else { format!("default ({named})") }
             }
+            // The file has the numbers; NVIDIA's names for them here.
+            Some(i) if self.def.target == Target::NrPreset => {
+                larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(self.def.choices[i].text).to_owned()
+            }
+            None if self.def.target == Target::NrPreset => "default (Auto)".to_owned(),
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());

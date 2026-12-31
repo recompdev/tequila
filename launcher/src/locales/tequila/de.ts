@@ -734,7 +734,7 @@ export default {
   "Natural": "Natural",
   "Cinematic": "Cinematic",
   "Style 3": "Style 3",
-  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "Wählt das DLSS-5-Modellpreset (0 bis 3). Nicht verfügbare Presets fallen auf den DLL-Standard zurück; Ändern lädt das Modell neu.",
+  "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "Wählt das DLSS-5-Modellpreset (Auto, A, B, 3). Nicht verfügbare Presets fallen auf den DLL-Standard zurück; Ändern lädt das Modell neu.",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Wählt den DLSS-5-Look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) oder Style 3 (3). Gilt sofort.",
   "Show time played": "Spielzeit anzeigen",
   "Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.": "Zeigt die gesamte Spielzeit im Launcher-Banner und im Live-Telemetrie-Bereich an. Die Spielzeit wird im Hintergrund weiter gezählt, auch wenn sie ausgeblendet ist.",

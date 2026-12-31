@@ -734,7 +734,7 @@ export default {
   "Natural": "Natural",
   "Cinematic": "Cinematic",
   "Style 3": "Style 3",
-  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 model ön ayarını (0–3) seçer. Kullanılamayanlar DLL varsayılanına döner; değiştirmek modeli yeniden yükler.",
+  "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 model ön ayarını (Auto, A, B, 3) seçer. Kullanılamayanlar DLL varsayılanına döner; değiştirmek modeli yeniden yükler.",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 görünümünü (DLSSNR.Style) seçer: Standard (0), Natural (1), Cinematic (2) veya Style 3 (3). Anında uygulanır.",
   "Show time played": "Oynama süresini göster",
   "Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.": "Toplam oynama süresini başlatıcı başlığında ve canlı telemetri panelinde gösterir. Gizlense bile süre arka planda kaydedilmeye devam eder.",

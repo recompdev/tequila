@@ -1959,7 +1959,7 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Spustí DLSS 5 na vlastní výsledek až desetkrát. Každý průchod stojí čas GPU i paměť. Změna počtu znovu načte model.",
         "setting.nr_passes.label": "Průchody NR",
-        "setting.nr_preset.about": "Předvolba modelu DLSS 5 (0 až 3). Nedostupné předvolby použijí výchozí nastavení DLL. Znovu načte model.",
+        "setting.nr_preset.about": "Předvolba modelu DLSS 5 (Auto, A, B, 3). Nedostupné předvolby použijí výchozí nastavení DLL. Znovu načte model.",
         "setting.nr_preset.label": "Předvolba NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",

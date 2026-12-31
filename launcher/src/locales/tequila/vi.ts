@@ -909,7 +909,7 @@ export default {
   "Natural": "Natural",
   "Cinematic": "Cinematic",
   "Style 3": "Style 3",
-  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "Chọn preset mô hình DLSS 5 (0 đến 3). Preset không khả dụng sẽ quay về mặc định DLL; đổi sẽ tải lại mô hình.",
+  "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "Chọn preset mô hình DLSS 5 (Auto, A, B, 3). Preset không khả dụng sẽ quay về mặc định DLL; đổi sẽ tải lại mô hình.",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Chọn giao diện DLSS 5 (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) hoặc Style 3 (3). Áp dụng ngay.",
   "Show time played": "Hiển thị thời gian đã chơi",
   "Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.": "Hiển thị tổng thời gian chơi trên biểu ngữ trình khởi chạy và bảng thông số trực tiếp. Thời gian chơi vẫn tiếp tục được ghi nhận ngầm ngay cả khi ẩn.",

@@ -1440,7 +1440,7 @@ export default {
   "Natural": "自然",
   "Cinematic": "电影",
   "Style 3": "风格 3",
-  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "选择 DLSS 5 模型预设（0 到 3）。不可用的预设会回退到 DLL 默认值；更改会重新加载模型。",
+  "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "选择 DLSS 5 模型预设（Auto、A、B、3）。不可用的预设会回退到 DLL 默认值；更改会重新加载模型。",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "选择 DLSS 5 外观（DLSSNR.Style）：标准（0）、自然（1）、电影（2）或风格 3（3）。实时生效。",
   "Show time played": "显示游玩时间",
   "Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.": "在启动器横幅和实时遥测面板中显示累计游玩时间。即使隐藏，后台仍会继续统计游玩时间。",

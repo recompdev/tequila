@@ -1963,7 +1963,7 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "Exécute DLSS 5 sur son propre résultat jusqu'à dix fois. Chaque passe coûte du temps GPU et de la mémoire. Changer le nombre recharge le modèle.",
         "setting.nr_passes.label": "Passes NR",
-        "setting.nr_preset.about": "Préréglage du modèle DLSS 5 (0 à 3). Les préréglages indisponibles reviennent au défaut de la DLL. Recharge le modèle.",
+        "setting.nr_preset.about": "Préréglage du modèle DLSS 5 (Auto, A, B, 3). Les préréglages indisponibles reviennent au défaut de la DLL. Recharge le modèle.",
         "setting.nr_preset.label": "Préréglage NR",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",

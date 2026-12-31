@@ -13,7 +13,7 @@ const ROWS: &[(&str, &str, &str)] = &[
     (
         "preset",
         "NR Preset",
-        "Which of NVIDIA's four neural models (0 to 3) does the work. Unavailable presets fall back to the DLL's shipping default (the current DLL ships weights for HT and CC_SMALL_FP8). Changing it reloads the model, so expect a short hitch. Default: 0.",
+        "Which of NVIDIA's neural models does the work (DLSSNR.Hint.Render.Preset): Auto (0) leaves the choice to the DLL, A (1) is the first model, B (2) the newer, faster one, and 3 has no name yet. Unavailable presets fall back to the DLL's shipping default (the current DLL ships weights for HT and CC_SMALL_FP8). Changing it reloads the model, so expect a short hitch. Default: Auto.",
     ),
     (
         "style",
@@ -62,7 +62,7 @@ pub(super) fn label(k: &str) -> String {
 }
 fn choices(k: &str) -> Vec<String> {
     match k {
-        "preset" => (0..4).map(|i| i.to_string()).collect(),
+        "preset" => larp_game::settings::NR_PRESET_NAMES.iter().map(|name| (*name).into()).collect(),
         "style" => vec!["Standard".into(), "Natural".into(), "Cinematic".into(), "Style 3".into()],
         "enabled" => vec!["Off".into(), "On".into(), "Force on".into()],
         "mask" | "ui" => vec!["Off".into(), "On".into()],
@@ -175,7 +175,7 @@ fn decode(s: &str) -> Options {
             let k = k.trim();
             let v = v.trim();
             let pos = choices(k).iter().position(|item| item.eq_ignore_ascii_case(v)).or_else(|| {
-                (k == "style")
+                (k == "style" || k == "preset")
                     .then(|| v.parse::<usize>().ok())
                     .flatten()
                     .filter(|&i| i < choices(k).len())
@@ -237,11 +237,12 @@ fn every_neural_choice_round_trips() {
                 // (Its choices are the row's, in their order, and an older file's are still read.)
                 let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == setting).unwrap();
                 assert_eq!(def.choices.len(), choices(k).len(), "{k}");
-                if k == "style" {
+                if k == "style" || k == "preset" {
+                    // (Shown by their names; the file has the style's word and the preset's number.)
                     assert_eq!(def.choices[i].value as usize, i);
                     assert_eq!(decode(&format!("{k} = {i}")), o);
                     assert_eq!(decode(&format!("{k} = {}", choices(k)[i])), o);
-                    assert_eq!(def.target.layer_default(), Some("standard"));
+                    assert_eq!(def.target.layer_default(), Some(if k == "style" { "standard" } else { "0" }));
                 } else {
                     assert!(def.choices[i].text.eq_ignore_ascii_case(&choices(k)[i]), "{k}[{i}]");
                     assert_eq!(decode(&format!("{k} = {}", choices(k)[i])), o);

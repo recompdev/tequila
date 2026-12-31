@@ -148,6 +148,7 @@ fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
         return of.choices.iter().enumerate().min_by(|(_, a), (_, b)| (a.value - n).abs().total_cmp(&(b.value - n).abs())).map(|(i, _)| Some(i));
     }
     let text = if of.target == Target::NrStyle && text.trim().eq_ignore_ascii_case("style 3") { "3" } else { text };
+    let text = if of.target == Target::NrPreset { larp_game::settings::nr_preset_number(text) } else { text };
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
@@ -2590,6 +2591,10 @@ mod tests {
         let mut nr = opts("nr_style = Style 3\nnr_preset = 3");
         assert_eq!(opt(&mut nr, "nr_style").value(), Some(3.0));
         assert_eq!(opt(&mut nr, "nr_preset").value(), Some(3.0));
+        // (The presets by the names the menus show.)
+        for (word, number) in [("auto", 0.0), ("A", 1.0), ("b", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("nr_preset = {word}")), "nr_preset").value(), Some(number), "{word}");
+        }
     }
 
     #[test]

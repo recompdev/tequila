@@ -734,7 +734,7 @@ export default {
   "Natural": "내추럴",
   "Cinematic": "시네마틱",
   "Style 3": "스타일 3",
-  "Selects DLSS 5 model preset (0 to 3). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 모델 프리셋(0~3)을 선택합니다. 사용할 수 없는 프리셋은 DLL 기본값으로 되돌아가며 변경 시 모델을 다시 불러옵니다.",
+  "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 모델 프리셋(Auto, A, B, 3)을 선택합니다. 사용할 수 없는 프리셋은 DLL 기본값으로 되돌아가며 변경 시 모델을 다시 불러옵니다.",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 스타일(DLSSNR.Style)을 선택합니다: 표준(0), 내추럴(1), 시네마틱(2), 스타일 3(3). 즉시 적용됩니다.",
   "Show time played": "플레이 시간 표시",
   "Display cumulative playtime in the launcher banner and live telemetry panel. Playtime continues tracking in the background even when hidden.": "런처 배너와 실시간 텔레메트리 패널에 누적 플레이 시간을 표시합니다. 숨겨도 백그라운드에서 계속 기록됩니다.",

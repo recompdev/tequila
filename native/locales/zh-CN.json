@@ -1963,7 +1963,7 @@
         "setting.nr_intensity.label": "NR 强度",
         "setting.nr_passes.about": "在 DLSS 5 自身结果上最多连续运行十次。每次通道都会消耗 GPU 时间和显存。更改次数会重新加载模型。",
         "setting.nr_passes.label": "NR 通道数",
-        "setting.nr_preset.about": "DLSS 5 模型预设（0 到 3）。不可用的预设会回退到 DLL 默认值。会重新加载模型。",
+        "setting.nr_preset.about": "DLSS 5 模型预设（Auto、A、B、3）。不可用的预设会回退到 DLL 默认值。会重新加载模型。",
         "setting.nr_preset.label": "NR 预设",
         "setting.nr_skin.about": "与 NR 局部结构相同，但仅作用于皮肤。自动交给 NVIDIA 模型决定。",
         "setting.nr_skin.label": "NR 皮肤结构",

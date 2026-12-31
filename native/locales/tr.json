@@ -1960,7 +1960,7 @@
         "setting.nr_intensity.label": "NR Intensity",
         "setting.nr_passes.about": "DLSS 5'i kendi sonucu üzerinde en fazla on kez çalıştırır. Her geçiş GPU süresi ve bellek harcar. Sayıyı değiştirmek modeli yeniden yükler.",
         "setting.nr_passes.label": "NR Geçişleri",
-        "setting.nr_preset.about": "DLSS 5 model ön ayarı (0 ile 3 arası). Kullanılamayan ön ayarlar DLL varsayılanına döner. Modeli yeniden yükler.",
+        "setting.nr_preset.about": "DLSS 5 model ön ayarı (Auto, A, B, 3). Kullanılamayan ön ayarlar DLL varsayılanına döner. Modeli yeniden yükler.",
         "setting.nr_preset.label": "NR Ön Ayarı",
         "setting.nr_skin.about": "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
         "setting.nr_skin.label": "NR Skin Structure",
