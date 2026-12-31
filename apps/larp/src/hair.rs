@@ -4,10 +4,9 @@
 //! (`CS_ShadowRenderTiledMiscHair*`) only where a box of type 4 lies, and the one box of that
 //! type is made around a character's hair (+0x3b14b9) when bit 28 of the hair's draw flags is
 //! set. The bit is put together at +0x3b10a5 from three bytes that +0x5b28110 sets once, at
-//! the start, and only where `rt_local_shadows` is above Low. At Low (the title's own, and
-//! where the layer holds it: `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL`) no box is made, the hair's
-//! tiles go through `CS_ShadowRenderTiledMiscAlpha`, and hair lit by the sun from behind or
-//! from the side glows through its whole volume.
+//! the start, and only where `rt_local_shadows` is above Low. At Low (the title's own)
+//! no box is made, the hair's tiles go through `CS_ShadowRenderTiledMiscAlpha`, and hair lit
+//! by the sun from behind or from the side glows through its whole volume.
 //!
 //! Here bit 28 is set whatever the three bytes say. The bytes stay as the title made them, so
 //! the ray-traced shadows of the local lights, which the same bytes turn on, are as they were.

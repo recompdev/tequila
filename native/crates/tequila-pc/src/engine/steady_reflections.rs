@@ -1,4 +1,4 @@
-//! `LARP_RT_STEADY_OBJECTS` (on unless `0`): cars and people at the edge of the ray-traced reflections no longer drop out and come back.
+//! `LARP_RT_STEADY_OBJECTS` (on unless `0`): objects at the edge of the ray-traced reflections no longer drop out and come back.
 //!
 //! The engine's scan for what is visible has one size test that only the ray-traced scene uses ([`TEST`]): the angle an object's radius fills from
 //! the camera, against one number for its kind. Below it the object leaves the ray-traced scene, all of it and from one frame to the next, while the
@@ -6,11 +6,15 @@
 //! player's camera sways: through binoculars the distance to a parked car changed by 3 to 4 percent, over and over. A car that stands where its angle
 //! is just the number lost its reflection on the wet road for a second or so, and got it back, with nothing passing by.
 //!
-//! Here an object that was in the ray-traced scene a moment ago stays until its angle is [`STAY`] of the number. To come in it needs the whole number,
-//! as before, so nothing comes in earlier or farther away than the engine has it. What the engine leaves out for any other reason stays out.
+//! What stands still has the same test, and flickers the same way: two yellow posts in the yard of a motel, 1.2 m high, leave the reflection in a
+//! window at 23.6 m from the camera, which is where a player stands who looks into that window.
 //!
-//! Only what moves is held ([`KINDS`]), which is a few objects at a time. Houses, trees and the like have the same test, and holding those would
-//! put many more into a scene that small cards have no room for.
+//! Here an object that was in the ray-traced scene a moment ago stays until its angle is [`STAY`] of the number, or [`STAY_STILL`] if it is no car and
+//! nobody. To come in it needs the whole number, as before, so nothing comes in earlier or farther away than the engine has it. What the engine leaves
+//! out for any other reason stays out.
+//!
+//! There are thousands of things that stand still, against a few cars, so they are held for less, and only those near their number are looked up at all
+//! ([`Edges`]).
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 use super::image;
@@ -57,11 +61,18 @@ const ENTRY: usize = 0x50;
 
 const KIND_BIT: u32 = 12;
 const KIND_MASK: u32 = 0x7FF_F000;
+const KINDS: usize = KIND_MASK.count_ones() as usize;
 /// People and vehicles, as their constructors number them.
-const KINDS: [usize; 2] = [1, 4];
+const MOVING: [usize; 2] = [1, 4];
 
 /// How much of the engine's angle is enough to stay: 15 percent less, about 18 percent farther away. The sway needs 4 percent.
 const STAY: f32 = 0.85;
+/// The same for what stands still: 8 percent less.
+const STAY_STILL: f32 = 0.92;
+/// From this much of the engine's angle on, what stands still is not noted: it does not get from there to the edge in one frame.
+const FAR_FROM_IT: f32 = 1.15;
+/// Below this much of what is enough to stay, it is not looked for either: it was not at the edge a moment ago.
+const LONG_GONE: f32 = 0.8;
 /// For how many frames an object counts as having been there a moment ago.
 const MOMENT: u64 = 8;
 
@@ -144,7 +155,7 @@ const GUARDS: &[(usize, &[u8])] = &[
     ),
 ];
 
-const SETS: usize = 1024;
+const SETS: usize = 2048;
 const WAYS: usize = 4;
 /// The low bits of an entry are the frame, the others say whose it is.
 const FRAME_BITS: u32 = 14;
@@ -229,9 +240,55 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static MEMORY: Memory = Memory::new();
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Whether an object that was there a moment ago may stay, by the engine's angle for its kind.
-fn may_stay(radius: f32, distance: f32, angle: f32) -> bool {
-    radius > 0.0 && radius.atan2(distance).to_degrees() >= angle * STAY
+/// The engine's angle for a kind, as what it takes of an object's radius for each metre of its distance (the angle's tangent): to stay, to be so large
+/// that it is not at the edge, and so small that it was not there.
+#[derive(Clone, Copy, Debug)]
+struct Edges {
+    stay: f32,
+    far_from_it: f32,
+    long_gone: f32,
+}
+
+/// Where an object is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum At {
+    /// Whatever it was, the engine's test is all it needs.
+    Elsewhere,
+    /// Large enough to stay, and not far from the engine's angle.
+    TheEdge,
+    /// Too small to stay.
+    Below,
+}
+
+impl Edges {
+    fn new(kind: usize, angle: f32) -> Self {
+        // (No kind has more than a few degrees. What is not a number stays one, and then nothing is at the edge.)
+        let of = |share: f32| (angle * share).clamp(0.0, 80.0).to_radians().tan();
+        if MOVING.contains(&kind) {
+            // These are few enough to look each of them up, wherever it is.
+            return Self {
+                stay: of(STAY),
+                far_from_it: f32::INFINITY,
+                long_gone: 0.0,
+            };
+        }
+        Self {
+            stay: of(STAY_STILL),
+            far_from_it: of(FAR_FROM_IT),
+            long_gone: of(STAY_STILL * LONG_GONE),
+        }
+    }
+
+    fn at(self, radius: f32, distance: f32) -> At {
+        let large = |edge: f32| radius >= distance * edge;
+        if radius <= 0.0 || !large(self.long_gone) || large(self.far_from_it) {
+            At::Elsewhere
+        } else if large(self.stay) {
+            At::TheEdge
+        } else {
+            At::Below
+        }
+    }
 }
 
 type Test = unsafe extern "system" fn(usize, usize, *const f32, i32);
@@ -350,45 +407,49 @@ impl Lists {
         unsafe { self.left_out.add(i).read() & 1 << self.phase_bit != 0 }
     }
 
-    /// The kind of a car or a person that the phase has, and who it is.
+    /// The kind of one that the phase has, by its highest bit as the engine's test takes it.
     ///
     /// # Safety
     /// As for [`Self::is_out`].
-    unsafe fn ours(&self, i: usize, call: usize) -> Option<(usize, Who)> {
-        // SAFETY: by contract. An entry that is not left out has its number and its place in the container. The object itself is not looked at.
+    unsafe fn kind(&self, i: usize) -> Option<usize> {
+        // SAFETY: by contract.
         unsafe {
             if self.is_out(i) {
                 return None;
             }
-            let kind = self.kinds.add(i).read() & KIND_MASK;
-            let kind = KINDS
-                .into_iter()
-                .find(|k| kind == 1 << (KIND_BIT + *k as u32))?;
+            let kinds = (self.kinds.add(i).read() & KIND_MASK) >> KIND_BIT;
+            kinds.checked_ilog2().map(|kind| kind as usize)
+        }
+    }
+
+    /// Where one that the phase has is, by the edges of its kind.
+    ///
+    /// # Safety
+    /// As for [`Self::is_out`], and it is not left out.
+    unsafe fn at(&self, i: usize, edges: Edges) -> At {
+        // SAFETY: by contract; what the engine's test reads of it.
+        unsafe {
+            let place = self.places.add(i).read() as usize;
             // (No batch has more than its task.)
+            if place >= self.objects {
+                return At::Elsewhere;
+            }
+            edges.at(self.radii.add(i).read(), self.distances.add(place).read())
+        }
+    }
+
+    /// Who it is.
+    ///
+    /// # Safety
+    /// As for [`Self::at`].
+    unsafe fn who(&self, i: usize, call: usize) -> Option<Who> {
+        // SAFETY: by contract. An entry that is not left out has its number and its place in the container. The object itself is not looked at.
+        unsafe {
             let known = |of: u32| Some(of as usize).filter(|of| *of < self.objects);
             let place = known(self.places.add(i).read())?;
             let number = known(self.numbers.add(place).read())?;
             let object = ((self.first + number * self.apart) as *const usize).read();
-            (object != 0).then(|| (kind, Who::new(object, call, self.phase_bit)))
-        }
-    }
-
-    /// Whether this one, of this kind, is large enough to stay.
-    ///
-    /// # Safety
-    /// As for [`Self::is_out`], and it is not left out.
-    unsafe fn may_stay(&self, i: usize, kind: usize) -> bool {
-        // SAFETY: by contract; what the engine's test reads of it.
-        unsafe {
-            let distance = self
-                .distances
-                .add(self.places.add(i).read() as usize)
-                .read();
-            may_stay(
-                self.radii.add(i).read(),
-                distance,
-                self.angles.add(kind).read(),
-            )
+            (object != 0).then(|| Who::new(object, call, self.phase_bit))
         }
     }
 }
@@ -405,25 +466,37 @@ unsafe fn hold(
     engines: impl FnOnce(),
 ) {
     /// More at the edge in one batch than this are left to the engine.
-    const MOST: usize = 64;
+    const MOST: usize = 128;
     let Some(lists) = lists else { return engines() };
+    let mut of_kinds = [None; KINDS];
+    // Who is at the edge, and whether it was there a moment ago.
+    let (mut edge, mut n) = ([(0usize, Who(0), false); MOST], 0);
     // SAFETY: by contract, and each `i` is one of the entries.
     unsafe {
-        let (mut stay, mut n) = ([0usize; MOST], 0);
         for i in 0..lists.entries {
-            let Some((kind, who)) = lists.ours(i, call) else {
+            let Some(kind) = lists.kind(i) else { continue };
+            let edges = *of_kinds[kind]
+                .get_or_insert_with(|| Edges::new(kind, lists.angles.add(kind).read()));
+            let at = lists.at(i, edges);
+            if at == At::Elsewhere {
+                continue;
+            }
+            let Some(who) = lists.who(i, call) else {
                 continue;
             };
-            if !lists.may_stay(i, kind) {
+            if at == At::Below {
                 memory.is_gone(who);
-            } else if n < MOST && memory.was_there(who, now) {
-                stay[n] = i;
+            } else if n < MOST {
+                edge[n] = (i, who, memory.was_there(who, now));
                 n += 1;
             }
         }
         engines();
-        for &i in &stay[..n] {
+        for &(i, who, was_there) in &edge[..n] {
             if lists.is_out(i) {
+                if !was_there {
+                    continue;
+                }
                 let place = lists.left_out.add(i);
                 place.write(place.read() & !(1 << lists.phase_bit));
                 let held = HELD.fetch_add(1, Relaxed) + 1;
@@ -434,11 +507,7 @@ unsafe fn hold(
                     );
                 }
             }
-        }
-        for i in 0..lists.entries {
-            if let Some((_, who)) = lists.ours(i, call) {
-                memory.is_there(who, now);
-            }
+            memory.is_there(who, now);
         }
     }
 }
@@ -475,7 +544,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
             return;
         }
     }
-    tracing::info!("ray tracing: cars and people at the edge of the reflections stay in them");
+    tracing::info!("ray tracing: objects at the edge of the reflections stay in them");
 }
 
 #[cfg(test)]
@@ -535,11 +604,25 @@ mod tests {
     #[test]
     fn stays_down_to_its_share_of_the_angle() {
         // Three degrees, a car of 2.3 m: the engine drops it at 43.9 m, and here it goes at 51.7 m.
-        let at = |distance| may_stay(2.3, distance, 3.0);
-        assert!(at(43.0) && at(44.5) && at(51.5));
-        assert!(!at(52.0) && !at(400.0));
-        assert!(!may_stay(0.0, 1.0, 3.0) && !may_stay(f32::NAN, 1.0, 3.0));
-        assert!(!may_stay(2.3, f32::NAN, 3.0));
+        let car = |distance| Edges::new(4, 3.0).at(2.3, distance);
+        assert_eq!([1.0, 38.0, 44.5, 51.5].map(car), [At::TheEdge; 4]);
+        assert_eq!([52.0, 60.0, 400.0].map(car), [At::Below; 3]);
+        // A post of 0.618 m, and one and a half degrees: 23.6 m, and here 25.7 m. Nearer than 20.5 m it is not at the edge yet, and beyond 32.1 m it
+        // has not been there for long.
+        let post = |distance| Edges::new(2, 1.5).at(0.618, distance);
+        assert_eq!([20.7, 23.5, 23.7, 25.6].map(post), [At::TheEdge; 4]);
+        assert_eq!([25.8, 32.0].map(post), [At::Below; 2]);
+        assert_eq!([0.0, 20.0, 33.0].map(post), [At::Elsewhere; 3]);
+        let of = |radius, distance, angle| Edges::new(2, angle).at(radius, distance);
+        for nothing in [
+            of(0.0, 1.0, 3.0),
+            of(f32::NAN, 1.0, 3.0),
+            of(2.3, f32::NAN, 3.0),
+            of(2.3, 44.0, f32::NAN),
+            of(2.3, 44.0, 0.0),
+        ] {
+            assert_eq!(nothing, At::Elsewhere);
+        }
     }
 
     /// Memory of the engine's kind: zeros, and as aligned as it needs them.
@@ -720,11 +803,15 @@ mod tests {
             let made = Call::new(listed);
             let lists = made.lists(&near, Call::GROUPS).unwrap();
             for i in 0..16 {
-                // SAFETY: one of the entries.
-                let ours = unsafe { lists.ours(i, 1) };
+                // SAFETY: one of the entries, and it is asked who it is only if it is one.
+                let (kind, who) = unsafe {
+                    let kind = lists.kind(i);
+                    (kind, kind.and_then(|_| lists.who(i, 1)))
+                };
                 let object = Call::object(Call::number(if i < 14 { Call::place(i) } else { 0 }));
-                let car = (4, Who::new(object, 1, Call::BIT.into()));
-                assert_eq!(ours, (i < 14 && i != 3).then_some(car), "{i}, {listed}");
+                let is = Who::new(object, 1, Call::BIT.into());
+                assert_eq!(kind, (i < 14).then_some(if i == 3 { 0 } else { 4 }));
+                assert_eq!(who, (i < 14).then_some(is), "{i}, {listed}");
             }
         }
     }
@@ -734,7 +821,7 @@ mod tests {
     fn a_container_without_levels_of_detail_is_like_any_other() {
         let (memory, mut made) = (Memory::new(), Call::new(true));
         assert_eq!(made.batch.head.get::<usize>(0x08), 0);
-        // Two degrees, and 2.3 m: the engine drops these at 65.9 m, and here they go at 77.5 m.
+        // Two degrees, and 2.3 m: the engine drops these at 65.9 m, and here the cars go at 77.5 m and the house at 71.6 m.
         let mut frame = |now, distance: f32| {
             // (The lists have its address, and it must be there as long as they are.)
             let distances = [distance; 16];
@@ -757,24 +844,25 @@ mod tests {
             (0..Call::OBJECTS).for_each(|i| list.set(8 * i, 1u64));
             there
         };
-        // (The house is not held.)
         assert_eq!(
             [
                 frame(1, 65.0),
                 frame(2, 67.0),
                 frame(3, 65.0),
-                frame(4, 77.0)
+                frame(4, 71.0),
+                frame(5, 77.0),
+                frame(6, 71.0)
             ],
-            [14, 13, 14, 13]
+            [14, 14, 14, 14, 13, 13]
         );
         assert_eq!(
             [
-                frame(5, 78.0),
-                frame(6, 67.0),
-                frame(7, 65.0),
-                frame(8, 67.0)
+                frame(7, 78.0),
+                frame(8, 67.0),
+                frame(9, 65.0),
+                frame(10, 67.0)
             ],
-            [0, 0, 14, 13]
+            [0, 0, 14, 14]
         );
     }
 
@@ -834,7 +922,7 @@ mod tests {
             made.given.list(NUMBERS).set(4 * Call::place(1), u32::MAX);
             let lists = made.lists(&near, Call::GROUPS).unwrap();
             // SAFETY: one of the entries.
-            let ours = |i| unsafe { lists.ours(i, 0) }.is_some();
+            let ours = |i| unsafe { lists.who(i, 0) }.is_some();
             assert_eq!([0, 1, 2].map(ours), [false, false, true]);
         }
     }
@@ -1013,7 +1101,7 @@ mod tests {
         }
     }
 
-    /// The engine's own gathering, scan and test, with a car and a person that stand where their angle is just the number, and a camera that sways by
+    /// The engine's own gathering, scan and test, with a car, a person and a house that stand where their angle is just the number, and a camera that sways by
     /// two percent each way: the engine drops them and takes them back with every sway, and here they stay. In v0.8.2-rc1 this crashed, and where it
     /// did not, it held nobody: the lists of a batch are only what they are if the engine itself makes them.
     #[test]
@@ -1088,13 +1176,12 @@ mod tests {
             let held = HELD.load(Relaxed);
             (0..=MOMENT).for_each(|_| turn());
             let world = &mut World::new(base, form, flags);
-            let stays = comes_and_goes.map(|there| if there == ALL { ALL } else { MOVING });
-            assert_eq!(frames(world, &sway), stays, "{form:?}, {flags:#x}");
-            assert_eq!(HELD.load(Relaxed), held + 8);
+            assert_eq!(frames(world, &sway), [ALL; 9], "{form:?}, {flags:#x}");
+            assert_eq!(HELD.load(Relaxed), held + 12);
 
-            // They go when they are clearly too small, and then need the whole angle to come back.
+            // They go when they are clearly too small, the house first, and then need the whole angle to come back.
             let farther = [0.9, 0.86, 0.84, 0.86, 0.84, 0.99, 1.01, 0.99];
-            let gone = [MOVING, MOVING, NONE, NONE, NONE, NONE, ALL, MOVING];
+            let gone = [MOVING, MOVING, NONE, NONE, NONE, NONE, ALL, ALL];
             assert_eq!(frames(world, &farther), gone, "{form:?}, {flags:#x}");
 
             // One the engine has not let in never comes in by this.

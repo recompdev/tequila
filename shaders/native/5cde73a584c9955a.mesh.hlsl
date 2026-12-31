@@ -112,23 +112,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const uint3 own = c[2 + zero].xyz;
     const uint shifts = c[4 + zero].z;
 
-    const uint shift = (shifts >> 26) & 12;
-    const uint2 head = meshlets.Load2(shift);
-    const uint gid = group.x & 33554431u;
-    const uint2 desc = meshlets.Load2(shift + 12 + (gid < (head.x & 131071u) ? gid << 4 : 0));
-    const uint nv = (desc.x & 127) + 1, np = bits(desc.x, 7, 7) + 1;
-    SetMeshOutputCounts(nv, np);
-
-    const uint start = ((head.x << 4) & 2097136u) | 12u;
-    const uint triAt = start + ((((desc.x << 1) & 65536u) | (desc.y >> 16)) << 2) + shift;
-    const uint vertexAt = start + (head.y << 2) + ((((desc.x << 2) & 65536u) | (desc.y & 65535u)) << 1);
-    [loop] for (uint p = tid; p < np; p += 32) {
-        const uint w = meshlets.Load(triAt + (p << 2));
-        const uint3 t = uint3(w & 127, bits(w, 7, 7), bits(w, 14, 7));
-        tris[p] = all(t < nv) ? t : uint3(0, 0, 0);
-    }
-    if (tid >= nv) return;
-
+    // All that hangs on the tables alone starts here, beside the reads that lead to the meshlet.
     // The streams of the vertices: place, colour, directions, UV; second UV, -, weights, -;
     // bones, -, -, second direction; mix, -, third UV.
     const uint4 h0 = vertices_.Load4(0), h1 = vertices_.Load4(16), h2 = vertices_.Load4(32);
@@ -140,11 +124,37 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     const uint4 meta = tables.Load4(a.x + 344), views = tables.Load4(a.y);
     const Buf cam = cbv(tables.Load(a.y + 20)), props = buf(meta.w), jitters = buf(views.w);
     const uint2 firstBone = buf(views.x).L2(48);
-    const uint prop = props.L(min(buf(views.y).L(20) * 48, LIMIT - props.base));
+    const uint thing = buf(views.y).L(20);
+    const Buf ids = buf(meta.x);
+    const uint idWord = ids.L(min(c[3 + zero].z + 4, LIMIT - ids.base));
+
+    const uint shift = (shifts >> 26) & 12;
+    const uint2 head = meshlets.Load2(shift);
+    const uint gid = group.x & 33554431u;
+    const uint2 desc = meshlets.Load2(shift + 12 + (gid < (head.x & 131071u) ? gid << 4 : 0));
+    const uint nv = (desc.x & 127) + 1, np = bits(desc.x, 7, 7) + 1;
+    const uint prop = props.L(min(thing * 48, LIMIT - props.base));
+    SetMeshOutputCounts(nv, np);
+
+    const uint start = ((head.x << 4) & 2097136u) | 12u;
+    const uint triAt = start + ((((desc.x << 1) & 65536u) | (desc.y >> 16)) << 2) + shift;
+    const uint vertexAt = start + (head.y << 2) + ((((desc.x << 2) & 65536u) | (desc.y & 65535u)) << 1);
+    // The words of all turns together: one wait, not four. Behind the last triangle they are read
+    // within the view, and nothing is made of them.
+    uint words[4];
+    [unroll] for (uint j = 0; j < 4; ++j) words[j] = meshlets.Load(triAt + ((tid + 32 * j) << 2));
+    [unroll] for (uint n = 0; n < 4; ++n) {
+        const uint p = tid + 32 * n;
+        if (p < np) {
+            const uint w = words[n];
+            const uint3 t = uint3(w & 127, bits(w, 7, 7), bits(w, 14, 7));
+            tris[p] = all(t < nv) ? t : uint3(0, 0, 0);
+        }
+    }
+    if (tid >= nv) return;
 
     // The palette: two rows of it, one after the other, both the same for the whole group.
-    const Buf ids = buf(meta.x);
-    Texture1D<float4> lut = ResourceDescriptorHeap[min(ids.L(min(c[3 + zero].z + 4, LIMIT - ids.base)) & 134217727u, 606782u)];
+    Texture1D<float4> lut = ResourceDescriptorHeap[min(idWord & 134217727u, 606782u)];
     uint width;
     lut.GetDimensions(width);
     width = ((width - 1) & 65535u) + 1;

@@ -329,7 +329,7 @@ pub(super) fn seen(view: Option<View>) -> ConsumedInput {
     let mut pose = pose();
     let consumed = ConsumedInput {
         generation: AGAIN.load(Relaxed),
-        first: crate::engine::first_person::on(),
+        first: crate::engine::first_person::viewing(),
         vehicle: DRIVES.load(Relaxed),
         frame_ns: now_ns(),
         ..pose.consumed
@@ -348,7 +348,7 @@ fn foretold(view: &View, size: [u32; 2], taken: ConsumedInput, reset: bool, abou
     let fresh = reset
         || locked()
         || taken.generation != AGAIN.load(Relaxed)
-        || taken.first != crate::engine::first_person::on()
+        || taken.first != crate::engine::first_person::viewing()
         || taken.vehicle != DRIVES.load(Relaxed);
     let said = {
         let mut pose = pose();

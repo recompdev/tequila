@@ -3,16 +3,29 @@
 //! Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
 
 use super::{LightRecord, frontdoor::slot, read, runtime, sites::*};
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 
 pub(super) const MAX_PC_LIGHTS: usize = 40_000;
 const SPOT: u32 = 2;
 const SOURCE_DESC_STRIDE: usize = 32;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    static SCRATCH: RefCell<Vec<LightRecord>> = const { RefCell::new(Vec::new()) };
+/// Room for the next frame's lights, which the backend hands back with every frame's. A
+/// collector has it to itself while it fills it.
+static SCRATCH: Mutex<Vec<LightRecord>> = Mutex::new(Vec::new());
+
+fn scratch() -> MutexGuard<'static, Vec<LightRecord>> {
+    SCRATCH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Nothing stays of it once path tracing is off. (`LARP_PC_PT_CPU_OPT=0`: up to 3.7 MiB do.)
+pub(super) fn reset() {
+    if crate::render::pt::cpu_opt_enabled() {
+        *scratch() = Vec::new();
+    }
 }
 
 // 16-byte aligned stack output written by `0x4e50940` (matching `[rsp+0x140]` in `0x4f90330`).
@@ -268,20 +281,16 @@ unsafe fn publish(angle: f32) {
             clip_index: std::mem::transmute(base + CLIP_INDEX),
             clip_pack: std::mem::transmute(base + CLIP_PACK),
         };
-        SCRATCH.with(|scratch| {
-            let Ok(mut records) = scratch.try_borrow_mut() else {
-                tracing::warn!("PT: nested light collection, preserving outer frame");
-                return;
-            };
-            collect(&helpers, base + SOURCES, count, origin, angle, &mut records);
-            // Publish empty frames too. The backend may swap in its old staging buffer.
-            rt.backend.publish_lights(
-                &mut records,
-                origin,
-                GENERATION.fetch_add(1, Relaxed),
-                count.min(MAX_PC_LIGHTS),
-            );
-        });
+        let mut records = std::mem::take(&mut *scratch());
+        collect(&helpers, base + SOURCES, count, origin, angle, &mut records);
+        // Publish empty frames too. The backend may swap in its old staging buffer.
+        rt.backend.publish_lights(
+            &mut records,
+            origin,
+            GENERATION.fetch_add(1, Relaxed),
+            count.min(MAX_PC_LIGHTS),
+        );
+        *scratch() = records;
     }
 }
 
@@ -321,3 +330,17 @@ macro_rules! forward {
 }
 forward!(collector, true);
 forward!(second_collector, false);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_memory_stays_when_tracing_stops() {
+        *scratch() = Vec::with_capacity(MAX_PC_LIGHTS);
+        reset();
+        let kept = scratch().capacity();
+        assert_eq!(kept == 0, crate::render::pt::cpu_opt_enabled());
+        *scratch() = Vec::new();
+    }
+}

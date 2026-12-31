@@ -5,6 +5,11 @@
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 84fa3f0e36ec63f4.quad-mask-pixel.dxil shaders/native/84fa3f0e36ec63f4.pixel.hlsl
 #include "words.hlsli"
 
+// Rebuild with -D LARP_PC_84FA_FLOW=0 for the previous native program.
+#ifndef LARP_PC_84FA_FLOW
+#define LARP_PC_84FA_FLOW 1
+#endif
+
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
 cbuffer View : register(b128, space1) { uint4 view[4096]; }
 ByteAddressBuffer tables : register(t252, space1);
@@ -52,7 +57,12 @@ float along(float3 a, float3 b) { return mad(a.z, b.z, mad(a.x, b.x, a.y * b.y))
 float ramp(float x, float range) {
     precise float r = 1 / range;
     const uint mag = asuint(r) & 0x7fffffffu;
+#if LARP_PC_84FA_FLOW
+    // Saturate already maps both zero and 0 * infinity (NaN) to zero.
+    precise float f = x * (mag == 0x7f800000u ? asfloat(mag) : r);
+#else
     precise float f = mul0(x, mag == 0x7f800000u ? asfloat(mag) : r);
+#endif
     return saturate(f);
 }
 
@@ -83,13 +93,19 @@ uint4 textureIds(uint at, uint shift) {
 
 // One gather supplies the height and the two slopes. Keep the separate
 // multiply-add chains for the slopes, even though they share differences.
+#if LARP_PC_84FA_FLOW
+void groundAt(uint word, uint shift, float3 p, out float height, out float3 normal, float3 k) {
+#else
 void groundAt(uint word, uint shift, float3 p, out float height, out float3 normal, out float strength) {
+#endif
     Texture2D<float4> ground = ResourceDescriptorHeap[min(word & 268435455u, 999999u)];
     uint2 size;
     ground.GetDimensions(size.x, size.y);
     size = ((size - 1) & 65535u) + 1;
     const float3 origin = wind.Load<float3>(shift + 236), scale = wind.Load<float3>(shift + 256);
+#if !LARP_PC_84FA_FLOW
     const float4 k = wind.Load<float4>(shift + 268);
+#endif
     const float2 uv = float2(scale.y * (p.x - origin.x), mad(-(p.y - origin.y), scale.z, 1));
     const float4 h = ground.GatherRed(gatherState, uv);
     const float2 texel = mad(float2(size), uv, -0.5);
@@ -100,7 +116,9 @@ void groundAt(uint word, uint shift, float3 p, out float height, out float3 norm
     const float dx = mad(mad(k.z, h.y, mad(-k.z, h.z - h.w, -(k.z * h.x))), fy, k.z * (h.z - h.w));
     const float2 span = k.xy + k.xy;
     normal = unit(float3(span.y * dx, (-2 * k.x) * dy, -(span.y * span.x)));
+#if !LARP_PC_84FA_FLOW
     strength = 0.25 * k.w;
+#endif
 }
 
 float2 flowAt(uint ws, uint vs, float3 p, float height, float3 normal) {
@@ -270,7 +288,11 @@ float surfaceHeight(uint ss, float2 p, float nz, float layer, uint flags_) {
     const uint2 pairs = surface.Load2(ss + 852);
     const float2 lo = f16tof32(pairs), hi = f16tof32(pairs >> 16);
     const float2 band = saturate(1.33333337 * (layer - 0.25)) - z.yz;
+#if LARP_PC_84FA_FLOW
+    const float2 bands = saturate(band * (1 / widths));
+#else
     const float2 bands = saturate(float2(mul0(band.x, 1 / widths.x), mul0(band.y, 1 / widths.y)));
+#endif
     const float top = saturate((slope.z + saturate(mad(nz, 64, -63))) * slope.w);
     const float slopeWeight = max(top, multiplier * ramp(nz - thresholds.x, 1 - thresholds.x));
     const float low = saturate(max(lo.x, mad(hi.x - lo.x, bands.x, lo.x)));
@@ -319,19 +341,43 @@ Out main(In i) {
     const uint4 ids = textureIds(mat, ts);
     const uint ground = tables.Load(a0 + 588);
     const float3 p = i.at - asfloat(view[12 + zero].xyz);
+#if !LARP_PC_84FA_FLOW
     Texture2D<float4> propTex = ResourceDescriptorHeap[titleSlot(ids.x)];
     Texture2D<float4> colorTex = ResourceDescriptorHeap[titleSlot(ids.y)];
+#endif
     Texture2D<float4> normalTex = ResourceDescriptorHeap[titleSlot(ids.z)];
     Texture2D<float4> layerTex = ResourceDescriptorHeap[titleSlot(ids.w)];
+#if !LARP_PC_84FA_FLOW
     const float3 properties = propTex.Sample(materialState, i.uv).xyz;
     const float3 color = colorTex.Sample(colorState, i.uv).xyz;
+#endif
     const float3 norm = normalTex.Sample(materialState, i.uv).xyz;
     const float3 layer = layerTex.Sample(materialState, i.uv).xyz;
 
+#if LARP_PC_84FA_FLOW
+    // Strength is draw-uniform. At zero the detail UV has no wind offset.
+    const float4 groundParams = wind.Load<float4>(ws + 268);
+    const float strength = 0.25 * groundParams.w;
+    float2 flow = 0;
+    [branch] if (strength != 0) {
+        float height;
+        float3 groundNormal;
+        groundAt(ground, ws, p, height, groundNormal, groundParams.xyz);
+        flow = flowAt(ws, vs, p, height, groundNormal);
+    }
+
+    // Keep all implicit samples outside the branch. Start the normal and layer
+    // reads early, but avoid keeping six more channels live across the loop.
+    Texture2D<float4> propTex = ResourceDescriptorHeap[titleSlot(ids.x)];
+    Texture2D<float4> colorTex = ResourceDescriptorHeap[titleSlot(ids.y)];
+    const float3 properties = propTex.Sample(materialState, i.uv).xyz;
+    const float3 color = colorTex.Sample(colorState, i.uv).xyz;
+#else
     float height, strength;
     float3 groundNormal;
     groundAt(ground, ws, p, height, groundNormal, strength);
     const float2 flow = flowAt(ws, vs, p, height, groundNormal);
+#endif
     const float3 falloff = frame.Load<float3>(fs + 1956);
     const float2 tuning = frame.Load<float2>(fs + 1900);
     precise float d2 = mad(i.at.z, i.at.z, mad(i.at.y, i.at.y, i.at.x * i.at.x));

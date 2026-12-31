@@ -134,9 +134,8 @@ Grain confined to fading hair or clothing calls for checking the dithered
 material and quad-mask variant. The translator already applies rounded
 point sampling to listed atlas programs and retains fast-scan group
 barriers. VRAM capacity alone does not identify the selected shadow pass.
-Check the settings log for `rt_directional_shadows held at Low` and
-`rt_local_shadows held at the title's own`. Requested tiers can differ
-from those actually used. Keep the same effective tiers for RR comparisons.
+Requested tiers can differ from those actually used: check the settings log
+for options that are held. Keep the same effective tiers for RR comparisons.
 
 ## Indoor curtain and night vehicle flicker on RTX 5060 Ti 8 GB
 

@@ -8,7 +8,7 @@
 //! * **Listened to** ([`listened`]): what becomes of its lists, buffers, views, the arena and the frame.
 //!
 //! Nothing here may unwind into the engine: a panic is counted and the call returns.
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -26,7 +26,7 @@ use super::on256;
 use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
-use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::recorder::{Inbox, Recorder, Renderer, Said, Work, append_waiting, waiting};
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -35,9 +35,11 @@ use super::turns::{Card, Turns};
 use super::views::TITLE;
 use crate::title::get;
 
+#[path = "lock_opt_eh.rs"]
+mod lock_opt_eh;
+
 pub(super) fn opt2() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_HOOKS_OPT2"))
+    super::ab::ab_on!("LARP_PC_HOOKS_OPT2")
 }
 
 // Assign a worker once. Collisions after wrap are safe, and reporting doesn't
@@ -115,7 +117,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 29;
+    pub(super) const PARTS: usize = 30;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -143,7 +145,7 @@ struct State {
     given_back: GivenBack,
     stock: Stock,
     turns: Turns,
-    contexts: RwLock<HashMap<usize, &'static Context>>,
+    contexts: Contexts,
     frame_end: FrameEnd,
     /// What the last turn of the frame heaps found that the engine had not said ([`Stock::unsaid`]).
     unsaid: Mutex<String>,
@@ -215,26 +217,21 @@ pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
 }
 
+type Contexts = RwLock<HashMap<usize, &'static Context>>;
+
+fn registered(contexts: &Contexts, ctx: usize) -> &'static Context {
+    let known = contexts.read().unwrap_or_else(|e| e.into_inner()).get(&ctx).copied();
+    known.unwrap_or_else(|| {
+        let mut all = contexts.write().unwrap_or_else(|e| e.into_inner());
+        all.entry(ctx).or_insert_with(|| {
+            Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default() }))
+        })
+    })
+}
+
 impl State {
     fn context(&self, ctx: usize) -> Option<&'static Context> {
-        thread_local!(static LAST: Cell<Option<&'static Context>> = const { Cell::new(None) });
-        if let Some(c) = LAST.get()
-            && c.ctx == ctx
-        {
-            return Some(c);
-        }
-        if ctx == 0 {
-            return None;
-        }
-        let known = self.contexts.read().unwrap_or_else(|e| e.into_inner()).get(&ctx).copied();
-        let c = known.unwrap_or_else(|| {
-            let mut all = self.contexts.write().unwrap_or_else(|e| e.into_inner());
-            all.entry(ctx).or_insert_with(|| {
-                Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default() }))
-            })
-        });
-        LAST.set(Some(c));
-        Some(c)
+        lock_opt_eh::context(&self.contexts, ctx)
     }
 
     fn panicked(&self, what: &str) {
@@ -386,7 +383,34 @@ extern "system" fn nothing() {}
 /// The barriers that wait go to the recorder, whatever it is doing.
 fn barriers(b: usize, back: usize) {
     // SAFETY: a call of the engine's with a block of a context this thread has.
-    if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
+    let groups = unsafe { get::<u32>(b + block::GROUP_COUNT) };
+    if groups == 0 {
+        return;
+    }
+    if groups == 1 && lock_opt_eh::enabled() {
+        let mut batch = [Said::Everything; lock_opt_eh::INLINE];
+        // SAFETY: this thread owns the block and its single group until the flush returns.
+        if let Some(said) = unsafe { lock_opt_eh::take_group(b, &mut batch) } {
+            if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+                c.inbox.put(said.iter().copied());
+            }
+            return;
+        }
+    }
+    if super::layouts::barriers_in_place() {
+        thread_local! {
+            /// (Kept for the next ones.)
+            static SAID: RefCell<Vec<Said>> = const { RefCell::new(Vec::new()) };
+        }
+        SAID.with_borrow_mut(|said| {
+            said.clear();
+            // SAFETY: as above.
+            unsafe { append_waiting(b, said) };
+            if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
+                c.inbox.put(said.drain(..));
+            }
+            said.clear();
+        });
         return;
     }
     // SAFETY: as above.
@@ -808,6 +832,7 @@ extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
 extern "system" fn heaps_turn() {
     let Some(s) = STATE.get() else { return };
     super::reflex::frame_built();
+    larp_wide::frame();
     listening("the frame heaps' turn", |s| {
         // SAFETY: the engine's image.
         let all = s.r.space.cached().map_or(Vec::new(), |c| unsafe { s.stock.unsaid(c) });
@@ -979,6 +1004,33 @@ pub(super) fn streamed_out(address: usize, bytes: usize) {
     listening("streamed memory's end", |s| s.r.buffers.streamed_out(address as u64, bytes as u64));
 }
 
+/// VISE calls this after filling an atlas, while it holds the new texture.
+/// A short miss lets it repeat the last complete frame without a long stall.
+pub fn handset_texture(key: usize) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(s) = STATE.get() else { return 0 };
+        let files = s.device.files();
+        let limit = std::time::Duration::from_millis(2);
+        if let Some((address, desc)) = super::resources::handset_atlas(key) {
+            return files.handset_frame(address, &desc, limit);
+        }
+        // As for Says::Placed in Views, normalize a CPU arena alias first.
+        let address = s.r.space.title_address(key as u64);
+        files.placed_handset_frame(address, limit)
+    })).unwrap_or(0)
+}
+
+/// Refresh just the checked bytes of a live handset buffer. Native mode can
+/// keep a separate card copy even when both engine addresses are identical.
+pub fn handset_geometry(object: usize, cpu: usize, length: usize, upload: u32) -> bool {
+    if upload > 1 {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        STATE.get().is_some_and(|s| s.r.buffers.handset(object, cpu, length, upload == 1))
+    })).unwrap_or(false)
+}
+
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
 /// +32, and that its vertex buffer at +32.
 fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64 {
@@ -1051,6 +1103,7 @@ extern "system" fn query_ends(ctx: usize, q: usize, i: u32) {
 
 /// The frame is over: the engine has it shown.
 extern "system" fn frame_ends() -> u64 {
+    super::busy::here(super::busy::Role::EndsFrames);
     listening("the frame's end", |s| {
         let ctx = s.frame_end.context();
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
@@ -1069,6 +1122,7 @@ extern "system" fn frame_ends() -> u64 {
             super::pt::frame(&s.r);
         }
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::ab::frame();
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
@@ -1121,7 +1175,7 @@ impl State {
         let ours = |line: String| tracing::info!("PC renderer: {line}");
         let other = |line: Option<String>| line.into_iter().for_each(|line| tracing::info!("{line}"));
         match part {
-            0 => ours(r.line()),
+            0 => ours(format!("{}; {}", r.line(), super::pressure::line())),
             1 => ours(r.kept.line()),
             2 => ours(r.space.line()),
             3 => ours(r.textures.line()),
@@ -1152,6 +1206,7 @@ impl State {
             25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
             27 => other(crate::engine::object_room::line()),
+            28 => other(crate::engine::job_room::line()),
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
                 let panics = self.panics.load(Relaxed);

@@ -115,20 +115,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
             float sz = 0.0;
             float3 sn = 0.0;
             if (at.x >= 0 && at.y >= 0 && at.x < int(width) && at.y < int(height)) {
+                // All four are read before any is looked at: nearly every pixel here needs them all.
                 uint po = owner_in[at];
-                if (traced_word(po)) {
-                    float d = hit_in[at].x;
-                    bool fh = finite(d) && d < 0.0;
-                    if (fh || (finite(d) && d > 0.0 && d < 65504.0)) {
-                        float oz = trace_back.w / (depth_in[at] + trace_bias);
-                        float3 on = normals_in[at].xyz;
-                        float ol = dot(on, on);
-                        if (finite(oz) && oz > 0.0 && finite(ol) && ol > 0.25) {
-                            sh = fh ? 65504.0 : d;
-                            sz = oz;
-                            sn = on * rsqrt(ol);
-                        }
-                    }
+                float d = hit_in[at].x;
+                float oz = trace_back.w / (depth_in[at] + trace_bias);
+                float3 on = normals_in[at].xyz;
+                float ol = dot(on, on);
+                bool fh = finite(d) & (d < 0.0);
+                bool hit = fh | (finite(d) & (d > 0.0) & (d < 65504.0));
+                if (traced_word(po) & hit & finite(oz) & (oz > 0.0) & finite(ol) & (ol > 0.25)) {
+                    sh = fh ? 65504.0 : d;
+                    sz = oz;
+                    sn = on * rsqrt(ol);
                 }
             }
             sm_hit[ty * 12u + tx] = sh;

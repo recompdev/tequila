@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
-use super::tequila_perf::{DrawText, PerfSnapshot, compute_scale, draw_text};
+use super::tequila_perf::{DrawText, PerfSnapshot, PillRow, PillSize, Pills, compute_scale, draw_pills, draw_text, feature_pills, fit_pills};
 use super::theme::GlassTheme;
 
 /// Its height before scaling: 28 pixels at 1080p.
@@ -101,12 +101,13 @@ type Items = smallvec::SmallVec<[Item; 8]>;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Key {
     items: Items,
+    pills: Pills,
     opacity: u32,
     shown: Option<(u32, u32)>,
 }
 
 pub(super) fn key(snap: &PerfSnapshot) -> Key {
-    Key { items: items(snap, detail()), opacity: super::panel_opacity().to_bits(), shown: crate::host::shown_dpi() }
+    Key { items: items(snap, detail()), pills: feature_pills(snap), opacity: super::panel_opacity().to_bits(), shown: crate::host::shown_dpi() }
 }
 
 /// What it says. A sensor this PC does not have has no place in it; the frame rate always has.
@@ -146,7 +147,7 @@ fn items(snap: &PerfSnapshot, detail: bool) -> Items {
     if let Some(vram) = snap.vram.as_ref().filter(|v| v.used_bytes > 0 || v.budget_bytes > 0) {
         let value = match vram.budget_bytes {
             0 => draw_text!("{:.1}G", gb(vram.used_bytes)),
-            budget => draw_text!("{:.1}/{:.0}G", gb(vram.used_bytes), gb(budget)),
+            budget => draw_text!("{:.1}/{:.1}G", gb(vram.used_bytes), gb(budget)),
         };
         out.push(Item { label: "VRAM", value, least: "0.0G", tone: full(tag == Some("VRAM FULL")), spare: 0 });
     }
@@ -172,6 +173,17 @@ fn whole(items: &[Item], s: f32) -> f32 {
     (2.0 * PAD * s + inside + items.len().saturating_sub(1) as f32 * 2.0 * AROUND * s).ceil()
 }
 
+/// The pills that go into what the figures leave of the strip's share of the picture.
+fn pill_row<'a>(pills: &'a Pills, items: &[Item], s: f32, out_w: u32) -> PillRow<'a> {
+    let room = out_w as f32 * MOST_WIDE - whole(items, s) - (2.0 * AROUND * s).ceil();
+    fit_pills(pills, PillSize::STRIP, s, room)
+}
+
+/// How wide the strip is with its pills and the separator before them.
+fn with_pills(items: &[Item], row: &PillRow<'_>, s: f32) -> f32 {
+    whole(items, s) + if row.is_empty() { 0.0 } else { (2.0 * AROUND * s).ceil() + row.width }
+}
+
 /// The strip for a picture of this size, and how far it is from the picture's edges: it lies at them. None: the picture is too small for any.
 pub(super) fn render(
     snap: &PerfSnapshot,
@@ -182,22 +194,27 @@ pub(super) fn render(
     theme: &GlassTheme,
 ) -> Option<(Canvas, u32)> {
     let mut items = items(snap, detail());
+    let mut pills = feature_pills(snap);
     let scale = loop {
         // (At the size that is asked for, not at what would fit: figures go before the letters get smaller.)
         let (asked, _) = compute_scale(1.0, HEIGHT, out_w, out_h, dpi, client_height, percent)?;
-        let wide = whole(&items, asked);
+        let mut wide = whole(&items, asked);
         let least = items.iter().map(|item| item.spare).max().unwrap_or(0);
         if wide > out_w as f32 * MOST_WIDE && least > 0 {
             items.retain(|item| item.spare != least);
+            // (The features go before any figure does.)
+            pills.clear();
             continue;
         }
+        wide = with_pills(&items, &pill_row(&pills, &items, asked, out_w), asked);
         break compute_scale(wide / asked, HEIGHT, out_w, out_h, dpi, client_height, percent)?.0;
     };
-    let size = [whole(&items, scale).min(out_w as f32), (HEIGHT * scale).round()];
-    Some((paint(&items, size, scale, theme), 0))
+    let row = pill_row(&pills, &items, scale, out_w);
+    let size = [with_pills(&items, &row, scale).min(out_w as f32), (HEIGHT * scale).round()];
+    Some((paint(&items, &row, size, scale, theme), 0))
 }
 
-fn paint(items: &[Item], [w, h]: [f32; 2], s: f32, theme: &GlassTheme) -> Canvas {
+fn paint(items: &[Item], row: &PillRow<'_>, [w, h]: [f32; 2], s: f32, theme: &GlassTheme) -> Canvas {
     let mut c = Canvas::new(w as u32, h as u32);
     // The opacity of F9's settings, a little stronger than the panel's glass: there is little around these letters.
     let [r, g, b] = GROUND;
@@ -206,12 +223,15 @@ fn paint(items: &[Item], [w, h]: [f32; 2], s: f32, theme: &GlassTheme) -> Canvas
     let [ar, ag, ab] = if theme.is_light { [0x7d, 0xd3, 0xfc] } else { theme.accent_primary };
     let one = s.round().max(1.0);
     let mut x = PAD * s;
+    let separator = |c: &mut Canvas, x: &mut f32| {
+        *x += AROUND * s;
+        let line = Rect::new(x.round(), (h * 0.26).round(), one, (h * 0.48).round());
+        c.fill_rounded_rect(line, 0.0, LINE);
+        *x += AROUND * s;
+    };
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            x += AROUND * s;
-            let line = Rect::new(x.round(), (h * 0.26).round(), one, (h * 0.48).round());
-            c.fill_rounded_rect(line, 0.0, LINE);
-            x += AROUND * s;
+            separator(&mut c, &mut x);
         }
         let [label, value] = widths(item, s);
         let mut put = |x: f32, style: FontStyle, size: f32, text: &str, colour: [u8; 4]| {
@@ -230,6 +250,11 @@ fn paint(items: &[Item], [w, h]: [f32; 2], s: f32, theme: &GlassTheme) -> Canvas
         };
         put(x + label, FontStyle::Numeric, FONT * s, &item.value, colour);
         x += label + value;
+    }
+    if !row.is_empty() {
+        separator(&mut c, &mut x);
+        // (The strip's ground is dark under every theme.)
+        draw_pills(&mut c, x, h * 0.5, s, row, false, VALUE);
     }
     c
 }
@@ -268,8 +293,8 @@ mod tests {
 
     #[test]
     fn it_says_the_essentials_in_one_row() {
-        assert_eq!(said(&snapshot(), true), "FPS 60 | FG 118 | 16.7 ms | 1% 50 | GPU 97% | CPU 55% | VRAM 8.4/16G | RAM 9.4G");
-        assert_eq!(said(&snapshot(), false), "FPS 60 | FG 118 | GPU 97% | CPU 55% | VRAM 8.4/16G");
+        assert_eq!(said(&snapshot(), true), "FPS 60 | FG 118 | 16.7 ms | 1% 50 | GPU 97% | CPU 55% | VRAM 8.4/16.0G | RAM 9.4G");
+        assert_eq!(said(&snapshot(), false), "FPS 60 | FG 118 | GPU 97% | CPU 55% | VRAM 8.4/16.0G");
         let warm = PerfSnapshot { gpu_temp_c: Some(64), fg_shown_fps: None, ..snapshot() };
         assert!(said(&warm, true).starts_with("FPS 60 | 16.7 ms | 1% 50 | GPU 97% 64\u{00B0} | CPU"));
     }
@@ -346,6 +371,55 @@ mod tests {
         assert_eq!(wide(9.0), wide(55.0));
     }
 
+    fn featured() -> PerfSnapshot {
+        PerfSnapshot {
+            upscaler: Some("DLSS".to_owned()),
+            upscaler_preset: Some("F".to_owned()),
+            rt_active: true,
+            ray_reconstruction: true,
+            neural_rendering: true,
+            hdr_active: true,
+            fg_multiplier: Some(2.0),
+            ..snapshot()
+        }
+    }
+
+    #[test]
+    fn a_toggled_feature_repaints_the_strip() {
+        let first = key(&featured());
+        for changed in [
+            PerfSnapshot { upscaler: Some("FSR".to_owned()), ..featured() },
+            PerfSnapshot { upscaler_preset: Some("K".to_owned()), ..featured() },
+            PerfSnapshot { rt_active: false, ..featured() },
+            PerfSnapshot { ray_reconstruction: false, ..featured() },
+            PerfSnapshot { neural_rendering: false, ..featured() },
+            PerfSnapshot { hdr_active: false, ..featured() },
+            PerfSnapshot { fg_multiplier: Some(3.0), ..featured() },
+        ] {
+            assert_ne!(first, key(&changed));
+        }
+    }
+
+    #[test]
+    fn features_go_before_any_figure_does() {
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let (snap, plain) = (featured(), snapshot());
+        let pills = feature_pills(&snap);
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for percent in [75, 100, 150, 200] {
+                let at = |snap| render(snap, (w, h), 96, h, percent, &theme).unwrap().0;
+                let (with, without) = (at(&snap), at(&plain));
+                assert_eq!(with.height, without.height, "{w}x{h} {percent}%");
+                assert!(with.width >= without.width, "{w}x{h} {percent}%");
+                assert!(with.width == without.width || with.width as f32 <= w as f32 * MOST_WIDE, "{w}x{h} {percent}%: {}", with.width);
+            }
+        }
+        let all = items(&snap, true);
+        assert!(pill_row(&pills, &all, 1.0, 1920).width > 0.0);
+        let narrow = whole(&all, 1.0) / MOST_WIDE;
+        assert!(pill_row(&pills, &all, 1.0, narrow as u32).is_empty());
+    }
+
     #[test]
     fn it_lies_flush_in_the_corner_that_is_asked_for() {
         let at = |said: &str| place(corner_of(said), [1920, 1080], [600, 28], 0, 0);
@@ -360,14 +434,24 @@ mod tests {
     fn preview_when_requested() {
         let Some(path) = std::env::var_os("TEQUILA_MINIBAR_PREVIEW_OUT") else { return };
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
-        let mut scene = Canvas::new(900, 200);
-        scene.fill_rounded_rect(Rect::new(0.0, 0.0, 900.0, 200.0), 0.0, [214, 232, 250, 255]);
+        let mut scene = Canvas::new(1200, 380);
+        scene.fill_rounded_rect(Rect::new(0.0, 0.0, 1200.0, 380.0), 0.0, [214, 232, 250, 255]);
         let full = super::super::advisor::Diagnosis::LowMemory { left: GB, shared: false };
         let bare = PerfSnapshot { fg_shown_fps: None, limiter: LimiterInfo::from_diagnosis(&full), ..snapshot() };
         for (i, (snap, percent)) in [(snapshot(), 100), (bare, 100), (snapshot(), 125)].into_iter().enumerate() {
             let (bar, _) = render(&snap, (1920, 1080), 96, 1080, percent, &theme).unwrap();
             bar.composite_onto(&mut scene, 0, i as i32 * 60);
         }
-        std::fs::write(path, super::super::tequila_perf::tests::encode_png_rgb(900, 200, &scene.composite_over_rgb([0; 3]))).unwrap();
+        // Everything on: with room, on narrower pictures and at a larger scale; then under a light theme.
+        let light = GlassTheme::from_palette(OverlayPalette::parse("paper"));
+        for (i, (w, h, percent, theme)) in
+            [(1920, 1080, 100, &theme), (1600, 900, 100, &theme), (1920, 1080, 150, &theme), (1920, 1080, 100, &light)]
+                .into_iter()
+                .enumerate()
+        {
+            let (bar, _) = render(&featured(), (w, h), 96, h, percent, theme).unwrap();
+            bar.composite_onto(&mut scene, 0, 190 + i as i32 * 48);
+        }
+        std::fs::write(path, super::super::tequila_perf::tests::encode_png_rgb(1200, 380, &scene.composite_over_rgb([0; 3]))).unwrap();
     }
 }

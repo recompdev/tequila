@@ -50,10 +50,17 @@ enum Mode {
     Always,
 }
 
+#[cfg(test)]
 fn mode_of(value: Option<&str>) -> Mode {
+    mode_for(value, 0, true)
+}
+
+fn mode_for(value: Option<&str>, dedicated: u64, guard_on: bool) -> Mode {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes") => Mode::Short,
+        Some("0" | "off" | "false" | "no") => Mode::Never,
+        Some("1" | "on" | "true" | "yes" | "auto") => Mode::Short,
         Some("always") => Mode::Always,
+        _ if guard_on && dedicated != 0 && dedicated < (10 << 30) => Mode::Short,
         _ => Mode::Never,
     }
 }
@@ -61,10 +68,12 @@ fn mode_of(value: Option<&str>) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = mode_of(std::env::var("LARP_COLD_TARGETS").ok().as_deref());
+        let guard_on = !std::env::var("LARP_VRAM_GUARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let mode = mode_for(std::env::var("LARP_COLD_TARGETS").ok().as_deref(), crate::cardmem::dedicated_bytes(), guard_on);
         tracing::info!(
             ?mode,
-            "alias pool: copies at rest evicted (LARP_COLD_TARGETS, default off; 1 while the card is nearly full, always)"
+            "alias pool: copies at rest evicted (LARP_COLD_TARGETS, default Short under 10 GiB; 0 off, 1 while the card is nearly full, always)"
         );
         mode
     })
@@ -337,6 +346,11 @@ mod tests {
             assert_eq!(mode_of(Some(v)), Mode::Short, "{v}");
         }
         assert_eq!(mode_of(Some("Always")), Mode::Always);
+        assert_eq!(mode_for(None, 6 << 30, true), Mode::Short);
+        assert_eq!(mode_for(None, 8 << 30, true), Mode::Short);
+        assert_eq!(mode_for(None, 6 << 30, false), Mode::Never);
+        assert_eq!(mode_for(Some("0"), 6 << 30, true), Mode::Never);
+        assert_eq!(mode_for(None, 12 << 30, true), Mode::Never);
     }
 
     #[test]

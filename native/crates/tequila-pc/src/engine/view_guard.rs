@@ -31,6 +31,13 @@
 //! object the map does not hold has no slot in this frame's instance data, so
 //! there is nothing right it could have drawn.
 //!
+//! **What it costs.** Two time stamps cost more than the lookup between them,
+//! and the fill runs for every instance of every view, on the job workers. So
+//! with `1` only the first lookup of every [`FLUSH`] of a thread is timed and
+//! stands for the others in the line's cost; all are still counted, and every
+//! key is still looked up. `report`, which is there to measure, and
+//! `LARP_UPDATE_HOOKS_OPT=0` time each one.
+//!
 //! Only for the one build whose hash is known; refused with a line for any
 //! other.
 //!
@@ -38,7 +45,7 @@
 
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The build these places are for.
@@ -76,9 +83,12 @@ static MODE: AtomicUsize = AtomicUsize::new(OFF);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static TSC_PER_US: AtomicU64 = AtomicU64::new(1);
+/// `0` times every lookup with `1` too, as before.
+const FEWER_STAMPS: &str = "LARP_UPDATE_HOOKS_OPT";
+static TIME_EACH: AtomicBool = AtomicBool::new(true);
 
 /// Since the start: frames (flips), lookups, their cost in TSC ticks
-/// (summed over the job workers), keys absent (left out with `1`, would be
+/// (summed over the job workers; from a part of them unless each is timed), keys absent (left out with `1`, would be
 /// with `report`), keys absent at the first look and held at the second,
 /// calls the guard could not check (no pool descriptor, no map: passed on
 /// as they are), and the must-be-zero: keys called absent that the title's
@@ -91,8 +101,9 @@ static SECOND_LOOK: AtomicU64 = AtomicU64::new(0);
 static UNCHECKED: AtomicU64 = AtomicU64::new(0);
 static FOUND_AFTER_ABSENT: AtomicU64 = AtomicU64::new(0);
 
-/// The lookups and ticks of this thread not yet added to the totals (added
-/// every [`FLUSH`] lookups, so the job workers do not fight over one line).
+/// The lookups and timed ticks of this thread not yet added to the totals
+/// (added every [`FLUSH`] lookups, so the job workers do not fight over one
+/// line).
 const FLUSH: u64 = 64;
 thread_local! {
     static PENDING: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
@@ -116,6 +127,11 @@ fn parse_mode(value: Option<&str>) -> Option<usize> {
         Some("report") => Some(REPORT),
         Some(_) => None,
     }
+}
+
+/// Whether every lookup is timed.
+fn time_each(mode: usize, fewer: bool) -> bool {
+    mode == REPORT || !fewer
 }
 
 fn tsc() -> u64 {
@@ -273,19 +289,29 @@ unsafe fn same_slot_generation(base: usize, key: u32) -> Option<u32> {
     }
 }
 
-/// Adds one lookup of `ticks` to this thread's pending sums.
-fn count(ticks: u64) {
+/// Makes one lookup and adds it to this thread's pending sums: timed if
+/// `each` is, else only as the first of its batch, for all of them.
+#[inline]
+fn counted<T>(each: bool, look: impl FnOnce() -> T) -> T {
     PENDING.with(|p| {
         let (n, t) = p.get();
-        let (n, t) = (n + 1, t + ticks);
+        let (found, t) = if each || n == 0 {
+            let t0 = tsc();
+            let found = look();
+            (found, t.wrapping_add(tsc().wrapping_sub(t0)))
+        } else {
+            (look(), t)
+        };
+        let n = n + 1;
         if n >= FLUSH {
             LOOKUPS.fetch_add(n, Ordering::Relaxed);
-            TICKS.fetch_add(t, Ordering::Relaxed);
+            TICKS.fetch_add(if each { t } else { t.wrapping_mul(n) }, Ordering::Relaxed);
             p.set((0, 0));
         } else {
             p.set((n, t));
         }
-    });
+        found
+    })
 }
 
 /// In place of the fill (`ecx` the entity's u32, `rdx` the object, `r8` the
@@ -297,11 +323,10 @@ extern "system" fn fill(entity: u32, object: usize, item: usize, mask: u16, shad
     // could be reached.
     let original: extern "system" fn(u32, usize, usize, u16, i16, u8, u8) = unsafe { std::mem::transmute_copy(&at) };
     let base = BASE.load(Ordering::Relaxed);
-    let t0 = tsc();
     // SAFETY: the object the title passed, in the image at `base`; the map
     // the title is about to probe.
-    let first = unsafe { key_of(base, object).map(|k| (k, held(base, k.0))) };
-    count(tsc().wrapping_sub(t0));
+    let look = || unsafe { key_of(base, object).map(|k| (k, held(base, k.0))) };
+    let first = counted(TIME_EACH.load(Ordering::Relaxed), look);
     let (key, pool, index, word) = match first {
         Some((k, Some(false))) => k,
         Some((_, Some(true))) => return original(entity, object, item, mask, shade, on, bins),
@@ -433,6 +458,8 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
     std::thread::sleep(Duration::from_millis(20));
     TSC_PER_US.store((tsc().wrapping_sub(t0) / (i0.elapsed().as_micros() as u64).max(1)).max(1), Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
+    let each = time_each(mode, super::enabled(FEWER_STAMPS));
+    TIME_EACH.store(each, Ordering::Relaxed);
     // SAFETY: the known build mapped at `base`, before the title runs; the
     // entry bytes are compared by the detour.
     match unsafe { larp_loader::detour(base + FILL, &FILL_ENTRY, &[], fill as *const () as usize, &ORIGINAL) } {
@@ -440,12 +467,13 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
             MODE.store(mode, Ordering::Relaxed);
             tracing::info!(
                 "view finish guard (LARP_VIEW_FINISH_GUARD={name}): placed on the fill at title+{FILL:#x}; every \
-                 lookup bounded to the map's groups; {}; a `view finish guard` line every 5 s",
+                 lookup bounded to the map's groups; {}; {} timed ({FEWER_STAMPS}); a `view finish guard` line every 5 s",
                 if mode == ACT {
                     "a key the map does not hold is left out (one instance, one view, one frame)"
                 } else {
                     "report only: the title's fill runs as ever"
-                }
+                },
+                if each { "each one".to_owned() } else { format!("one in {FLUSH}") }
             );
         }
         Err(e) => tracing::warn!(
@@ -458,6 +486,169 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    /// The guard's own numbers are the process's: one test at a time has them.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        static ENTERED: Cell<usize> = const { Cell::new(0) };
+    }
+    extern "system" fn titles(_: u32, _: usize, _: usize, _: u16, _: i16, _: u8, _: u8) {
+        ENTERED.set(ENTERED.get() + 1);
+    }
+
+    /// The title's globals the guard reads, with `count` objects of one pool in a map of `groups` groups, and one object that is not in it.
+    struct Title {
+        base: usize,
+        objects: Vec<u8>,
+        _words: Vec<u32>,
+        _descriptor: Box<[u64; 6]>,
+        _map: Vec<u8>,
+        _alone: MutexGuard<'static, ()>,
+    }
+
+    impl Title {
+        const STRIDE: usize = 0xF0;
+
+        fn new(count: usize, groups: usize) -> Self {
+            const POOL: u8 = 5;
+            let alone = alone();
+            // SAFETY: address space and pages of our own, freed in `drop`.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), POOLS + 0x1000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+            assert_ne!(base, 0);
+            for rva in [MAP_COUNT, POOLS] {
+                // SAFETY: inside the range reserved above.
+                assert!(!unsafe { VirtualAlloc((base + rva) as *const _, 0x100, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+            }
+            let mut objects = vec![0u8; (count + 1) * Self::STRIDE];
+            objects.iter_mut().skip(POOL_AT).step_by(Self::STRIDE).for_each(|pool| *pool = POOL);
+            let words = vec![3u32 << 17; count + 1];
+            let descriptor = Box::new([objects.as_ptr() as u64, Self::STRIDE as u64, 0, 0, 0, words.as_ptr() as u64]);
+            let mut map = empty_groups(groups);
+            // SAFETY: the pages committed above.
+            unsafe { ((base + POOLS) as *mut u64).add(POOL.into()).write(descriptor.as_ptr() as u64) };
+            for i in 0..count {
+                // SAFETY: an object of the pool above.
+                let key = unsafe { key_of(base, objects.as_ptr() as usize + i * Self::STRIDE) }.unwrap().0;
+                let h = hash(key);
+                let place = (0..groups * 16).map(|n| (((h >> 7) as usize + n / 16) & (groups - 1), n % 16));
+                let (group, slot) = place.into_iter().find(|&(g, s)| map[g * GROUP + s] == 0x80).unwrap();
+                write_slot(&mut map, group, slot, (h & 0x7F) as u8, key);
+            }
+            // SAFETY: the pages committed above.
+            unsafe {
+                ((base + MAP_COUNT) as *mut u32).write(groups as u32);
+                ((base + MAP_GROUPS) as *mut usize).write(map.as_ptr() as usize);
+            }
+            BASE.store(base, Ordering::Relaxed);
+            ORIGINAL.store(titles as *const () as usize, Ordering::Release);
+            MODE.store(ACT, Ordering::Relaxed);
+            Self { base, objects, _words: words, _descriptor: descriptor, _map: map, _alone: alone }
+        }
+
+        fn object(&self, i: usize) -> usize {
+            self.objects.as_ptr() as usize + i * Self::STRIDE
+        }
+    }
+
+    impl Drop for Title {
+        fn drop(&mut self) {
+            MODE.store(OFF, Ordering::Relaxed);
+            TIME_EACH.store(true, Ordering::Relaxed);
+            PENDING.set((0, 0));
+            // SAFETY: reserved in `new`; nothing reads it any more.
+            unsafe { VirtualFree(self.base as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn only_a_guard_that_acts_leaves_out_time_stamps() {
+        assert!(!time_each(ACT, true));
+        assert!(time_each(ACT, false));
+        assert!(time_each(REPORT, true) && time_each(REPORT, false));
+    }
+
+    #[test]
+    fn every_lookup_is_made_and_counted_and_the_timed_ones_stand_for_the_rest() {
+        const SLOW: u64 = 10_000;
+        let _alone = alone();
+        for each in [true, false] {
+            PENDING.set((0, 0));
+            let (lookups, ticks) = (LOOKUPS.load(Ordering::Relaxed), TICKS.load(Ordering::Relaxed));
+            for i in 0..FLUSH {
+                assert_eq!(LOOKUPS.load(Ordering::Relaxed), lookups, "a batch is added at once");
+                let found = counted(each, || {
+                    let t0 = tsc();
+                    while i == 0 && tsc().wrapping_sub(t0) < SLOW {}
+                    i
+                });
+                assert_eq!(found, i);
+            }
+            assert_eq!(LOOKUPS.load(Ordering::Relaxed) - lookups, FLUSH);
+            assert!(TICKS.load(Ordering::Relaxed) - ticks >= if each { SLOW } else { SLOW * FLUSH });
+            assert_eq!(PENDING.get(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn the_fill_runs_for_the_same_objects_however_many_lookups_are_timed() {
+        const COUNT: usize = 100;
+        let title = Title::new(COUNT, 16);
+        for each in [true, false] {
+            TIME_EACH.store(each, Ordering::Relaxed);
+            let (lookups, absent) = (LOOKUPS.load(Ordering::Relaxed), ABSENT.load(Ordering::Relaxed));
+            PENDING.set((0, 0));
+            ENTERED.set(0);
+            for i in 0..=COUNT {
+                fill(0, title.object(i), 0, 0, 0, 0, 0);
+                // (The last one is not in the map.)
+                assert_eq!(ENTERED.get(), (i + 1).min(COUNT), "object {i}, each timed: {each}");
+            }
+            assert_eq!(ABSENT.load(Ordering::Relaxed) - absent, 1);
+            assert_eq!(LOOKUPS.load(Ordering::Relaxed) - lookups + PENDING.get().0, COUNT as u64 + 1);
+        }
+    }
+
+    /// Nanoseconds a fill takes with the guard, each lookup timed and one in [`FLUSH`], less what the harness itself takes.
+    #[test]
+    #[ignore = "a measurement; run it optimized, alone and with --nocapture"]
+    fn what_a_fill_costs() {
+        const ROUNDS: usize = 101;
+        for (count, groups) in [(500, 64), (8_000, 1024)] {
+            let title = Title::new(count, groups);
+            for threads in [1, 8] {
+                let run = |f: &(dyn Fn(usize) + Sync)| {
+                    let one = || {
+                        let mut took: Vec<f64> = (0..ROUNDS)
+                            .map(|_| {
+                                let t0 = Instant::now();
+                                (0..count).for_each(|i| f(title.object(i * 7919 % count)));
+                                t0.elapsed().as_nanos() as f64 / count as f64
+                            })
+                            .collect();
+                        took.sort_by(f64::total_cmp);
+                        took[ROUNDS / 2]
+                    };
+                    let all: Vec<f64> = std::thread::scope(|s| {
+                        let running: Vec<_> = (0..threads).map(|_| s.spawn(one)).collect();
+                        running.into_iter().map(|t| t.join().unwrap()).collect()
+                    });
+                    all.iter().sum::<f64>() / all.len() as f64
+                };
+                let bare = run(&|object| titles(0, std::hint::black_box(object), 0, 0, 0, 0, 0));
+                let [each, fewer] = [true, false].map(|each| {
+                    TIME_EACH.store(each, Ordering::Relaxed);
+                    run(&|object| fill(0, object, 0, 0, 0, 0, 0)) - bare
+                });
+                println!("{count} objects, {threads} threads: {each:.1} ns a fill with each timed, {fewer:.1} ns with one in {FLUSH}");
+            }
+        }
+    }
 
     fn empty_groups(count: usize) -> Vec<u8> {
         let mut buf = vec![0u8; count * GROUP];
@@ -602,6 +793,7 @@ mod tests {
 
     #[test]
     fn install_with_unknown_hash_never_touches_image() {
+        let _alone = alone();
         let before = MODE.load(Ordering::Relaxed);
         // Base `1` would fault on any read.
         unsafe { install("0000", 1) };

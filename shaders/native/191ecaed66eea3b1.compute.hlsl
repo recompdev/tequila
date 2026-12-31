@@ -947,6 +947,19 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         fmad(data_sc_0.z, lpos.z, data_of_0.z));
                     float c0_m = cascade_z_edge(c0_p.z, pmax(abs(c0_p.x), abs(c0_p.y)), use_z_metric);
 
+                    // Every pixel here reads the rows below, at places known by now. Start them in
+                    // front of the first cascade's condition, after EngineHook's `early_reads`: behind
+                    // it each piece of code waits for its own.
+                    float3 data_sc_1 = view_float3(w_sc, 4u);
+                    float3 data_of_1 = view_float3(w_of, 4u);
+                    float3 data_sc_2 = view_float3(w_sc, 8u);
+                    float3 data_of_2 = view_float3(w_of, 8u);
+                    float3 data_sc_3 = view_float3(w_sc, 12u);
+                    float3 data_of_3 = view_float3(w_of, 12u);
+                    float3 data_100_192 = view_float3(cbv_at(e_1_100, 192u), 0u);
+                    uint  atm_flags = view_dword(cbv_at(e_0_860, 1852u), 0u);
+                    float4 data_860_1856 = view_float4(cbv_at(e_0_860, 1856u), 0u);
+                    
                     uint cas_mask = 8u;
                     if (c0_m < c0_thr)
                     {
@@ -963,8 +976,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             cas_mask = 9u;
                     }
 
-                    float3 data_sc_1 = view_float3(w_sc, 4u);
-                    float3 data_of_1 = view_float3(w_of, 4u);
                     float3 c1_p = float3(
                         fmad(data_sc_1.x, lpos.x, data_of_1.x),
                         fmad(data_sc_1.y, lpos.y, data_of_1.y),
@@ -973,8 +984,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     if (c1_m < c1_thr)
                         cas_mask |= 2u;
 
-                    float3 data_sc_2 = view_float3(w_sc, 8u);
-                    float3 data_of_2 = view_float3(w_of, 8u);
                     float3 c2_p = float3(
                         fmad(data_sc_2.x,  lpos.x, data_of_2.x),
                         fmad(data_sc_2.y,  lpos.y, data_of_2.y),
@@ -983,8 +992,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     if (c2_m < c2_thr)
                         cas_mask |= 4u;
 
-                    float3 data_sc_3 = view_float3(w_sc, 12u);
-                    float3 data_of_3 = view_float3(w_of, 12u);
                     float3 c3_p = float3(
                         fmad(data_sc_3.x, lpos.x, data_of_3.x),
                         fmad(data_sc_3.y, lpos.y, data_of_3.y),
@@ -1062,12 +1069,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                     // ---- Atmospheric / cloud-layer shadow attenuation (0x17dc..0x1b1c) ----
                     float soft_att = saturate(fmul(1.33333337f, fsub(1.0f, out_v8)));
-                    float3 data_100_192 = view_float3(cbv_at(e_1_100, 192u), 0u);
                     float cam_ox = data_100_192.x;
                     float cam_oy = data_100_192.y;
                     float cam_oz = data_100_192.z;
-                    uint  atm_flags = view_dword(cbv_at(e_0_860, 1852u), 0u);
-                    float4 data_860_1856 = view_float4(cbv_at(e_0_860, 1856u), 0u);
                     float s28_a = data_860_1856.x;
                     float s29_a = data_860_1856.y;
                     float s30_a = data_860_1856.z;
@@ -1529,7 +1533,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         float step_t = inv_steps;
                         float acc = 1.0f;
 
-                        [loop]
+                        // No step leaves early, so read all four before weighing the first
+                        // (after EngineHook's `sun_march`). The arithmetic keeps its order.
+                        float4 march_samp, march_z, march_t;
+                        [unroll]
                         for (uint step = 0u; step < 4u; ++step)
                         {
                             if (step > 0u)
@@ -1544,13 +1551,18 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             }
                             float su = fmad(step_u, jitter, pos_u);
                             float sv = fmad(step_v, jitter, pos_v);
-                            float sz = fmad(step_z, jitter, pos_z);
-                            float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+                            march_z[step] = fmad(step_z, jitter, pos_z);
+                            march_t[step] = step_t;
+                            march_samp[step] = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+                        }
+                        [unroll]
+                        for (uint tap = 0u; tap < 4u; ++tap)
+                        {
                             float contrib = eval_contact_step(
-                                samp, sz, step_t, thick_scale, s55_zbias,
+                                march_samp[tap], march_z[tap], march_t[tap], thick_scale, s55_zbias,
                                 cs_v13_op, pos_opacity, neg_rel_bias, cs_v21,
                                 false, false, use_rel_test);
-                            acc = (step == 0u) ? contrib : mul_legacy(acc, contrib);
+                            acc = (tap == 0u) ? contrib : mul_legacy(acc, contrib);
                         }
 
                         // Mode 1 must vote even when this pixel is already fully obscured.
@@ -1610,24 +1622,32 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             float step_u = cs_step_u, step_v = cs_step_v, step_z = cs_step_z, step_t = cs_step_t;
 
             [loop]
-            for (uint step = 4u; step < 12u; ++step)
+            for (uint step = 4u; step < 12u; step += 4u)
             {
-                pos_u = fadd(pos_u, step_u);
-                pos_v = fadd(pos_v, step_v);
-                pos_z = fadd(pos_z, step_z);
-                step_u = fmul(step_u, cs_scale);
-                step_v = fmul(step_v, cs_scale);
-                step_z = fmul(step_z, cs_scale);
-                step_t = fmul(step_t, cs_scale);
-                float su = fmad(step_u, cs_jitter, pos_u);
-                float sv = fmad(step_v, cs_jitter, pos_v);
-                float sz = fmad(step_z, cs_jitter, pos_z);
-                float samp = heap_tex(cs_heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
-                float contrib = eval_contact_step(
-                    samp, sz, step_t, cs_thick_scale, cs_zbias,
-                    cs_neg_op, cs_pos_op, cs_neg_bias, cs_pos_bias,
-                    true, allow_pos_tail, use_rel_test);
-                acc = mul_legacy(acc, contrib);
+                float4 march_samp, march_z, march_t;
+                [unroll]
+                for (uint i = 0u; i < 4u; ++i)
+                {
+                    pos_u = fadd(pos_u, step_u);
+                    pos_v = fadd(pos_v, step_v);
+                    pos_z = fadd(pos_z, step_z);
+                    step_u = fmul(step_u, cs_scale);
+                    step_v = fmul(step_v, cs_scale);
+                    step_z = fmul(step_z, cs_scale);
+                    step_t = fmul(step_t, cs_scale);
+                    float su = fmad(step_u, cs_jitter, pos_u);
+                    float sv = fmad(step_v, cs_jitter, pos_v);
+                    march_z[i] = fmad(step_z, cs_jitter, pos_z);
+                    march_t[i] = step_t;
+                    march_samp[i] = heap_tex(cs_heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
+                }
+                // Zero stays zero, so the steps behind it in the four change nothing.
+                [unroll]
+                for (uint tap = 0u; tap < 4u; ++tap)
+                    acc = mul_legacy(acc, eval_contact_step(
+                        march_samp[tap], march_z[tap], march_t[tap], cs_thick_scale, cs_zbias,
+                        cs_neg_op, cs_pos_op, cs_neg_bias, cs_pos_bias,
+                        true, allow_pos_tail, use_rel_test));
                 if (acc == 0.0f) break;
             }
         }

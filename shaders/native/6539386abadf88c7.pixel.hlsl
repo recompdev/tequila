@@ -3,8 +3,12 @@
 // The other mesh permutation has different table entries, but form 0
 // promotes them to the same registers. Compile with QUAD_MASK for .quad.
 // Early returns enclosing implicit samples are uniform within each quad.
-// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 6539386abadf88c7.pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
-// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 6539386abadf88c7.quad-mask-pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
+// 64ea0f3428db6a24 includes this file without LEAVE_OUT and keeps its bytes.
+// LEAVE_OUT leaves work out that cannot reach the output, with the same bits:
+// boxes a pixel lies well outside of, the facing term of an alpha that passes
+// at any angle, and a tint of strength zero.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D LEAVE_OUT=1 -Fo 6539386abadf88c7.pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -D LEAVE_OUT=1 -Fo 6539386abadf88c7.quad-mask-pixel.dxil shaders/native/6539386abadf88c7.pixel.hlsl
 #pragma dxc diagnostic ignored "-Winline-asm"
 
 #include "words.hlsli"
@@ -79,8 +83,14 @@ bool passes_cutoff(float3 p, float alpha, float base, float2 grazing, uint zero)
     float exponent = grazing.x;
     if (!or(abs(exponent) > 0.0f, abs(base) > 0.0f)) return true;
     float threshold = base;
+    bool facing = exponent != 0.0f;
+#ifdef LEAVE_OUT
+    // The threshold is capped. An alpha at the cap passes at any angle.
     [branch]
-    if (exponent != 0.0f) {
+    if (facing) facing = quad_live(grazing.y > saturate(alpha));
+#endif
+    [branch]
+    if (facing) {
         float3 x, y;
         gradients(p, x, y);
         float3 face = mad(x.yzx, y.zxy, -(x.zxy * y.yzx));
@@ -101,6 +111,11 @@ bool passes_cutoff(float3 p, float alpha, float base, float2 grazing, uint zero)
 // At the raw-view limit, each dword clamps separately after uint addition.
 struct Volume { uint4 a, b, c, d, e; };
 
+uint4 clamped_row(uint row, uint shift) {
+    return uint4(volumes.Load(raw(row, shift)), volumes.Load(raw(row + 4u, shift)),
+                 volumes.Load(raw(row + 8u, shift)), volumes.Load(raw(row + 12u, shift)));
+}
+
 Volume read_volume(uint at, uint shift) {
     Volume v;
     [branch]
@@ -112,6 +127,15 @@ Volume read_volume(uint at, uint shift) {
         v.d = volumes.Load4(base + 48u);
         v.e = volumes.Load4(base + 64u);
     } else {
+#ifdef LEAVE_OUT
+        // Without the loop below the walk needs fewer registers at its peak,
+        // which pixels that never come here pay for as well.
+        v.a = clamped_row(at, shift);
+        v.b = clamped_row(at + 16u, shift);
+        v.c = clamped_row(at + 32u, shift);
+        v.d = clamped_row(at + 48u, shift);
+        v.e = clamped_row(at + 64u, shift);
+#else
         // Keep the exceptional case out of the five independent loads.
         // Shift whole rows to avoid a dynamically indexed local array.
         v = (Volume)0;
@@ -122,9 +146,9 @@ Volume read_volume(uint at, uint shift) {
             v.b = v.c;
             v.c = v.d;
             v.d = v.e;
-            v.e = uint4(volumes.Load(raw(row, shift)), volumes.Load(raw(row + 4u, shift)),
-                        volumes.Load(raw(row + 8u, shift)), volumes.Load(raw(row + 12u, shift)));
+            v.e = clamped_row(row, shift);
         }
+#endif
     }
     return v;
 }
@@ -146,6 +170,12 @@ float grid_reciprocal(float size) {
     return asfloat(((a >> 23u) & 255u) - 1u <= 250u ? adjusted : b);
 }
 
+#ifdef LEAVE_OUT
+#define NEAR_LOOP [unroll]
+#else
+#define NEAR_LOOP [loop]
+#endif
+
 float filter_voxels(uint field, uint shift, uint3 dims, float3 grid, float power) {
     const int3 origin = int3(floor(grid));
     const float3 center = 0.5f - grid;
@@ -160,7 +190,7 @@ float filter_voxels(uint field, uint shift, uint3 dims, float3 grid, float power
         int x = origin.x + i;
         float dx = center.x + float(x);
         float xx = dx * dx;
-        [loop]
+        NEAR_LOOP
         for (int j = -1; j <= 1; ++j) {
             int y = origin.y + j;
             float dy = center.y + float(y);
@@ -168,7 +198,7 @@ float filter_voxels(uint field, uint shift, uint3 dims, float3 grid, float power
             if (and(compact, xy >= 2.25f)) continue;
             uint row = uint(y) * dims.x + uint(x);
             bool inRow = and(uint(x) < dims.x, uint(y) < dims.y);
-            [loop]
+            NEAR_LOOP
             for (int k = -1; k <= 1; ++k) {
                 int z = origin.z + k;
                 float weight = 1.0f;
@@ -203,7 +233,9 @@ float visibility(uint objectAt, float3 position, uint shifts, uint zero, float m
         // A 16-bit object index and at most 128 entries fit below LAST.
         uint at = objects.Load(objectAt + 4u + (i << 2u)) * 84u;
         Volume vol = read_volume(at, shift);
+#ifndef LEAVE_OUT
         if (vol.a.x == 0xffffffffu) continue;
+#endif
         uint4 a = vol.a, b = vol.b, c2 = vol.c, d = vol.d, e = vol.e;
         float3 local = asfloat(a.yzw) * (relative.x - asfloat(b.x));
         local = mad(asfloat(b.yzw), relative.y - asfloat(c2.x), local);
@@ -212,6 +244,14 @@ float visibility(uint objectAt, float3 position, uint shifts, uint zero, float m
         float3 n = float3(dims);
         float3 low = asfloat(uint3(d.zw, e.x));
         float3 extent = asfloat(e.yzw) - low;
+#ifdef LEAVE_OUT
+        // How far out the point lies along each axis, less a thousandth of the
+        // box. That is far more than the rounding below: where this is beyond
+        // the reach, the distance is too, and no reciprocal is needed.
+        float3 outside = 0.5f * abs((local - low) + (local - asfloat(e.yzw))) - abs(extent) * 0.501f;
+        bool beyond = max(max(outside.x, outside.y), outside.z) > maxDistance * 1.001f;
+        if (or(a.x == 0xffffffffu, beyond)) continue;
+#endif
         float3 cell = select(extent == 0.0f, 0.0f, mad(extent, rcp(n), -0.0f));
         float3 inv = float3(grid_reciprocal(cell.x), grid_reciprocal(cell.y), grid_reciprocal(cell.z));
         float3 delta = local - low;
@@ -343,10 +383,17 @@ Output main(Input p) {
     }
 
     float2 tint = asfloat(material[2u + zero].xy);
-    float luma = mad(asfloat(0x3d93a92au), albedo.z,
-                     mad(asfloat(0x3e59999au), albedo.x, asfloat(0x3f372474u) * albedo.y));
-    float amount = tint.x * product(spec.w, p.tint.w);
-    float3 color = mad(mad(tint.y * luma, p.tint.xyz, -albedo.xyz), amount, albedo.xyz);
+    float3 color = albedo.xyz;
+#ifdef LEAVE_OUT
+    [branch]
+    if (tint.x != 0.0f)
+#endif
+    {
+        float luma = mad(asfloat(0x3d93a92au), albedo.z,
+                         mad(asfloat(0x3e59999au), albedo.x, asfloat(0x3f372474u) * albedo.y));
+        float amount = tint.x * product(spec.w, p.tint.w);
+        color = mad(mad(tint.y * luma, p.tint.xyz, -albedo.xyz), amount, albedo.xyz);
+    }
 
     float3 v = direction(p.view);
     float ndv = mad(-n.z, v.z, mad(n.x, -v.x, -product(n.y, v.y)));

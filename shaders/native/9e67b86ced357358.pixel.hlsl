@@ -254,9 +254,11 @@ void main(noperspective float4 position : SV_Position)
     float coverage = saturate(-0.02f * inverseRange(strength - 0.02f));
     float wet = saturate(coverage * (isfinite(fade) ? (1.0f - base0) + base0 : base0));
 
-    [branch]
-    if (wet > 0.02f) applyLayer(pixel, base, shifts, strength, wet, coverage);
-
+    // Nothing of the layer reads or writes the mask. In front of the branch its
+    // read is under way together with the numbers above, not after the layer.
     float4 mask = maskTarget[pixel];
     maskTarget[pixel] = float4(mask.x, 0.0f, mask.zw);
+
+    [branch]
+    if (wet > 0.02f) applyLayer(pixel, base, shifts, strength, wet, coverage);
 }

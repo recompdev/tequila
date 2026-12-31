@@ -14,6 +14,7 @@ use windows::core::w;
 
 use super::card;
 use super::mapper::{Mapper, Row};
+use super::recorder::Lists;
 use super::space::buffer_desc;
 use crate::d3d::err;
 
@@ -23,8 +24,13 @@ const BLOCK: u64 = 2 << 20;
 const TILES: u32 = (BLOCK / TILE) as u32;
 /// Pieces begin on multiples of this, as structures have to.
 pub(super) const ALIGN: u64 = 256;
-/// Frames after which no list uses what was given back any more.
+/// Usual list lifetime. Also used for the separate old buffers in Rays.
 pub(super) const FRAMES: u64 = 6;
+/// At frame six Ends normally checks lists begun through frame three (BEHIND = 3).
+/// Keep that recording window even if the card finishes those lists sooner.
+const RECORDING: u64 = 3;
+/// Under pressure try two frames sooner. Age alone never passes the checkpoint.
+const EARLY: u64 = 4;
 /// Frames a block keeps its memory with nothing in it, if that is not too long ([`card::is_done_with`]). (Whoever drives through a town comes for it
 /// again at once.)
 const KEPT: u64 = 300;
@@ -62,6 +68,9 @@ struct Books {
     free: BTreeMap<u64, u64>,
     /// Given back in which frame: where, how much, and what of it.
     leaving: VecDeque<(u64, u64, u64, Of)>,
+    /// One list checkpoint per nonempty batch, covering a prefix of `leaving`.
+    checkpoints: VecDeque<Checkpoint>,
+    covered: usize,
     blocks: Box<[Block]>,
     /// Blocks whose last piece went, in which frame and when.
     empty: VecDeque<(u64, u32, Instant)>,
@@ -70,6 +79,14 @@ struct Books {
     /// Bytes of addresses dealt out, and blocks with memory.
     taken: u64,
     backed: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Checkpoint {
+    frame: u64,
+    when: Instant,
+    sent: u64,
+    count: usize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is a mutex.
@@ -104,6 +121,25 @@ pub(super) fn pressure_trim() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FIELD_PRESSURE_TRIM")) && tight(card::memory_used())
 }
 
+fn pass2(dedicated: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    constrained(dedicated) && *ON.get_or_init(|| {
+        super::dlss_inputs::says("LARP_PC_VRAM_PASS2")
+            && super::dlss_inputs::vram_trim()
+            && super::dlss_inputs::says("LARP_PC_FIELD_PRESSURE_TRIM")
+    })
+}
+
+fn constrained(dedicated: u64) -> bool {
+    // Exclude the special six-GiB class (limit::SIX_CARDS) and cards above 12 GiB.
+    dedicated > 6400 << 20 && dedicated <= 12 << 30
+}
+
+fn completed(sent: u64, done: u64) -> bool {
+    // GetCompletedValue returns UINT64_MAX on device removal.
+    done != u64::MAX && sent <= done
+}
+
 /// A failed request owns no pieces, so none can register an empty block when
 /// they leave. Keep all new heaps private until the last creation succeeds.
 /// On error Rust drops those never mapped, without involving the GPU fence.
@@ -133,13 +169,13 @@ fn supply<B, H, E>(
 }
 
 impl Books {
-    /// Addresses for a piece: the first place that is long enough and has memory already, else the first one.
+    /// Addresses for a piece: the tightest place that is long enough and has memory already, else the first one.
     fn addresses(&mut self, bytes: u64) -> Option<u64> {
         let fits = |(_, len): &(&u64, &u64)| **len >= bytes;
         let ready = |(at, _): &(&u64, &u64)| self.blocks.get(blocks_of(**at, bytes)).is_some_and(|b| b.iter().all(|b| b.heap.is_some()));
         // (Some thousands at the most, and few are taken in a frame.)
         let mut first = None;
-        let found = self.free.iter().filter(fits).inspect(|&place| _ = first.get_or_insert(place)).find(ready);
+        let found = self.free.iter().filter(fits).inspect(|&place| _ = first.get_or_insert(place)).filter(ready).min_by_key(|(at, len)| (**len, **at));
         let (&at, &len) = found.or(first)?;
         self.free.remove(&at);
         if len > bytes {
@@ -163,6 +199,18 @@ impl Books {
         }
         self.free.insert(at, len);
     }
+
+    /// Only count entries already here. A recorder can append another return with an
+    /// old frame number while the list lock is taken. It needs its own checkpoint.
+    fn checkpoint(&mut self, now: u64, age: u64, mapper: &Mapper) -> Option<(Checkpoint, Checkpoint)> {
+        let count = self.leaving.iter().skip(self.covered).take_while(|(since, ..)| now.saturating_sub(*since) >= RECORDING).count();
+        if count != 0 {
+            self.checkpoints.push_back(Checkpoint { frame: now, when: Instant::now(), sent: mapper.sent(), count });
+            self.covered += count;
+        }
+        let last = self.checkpoints.iter().rev().find(|c| now.saturating_sub(c.frame) >= age - RECORDING)?;
+        Some((*self.checkpoints.front()?, *last))
+    }
 }
 
 impl Field {
@@ -181,6 +229,8 @@ impl Field {
             let books = Books {
                 free: BTreeMap::from([(0, span - TILE)]),
                 leaving: VecDeque::new(),
+                checkpoints: VecDeque::new(),
+                covered: 0,
                 blocks: (0..span.div_ceil(BLOCK)).map(|_| Block::default()).collect(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
@@ -293,13 +343,65 @@ impl Field {
         self.sweep(now, most, pressure);
     }
 
+    /// Only the installed renderer can prove completion for its two ray fields.
+    /// Leave other devices, standalone fields and other caches on the original path.
+    fn lists(&self) -> Option<&'static dyn Lists> {
+        if !pass2(card::get()?.memory) {
+            return None;
+        }
+        let r = super::hooks::pt_renderer()?;
+        (r.device == self.device && (r.rays.holds(self.va) || r.rays.pool() == self.va)).then_some(r.lists.as_ref())
+    }
+
     fn sweep(&self, now: u64, most: usize, pressure: impl FnOnce() -> bool) {
+        // Renderer::frame has already sampled the capped budget. No extra DXGI query.
+        let lists = self.lists().map(|lists| (lists, tight(Some(card::seen()))));
+        self.retire(now, most, pressure, lists);
+    }
+
+    fn checked(&self, now: u64, lists: &dyn Lists, early: bool) -> (MutexGuard<'_, Books>, usize) {
         let mut b = self.lock();
-        while let Some((_, at, bytes, of)) = b.leaving.pop_front_if(|(since, ..)| *since + FRAMES <= now) {
+        let Some((first, last)) = b.checkpoint(now, if early { EARLY } else { FRAMES }, &self.mapper) else {
+            return (b, 0);
+        };
+        // Submission::through covers open and unsent lists too. Submitted pairs
+        // remain begun until land() sees their queue fences. Ends can time out,
+        // so even a sixth counted frame cannot stand in for this check.
+        drop(b);
+        let done = self.mapper.done();
+        let passed = |c: &Checkpoint| completed(c.sent, done) && lists.through(c.when);
+        // If a newer batch is blocked, the oldest may still make progress.
+        let through = if passed(&last) {
+            Some(last)
+        } else if first.frame < last.frame && passed(&first) {
+            Some(first)
+        } else {
+            None
+        };
+        let mut b = self.lock();
+        let mut ready = 0;
+        if let Some(end) = through {
+            while let Some(c) = b.checkpoints.pop_front_if(|c| c.frame <= end.frame && c.when <= end.when && c.sent <= end.sent) {
+                ready += c.count;
+            }
+            b.covered -= ready;
+        }
+        (b, ready)
+    }
+
+    fn retire(&self, now: u64, most: usize, pressure: impl FnOnce() -> bool, lists: Option<(&dyn Lists, bool)>) {
+        let (mut b, mut ready) = match lists {
+            Some((lists, early)) => self.checked(now, lists, early),
+            None => (self.lock(), usize::MAX),
+        };
+        let mut reuse = false;
+        while ready != 0 && let Some((since, at, bytes, of)) = b.leaving.pop_front_if(|(since, ..)| lists.is_some() || *since + FRAMES <= now) {
+            ready -= 1;
             if of.memory {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
                     if b.blocks[n].pieces == 0 {
+                        reuse |= now.saturating_sub(since) < FRAMES;
                         b.blocks[n].emptied = now;
                         b.empty.push_back((now, n as u32, Instant::now()));
                     }
@@ -309,9 +411,21 @@ impl Field {
                 b.join(at, bytes);
             }
         }
-        // Only shorten the empty cache's grace. Never shorten the lists' lifetime above,
-        // or release a heap before the mapper has finished unmapping it below.
-        let trim = !b.empty.is_empty()
+        // A reused block has a new entry when it empties again. Don't ask
+        // Windows about it just because its old entry is at the front.
+        if lists.is_some() {
+            while let Some(&(since, n, _)) = b.empty.front() {
+                let block = &b.blocks[n as usize];
+                if block.pieces == 0 && block.emptied == since && block.heap.is_some() {
+                    break;
+                }
+                b.empty.pop_front();
+            }
+        }
+        // Give newly available addresses one turn to serve the next builds in
+        // place. Even an unused block can still leave before its old deadline.
+        let eligible = |since| !reuse || since < now;
+        let trim = b.empty.front().is_some_and(|&(since, ..)| eligible(since))
             && (card::short() || {
                 // (That asks Windows. Recorders that need a piece do not wait for its answer.)
                 drop(b);
@@ -321,10 +435,10 @@ impl Field {
             });
         let mut freed = Vec::new();
         while freed.len() < most
-            && let Some((since, n, _)) = b.empty.pop_front_if(|&mut (since, _, at)| trim || since + KEPT <= now || card::is_done_with(at))
+            && let Some((since, n, _)) = b.empty.pop_front_if(|&mut (since, _, at)| eligible(since) && (trim || since + KEPT <= now || card::is_done_with(at)))
         {
             // (Used again since: if it ran empty again, that is written down behind this one.)
-            let again = !trim && b.blocks[n as usize].emptied > since;
+            let again = (!trim || reuse) && b.blocks[n as usize].emptied > since;
             if b.blocks[n as usize].pieces == 0
                 && !again
                 && let Some(heap) = b.blocks[n as usize].heap.take()
@@ -341,7 +455,7 @@ impl Field {
         if !b.gone.is_empty() {
             let done = self.mapper.done();
             while freed.len() < most
-                && let Some((_, heap)) = b.gone.pop_front_if(|(sent, _)| *sent <= done)
+                && let Some((_, heap)) = b.gone.pop_front_if(|(sent, _)| completed(*sent, done))
             {
                 freed.push(heap);
             }
@@ -370,7 +484,248 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::testgpu::Gpu;
+    use crate::render::submit::{Order, Submission, Word};
+    use crate::render::testgpu::{Gpu, committed};
+
+    #[test]
+    fn pass2_card_range_and_removed_fence() {
+        assert!(!constrained(0) && !constrained(6400 << 20));
+        assert!(constrained(8 << 30) && constrained(12 << 30));
+        assert!(!constrained(16 << 30));
+        let enabled = ["LARP_PC_VRAM_PASS2", "LARP_PC_VRAM_TRIM_OPT", "LARP_PC_FIELD_PRESSURE_TRIM"]
+            .iter().all(|name| crate::render::dlss_inputs::says(name));
+        assert_eq!([0, 6, 8, 12, 16].map(|gib| pass2(gib << 30)), [false, false, enabled, enabled, false]);
+        assert!(completed(5, 5) && completed(5, 6));
+        assert!(!completed(5, 4) && !completed(5, u64::MAX));
+    }
+
+    #[test]
+    fn neither_a_late_list_nor_a_pending_mapping_can_age_out() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mapper = Mapper::new(&gpu.device).unwrap();
+        let s = Submission::new(&gpu.device, gpu.queue.clone(), mapper.clone()).unwrap();
+        let f = Field::new(&gpu.device, &mapper, 4 * BLOCK, false).unwrap();
+        let sweep = |now| f.retire(now, TRIMMED, || true, Some((&s, true)));
+        let a = f.take(BLOCK).unwrap();
+        let pin = f.take(ALIGN).unwrap();
+        gpu.write_buffer(f.resource(), a, &[7; 16]);
+        gpu.write_buffer(f.resource(), pin, &[9; 16]);
+        let read = committed(&gpu.device, D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_FLAG_NONE);
+        f.leave(a, BLOCK, 0);
+        sweep(1);
+        sweep(2);
+        // A list can begin during the same recording window the six-frame path protects.
+        let open = s.open(true).unwrap();
+        // SAFETY: both buffers outlive this compute list and its completion.
+        unsafe {
+            open.list.CopyBufferRegion(&read, 0, f.resource(), a, 16);
+            open.list.Close().unwrap();
+        }
+        sweep(RECORDING);
+        sweep(EARLY);
+        assert_eq!(f.bytes(), (BLOCK + ALIGN, 2 * BLOCK), "recorded but not submitted");
+
+        // Hold the compute queue even past the normal lifetime. Release the
+        // gate before making assertions so a failure cannot strand a wait.
+        let word = Arc::new(Word::default());
+        // SAFETY: the fresh fence outlives both the wait and the signal below.
+        let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { s.queue(1).Wait(&gate, 1) }.unwrap();
+        s.go(1, vec![Order::Run(open)]);
+        s.signal(1, &word, 1);
+        s.land();
+        sweep(FRAMES + 1);
+        let held = f.bytes();
+        unsafe { gate.Signal(1) }.unwrap();
+        assert_eq!(held, (BLOCK + ALIGN, 2 * BLOCK));
+        let start = Instant::now();
+        while word.now() == 0 {
+            s.land();
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::yield_now();
+        }
+        // SAFETY: the queue has finished the copy into this readback buffer.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            read.Map(0, None, Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), 16), &[7; 16]);
+            read.Unmap(0, None);
+        }
+        sweep(8);
+        assert_eq!(f.bytes(), (ALIGN, BLOCK));
+        assert_eq!(f.lock().gone.len(), 1, "unmap still pending");
+        let b = f.take(BLOCK).unwrap();
+        assert_eq!(b, a);
+        f.leave(b, BLOCK, 8);
+        sweep(11);
+        sweep(14);
+        assert_eq!(f.bytes(), (BLOCK + ALIGN, 2 * BLOCK), "remap has not run");
+        assert_eq!(f.lock().gone.len(), 1);
+        mapper.settle();
+        sweep(15);
+        assert_eq!(f.bytes(), (ALIGN, BLOCK));
+        mapper.settle();
+        sweep(16);
+        assert!(f.lock().gone.is_empty());
+        assert_eq!(gpu.read_buffer(f.resource(), pin, 16), [9; 16]);
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn checkpoints_cover_only_the_returns_already_seen_and_keep_shared_blocks() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mapper = Mapper::new(&gpu.device).unwrap();
+        let s = Submission::new(&gpu.device, gpu.queue.clone(), mapper.clone()).unwrap();
+        let f = Field::new(&gpu.device, &mapper, 4 * BLOCK, false).unwrap();
+        let sweep = |now, early| f.retire(now, TRIMMED, || true, Some((&s, early)));
+        let a = f.take(BLOCK).unwrap();
+        let b = f.take_bare(BLOCK).unwrap();
+        f.back(b, BLOCK).unwrap();
+        f.back(b + ALIGN, ALIGN).unwrap();
+        mapper.settle();
+        f.leave(a, BLOCK, 0);
+        sweep(RECORDING, false);
+        // Another thread sampled the old frame before the first checkpoint.
+        let late = s.open(false).unwrap();
+        f.leave_bare(b, BLOCK, 0);
+        f.leave_memory(b, BLOCK, 0);
+        sweep(EARLY, false);
+        assert_eq!(f.bytes().0, 2 * BLOCK, "no pressure");
+        sweep(EARLY + 1, false);
+        assert_eq!(f.bytes().0, 2 * BLOCK);
+        // Pressure makes both batches due. Only the first predates the open list.
+        sweep(FRAMES, true);
+        assert_eq!(f.bytes(), (BLOCK, BLOCK), "the older batch still makes progress");
+        // SAFETY: this empty list has never been submitted.
+        unsafe { late.list.Close() }.unwrap();
+        s.waste(late);
+        sweep(FRAMES + 1, false);
+        assert_eq!(f.bytes(), (0, BLOCK), "a separate backing still pins the block");
+        f.leave_memory(b + ALIGN, ALIGN, 7);
+        mapper.settle();
+        sweep(10, true);
+        assert_eq!(f.lock().blocks[1].pieces, 1);
+        sweep(11, true);
+        assert_eq!(f.lock().blocks[1].pieces, 0);
+        assert_eq!(f.bytes(), (0, BLOCK), "one opportunity to reuse the heap");
+        sweep(12, true);
+        assert_eq!(f.bytes(), (0, 0));
+        mapper.settle();
+        sweep(13, true);
+        assert!(f.lock().gone.is_empty());
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn steady_builds_need_fewer_heaps_without_recreating_them() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mapper = Mapper::new(&gpu.device).unwrap();
+        let s = Submission::new(&gpu.device, gpu.queue.clone(), mapper.clone()).unwrap();
+        for room in [8 << 30, 12 << 30] {
+            let early = constrained(room) && tight(Some([room - (1 << 30), room]));
+            let run = |on: bool| {
+                let f = Field::new(&gpu.device, &mapper, 32 * BLOCK, false).unwrap();
+                let mut peak = 0;
+                let mut made = 0;
+                let mut sum = 0;
+                let sweep = |now| f.retire(now, TRIMMED, || true, on.then_some((&s, early)));
+                for frame in 0..96 {
+                    let before = f.bytes().1;
+                    for _ in 0..10 {
+                        let at = f.take(128 << 10).unwrap();
+                        f.leave(at, 128 << 10, frame);
+                    }
+                    made += (f.bytes().1 - before) / BLOCK;
+                    // Count owners, including unmapped heaps whose fence is pending.
+                    let held = {
+                        let b = f.lock();
+                        b.backed + b.gone.len() as u64
+                    };
+                    peak = peak.max(held);
+                    sum += held;
+                    mapper.settle();
+                    sweep(frame + 1);
+                }
+                for frame in 97..=104 {
+                    mapper.settle();
+                    sweep(frame);
+                }
+                assert_eq!(f.bytes(), (0, 0));
+                assert!(f.lock().gone.is_empty());
+                (peak, made, sum)
+            };
+            let (stock, checked) = (run(false), run(true));
+            println!("{} GiB, (peak heaps, creates, heap-frames) {stock:?} -> {checked:?}", room >> 30);
+            assert!(checked.0 < stock.0 && checked.1 <= stock.1 && checked.2 < stock.2);
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    /// Synthetic allocation traces. Alternate order and vary lifetimes, sizes and bursts.
+    /// Settle mappings outside the timed regions to model a card keeping up with the build queue.
+    #[test]
+    #[ignore = "D3D12 field allocation measurement"]
+    fn measure_mixed_builds() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mapper = Mapper::new(&gpu.device).unwrap();
+        let s = Submission::new(&gpu.device, gpu.queue.clone(), mapper.clone()).unwrap();
+        let pairs: Vec<_> = (0..128).map(|i| s.open(i % 2 == 0).unwrap()).collect();
+        for open in pairs {
+            // SAFETY: each unused list is open and belongs to this fixture.
+            unsafe { open.list.Close() }.unwrap();
+            s.waste(open);
+        }
+        let run = |on: bool, seed: u32, scale: u64| {
+            let f = Field::new(&gpu.device, &mapper, 256 * BLOCK, false).unwrap();
+            let mut state = seed;
+            let mut rand = || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                u64::from(state >> 8)
+            };
+            let mut live = vec![Vec::new(); 32];
+            let (mut peak, mut made, mut sum, mut queries) = (0, 0, 0, 0);
+            let mut cpu = std::time::Duration::ZERO;
+            let mut sweep = std::time::Duration::ZERO;
+            for frame in 0..240 {
+                let before = f.bytes().1;
+                let start = Instant::now();
+                let take = if frame >= 192 { 0 } else if frame % 48 < 4 { 24 } else { 5 + rand() % 9 };
+                for _ in 0..take {
+                    let bytes = (1 + rand() % 12) * scale;
+                    let at = f.take(bytes).unwrap();
+                    let age = if rand() % 2 == 0 { 3 } else { rand() % 32 };
+                    live[((frame + age) % 32) as usize].push((at, bytes));
+                }
+                for (at, bytes) in live[(frame % 32) as usize].drain(..) {
+                    f.leave(at, bytes, frame);
+                }
+                cpu += start.elapsed();
+                made += (f.bytes().1 - before) / BLOCK;
+                let held = {
+                    let b = f.lock();
+                    b.backed + b.gone.len() as u64
+                };
+                peak = peak.max(held);
+                sum += held;
+                mapper.settle();
+                let start = Instant::now();
+                f.retire(frame + 1, TRIMMED, || { queries += 1; true }, on.then_some((&s, true)));
+                sweep += start.elapsed();
+            }
+            assert_eq!(f.bytes(), (0, 0));
+            assert!(f.lock().gone.is_empty());
+            (peak, made, sum, queries, (cpu + sweep).as_micros(), sweep.as_micros())
+        };
+        println!("Stock and checked (peak heaps, creates, heap-frames, pressure checks, total us, sweep us)");
+        for scale in [8192, 32768, 65536] {
+            for seed in 0..6 {
+                let [a, b] = [seed % 2 != 0, seed % 2 == 0].map(|on| run(on, seed, scale));
+                let (off, on) = if seed % 2 != 0 { (b, a) } else { (a, b) };
+                println!("scale {scale}, seed {seed}: {off:?} -> {on:?}");
+            }
+        }
+        assert!(gpu.complaints().is_empty());
+    }
 
     #[test]
     fn trim_only_when_the_budget_is_known_and_tight() {
@@ -575,5 +930,22 @@ mod tests {
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn already_backed_ranges_prefer_the_tightest_fit() {
+        let Some(gpu) = Gpu::get() else { return };
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 16 << 20, false).expect("a field");
+        let a = f.take(65_536).unwrap();
+        let _pin1 = f.take(1024).unwrap();
+        let b = f.take(16_384).unwrap();
+        let _pin2 = f.take(1024).unwrap();
+        f.leave(a, 65_536, 1);
+        f.leave(b, 16_384, 1);
+        f.frame(1 + FRAMES);
+        // Both `a` (64 KiB) and `b` (16 KiB) lie inside the backed first block; 8 KiB chooses `b` instead of splitting `a`.
+        assert_eq!(f.take(8192).unwrap(), b);
+        assert_eq!(f.take(65_536).unwrap(), a);
+        assert!(gpu.complaints().is_empty());
     }
 }

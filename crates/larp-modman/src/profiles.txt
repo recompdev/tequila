@@ -35,5 +35,5 @@ silkpath|Silkpath|silk-inventory.asi|vise_core.dll,vise-luau.asi||||vadim_pavliu
 fully-unfucked|Fully Unfucked|fullyunfucked.asi|hook||||vake/fully-unfucked
 worldsmith|WorldSmith|worldsmith.dll,worldsmith.asi||8|||WorldSmith/WorldSmithTrainerVI
 modui|ModUI|modui.asi||6|||Xen/modui
-arabic|GTA VI Arabic|gta6-arabic.dll|||||enma/gta6-arabic
+arabic|Arabic translation|gta6-arabic.dll|||||enma/gta6-arabic
 visf|VISF (VISE port)|visf.dll|vise_core.dll|8|||froudump/VISF-VISE-Port

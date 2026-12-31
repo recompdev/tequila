@@ -115,10 +115,9 @@ holds them by the same rules (`settings/held.rs`, `RULES`), with the same switch
 
 | Setting | Held | Why | Released by |
 | --- | --- | --- | --- |
-| `rt_directional_shadows` | at Low | hair glows in the sun above it | `LARP_RT_SUN_ABOVE_LOW=1` |
-| `rt_local_shadows` | not above the engine's own | lamps cast blocks | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `alpha_transmission` | not above the engine's own | coloured noise on faces | `LARP_THIN_LIGHT_ABOVE_RETAIL=1` |
 | `tree_quality`, `imposter_quality` | not above the engine's own, unless `tree_quality.rs` is in | trees vanish | `LARP_TREES_ABOVE_RETAIL=1` |
+| `rt_local_shadows` | not above the engine's own on a Radeon, Native only (`held::LAMPS_ON_RADEON`) | the card stops answering | `LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` |
 | `global_illumination_quality` | Ultra by the rule in `clamp_gi_ultra` | white fog, mirrors blown out | `LARP_RT_GI_ULTRA` |
 | `directional_screen_space_shadow_quality` | off | shadows cut off on cars, people and edges | `LARP_SSS_ABOVE_OFF=1` |
 | `vrs_enabled` | off | 2x2 blocks at shadow edges and in reflections | `LARP_VRS_ALLOW=1` |
@@ -247,7 +246,7 @@ one made before.
 | --- | --- | --- |
 | Local shadow denoisers averaged (0.5.2) | `shaders/replace` | yes |
 | Sun shadow's edge over four angles (`1679e23b`) | `191ecaed66eea3b1`, `922e1d0ee1e19a85`, `ab5455fc6abb804f`, `be6ce5d849d51127` | yes |
-| Dark blocks in lamp shadows | `shaders/replace` | yes |
+| Dark blocks in lamp shadows | `shaders/replace`, `shadow_atlas.hlsli` | yes, with a history of its own: `shaders/native-replace/lamp_history.hlsli`, `render/lamp_history.rs` |
 | Stripes in the ray tables at native 4K (`732ce362`) | translator and 0873f80d... among the programs | yes; `0873f80dd84a3c5c` is translated on NVIDIA, and the translator has the fix too |
 | A light probe's ray goes through its own lamps (`f153c485`) | translator | yes |
 | Finite lighting on a mirror (`7211fc13`) | translator | yes |

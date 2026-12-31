@@ -12,7 +12,7 @@ pub(super) struct Report {
     catalog_size: usize,
     automatic: Vec<(String, String, String, bool, bool)>,
     profiles: Vec<(String, String, bool)>,
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
     runtime: Vec<String>,
     last_run: String,
     cache_count: usize,

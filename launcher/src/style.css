@@ -237,3 +237,12 @@ summary::-webkit-details-marker {
 .log-src {
   user-select: none;
 }
+
+/* The combination of controller buttons for the menu. */
+.setting-row.pad-chord-row { grid-template-columns: minmax(0, 1fr); }
+.pad-chord-editor, .pad-chips, .pad-chord-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pad-chord-editor { flex-direction: column; align-items: flex-start; gap: 10px; }
+.pad-chip { min-width: 44px; justify-content: center; }
+.pad-chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
+.pad-chord-warning { margin-top: 4px; color: var(--warn); }
+.setting-row.is-dimmed .pad-chord-editor { pointer-events: none; }

@@ -1,12 +1,12 @@
-//! A trophy, and not the Settings' gear, on the pause menu's Achievements entry. (Darner's `achievements/pause/trophy.rs`, GPL-3.0-or-later;
-//! the picture is Meritline's, MIT.)
+//! Pictures of ours, and not the Settings' icon, on the pause menu's copied rows: a trophy on Achievements, a power sign on Exit Game. (Darner's
+//! `achievements/pause/trophy.rs`, GPL-3.0-or-later; the trophy is Meritline's, MIT.)
 //!
-//! The row's two icons (as it is, and chosen) name a picture by a dictionary (+0x188) and a key in it (+0x190). Once, on the menu's thread, two
+//! The row's two icons (as it is, and chosen) name a picture by a dictionary (+0x188) and a key in it (+0x190). Once for each picture, on the menu's thread, two
 //! textures of 64 x 64 are made by the engine's own function for that, with their texels, as it does itself at 0x2258D41; they go into a
 //! dictionary of its class, registered under a name of ours in a free place of its store; then the copy's icons, before the copy is set up, are
 //! pointed there. What the game has is only read.
 //!
-//! Whatever is not as expected leaves the gear, and nothing is tried again in this run. `LARP_ACH_TROPHY=0`: the gear, without trying.
+//! Whatever is not as expected leaves the Settings' icon, and that picture is not tried again in this run. `LARP_ACH_TROPHY=0`: no trophy.
 
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
@@ -50,9 +50,43 @@ const ADD_REF: usize = 0x014A_67C0;
 const REGISTER: usize = 0x01D5_A3E0;
 const DICTIONARY_VT: usize = 0x0662_3780;
 
-static TRIED: AtomicBool = AtomicBool::new(false);
-/// The registered dictionary, once made.
-static READY: OnceLock<usize> = OnceLock::new();
+/// A row's picture: the dictionary it goes into, its two keys there (as the row is, and chosen) and the texels of each.
+pub(super) struct Picture {
+    name: &'static str,
+    bank: usize,
+    keys: [u32; 2],
+    pixels: fn(bool) -> Option<&'static Pixels>,
+    tried: AtomicBool,
+    /// The registered dictionary, once made.
+    ready: OnceLock<usize>,
+}
+
+static TROPHY: Picture = Picture {
+    name: "trophy",
+    bank: BANK,
+    keys: [NORMAL, FOCUS],
+    pixels: |chosen| pixels(if chosen { FOCUS_ALPHA } else { NORMAL_ALPHA }),
+    tried: AtomicBool::new(false),
+    ready: OnceLock::new(),
+};
+
+static POWER: Picture = Picture {
+    name: "power sign",
+    bank: POWER_BANK,
+    keys: [POWER_NORMAL, POWER_FOCUS],
+    pixels: |chosen| Some(power(if chosen { 7.5 } else { 5.0 })),
+    tried: AtomicBool::new(false),
+    ready: OnceLock::new(),
+};
+
+/// The picture the copy labelled `label` gets, if any.
+pub(super) fn of(label: u32) -> Option<&'static Picture> {
+    match label {
+        super::ACH_LABEL if wanted() => Some(&TROPHY),
+        super::EXIT_LABEL => Some(&POWER),
+        _ => None,
+    }
+}
 
 const REGISTER_CODE: &str = concat!(
     "41 57 41 56 56 57 55 53 48 83 EC 28 48 89 CF 48 8B 09 4C 89 C3 48 89 D6 31 D2 4D 89 CE 48 89 D8 ",
@@ -261,6 +295,11 @@ const FOCUS_ALPHA: &[u8] = &[
 /// Our dictionary's name: FNV-1a 64 of `darner_pause_achievements_trophy`.
 const BANK: usize = 0xF8B0_5A26_B1BA_13D0;
 
+/// The power sign's dictionary (FNV-1a 64 of `tequila_pause_exit_power`) and keys.
+const POWER_BANK: usize = 0xBEAB_B567_0F94_B2FC;
+const POWER_NORMAL: u32 = 0x7E51_0FF1;
+const POWER_FOCUS: u32 = 0x7E51_0FF2;
+
 /// Whether the trophy is wanted (`LARP_ACH_TROPHY=0`: the gear stays).
 fn wanted() -> bool {
     std::env::var("LARP_ACH_TROPHY").map_or(true, |v| v.trim() != "0")
@@ -281,6 +320,31 @@ fn pixels(alpha: &[u8]) -> Option<&'static Pixels> {
         }
     }
     (i == 4096).then(|| &*Box::leak(px))
+}
+
+/// A power sign, white: a ring open at the top and a bar through the gap, `thick` pixels wide with round ends.
+fn power(thick: f32) -> &'static Pixels {
+    const CENTRE: (f32, f32) = (32.0, 35.0);
+    const RADIUS: f32 = 21.0;
+    /// Where the bar starts and ends.
+    const BAR: (f32, f32) = (9.0, 31.0);
+    /// Half of the opening, from straight up.
+    const GAP: f32 = 0.70;
+    let half = thick / 2.0;
+    let ends = [-GAP, GAP].map(|a: f32| (CENTRE.0 + RADIUS * a.sin(), CENTRE.1 - RADIUS * a.cos()));
+    let inside = |x: f32, y: f32| {
+        let (dx, dy) = (x - CENTRE.0, y - CENTRE.1);
+        let ring = (dx.hypot(dy) - RADIUS).abs() <= half && dx.atan2(-dy).abs() >= GAP;
+        ring || ends.iter().any(|e| (x - e.0).hypot(y - e.1) <= half) || (x - CENTRE.0).hypot(y - y.clamp(BAR.0, BAR.1)) <= half
+    };
+    let mut px = Box::new(Pixels([0; 16384]));
+    for (i, texel) in px.0.chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % 64) as f32, (i / 64) as f32);
+        // (4 x 4 samples a texel, for smooth edges.)
+        let hits = (0..16).filter(|s| inside(x + ((s % 4) as f32 + 0.5) / 4.0, y + ((s / 4) as f32 + 0.5) / 4.0)).count();
+        texel.copy_from_slice(&[0xFF, 0xFF, 0xFF, (hits * 255 / 16) as u8]);
+    }
+    Box::leak(px)
 }
 
 /// The engine's records of views, 32 bytes each, as the renderer writes them (`render::records`).
@@ -495,9 +559,9 @@ unsafe fn texture(base: usize, px: &'static Pixels, stock: &Stock) -> Result<usi
     Ok(object)
 }
 
-/// Our two textures in a new dictionary of the title's class, registered in a
-/// fresh slot of the store under [`BANK`].
-unsafe fn register(base: usize, objects: [usize; 2], before: &Stock) -> Result<usize, &'static str> {
+/// A picture's two textures in a new dictionary of the title's class, registered in a
+/// fresh slot of the store under its name.
+unsafe fn register(base: usize, picture: &Picture, objects: [usize; 2], before: &Stock) -> Result<usize, &'static str> {
     type Alloc = unsafe extern "system" fn(usize) -> usize;
     type Ctor = unsafe extern "system" fn(usize) -> usize;
     type Insert = unsafe extern "system" fn(usize, u32, usize) -> u8;
@@ -528,7 +592,7 @@ unsafe fn register(base: usize, objects: [usize; 2], before: &Stock) -> Result<u
     {
         return Err("dictionary not as made");
     }
-    let mut entries = [(NORMAL, objects[0]), (FOCUS, objects[1])];
+    let mut entries = [(picture.keys[0], objects[0]), (picture.keys[1], objects[1])];
     entries.sort_unstable_by_key(|e| e.0);
     for (i, &(key, object)) in entries.iter().enumerate() {
         let refs = half(object, 0x46).ok_or("texture count")?;
@@ -540,7 +604,7 @@ unsafe fn register(base: usize, objects: [usize; 2], before: &Stock) -> Result<u
             return Err("dictionary after insert");
         }
     }
-    if stock(base).as_ref() != Some(before) || registry(manager, BANK) != Some(None) {
+    if stock(base).as_ref() != Some(before) || registry(manager, picture.bank) != Some(None) {
         return Err("store changed before registering");
     }
     let (_, bitmap) = pool(manager).ok_or("pool")?;
@@ -550,13 +614,13 @@ unsafe fn register(base: usize, objects: [usize; 2], before: &Stock) -> Result<u
     }
     let mut at = manager;
     let mut handle = MASK;
-    unsafe { register(&mut at, &mut handle, BANK as u64, root) };
+    unsafe { register(&mut at, &mut handle, picture.bank as u64, root) };
     let i = (handle & MASK) as usize;
     if at != manager || i >= SLOTS_MAX || i == STOCK_SLOT || bits[i / 8] & (1 << (i % 8)) != 0 {
         return Err("no fresh slot");
     }
     // The registry keeps the slot with bits of its own above it: the slot is what must match.
-    if !registry(manager, BANK).flatten().is_some_and(|h| h & MASK == handle & MASK) {
+    if !registry(manager, picture.bank).flatten().is_some_and(|h| h & MASK == handle & MASK) {
         return Err("our name not found after registering");
     }
     if root_at(manager, handle) != Some(root) {
@@ -568,22 +632,22 @@ unsafe fn register(base: usize, objects: [usize; 2], before: &Stock) -> Result<u
     Ok(root)
 }
 
-/// Makes the textures and the dictionary once; whether they are there.
-unsafe fn ready(base: usize) -> bool {
-    if READY.get().is_some() {
+/// Makes a picture's textures and dictionary once; whether they are there.
+unsafe fn ready(base: usize, picture: &Picture) -> bool {
+    if picture.ready.get().is_some() {
         return true;
     }
-    if TRIED.swap(true, O) {
+    if picture.tried.swap(true, O) {
         return false;
     }
     let made = (|| -> Result<usize, &'static str> {
         checks(base)?;
         let before = stock(base).ok_or("stock dictionary")?;
-        if registry(base + MANAGER, BANK) != Some(None) {
+        if registry(base + MANAGER, picture.bank) != Some(None) {
             return Err("our name already registered");
         }
-        let normal = pixels(NORMAL_ALPHA).ok_or("trophy picture")?;
-        let focus = pixels(FOCUS_ALPHA).ok_or("trophy picture")?;
+        let normal = (picture.pixels)(false).ok_or("picture")?;
+        let focus = (picture.pixels)(true).ok_or("picture")?;
         let a = unsafe { texture(base, normal, &before) }?;
         if stock(base).as_ref() != Some(&before) {
             return Err("stock changed");
@@ -592,15 +656,15 @@ unsafe fn ready(base: usize) -> bool {
         if a == b || stock(base).as_ref() != Some(&before) {
             return Err("textures");
         }
-        unsafe { register(base, [a, b], &before) }
+        unsafe { register(base, picture, [a, b], &before) }
     })();
     match made {
         Ok(root) => {
-            tracing::info!(root = format_args!("{root:#x}"), "pause menu entries: trophy ready");
-            READY.set(root).is_ok()
+            tracing::info!(root = format_args!("{root:#x}"), picture = picture.name, "pause menu entries: picture ready");
+            picture.ready.set(root).is_ok()
         }
         Err(why) => {
-            tracing::warn!(why, "pause menu entries: trophy not made (the gear stays)");
+            tracing::warn!(why, picture = picture.name, "pause menu entries: picture not made (the Settings' icon stays)");
             false
         }
     }
@@ -614,38 +678,41 @@ fn icon(nodes: &[(usize, usize)], bank: usize, key: u32) -> Option<usize> {
 }
 
 /// Points the copy's two icon widgets (`nodes`, before its init, none of them
-/// the stock row's) at the trophy. False leaves them as they are.
+/// the stock row's) at `picture`. False leaves them as they are.
 ///
 /// # Safety
 /// On the title's UI thread, with `nodes` the copy's widgets and their classes.
-pub(super) unsafe fn retarget(base: usize, nodes: &[(usize, usize)], stock_widgets: &std::collections::HashSet<usize>) -> bool {
-    if !wanted() {
-        return false;
-    }
+pub(super) unsafe fn retarget(base: usize, picture: &Picture, nodes: &[(usize, usize)], stock_widgets: &std::collections::HashSet<usize>) -> bool {
+    // SAFETY: by contract.
+    point(picture, nodes, stock_widgets, || unsafe { ready(base, picture) })
+}
+
+/// [`retarget`], with the making of the picture left to `made`.
+fn point(picture: &Picture, nodes: &[(usize, usize)], stock_widgets: &std::collections::HashSet<usize>, made: impl FnOnce() -> bool) -> bool {
     let normal = icon(nodes, ICON_BANK, SETTINGS_KEY).filter(|&p| word(p, 0x134) == Some(ICON_NODE_ID));
     let focus = icon(nodes, ICON_BANK, SETTINGS_FOCUS_KEY);
     let (Some(normal), Some(focus)) = (normal, focus) else {
-        tracing::info!("pause menu entries: trophy skipped (the copy's icons not found once)");
+        tracing::info!(picture = picture.name, "pause menu entries: picture skipped (the copy's icons not found once)");
         return false;
     };
     let idle = |p: usize, key: u32| matches!(word(p, 0x180), Some(0)) || word(p, 0x180) == Some(key);
     if normal == focus || stock_widgets.contains(&normal) || stock_widgets.contains(&focus) || !idle(normal, SETTINGS_KEY) || !idle(focus, SETTINGS_FOCUS_KEY) {
-        tracing::info!("pause menu entries: trophy skipped (the copy's icons not its own)");
+        tracing::info!(picture = picture.name, "pause menu entries: picture skipped (the copy's icons not its own)");
         return false;
     }
-    if !unsafe { ready(base) } {
+    if !made() {
         return false;
     }
-    for (p, old, new) in [(normal, SETTINGS_KEY, NORMAL), (focus, SETTINGS_FOCUS_KEY, FOCUS)] {
-        if !replace_word(p + 0x188, ICON_BANK, BANK) {
+    for (p, old, new) in [(normal, SETTINGS_KEY, picture.keys[0]), (focus, SETTINGS_FOCUS_KEY, picture.keys[1])] {
+        if !replace_word(p + 0x188, ICON_BANK, picture.bank) {
             return false;
         }
         if !replace_u32(p + 0x190, old, new) {
-            let _ = replace_word(p + 0x188, BANK, ICON_BANK);
+            let _ = replace_word(p + 0x188, picture.bank, ICON_BANK);
             return false;
         }
     }
-    tracing::info!("pause menu entries: trophy on the Achievements entry");
+    tracing::info!(picture = picture.name, "pause menu entries: picture on the entry");
     true
 }
 
@@ -664,5 +731,44 @@ mod tests {
         assert!(!super::STOCK_KEYS.contains(&super::NORMAL) && !super::STOCK_KEYS.contains(&super::FOCUS));
         assert!(super::STOCK_KEYS.windows(2).all(|w| w[0] < w[1]));
         assert_ne!(super::BANK, super::ICON_BANK);
+    }
+
+    #[test]
+    fn exit_games_icon_is_not_the_settings_rows() {
+        use super::{ICON_BANK, ICON_CLASS, ICON_NODE_ID, SETTINGS_FOCUS_KEY, SETTINGS_KEY};
+        // The copy's two icon widgets, as they come out of the copying.
+        let widget = |key: u32, id: u32| {
+            let mut w = Box::new([0u64; 0x40]);
+            w[0x188 / 8] = ICON_BANK as u64;
+            // (+0x190 the key, +0x134 the node's id.)
+            w[0x190 / 8] = u64::from(key);
+            w[0x130 / 8] = u64::from(id) << 32;
+            w
+        };
+        let (normal, focus) = (widget(SETTINGS_KEY, ICON_NODE_ID), widget(SETTINGS_FOCUS_KEY, 0));
+        let nodes = [(normal.as_ptr() as usize, ICON_CLASS), (focus.as_ptr() as usize, ICON_CLASS)];
+        let power = super::of(super::super::EXIT_LABEL).expect("Exit Game has a picture");
+        assert!(super::point(power, &nodes, &Default::default(), || true));
+        for ((node, _), stock) in nodes.into_iter().zip([SETTINGS_KEY, SETTINGS_FOCUS_KEY]) {
+            assert_ne!(super::word(node, 0x190), Some(stock));
+            assert_ne!(super::ptr(node, 0x188), Some(ICON_BANK));
+            assert_eq!(super::ptr(node, 0x188), Some(power.bank));
+        }
+        assert!(super::of(super::super::MENU_LABEL).is_none());
+    }
+
+    #[test]
+    fn the_power_sign_is_its_own_picture() {
+        let power = &super::POWER;
+        assert!(power.bank != super::ICON_BANK && power.bank != super::BANK);
+        assert!(power.keys.iter().all(|k| !super::STOCK_KEYS.contains(k)) && power.keys[0] != power.keys[1]);
+        let [normal, chosen] = [false, true].map(|c| (power.pixels)(c).unwrap());
+        let alpha = |p: &super::Pixels, x: usize, y: usize| p.0[(y * 64 + x) * 4 + 3];
+        for p in [normal, chosen] {
+            // The bar, the ring below, the middle, a corner and the opening beside the bar.
+            assert_eq!([(32, 12), (32, 56), (32, 44), (1, 1), (24, 16)].map(|(x, y)| alpha(p, x, y)), [255, 255, 0, 0, 0]);
+        }
+        let ink = |p: &super::Pixels| p.0.chunks_exact(4).map(|t| usize::from(t[3])).sum::<usize>();
+        assert!(ink(chosen) > ink(normal));
     }
 }

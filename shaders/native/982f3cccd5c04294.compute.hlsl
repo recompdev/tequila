@@ -55,10 +55,10 @@ SamplerState s1 : register(s1);
 SamplerState s2 : register(s2);
 SamplerState s3 : register(s3);
 
-// Eight scalar planes. Adjacent threads write consecutive words,
+// Nine scalar planes. Adjacent threads write consecutive words,
 // and every 2x2 quad reads the same word for a given reconstruction
 // tap. The old transposed float4 stride put adjacent columns in one bank.
-groupshared uint tile[8][64];
+groupshared uint tile[9][64];
 static const uint offsets[154] = {
     3212902400u, 108u, 0u, 0u, 1u, 0u, 1u, 1u, 0u, 1u,
     4294967295u, 4294967294u, 1u, 4294967294u, 4294967294u, 4294967295u, 4294967295u, 4294967295u, 0u, 4294967295u,
@@ -125,13 +125,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     uint v36 = v35 | v32;
     float4 v39 = t3.Load(int3(v34, v33, 0u));
     float v40 = v39.x;
-    uint v41 = v36 << 3u;
-    uint v42 = v41 + 8u;
-    uint v43 = v42 >> 2u;
-    uint v45 = offsets[v43];
-    uint v46 = v41 + 12u;
-    uint v47 = v46 >> 2u;
-    uint v49 = offsets[v47];
+    // Offsets 2..9 trace the 2x2 quad in Gray code order.
+    uint v45 = (v36 ^ (v36 >> 1u)) & 1u;
+    uint v49 = v36 >> 1u;
     uint v50 = v28 & 4294967294u;
     uint v51 = v50 + v49;
     uint v52 = v30 & 4294967294u;
@@ -196,7 +192,16 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     tile[4][base] = second.x;
     tile[5][base] = second.y;
     tile[6][base] = second.z;
-    tile[7][base] = second.w;
+
+    // Decode each source's full-resolution position once, instead of chasing
+    // two table entries after the shared load on every tap. Keep the packed
+    // byte offset's uint wrap and both clamps, including for the zero border.
+    uint phase = uint(asfloat(second.w)) << 3u;
+    uint2 subpixel = uint2(offsets[min((phase + 8u) >> 2u, 153u)],
+                           offsets[min((phase + 12u) >> 2u, 153u)]);
+    uint2 position = (uint2(src) << 1u) + subpixel;
+    tile[7][base] = position.x;
+    tile[8][base] = position.y;
     uint v266 = uint(v40);
     GroupMemoryBarrierWithGroupSync();
     float4 v267 = asfloat(cb128[24u]);
@@ -212,8 +217,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     uint v277 = asuint(asint(v8) >> 1u);
     uint v278 = v276 & 1u;
     bool v279 = v36 == v266;
-    uint v280 = v278 << 3u;
-    uint v281 = v278 * 17u;
+    // Each parity has 17 near taps and 8 outer taps. The last pair
+    // starts at word 108, so neither coordinate reaches the clamp.
+    uint nearBase = 5u + v278 * 17u;
+    uint outerBase = 22u + v278 * 8u;
     precise float v282 = -0.0f - v273;
     bool v283 = v91 < v58;
     bool v284 = v279 || v274;
@@ -260,7 +267,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     // Visit two taps per iteration. Test the accumulated weight after tap 17,
     // and always exit after tap 25, before the second tap of that pair.
     [loop] for (;;) {
-        uint v343;
         float v473, v474, v475, v476, v477, v478, v479;
         float v564, v565, v566, v567, v568, v569, v570, v571;
         float v572, v573, v574, v575, v576;
@@ -268,7 +274,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         float v601, v602, v603, v604, v605, v606, v607, v608;
         float v609, v610, v611, v612, v613, v614, v615, v616;
         float v617, v618, v619, v620, v621, v622, v623, v624;
-        uint v662;
         float v792, v793, v794, v795, v796, v797, v798;
         float v883, v884, v885, v886, v887, v888, v889, v890;
         float v891, v892, v893, v894, v895;
@@ -276,26 +281,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         float v920, v921, v922, v923, v924, v925, v926, v927;
         float v928, v929, v930, v931, v932, v933, v934, v935;
         float v936, v937, v938, v939, v940, v941, v942, v943;
-        bool v318 = v287 > 16u;
-        if (v318) {
-            uint v331 = v287 + v280;
-            uint v341 = (v331 << 3u) + 16200u;
-            v343 = v341;
-        } else {
-            uint v320 = v287 + v281;
-            uint v329 = (v320 << 3u) + 16064u;
-            v343 = v329;
-        }
-        uint v344 = v343 - 16024u;
-        uint v345 = v344 >> 2u;
-        bool v346 = v345 > 153u;
-        uint v347 = v346 ? 153u : v345;
-        uint v349 = offsets[v347];
-        uint v350 = v343 + 4294951276u;
-        uint v351 = v350 >> 2u;
-        bool v352 = v351 > 153u;
-        uint v353 = v352 ? 153u : v351;
-        uint v355 = offsets[v353];
+        uint firstPair = 2u * (v287 + (v287 < 17u ? nearBase : outerBase));
+        uint v349 = offsets[firstPair];
+        uint v355 = offsets[firstPair + 1u];
         uint v356 = v349 + v34;
         uint v357 = v355 + v33;
         uint v358 = v357 | v356;
@@ -344,39 +332,20 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 float v372 = v368.x;
                 float v373 = v368.y;
                 float v374 = v368.w;
-                uint v375 = v357 << 1u;
                 uint tap = (v369 + 2u) * 8u + (v370 + 2u);
                 uint v382 = tile[6][tap];
-                uint v386 = tile[7][tap];
-                float v387 = asfloat(v386);
-                uint v388 = uint(v387);
-                uint v389 = v388 << 1u;
-                uint v390 = v356 << 1u;
-                uint v392 = v53 - v390;
-                uint v398 = v389 << 2u;
-                uint v399 = v398 + 8u;
-                uint v400 = v399 >> 2u;
-                bool v401 = v400 > 153u;
-                uint v402 = v401 ? 153u : v400;
-                uint v404 = offsets[v402];
-                uint v405 = v398 + 12u;
-                uint v406 = v405 >> 2u;
-                bool v407 = v406 > 153u;
-                uint v408 = v407 ? 153u : v406;
-                uint v410 = offsets[v408];
+                uint v434 = v53 - tile[7][tap];
+                uint v435 = v51 - tile[8][tap];
                 uint v414 = tile[0][tap];
                 uint v418 = tile[1][tap];
                 uint v422 = tile[2][tap];
                 uint v426 = tile[3][tap];
-                uint v427 = v51 - v375;
                 float v428 = asfloat(v426);
                 float v429 = v428 - v58;
                 bool v430 = v374 > v309;
                 float v431 = max(v374, v309);
                 float v432 = v430 ? v373 : v307;
                 float v433 = v430 ? v372 : v308;
-                uint v434 = v392 - v404;
-                uint v435 = v427 - v410;
                 float v436 = float(asint(v434));
                 float v437 = float(asint(v435));
                 float v438 = v436 * v436;
@@ -596,27 +565,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             v985 = v623;
             break;
         }
-        bool v636 = v625 < 17u;
-        if (v636) {
-            uint v651 = v625 + v281;
-            uint v660 = (v651 << 3u) + 16064u;
-            v662 = v660;
-        } else {
-            uint v638 = v280 + v287;
-            uint v639 = v638 | 1u;
-            uint v649 = (v639 << 3u) + 16200u;
-            v662 = v649;
-        }
-        uint v663 = v662 - 16024u;
-        uint v664 = v663 >> 2u;
-        bool v665 = v664 > 153u;
-        uint v666 = v665 ? 153u : v664;
-        uint v668 = offsets[v666];
-        uint v669 = v662 + 4294951276u;
-        uint v670 = v669 >> 2u;
-        bool v671 = v670 > 153u;
-        uint v672 = v671 ? 153u : v670;
-        uint v674 = offsets[v672];
+        uint secondPair = 2u * (v625 + (v625 < 17u ? nearBase : outerBase));
+        uint v668 = offsets[secondPair];
+        uint v674 = offsets[secondPair + 1u];
         uint v675 = v668 + v34;
         uint v676 = v674 + v33;
         uint v677 = v676 | v675;
@@ -665,39 +616,20 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 float v691 = v687.x;
                 float v692 = v687.y;
                 float v693 = v687.w;
-                uint v694 = v676 << 1u;
                 uint tap = (v688 + 2u) * 8u + (v689 + 2u);
                 uint v701 = tile[6][tap];
-                uint v705 = tile[7][tap];
-                float v706 = asfloat(v705);
-                uint v707 = uint(v706);
-                uint v708 = v707 << 1u;
-                uint v709 = v675 << 1u;
-                uint v711 = v53 - v709;
-                uint v717 = v708 << 2u;
-                uint v718 = v717 + 8u;
-                uint v719 = v718 >> 2u;
-                bool v720 = v719 > 153u;
-                uint v721 = v720 ? 153u : v719;
-                uint v723 = offsets[v721];
-                uint v724 = v717 + 12u;
-                uint v725 = v724 >> 2u;
-                bool v726 = v725 > 153u;
-                uint v727 = v726 ? 153u : v725;
-                uint v729 = offsets[v727];
+                uint v753 = v53 - tile[7][tap];
+                uint v754 = v51 - tile[8][tap];
                 uint v733 = tile[0][tap];
                 uint v737 = tile[1][tap];
                 uint v741 = tile[2][tap];
                 uint v745 = tile[3][tap];
-                uint v746 = v51 - v694;
                 float v747 = asfloat(v745);
                 float v748 = v747 - v58;
                 bool v749 = v693 > v616;
                 float v750 = max(v693, v616);
                 float v751 = v749 ? v692 : v614;
                 float v752 = v749 ? v691 : v615;
-                uint v753 = v711 - v723;
-                uint v754 = v746 - v729;
                 float v755 = float(asint(v753));
                 float v756 = float(asint(v754));
                 float v757 = v755 * v755;

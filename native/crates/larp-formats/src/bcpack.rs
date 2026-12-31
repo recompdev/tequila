@@ -1,11 +1,7 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
-// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
-//! Streaming AVX2/BMI2 BC7 decoding alongside Sergey Aksenov's fast-bcpack (vodka#470).
+//! BCPack texture decoding via Sergey Aksenov's fast-bcpack (vodka#470).
 //! BC2 needs separate tables that the title does not use.
 
 pub use fast_bcpack::{Error, TABLES_SIZE};
-mod stream;
-
 use fast_bcpack::{bc6h, bc7, format::Mode, rans};
 
 const BUILTIN: &[u8] = include_bytes!("bcpack/bcpack-tables.bin");
@@ -25,11 +21,7 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-pub struct Tables {
-    base: fast_bcpack::Tables,
-    stream: Option<Box<stream::Tables>>,
-    stream_all: bool,
-}
+pub struct Tables(fast_bcpack::Tables);
 
 impl Tables {
     pub fn builtin() -> Result<Self, Error> {
@@ -41,27 +33,8 @@ impl Tables {
     }
 
     pub fn parse_with(bytes: &[u8], old_bc7: bool) -> Result<Self, Error> {
-        // Coordinator: add LARP_BCPACK_STREAM to pipeline/manifest.rs RUNTIME_ONLY.
-        // LARP_BCPACK_STREAM=1/0 forces the streaming/original decoder for
-        // comparisons. By default only use the faster packed BC7 path.
-        let setting = std::env::var("LARP_BCPACK_STREAM").ok();
-        let stream_all = setting.as_deref() == Some("1");
-        let enabled = stream_all || (setting.as_deref() != Some("0") && stream::packed_available());
-        // Custom control words and dictionary widths retain the original parser
-        // and decoder. The packed representation is verified for the shipped data.
-        let stream = if enabled && bytes == BUILTIN {
-            stream::Tables::parse_with(bytes, old_bc7)
-                .ok()
-                .map(Box::new)
-        } else {
-            None
-        };
         if !old_bc7 || bytes.len() != TABLES_SIZE {
-            return fast_bcpack::Tables::parse(bytes).map(|base| Self {
-                base,
-                stream,
-                stream_all,
-            });
+            return fast_bcpack::Tables::parse(bytes).map(Self);
         }
         // The legacy reader skipped the first i16 after the two widths and
         // zero-filled the last index. Apply this before width normalization.
@@ -72,54 +45,17 @@ impl Tables {
             entry.copy_within(INDICES + 2.., INDICES);
             entry[ENTRY - 2..].fill(0);
         }
-        fast_bcpack::Tables::parse(&bytes).map(|base| Self {
-            base,
-            stream,
-            stream_all,
-        })
+        fast_bcpack::Tables::parse(&bytes).map(Self)
     }
 }
 
 /// Decode as many blocks as fit in `dst`, ignoring trailing source bytes.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    if (bc == 7 || tables.stream_all)
-        && let Some(t) = &tables.stream
-        && decode_stream(bc, src, dst, t)
-    {
-        return Ok(());
-    }
-    match fast_bcpack::decode(bc, src, dst, &tables.base) {
+    match fast_bcpack::decode(bc, src, dst, &tables.0) {
         Err(error) if matches!(bc, 6 | 7) && !dst.is_empty() && dst.len().is_multiple_of(16) => {
-            decode_controls(bc, src, dst, &tables.base, error)
+            decode_controls(bc, src, dst, &tables.0, error)
         }
         result => result,
-    }
-}
-
-// A stream may fail after writing complete chunks. Publish only successful
-// results and retry failures through the original decoder for its exact
-// errors and control-prefix writes. Bound retained scratch per worker.
-fn decode_stream(bc: u8, src: &[u8], dst: &mut [u8], tables: &stream::Tables) -> bool {
-    const MAX_RETAINED: usize = 4 << 20;
-    thread_local! {
-        static OUTPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let len = dst.len();
-    let mut run = |buf: &mut Vec<u8>| {
-        if buf.len() < len {
-            buf.reserve_exact(len - buf.len());
-            buf.resize(len, 0);
-        }
-        if stream::decode(bc, src, &mut buf[..len], tables).is_err() {
-            return false;
-        }
-        dst.copy_from_slice(&buf[..len]);
-        true
-    };
-    if len > MAX_RETAINED {
-        run(&mut Vec::new())
-    } else {
-        OUTPUT.with_borrow_mut(run)
     }
 }
 

@@ -1581,7 +1581,12 @@ void main(float4 position : SV_Position)
     if (v566) {
         bool v2462 = or((0u != (materialClass | v556)), (or((2u == v556), (0u == v2447))));
         bool v2463 = and((or((4u != v556), (!(0.0f < asfloat(v628))))), v2462);
-        if (v2463) {
+        // v2862 is reach.z times two factors of 0 to 1, times reach.x. Where the
+        // surface faces the view more than that allows, v2868 fails whatever the
+        // noise and the nine depths say, so read neither for it.
+        float3 reach = records.Load<float3>(1684u + streamShift);
+        float facing = saturate(mad(asfloat(v2445), v361, mad(v2443, v359, (asfloat(v2444) * v360))));
+        if (and(v2463, facing <= saturate(reach.y * saturate(reach.z * reach.x)))) {
             float v2469 = v52.x + -1.0f;
             float v2470 = v52.y + -1.0f;
             float v2471 = float(asint(pixel.y));
@@ -1729,7 +1734,7 @@ void main(float4 position : SV_Position)
             float v2857 = v2838 * -v2817;
             float v2862 = saturate((((v2769.z * saturate(v2852)) * saturate(v2845)) * v2769.x));
             float v2864 = saturate(mad(v2845, v361, mad(v2857, v359, (v2847 * v360))));
-            bool v2868 = saturate(mad(v2848, v361, mad(v2443, v359, (v2839 * v360)))) <= saturate((v2769.y * v2862));
+            bool v2868 = facing <= saturate((v2769.y * v2862));
             float v2894, v2895, v2896, v2897;
             if (and(v2868, (v2864 <= v2862))) {
                 float v2877 = (v2862 < v2864) ? 0.0f : 1.0f;
@@ -1839,11 +1844,9 @@ void main(float4 position : SV_Position)
         bool v2987 = 0u == v2946;
         uint v3002;
         if (v2987) {
+            // The title also writes gbuffer0 here for flag 0x2000. That puts back
+            // the texel it has just read.
             uint v2991 = (v627 >> 13u) & 1u;
-            if (and((1u == v2991), (0.02f < v2940))) {
-                float4 v2996 = gbuffer0[pixel];
-                gbuffer0[pixel] = float4(v2936, v2996.y, v2996.z, v2996.w);
-            }
             v3002 = v2991;
         } else {
             v3002 = v686;

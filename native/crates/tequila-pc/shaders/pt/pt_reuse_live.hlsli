@@ -60,14 +60,30 @@ void PtClearTally() {
 }
 
 void PtTally(uint index) {
+#if PT_LEAN && defined(PT_TALLY_BYTES)
+    pt_tally[index >> 2u] += 1u << (8u * (index & 3u));
+#else
     pt_tally[index] += 1u;
+#endif
 }
 
 void PtFlushTally() {
+#if PT_LEAN
+    [unroll] for (uint i = 0u; i < TALLIES; i += 4u) {
+#ifdef PT_TALLY_BYTES
+        uint four = pt_tally[i >> 2u];
+#else
+        uint four = 0u;
+        [unroll] for (uint k = 0u; k < 4u && i + k < TALLIES; ++k) four |= pt_tally[i + k] << (8u * k);
+#endif
+        PtFlushFour(pt_diag, 4u * i, four);
+    }
+#else
     [unroll] for (uint i = 0u; i < TALLIES; ++i) {
         uint found = WaveActiveSum(pt_tally[i]);
         if (WaveIsFirstLane() && found != 0u) pt_diag.InterlockedAdd(4u * i, found);
     }
+#endif
 }
 
 struct PtReceiver {

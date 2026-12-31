@@ -41,6 +41,22 @@ pub(crate) const TOPS: u64 = 8;
 /// What keeps the card awake ([`super::cardawake`]).
 const AWAKE: u64 = 9;
 
+/// The kind of the work of ours recorded from `at` ([`super::recorder`]'s lists of our own), so that the report says where each comes from
+/// instead of one line for all of them. Above every kind of [`super::recorder`]'s own numbers, as programs are.
+pub(crate) fn ours_kind(at: &std::panic::Location<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (at.file(), at.line()).hash(&mut hasher);
+    hasher.finish() | 1 << 63
+}
+
+/// What the work of ours recorded from `at` is called: `of our own: render/pt/gpu.rs:812`.
+pub(crate) fn ours_name(at: &std::panic::Location<'_>) -> String {
+    let file = at.file().replace('\\', "/");
+    let short = file.rsplit_once("/src/").map_or(file.as_str(), |(_, rest)| rest);
+    format!("of our own: {short}:{}", at.line())
+}
+
 /// What those are called ([`super::trail`]).
 pub(super) fn called(kind: u64) -> &'static str {
     match kind {
@@ -440,6 +456,20 @@ mod tests {
         let spans = vec![span(0, 100, 200), span(0, 190, 300), span(1, 150, 160), span(2, 155, 220), span(0, 400, 500), span(1, 290, 420), span(3, 600, 700)];
         assert_eq!(beside(spans), ([300, 140, 65, 100, 0, 0, 0, 0], 70 + 10 + 20));
         assert_eq!(beside(Vec::new()), ([0; CARDS], 0));
+    }
+
+    /// Each place that records work of ours gets a kind of its own, named by its file under `src` and its line, and above every number the recorder
+    /// gives its own kinds (draws and dispatches of the title stay below `1 << 20`, the named kinds are 1 to 9).
+    #[test]
+    fn work_of_ours_is_named_by_where_it_is_recorded() {
+        let here = std::panic::Location::caller();
+        let there = std::panic::Location::caller();
+        assert_ne!(ours_kind(here), ours_kind(there), "two lines, two kinds");
+        assert_eq!(ours_kind(here), ours_kind(here));
+        assert!(ours_kind(here) >= 1 << 63 && ours_kind(there) >= 1 << 63);
+        let name = ours_name(here);
+        assert!(name.starts_with("of our own: render/clock.rs:"), "{name}");
+        assert_eq!(name, format!("of our own: render/clock.rs:{}", here.line()));
     }
 
     fn queue_totals(spans: &mut [Span]) -> [(u64, u64, u64); 2] {

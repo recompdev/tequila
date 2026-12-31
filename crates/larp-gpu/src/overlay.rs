@@ -103,6 +103,11 @@ pub struct Row {
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
+    /// Optional structured category tab names for the F10 settings menu.
+    /// Empty for legacy panels (which fall back to parsing row 0).
+    pub tabs: Vec<String>,
+    /// Index of the active tab in [`Self::tabs`].
+    pub active_tab: usize,
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -127,6 +132,42 @@ const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Ale
 struct Slot {
     shown: AtomicBool,
     panel: Mutex<Option<(u64, Panel)>>,
+}
+
+static TRANSLATOR: OnceLock<fn(&str) -> Option<&'static str>> = OnceLock::new();
+static PHOTO_MODE_QUERY: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Registers an optional runtime localization callback for shared overlay panels.
+#[allow(dead_code)]
+pub fn set_translator(f: fn(&str) -> Option<&'static str>) {
+    let _ = TRANSLATOR.set(f);
+}
+
+/// Registers the title's Photo Mode query so passive overlays stay hidden while framing photos.
+pub fn set_photo_mode_query(f: fn() -> bool) {
+    let _ = PHOTO_MODE_QUERY.set(f);
+}
+
+fn hide_overlay_in_photo_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_PHOTO_MODE_HIDE_OVERLAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn photo_mode_hides_overlay(menu_open: bool, photo_mode: bool, hide_enabled: bool) -> bool {
+    hide_enabled && photo_mode && !menu_open
+}
+
+/// Looks up a UI translation key, falling back to `fallback` when unset or missing.
+#[inline]
+pub(crate) fn tr<'a>(key: &str, fallback: &'a str) -> &'a str {
+    TRANSLATOR.get().and_then(|f| f(key)).unwrap_or(fallback)
+}
+
+/// Drops cached performance HUD and pipeline-progress backdrops (e.g. after a language change).
+#[allow(dead_code)]
+pub fn clear_perf_caches() {
+    tequila_perf::clear_backdrop_cache();
+    tequila_perf::clear_pipeline_backdrop_cache();
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
@@ -253,7 +294,7 @@ fn menu_paint_off_present() -> bool {
 }
 
 /// Cached Tequila F10 layout for exact pointer / FOV slider hit-testing.
-static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), tequila_ui::MenuLayout)>> = Mutex::new(None);
+static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), MenuStyle, tequila_ui::MenuLayout)>> = Mutex::new(None);
 
 /// Opt-out switch (`LARP_OVERLAY_LEGACY=1`) to fall back to the classic grid F10 menu.
 fn legacy_menu_forced() -> bool {
@@ -287,6 +328,59 @@ static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
 /// Set the F9 background opacity on its next drawing, within 20% to 100%.
 pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+/// Visual style / layout theme for the F10 in-game settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuStyle {
+    /// Default translucent Liquid Glass menu matching the Tequila launcher.
+    #[default]
+    Tequila,
+    /// Opt-in dark monochrome style matching the game's own pause/settings menu.
+    Game,
+}
+
+impl MenuStyle {
+    pub fn from_setting(value: Option<f64>) -> Self {
+        if value == Some(1.0) { Self::Game } else { Self::Tequila }
+    }
+
+    pub fn from_env_str(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "tequila" => Some(Self::Tequila),
+            "game" => Some(Self::Game),
+            _ => None,
+        }
+    }
+}
+
+const MENU_STYLE_UNSET: u32 = u32::MAX;
+static MENU_STYLE: AtomicU32 = AtomicU32::new(MENU_STYLE_UNSET);
+
+/// Switches the F10 settings menu style live. Triggers an immediate repaint
+/// and invalidates cached hit-testing layout if the menu is currently open.
+pub fn ask_menu_style(style: MenuStyle) {
+    let next = style as u32;
+    let prev = MENU_STYLE.swap(next, Ordering::Relaxed);
+    if prev != next {
+        *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut slot = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((number, _)) = slot.as_mut() {
+            *number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+    }
+}
+
+/// Active F10 settings menu style (respecting `LARP_F10_STYLE` before any live call).
+pub fn menu_style() -> MenuStyle {
+    match MENU_STYLE.load(Ordering::Relaxed) {
+        0 => MenuStyle::Tequila,
+        1 => MenuStyle::Game,
+        _ => std::env::var("LARP_F10_STYLE")
+            .ok()
+            .and_then(|s| MenuStyle::from_env_str(&s))
+            .unwrap_or(MenuStyle::Tequila),
+    }
 }
 
 /// The F9 background opacity as a fraction of the theme's glass.
@@ -458,16 +552,18 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
     }
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
     let panel = &guard.as_ref()?.1;
+    let style = menu_style();
     if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) {
         let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((size, layout)) = cached.as_ref()
+        if let Some((size, cached_style, layout)) = cached.as_ref()
             && *size == output
+            && *cached_style == style
         {
             return layout.slider_column(output.0, output.1, cursor, dragging);
         }
         drop(cached);
         let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-        let layout = tequila_ui::MenuLayout::compute(&model, output.0, output.1)?;
+        let layout = tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?;
         return layout.slider_column(output.0, output.1, cursor, dragging);
     }
     slider_column(panel, output, cursor, dragging)
@@ -496,13 +592,14 @@ pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
     if legacy_menu_forced() || !tequila_ui::is_settings_menu(panel) {
         return None;
     }
+    let style = menu_style();
     let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
     let hit = match cached.as_ref() {
-        Some((size, layout)) if *size == output => layout.hit_test(output.0, output.1, cursor),
+        Some((size, cached_style, layout)) if *size == output && *cached_style == style => layout.hit_test(output.0, output.1, cursor),
         _ => {
             drop(cached);
             let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-            tequila_ui::MenuLayout::compute(&model, output.0, output.1)?.hit_test(output.0, output.1, cursor)
+            tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?.hit_test(output.0, output.1, cursor)
         }
     }?;
     Some(match hit {
@@ -1638,6 +1735,10 @@ mod copy {
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
         let mut buffers = Vec::new();
         LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let in_photo_mode = super::PHOTO_MODE_QUERY.get().is_some_and(|f| f());
+        if super::photo_mode_hides_overlay(menu, in_photo_mode, super::hide_overlay_in_photo_mode()) {
+            return None;
+        }
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         // In `PLACES`' order: the advisor's panel after those it avoids.
@@ -1713,7 +1814,7 @@ mod copy {
                 && blend::ready(host, output.format)
                 && let Some(layout) = d.take(ready, output)
             {
-                *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+                *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), super::menu_style(), layout));
             }
             // Refresh live telemetry pills at 1 Hz, and paint a changed menu,
             // on a background thread so present never stalls.
@@ -1747,11 +1848,11 @@ mod copy {
             if use_tequila {
                 d.panel = Some(if blend::ready(host, output.format) {
                     let (pw, ph, rgba, layout) = tequila_ui::paint_settings_panel_premul(&d.source, width, height)?;
-                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), super::menu_style(), layout));
                     prepare_blended_rgba(host, pw, ph, &rgba, 0)?
                 } else {
                     let (pw, ph, rgb, layout) = tequila_ui::paint_settings_panel_solid(&d.source, width, height)?;
-                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), super::menu_style(), layout));
                     let picture = Picture { width: pw, height: ph, pixels: rgb };
                     prepare(host, &picture, output, texel, 0)?
                 });
@@ -2107,7 +2208,7 @@ mod copy {
         #[test]
         fn large_panels_fit_both_axes_down_to_the_glyph_floor() {
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
-            let panel = Panel { columns: 30, rows: vec![row; 40] };
+            let panel = Panel { columns: 30, rows: vec![row; 40], tabs: Vec::new(), active_tab: 0 };
             let fit = |width, height, dpi, panel_percent| {
                 let output = Output { width, height, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent, pq_white: None };
                 fit_corner(&panel, output, dpi, height)
@@ -2183,10 +2284,10 @@ mod copy {
             use super::super::advisor::{Cause, alert_panel};
             let alert = alert_panel(Cause::Shaders { left: 999_999 });
             let row = Row { spans: vec![Span { column: 0, text: "x".repeat(30), tone: Tone::Text }], band: Band::Plain };
-            let simple = Panel { columns: 30, rows: vec![row.clone(); 4] };
-            let medium = Panel { columns: 30, rows: vec![row.clone(); 12] };
-            let full = Panel { columns: 30, rows: vec![row; 40] };
-            let progress = Panel { columns: 40, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3] };
+            let simple = Panel { columns: 30, rows: vec![row.clone(); 4], tabs: Vec::new(), active_tab: 0 };
+            let medium = Panel { columns: 30, rows: vec![row.clone(); 12], tabs: Vec::new(), active_tab: 0 };
+            let full = Panel { columns: 30, rows: vec![row; 40], tabs: Vec::new(), active_tab: 0 };
+            let progress = Panel { columns: 40, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3], tabs: Vec::new(), active_tab: 0 };
             let apart = |a: [u32; 4], b: [u32; 4]| {
                 a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
             };
@@ -2253,7 +2354,7 @@ mod copy {
 
         #[test]
         fn the_advisor_panel_goes_under_f9_only_when_it_fits_nowhere_beside() {
-            let alert = Panel { columns: 84, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3] };
+            let alert = Panel { columns: 84, rows: vec![Row { band: Band::Plain, spans: Vec::new() }; 3], tabs: Vec::new(), active_tab: 0 };
             let room = Room { corner_right: 900, corner_bottom: 300, ..Room::default() };
             let output = Output { width: 1280, height: 720, format: DXGI_FORMAT_R8G8B8A8_UNORM, panel_percent: None, pq_white: None };
             let look = fit_alert(&alert, output, room, 96, 720).unwrap();
@@ -2295,7 +2396,7 @@ mod copy {
             let span = |text: &str| Span { column: 0, text: text.into(), tone: Tone::Heading };
             let rule = || Row { band: Band::Rule, spans: Vec::new() };
             let title = Row { band: Band::Title, spans: vec![span(title), span("Picture")] };
-            Panel { columns: 76, rows: vec![title, rule(), rule()] }
+            Panel { columns: 76, rows: vec![title, rule(), rule()], tabs: Vec::new(), active_tab: 0 }
         }
 
         type Shown = Option<Drawn<&'static str>>;
@@ -2410,7 +2511,7 @@ mod theme_tests {
     #[test]
     fn small_f9_glyphs_keep_the_last_partial_column() {
         let look = Look::corner(0.5625); // 75% at 96 DPI.
-        let mut panel = Panel { columns: 5, rows: vec![Row { band: Band::Plain, spans: vec![] }] };
+        let mut panel = Panel { columns: 5, rows: vec![Row { band: Band::Plain, spans: vec![] }], tabs: Vec::new(), active_tab: 0 };
         let blank = raster(&panel, look);
         panel.rows[0].spans.push(Span { column: 2, text: "H".into(), tone: Tone::Text });
         let image = raster(&panel, look);
@@ -2433,6 +2534,8 @@ mod theme_tests {
                     spans: vec![],
                 },
             ],
+            tabs: Vec::new(),
+            active_tab: 0,
         };
         for (width, height) in [(1280, 720), (1920, 1080), (3840, 2160), (3440, 1440)] {
             let output = (width, height);

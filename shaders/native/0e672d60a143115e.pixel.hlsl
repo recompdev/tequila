@@ -12,6 +12,11 @@
 // a set of numbers in one constant and a shift answers the same questions. What
 // it wrote back unchanged, or wrote over afterwards, is not computed.
 
+// Rebuild with -D LARP_PC_0E67_DRY=0 for the previous native program.
+#ifndef LARP_PC_0E67_DRY
+#define LARP_PC_0E67_DRY 1
+#endif
+
 ByteAddressBuffer view   : register(t129, space1);
 ByteAddressBuffer rain   : register(t128, space1);
 ByteAddressBuffer extent : register(t130, space1);
@@ -118,7 +123,11 @@ Frame frameOf(float3 n)
 
 // What the material keeps relative to its normal `n`, relative to `to` instead.
 // The tangent turns with the normal of the water if `blended`.
+#if LARP_PC_0E67_DRY
+float4 reframe(float4 raw, uint material, bool blended, float3 n, uint2 code, float keep, float3 layerNormal)
+#else
 float4 reframe(float4 raw, uint material, bool blended, float3 n, float3 to, float keep, float3 layerNormal)
+#endif
 {
     float4 result = raw;
     [branch]
@@ -129,16 +138,31 @@ float4 reframe(float4 raw, uint material, bool blended, float3 n, float3 to, flo
     }
 
     const Frame old = frameOf(n);
+#if !LARP_PC_0E67_DRY
     const Frame now = frameOf(to);
+#endif
+    const bool framed = isIn(material, FRAMED);
+    float3 tangent = 0.0f;
 
     [branch]
-    if (isIn(material, FRAMED))
+    if (framed)
     {
         const float2 e = mad(raw.zw, 2.0f, -1.0f);
         const float2 uv = float2((e.y + e.x) * 0.5f, (e.x - e.y) * 0.5f);
         const float3 local = unit(float3(uv, 1.0f - abs(uv.x) - abs(uv.y)));
-        float3 tangent = mad(local.z, n, mad(local.x, old.t, local.y * old.b));
+        tangent = mad(local.z, n, mad(local.x, old.t, local.y * old.b));
         if (blended) tangent = unit(mad(keep, tangent, layerNormal));
+#if LARP_PC_0E67_DRY
+    }
+
+    // Material 1 returned above. Build the new basis after the local
+    // tangent so its six components need not live across that calculation.
+    const float3 to = normalOf(mad(0.000488400517f, float2(code), -1.0f));
+    const Frame now = frameOf(to);
+    [branch]
+    if (framed)
+    {
+#endif
         const float t = dot3(tangent, now.t);
         const float b = dot3(tangent, now.b);
         const float scale = rcp((abs(t) + dot3(tangent, to)) + abs(b));
@@ -295,16 +319,25 @@ void main(float4 position : SV_Position)
 #endif
     const uint rainShift = (shifts & 3u) << 2;
 
+#if LARP_PC_0E67_DRY
+    const float4 cover = coverMap.Load(int3(pixel, 0));
+    const float4 layer = layerView[pixel];
+    const float4 shade = shadeView[pixel];
+    shadeView[pixel] = float4(shade.x, 1.0f - cover.w, shade.zw);
+#else
     const float4 color = colorView[pixel];
     const float4 cover = coverMap.Load(int3(pixel, 0));
     const float4 layer = layerView[pixel];
     const uint tag = uint(255.0f * color.w);
     const uint material = tag & 31u;
+#endif
 
     const bool covered = 0.00784313772f < cover.x;
     const bool painted = 0.0f < 3.0f * cover.y;
     const bool layered = 0.0f < 1.0f - layer.w;
+#if !LARP_PC_0E67_DRY
     const bool blended = layered && !isIn(material, UNBLENDED);
+#endif
 
     // How wet everything is, the same for the whole draw.
     const float depth = 0.503921568f - f16tof32(rain.Load(504u + rainShift) >> 16);
@@ -313,6 +346,16 @@ void main(float4 position : SV_Position)
     const float soaked = inside ? wet : saturate(wet * f16tof32(rain.Load(376u + rainShift)));
     const bool raining = 0.0199999996f < soaked;
 
+#if LARP_PC_0E67_DRY
+    // A dry pixel with neither water nor cover only changes shade.
+    [branch]
+    if (!(raining || layered || covered || painted)) return;
+
+    const float4 color = colorView[pixel];
+    const uint tag = uint(255.0f * color.w);
+    const uint material = tag & 31u;
+    const bool blended = and(layered, !isIn(material, UNBLENDED));
+#endif
     float3 painting = color.xyz;
     bool darkened = false;
     [branch]
@@ -329,12 +372,20 @@ void main(float4 position : SV_Position)
         if (blended || covered)
         {
             normalView[pixel] = float4(surface.x, bytes);
+#if LARP_PC_0E67_DRY
+            // Only FRAMED reads turns in reframe. Material 1 tests it here.
+            const bool turns = and(blended, 1.0f > 1.0f - cover.w);
+            [branch]
+            if (and(!painted, isIn(material, ANGLES | FRAMED | (turns ? SET(1) : 0u))))
+                extraView[pixel] = reframe(extraView[pixel], material, turns, normal, code, layer.w, layerNormal);
+#else
             const bool turns = blended && isIn(material, TANGENT) && 1.0f > 1.0f - cover.w;
             // Paint writes over all of it below.
             [branch]
             if (!painted && isIn(material, ANGLES | FRAMED | (turns ? SET(1) : 0u)))
                 extraView[pixel] = reframe(extraView[pixel], material, turns, normal,
                     normalOf(mad(0.000488400517f, float2(code), -1.0f)), layer.w, layerNormal);
+#endif
         }
 
         // Water on it, and in it.
@@ -437,10 +488,17 @@ void main(float4 position : SV_Position)
     [branch]
     if (painted)
         extraView[pixel] = float4(1.0f, cover.y, 0.225000024f, 0.0f);
+#if LARP_PC_0E67_DRY
+    const bool changeSpecular = and(covered, !isIn(material, DRY_COLOR | SET(19)));
+#else
+    const bool changeSpecular = covered && !isIn(material, DRY_COLOR | SET(19));
+#endif
     [branch]
-    if (covered && !isIn(material, DRY_COLOR | SET(19)))
+    if (changeSpecular)
         specularView[pixel] = float4(specularView[pixel].xyz, cover.x);
 
+#if !LARP_PC_0E67_DRY
     const float4 shade = shadeView[pixel];
     shadeView[pixel] = float4(shade.x, 1.0f - cover.w, shade.zw);
+#endif
 }

@@ -228,7 +228,7 @@ impl Session {
         let mut said = self.text.lines().filter_map(|line| line.strip_prefix(SAYS));
         said.next();
         said.filter(|line| {
-            ["Play", "Game stopped", "Benchmark finished", "Operation canceled", "Prepare Shaders", "Shader"].iter().any(|word| line.starts_with(word))
+            ["Play", "Game stopped", "Benchmark finished", "Benchmark v2 finished", "Flicker test finished", "Operation canceled", "Prepare Shaders", "Shader"].iter().any(|word| line.starts_with(word))
                 || line.contains("0x")
                 || line.contains("graphics card stopped answering")
                 || line.contains("cannot start")
@@ -298,7 +298,7 @@ impl Session {
             End::Refused
         } else if self.faulted() {
             End::Crash
-        } else if ["Play finished", "Prepare Shaders finished", "Shader translation finished", "Game stopped", "Benchmark finished", "Operation canceled"].iter().any(|good| verdict.starts_with(good)) {
+        } else if ["Play finished", "Prepare Shaders finished", "Shader translation finished", "Game stopped", "Benchmark finished", "Benchmark v2 finished", "Flicker test finished", "Operation canceled"].iter().any(|good| verdict.starts_with(good)) {
             End::Closed
         } else {
             End::Crash
@@ -505,6 +505,14 @@ mod tests {
 
     fn session(text: &str) -> Session {
         Session { play: true, text: format!("{PLAY}{text}"), ..Session::default() }
+    }
+
+    #[test]
+    fn a_finished_benchmark_v2_is_a_closed_session_under_either_name() {
+        for said in ["Benchmark v2 finished", "Flicker test finished"] {
+            let session = Session { play: true, text: format!("[launcher] Play \u{2022} x\n[launcher] {said}\n"), ..Session::default() };
+            assert_eq!((session.verdict(), session.end()), (Some(said), End::Closed));
+        }
     }
 
     #[test]

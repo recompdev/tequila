@@ -41,6 +41,10 @@ pub(super) const LITTLE: u64 = 512 << 10;
 const ROOM: u64 = 3 << 30;
 /// Ended normally, and something is still missing.
 const NOT_ALL: i32 = 3;
+/// The compiler ended itself, because the driver refuses every new pipeline for want of memory (`native/`'s `prepare.rs`), and what to do about it.
+const REFUSES: u32 = 0x8007_000e;
+const REFUSED: &str = "the graphics driver says it has no memory for them, but this PC has enough. Install the driver again (NVIDIA: tick \"Perform a \
+     clean installation\"), then use Clear Shader Cache and Prepare Shaders once";
 /// How long the compiler has to end what it has begun; and until the first number comes, how long nothing may be heard (`native/`'s `prepare.rs`).
 const PATIENCE: Duration = Duration::from_secs(12);
 const SILENT: Duration = Duration::from_secs(120);
@@ -60,14 +64,28 @@ fn steady_light_key() -> &'static str {
     if off { "steady=0" } else { "steady=1" }
 }
 
+/// Whether `LARP_STEADY_LEAVES` asks for the steady light's build for leaves, as
+/// `tequila_pc::render::renewed::leaves_asked` reads it.
+fn steady_leaves_asked(said: Option<&str>) -> bool {
+    said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 /// What the pipelines are made for.
 fn name(card: &str, folder: &Path) -> String {
+    name_with(card, folder, steady_leaves_asked(std::env::var("LARP_STEADY_LEAVES").ok().as_deref()))
+}
+
+/// [`name`]; `leaves`: with the build for leaves. Without it the name is what it was before there was one.
+fn name_with(card: &str, folder: &Path, leaves: bool) -> String {
     let file = |name: &str| {
         let is = std::fs::metadata(folder.join(name)).ok();
         let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
-    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+    let mut of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+    if leaves {
+        of.push_str("\nleaves=1");
+    }
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
 
@@ -432,6 +450,9 @@ fn run(mut other: Command, look: &dyn Fn(Far) -> bool, runs: &mut Runs) -> Resul
         bail!("nothing was heard of the program that makes the pipelines for {} s", SILENT.as_secs());
     }
     if !ended.success() && stopped.is_none() {
+        if ended.code() == Some(REFUSES as i32) {
+            bail!(REFUSED);
+        }
         bail!("the program that makes the pipelines ended with {ended}");
     }
     Ok(shared.sheet().whole.load(Ordering::Acquire) != 0)
@@ -499,6 +520,23 @@ mod tests {
         assert_ne!(before, name("card", &folder));
     }
 
+    #[test]
+    fn steadier_leaves_are_part_of_what_the_pipelines_are_made_for() {
+        assert!(!steady_leaves_asked(None));
+        assert!(!["", "0", "off", "false", "2"].iter().any(|said| steady_leaves_asked(Some(said))));
+        assert!(["1", " On ", "true", "yes"].iter().all(|said| steady_leaves_asked(Some(said))));
+        let at = Scratch::new("leaves");
+        let [off, on] = [false, true].map(|leaves| name_with("card", &at.0, leaves));
+        assert_ne!(off, on);
+        // Nobody who did not ask for them prepares anew.
+        let file = |name: &str| {
+            let is = std::fs::metadata(at.0.join(name)).ok();
+            format!("{} 0", is.map_or(0, |m| m.len()))
+        };
+        let before = ["card", &at.0.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll"), steady_light_key()].join("\n");
+        assert_eq!(off, blake3::hash(before.as_bytes()).to_hex().to_string());
+    }
+
     /// The other process of the test below: this test program once more, which does what the game's does with the page.
     #[test]
     fn stands_in_for_the_program_that_compiles() {
@@ -514,6 +552,9 @@ mod tests {
             }
         }
         assert_ne!(how, "fails");
+        if how == "is refused" {
+            std::process::exit(REFUSES as i32);
+        }
         if let Some(marks) = how.strip_prefix("crashes ") {
             // So many times, and each finds one pipeline out.
             let (times, folder) = marks.split_once(' ').unwrap();
@@ -550,6 +591,9 @@ mod tests {
         assert!(!with_sheet(other("all"), &|far| far.made < 1).1.unwrap());
         let (crashes, came) = with_sheet(other("fails"), &|_| true);
         assert!(crashes == 0 && came.is_err());
+        // A driver that refuses them all: nobody starts another, and the player hears what to do.
+        let (crashes, came) = with_sheet(other("is refused"), &|_| true);
+        assert_eq!((crashes, came.unwrap_err().to_string().as_str()), (0, REFUSED));
         // One that crashes is started again, and all of them count together; not when it was to stop.
         let at = Scratch::new("crashes");
         std::fs::create_dir_all(&at.0).unwrap();
@@ -567,7 +611,7 @@ mod tests {
         let ended = |code: u32| crashed(ExitStatus::from_raw(code));
         assert!([0xc000_0005, 0xc000_0409, 0xc000_00fd].into_iter().all(ended));
         // By us or the player, a console that was closed, the end of the session, an error of its own.
-        assert!(![0, 1, 101, 0x4001_0004, 0xc000_013a, 0xc000_026b].into_iter().any(ended));
+        assert!(![0, 1, 101, 0x4001_0004, 0xc000_013a, 0xc000_026b, REFUSES].into_iter().any(ended));
         let made = |made| Far { looked: 9, missing: 9, made, ..Far::default() };
         // Nothing comes of it: a few times.
         let mut runs = Runs::default();

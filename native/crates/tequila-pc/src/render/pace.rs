@@ -72,7 +72,7 @@ fn wanted(asked: Duration, cap: Option<u32>) -> Duration {
 }
 
 fn still() -> bool {
-    super::frames::map_fix() && tequila_input::paused()
+    super::frames::map_fix() && tequila_input::paused() && !tequila_input::photo_mode()
 }
 
 fn parse_loading_cap(raw: Option<&str>) -> Duration {
@@ -351,6 +351,7 @@ impl Pace {
                 if held != capped() {
                     CAPPED.store(held, Relaxed);
                 }
+                super::tickhold::flipped(turn.left);
             }
             (turn, now, every)
         };

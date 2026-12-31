@@ -1,0 +1,51 @@
+# Night Local Lights: a street flythrough past local lights: reflections, light clustering, denoising and HDR bloom.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark night-lights
+wanted 0
+empty on
+player hide
+
+go night-upper 1705.85 670.94 3.50 -
+invincible on
+clock 23:30
+weather am_clear
+camera 1705.85 670.94 6.00 -5 179.1 50
+ready 120
+wait 5
+freeze on
+wait 1
+shot night-upper-a
+wait 1
+shot night-upper-b
+wait 1
+shot night-upper-c
+freeze off
+clock 23:30
+ready 30
+wait 1
+glide 1701.67 401.36 6.00 -5 179.1 50
+measure night-upper-glide 24
+
+go night-middle 1701.67 401.36 4.00 -
+invincible on
+clock 23:30
+weather am_clear
+camera 1701.67 401.36 6.00 -5 181.8 50
+ready 30
+wait 2
+shot night-middle-a
+wait 1
+glide 1703.91 330.47 6.00 -5 181.8 50
+measure night-middle-glide 24
+
+go night-lower 1703.91 330.47 4.00 -
+invincible on
+clock 23:30
+weather am_clear
+camera 1703.91 330.47 6.00 -5 182.6 50
+ready 30
+wait 2
+shot night-lower-a
+wait 1
+glide 1719.04 -0.40 6.00 -5 182.6 50
+measure night-lower-glide 24

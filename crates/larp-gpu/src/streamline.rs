@@ -596,6 +596,55 @@ fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool, xess: bool) -> String {
     )
 }
 
+fn optiscaler_env_active(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn path_in_exe_dir(module_path: &std::path::Path, exe_path: &std::path::Path) -> bool {
+    let normalize = |path: &std::path::Path| {
+        let s = path.to_string_lossy();
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches(['\\', '/']).replace('/', "\\")
+    };
+    let (Some(mod_dir), Some(exe_dir)) = (module_path.parent(), exe_path.parent()) else {
+        return false;
+    };
+    let (mod_dir, exe_dir) = (normalize(mod_dir), normalize(exe_dir));
+    !mod_dir.is_empty() && mod_dir.eq_ignore_ascii_case(&exe_dir)
+}
+
+/// Whether OptiScaler is active in this process: either `LARP_OPTISCALER_XEFG`
+/// is set truthy or `dxgi.dll` is already loaded from the executable's own
+/// directory. Loading `dlssg_sm86.dll` alongside OptiScaler collides on NGX
+/// and DXGI hooks and crashes at startup.
+fn optiscaler_active() -> bool {
+    if optiscaler_env_active(std::env::var("LARP_OPTISCALER_XEFG").ok().as_deref()) {
+        return true;
+    }
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    // SAFETY: null-terminated module name; does not load the DLL or alter refcounts.
+    let module = unsafe { GetModuleHandleW(windows::core::w!("dxgi.dll").as_ptr()) };
+    if module.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 1024];
+    // SAFETY: `module` is a loaded module handle and `buf` is a writable buffer of its length.
+    let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return false;
+    }
+    let module_path = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
+    path_in_exe_dir(&module_path, &exe)
+}
+
 /// The INT8 interposer must be loaded before Streamline or NGX initializes.
 pub(crate) fn load_dlss_int8() {
     static LOAD: std::sync::Once = std::sync::Once::new();
@@ -609,6 +658,10 @@ pub(crate) fn load_dlss_int8() {
                 return;
             }
         };
+        if optiscaler_active() {
+            tracing::warn!("DLSS INT8 skipped: OptiScaler is active");
+            return;
+        }
         let dir = match std::env::var_os("LARP_DLSS_INT8_DIR").filter(|dir| !dir.is_empty()) {
             Some(dir) => std::path::absolute(dir),
             None => std::env::current_exe().map(|exe| exe.with_file_name("dlss-int8")),
@@ -1698,6 +1751,25 @@ mod tests {
             "{ini}"
         );
         assert_eq!(dlss_int8_ini("Auto-INT8", "Mixed", false, true), dlss_int8_ini("Auto-INT8", "Mixed", false, false));
+    }
+
+    #[test]
+    fn optiscaler_env_and_exe_dir_guards_detect_conflicts() {
+        use std::path::Path;
+        assert!(!super::optiscaler_env_active(None));
+        for off in ["", "0", "off", "false", "no", "unknown"] {
+            assert!(!super::optiscaler_env_active(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", " Yes "] {
+            assert!(super::optiscaler_env_active(Some(on)), "{on:?}");
+        }
+        let exe = Path::new(r"C:\Games\Tequila\tequila.exe");
+        assert!(super::path_in_exe_dir(Path::new(r"C:\Games\Tequila\dxgi.dll"), exe));
+        assert!(super::path_in_exe_dir(Path::new(r"c:\games\tequila\DXGI.DLL"), exe));
+        assert!(super::path_in_exe_dir(Path::new(r"\\?\C:\Games\Tequila\dxgi.dll"), exe));
+        assert!(!super::path_in_exe_dir(Path::new(r"C:\Windows\System32\dxgi.dll"), exe));
+        assert!(!super::path_in_exe_dir(Path::new(r"C:\Games\Tequila\sub\dxgi.dll"), exe));
+        assert!(!super::path_in_exe_dir(Path::new("dxgi.dll"), exe));
     }
 
     #[test]

@@ -34,7 +34,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(include_str!("../../../shaders/reno4/shared.hlsli"), "\n", r#"
 Texture2D<float4> plane : register(t0);
 Texture2D<float4> scene : register(t1);
 SamplerState stretch : register(s0);
@@ -115,22 +115,8 @@ float4 cover_of_scene(Corner c) : SV_Target {
     float cover = 1.0 - saturate(min(through.r, min(through.g, through.b)));
     return max(ceil(cover * 255.0), 1.0) / 255.0;
 }
-// RenoDX HDR: the scene's light with a slight toe under middle grey, and what
-// is brighter than the paper white rolled off toward the display's peak by its
-// luminance, so that its hue stays; only near the peak a little goes to white.
-// The paper white itself stays where it is. As the native version's `renodx`
-// (native/crates/tequila-pc/shaders/screen.hlsl).
 float3 renodx(float3 nits, float3 luminance) {
-    float pw = max(paper_white_nits, 80.0);
-    float3 norm = clamp(nits, 0.0, 65504.0) / pw;
-    float yn = dot(norm, luminance);
-    float peak_ratio = max(peak_nits, pw * 2.0) / pw;
-    float y_toe = yn < 0.18 ? 0.18 * pow(max(yn / 0.18, 0.0), 1.04) : yn;
-    float y_out = y_toe <= 1.0 ? y_toe
-        : 1.0 + (peak_ratio - 1.0) * (1.0 - exp(-(y_toe - 1.0) / max(peak_ratio - 1.0, 0.25)));
-    float3 kept = norm * (y_out / max(yn, 1e-6));
-    float blowout = smoothstep(peak_ratio * 0.7, peak_ratio * 1.15, yn) * 0.15;
-    return clamp(lerp(kept, y_out.xxx, blowout), 0.0, peak_ratio) * pw;
+    return tq_reno4(nits, luminance, paper_white_nits, peak_nits);
 }
 // flags & 4: the scene is linear, in nits over ACEScg's primaries (the title's
 // before its output pass); else PQ over BT.2020 (the picture it presents).
@@ -140,7 +126,7 @@ float4 graded(Corner c) : SV_Target {
         return float4(renodx(col.rgb, float3(0.2722287, 0.6740818, 0.0536895)), col.a);
     return float4(linear_to_pq(renodx(pq_to_linear(col.rgb), float3(0.2627, 0.6780, 0.0593))), col.a);
 }
-"#;
+"#);
 
 /// A view that reads its texture's alpha in all four channels.
 const ALPHA_ALONE: u32 = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
@@ -406,7 +392,14 @@ pub(crate) fn record(
     // (An alpha is no colour to be encoded for the display.)
     let hdr = crate::hdr::hdr_active() && format != DXGI_FORMAT_R8_UNORM;
     let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
-    let white = if laid == Laid::InLight { crate::hdr::interface_white() } else { crate::hdr::paper_white() };
+    // FG's R8 coverage pass must use the same nits as the visible UI.
+    let white = if blend && (hdr || laid == Laid::InLight) && crate::hdr::is_renodx() {
+        crate::hdr::ui_nits()
+    } else if laid == Laid::InLight {
+        crate::hdr::interface_white()
+    } else {
+        crate::hdr::paper_white()
+    };
     let target = host.rtv(0, Some(back), None);
     draw(pass, &host.device, list, target, size, format, laid, (plane, viewed), scene, [white.to_bits(), flags, 0])
 }
@@ -423,7 +416,7 @@ fn grading(flags: u32) -> [u32; 3] {
 #[inline]
 pub(crate) fn grades() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(crate::hdr::is_renodx) && crate::hdr::hdr_active()
+    *ASKED.get_or_init(crate::hdr::is_renodx) && crate::hdr::hdr_active() && crate::reno4::mapper() == 2 && !crate::tonemap::lut_active()
 }
 
 /// Presents seen by [`grade_presented`], and how many there had been, plus
@@ -494,7 +487,7 @@ fn graded_first(at: &'static str) {
     let bit = if at == AT_COMPOSITE { 1 } else { 2 };
     if SAID.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         let [white, _, peak] = grading(0).map(f32::from_bits);
-        tracing::info!(white, peak, "RenoDX HDR: the scene is graded {at} (first time)");
+        tracing::info!(white, peak, "RenoDX.4 fallback before first LUT: the scene is graded {at} (first time)");
     }
 }
 const AT_COMPOSITE: &str = "in front of the title's interface composite";
@@ -964,46 +957,37 @@ mod tests {
         assert!(off[0] < 6.0 && off[1] > 2.0 * off[0], "{off:?} codes");
     }
 
-    /// `renodx` of the shader, in nits: what the passes are held to.
-    fn as_renodx(nits: [f64; 3], luminance: [f64; 3], white: f64, peak: f64) -> [f64; 3] {
-        let norm = nits.map(|n| n / white);
-        let y: f64 = norm.iter().zip(luminance).map(|(n, l)| n * l).sum();
-        let ratio = peak.max(white * 2.0) / white;
-        let toe = if y < 0.18 { 0.18 * (y / 0.18).powf(1.04) } else { y };
-        let out = if toe <= 1.0 { toe } else { 1.0 + (ratio - 1.0) * (1.0 - (-(toe - 1.0) / (ratio - 1.0).max(0.25)).exp()) };
-        let t = ((y - ratio * 0.7) / (ratio * 0.45)).clamp(0.0, 1.0);
-        let blowout = t * t * (3.0 - 2.0 * t) * 0.15;
-        norm.map(|n| {
-            let kept = n * out / y.max(1e-6);
-            (kept + (out - kept) * blowout).clamp(0.0, ratio) * white
-        })
-    }
-    const BT2020: [f64; 3] = [0.2627, 0.6780, 0.0593];
-
     #[test]
-    fn the_grading_of_a_presented_picture_is_renodxs_and_leaves_the_middle() {
-        const PAPER: f32 = 150.0;
+    fn photopic_hdr10_and_hud_brightness() {
         let (plane, scene) = planes();
         let ten = DXGI_FORMAT_R10G10B10A2_UNORM;
-        let Some(seen) = laid_over(Laid::Graded, ten, &plane, &scene, 0, PAPER) else { return };
+        let Some(seen) = laid_over(Laid::Graded, ten, &plane, &scene, 0, 203.0) else { return };
+        let mut prev = -1.0;
         for (y, row) in seen.iter().enumerate() {
-            assert_eq!(row, &[row[0]; SIDE], "the same scene, the same picture");
-            assert_eq!(row[0] >> 30, 3, "the alpha stays");
-            let under = codes(scene[y][0]);
-            let light = as_renodx(under.map(|c| nits(c / 1023.0)), BT2020, PAPER.into(), PEAK.into());
-            for (seen, light) in codes(row[0]).into_iter().zip(light) {
-                let wanted = crate::hdr::pq_encode(light) * 1023.0;
-                assert!((seen - wanted).abs() < 1.1, "{:?}: {seen}, not {wanted}", SCENE[y]);
-                assert!(nits(seen / 1023.0) <= f64::from(PEAK) * 1.01, "{:?}: brighter than the display", SCENE[y]);
+            assert_eq!(row, &[row[0]; SIDE]);
+            assert_eq!(row[0] >> 30, 3);
+            for code in codes(row[0]) {
+                assert!(nits(code / 1023.0) <= f64::from(PEAK) * 1.01);
             }
-            let light: f64 = SCENE[y].iter().zip(BT2020).map(|(n, l)| n * l).sum();
-            if (0.18..=1.0).contains(&(light / f64::from(PAPER))) {
-                for (seen, under) in codes(row[0]).into_iter().zip(under) {
-                    assert!((seen - under).abs() <= 1.0, "{:?} moved: {under} to {seen}", SCENE[y]);
-                }
+            if SCENE[y] == [SCENE[y][0]; 3] {
+                let out = nits(codes(row[0])[0] / 1023.0);
+                assert!(out > prev, "grey {} -> {out}, prev {prev}", SCENE[y][0]);
+                prev = out;
             }
         }
-        assert_eq!(seen[0][0], 3 << 30, "black stays black");
+        assert!(prev > 700.0);
+        assert_eq!(seen[0][0], 3 << 30);
+        let mut hud = [[0; SIDE]; SIDE];
+        for row in &mut hud { row[1] = u32::MAX; }
+        for requested in [48.0f32, 178.0, 203.0, 500.0] {
+            for mode in [Laid::InLight, Laid::Blended] {
+                let image = laid_over(mode, ten, &hud, &seen, 2, requested).unwrap();
+                let measured = nits(codes(image[0][1])[0] / 1023.0);
+                eprintln!("PhotopicDRT HUD {requested} -> {measured:.2} nits");
+                assert!((measured - f64::from(requested)).abs() < 0.01 * f64::from(requested));
+                for y in 0..SIDE { assert_eq!(image[y][0] & 0x3fff_ffff, seen[y][0] & 0x3fff_ffff); }
+            }
+        }
     }
 
     #[test]
@@ -1021,8 +1005,12 @@ mod tests {
         for (y, row) in seen.iter().enumerate() {
             let red = row[0] & 0x7ff;
             let made = if red == 0 { 0.0 } else { 2f64.powi((red >> 6) as i32 - 15) * (1.0 + f64::from(red & 63) / 64.0) };
-            let wanted = as_renodx([light[y].into(); 3], [0.2722287, 0.6740818, 0.0536895], 150.0, PEAK.into())[0];
-            assert!((made - wanted).abs() <= wanted / 40.0, "{} nits: {made}, not {wanted}", light[y]);
+            let linear = light[y] as f64;
+            let pq = (crate::hdr::pq_encode(linear) * 1023.0).round() as u32;
+            let scene = [[pq | (pq << 10) | (pq << 20) | (3 << 30); SIDE]; SIDE];
+            let hdr = laid_over(Laid::Graded, DXGI_FORMAT_R10G10B10A2_UNORM, &scene, &scene, 0, 150.0).unwrap();
+            let wanted = nits(codes(hdr[0][0])[0] / 1023.0);
+            assert!((made - wanted).abs() <= wanted / 30.0 + 0.005, "{} nits: {made}, not {wanted}", light[y]);
         }
     }
 

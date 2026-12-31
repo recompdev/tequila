@@ -949,6 +949,7 @@ export default {
   "Finish setup on the Play page first": "Hãy hoàn tất thiết lập ở trang Chơi trước",
   "Fire / Attack": "Bắn / Tấn công",
   "First-person FOV": "FOV góc nhìn thứ nhất",
+  "Third-person FOV": "Góc nhìn thứ ba (FOV)",
   "Base horizontal field of view at 16:9. Zoom still works.": "Trường nhìn ngang cơ bản ở tỷ lệ 16:9. Thu phóng vẫn hoạt động.",
   "First-person view": "Góc nhìn thứ nhất",
   "First-time setup": "Thiết lập lần đầu",

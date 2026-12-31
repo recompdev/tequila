@@ -127,14 +127,14 @@ uint3 textureIDs(uint mat, uint shift)
 {
     uint limit = RAW_MAX_OFFSET - shift;
 #if LARP_PC_D9FC_IDS
-    // One draw-uniform load for a contiguous record. Near the clamp
-    // or on unsigned wrap, preserve each independent address.
-    [branch] if (mat <= limit - 8u)
-        return tex_ids.Load3(mat + shift);
-#endif
+    // One draw-uniform load for a contiguous record, without a branch for the
+    // clamp: there, 2 GiB in, both ways read behind the end of the buffer.
+    return tex_ids.Load3(min(mat, limit - 8u) + shift);
+#else
     return uint3(tex_ids.Load(min(mat, limit) + shift),
                  tex_ids.Load(min(mat + 4u, limit) + shift),
                  tex_ids.Load(min(mat + 8u, limit) + shift));
+#endif
 }
 
 PSOutput main(PSInput i)
@@ -218,18 +218,6 @@ PSOutput main(PSInput i)
     }
 #endif
 
-    // Octahedral vertex normal from the packed halves of pk.z.
-    const float ox = mad(f16tof32(i.pk.z), 2.0f, -1.0f);
-    const float oy = mad(f16tof32(i.pk.z >> 16u), 2.0f, -1.0f);
-    const float oz = (1.0f - abs(ox)) - abs(oy);
-    const uint sb = asuint(saturate(-oz));
-    const float vny = asfloat((0.0f <= oy) ? (sb ^ SIGN) : sb) + oy;
-    const float vnx = asfloat((0.0f <= ox) ? (sb ^ SIGN) : sb) + ox;
-    const float vr = rsqrt(max(mad(oz, oz, mad(vnx, vnx, vny * vny)), FLT_MIN_N));
-    const float vNy = vny * vr;
-    const float vNx = vnx * vr;
-    const float vNz = vr * oz;
-
     // The table offset and shifts come only from draw constants. No
     // per-lane data reaches any descriptor index, even in a partial quad.
     uint3 ids = textureIDs(mat, sh_ids) & TITLE_INDEX_MASK;
@@ -244,17 +232,71 @@ PSOutput main(PSInput i)
     SamplerState samp_mat = SamplerDescriptorHeap[67];
 #endif
 
-    const uint face_sign = i.front != 0u ? 0u : SIGN;
-    const float blend_ovr = asfloat(flag_buf.Load(24u + sh130));
-    const float sx = asfloat(asuint(i.tan_u.x) ^ face_sign);
-    const float sy = asfloat(asuint(i.tan_u.y) ^ face_sign);
-    const float sz = asfloat(asuint(i.tan_u.z) ^ face_sign);
-
 #ifdef QUAD_MASK
     // Keep the promoted sampler's implicit LOD outside wave-dependent
     // control flow, just as in the packed quad form.
     const float albedoLod = tex_alb.CalculateLevelOfDetail(samp_alb, i.uv);
 #endif
+
+    // The colour's alpha decides over the pixel, so it comes first: a quad with no
+    // pixel left ends here, before its normal and gloss are read and worked out.
+    // Lanes that go now still feed their neighbours, as helpers.
+    const float4 alb = tex_alb.Sample(samp_alb, i.uv);
+
+    // Final alpha test: dithered (2x) when magnified, plain cutoff otherwise.
+    const float alpha = saturate((asfloat(mat_cb[row + 11u].z) * alb.w) * asfloat(cut_buf.Load(628u + sh129)));
+    const float cutoff = asfloat(cut_buf.Load(12u + sh129));
+    const bool keep_mag = !(ign > alpha * 2.0f);
+    const bool keep_min = !(cutoff > alpha);
+#ifdef QUAD_MASK
+    const bool keep = select(le_zero_bits(albedoLod), keep_mag, keep_min);
+#else
+    // The LOD query is needed only if a live pixel disagrees between
+    // magnification and minification. The vote is uniform across the wave.
+    bool keep = keep_mag;
+    [branch]
+#if LARP_PC_D9FC_FADE
+    if (WaveActiveAnyTrue(keep_mag != keep_min))
+#else
+    if (WaveActiveAnyTrue(and(live1, keep_mag != keep_min)))
+#endif
+    {
+        // An unordered LOD takes the cutoff test.
+        keep = select(le_zero_bits(tex_alb.CalculateLevelOfDetail(samp_alb, i.uv)), keep_mag, keep_min);
+    }
+#endif
+#if LARP_PC_D9FC_FADE
+    const bool live2 = keep;
+#else
+    const bool live2 = and(live1, keep);
+#endif
+
+#if LARP_PC_D9FC_FADE
+    clip(select(live2, 1.0f, -1.0f));
+#else
+    if (!live2) discard;
+#endif
+
+    // Octahedral vertex normal from the packed halves of pk.z.
+    const float ox = mad(f16tof32(i.pk.z), 2.0f, -1.0f);
+    const float oy = mad(f16tof32(i.pk.z >> 16u), 2.0f, -1.0f);
+    const float oz = (1.0f - abs(ox)) - abs(oy);
+    const uint sb = asuint(saturate(-oz));
+    const float vny = asfloat((0.0f <= oy) ? (sb ^ SIGN) : sb) + oy;
+    const float vnx = asfloat((0.0f <= ox) ? (sb ^ SIGN) : sb) + ox;
+    const float vr = rsqrt(max(mad(oz, oz, mad(vnx, vnx, vny * vny)), FLT_MIN_N));
+    // The rounded products: USER_ZERO is 0, which the driver cannot know, or it
+    // fuses them into the blend with the mapped normal below, now that no branch
+    // stands between the two.
+    const float vNy = asfloat(asuint(vny * vr) | zero);
+    const float vNx = asfloat(asuint(vnx * vr) | zero);
+    const float vNz = asfloat(asuint(vr * oz) | zero);
+
+    const uint face_sign = i.front != 0u ? 0u : SIGN;
+    const float blend_ovr = asfloat(flag_buf.Load(24u + sh130));
+    const float sx = asfloat(asuint(i.tan_u.x) ^ face_sign);
+    const float sy = asfloat(asuint(i.tan_u.y) ^ face_sign);
+    const float sz = asfloat(asuint(i.tan_u.z) ^ face_sign);
 
     // Tangent-space normal map (BC5-style xy, z = fast sqrt bit trick of the console code).
     const float2 nm = tex_nrm.Sample(samp_mat, i.uv).xy;
@@ -281,7 +323,6 @@ PSOutput main(PSInput i)
     const float mnz = mad(tnz, sz, mad(tz, tnx, bz * tny));
 
     const float3 spec = tex_spec.Sample(samp_mat, i.uv).xyz;
-    const float4 alb = tex_alb.Sample(samp_alb, i.uv);
 
     const uint flags = flag_buf.Load(sh130);
     const bool tint_tex = (flags & 1u) == 1u;
@@ -346,46 +387,12 @@ PSOutput main(PSInput i)
     const uint sh131 = (shifts >> 4u) & 12u;
     const float2 jit = asfloat(jit_buf.Load2(68u + sh131));
 
-    // Final alpha test: dithered (2x) when magnified, plain cutoff otherwise.
-    const float alpha = saturate((asfloat(mat_cb[row + 11u].z) * alb.w) * asfloat(cut_buf.Load(628u + sh129)));
-    const float cutoff = asfloat(cut_buf.Load(12u + sh129));
-    const bool keep_mag = !(ign > alpha * 2.0f);
-    const bool keep_min = !(cutoff > alpha);
-#ifdef QUAD_MASK
-    const bool keep = select(le_zero_bits(albedoLod), keep_mag, keep_min);
-#else
-    // The LOD query is needed only if a live pixel disagrees between
-    // magnification and minification. The vote is uniform across the wave.
-    bool keep = keep_mag;
-    [branch]
-#if LARP_PC_D9FC_FADE
-    if (WaveActiveAnyTrue(keep_mag != keep_min))
-#else
-    if (WaveActiveAnyTrue(and(live1, keep_mag != keep_min)))
-#endif
-    {
-        // An unordered LOD takes the cutoff test.
-        keep = select(le_zero_bits(tex_alb.CalculateLevelOfDetail(samp_alb, i.uv)), keep_mag, keep_min);
-    }
-#endif
-#if LARP_PC_D9FC_FADE
-    const bool live2 = keep;
-#else
-    const bool live2 = and(live1, keep);
-#endif
-
     // Specular anti-aliasing from the quad's coarse normal derivatives (lane 0 relative), on
     // every lane of the quad: killed lanes and helpers feed their neighbours.
     const float3 N = float3(Nx, Ny, Nz);
     const float3 q0 = QuadReadLaneAt(N, 0u);
     const float3 dNdx = QuadReadLaneAt(N, 1u) - q0;
     const float3 dNdy = QuadReadLaneAt(N, 2u) - q0;
-
-#if LARP_PC_D9FC_FADE
-    clip(select(live2, 1.0f, -1.0f));
-#else
-    if (!live2) discard;
-#endif
 
     const float var_x = mad(dNdx.z, dNdx.z, mad(dNdx.x, dNdx.x, dNdx.y * dNdx.y));
     const float var_y = mad(dNdy.z, dNdy.z, mad(dNdy.x, dNdy.x, dNdy.y * dNdy.y));

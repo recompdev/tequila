@@ -45,9 +45,27 @@ pub const ACTION_KEYS: &[&str] = &[
     "LookDown",
     "LookLeft",
     "LookRight",
+    "ToggleNeuralRendering",
+    "ToggleOnFoot",
+    "ToggleCursorLock",
+    "ToggleFirstPerson",
+    "CycleAutoCenter",
+    SCREENSHOT,
 ];
 
-/// Newer native/vehicle/minigame action keys whose defaults are filled in when
+/// Has no line until the player sets one: without it the game uses `screenshot` of `controls.ini`, or F12.
+const SCREENSHOT: &str = "Screenshot";
+
+/// The actions every file has, with or without keys.
+fn no_keys() -> BTreeMap<String, Vec<String>> {
+    ACTION_KEYS
+        .iter()
+        .filter(|&&k| k != SCREENSHOT)
+        .map(|&k| (k.to_owned(), Vec::new()))
+        .collect()
+}
+
+/// Tequila's own keys and newer native/vehicle/minigame action keys whose defaults are filled in when
 /// loading an older `bindings.ini` that didn't mention them at all.
 const BACKFILL_ACTIONS: &[&str] = &[
     "Headlights",
@@ -60,6 +78,12 @@ const BACKFILL_ACTIONS: &[&str] = &[
     "AircraftYawRight",
     "Focus",
     "RightStickMouse",
+    "ToggleNeuralRendering",
+    "ToggleOnFoot",
+    "ToggleCursorLock",
+    "ToggleFirstPerson",
+    "CycleAutoCenter",
+    SCREENSHOT,
 ];
 
 /// Settings from the game's menus or an imported profile with no launcher control.
@@ -68,6 +92,8 @@ const GAMES_OWN: &[&str] = &[
     "WalkScale",
     "Horn",
     "AutoPadLayout",
+    "AircraftThrottle",
+    "AircraftBrake",
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
@@ -119,7 +145,7 @@ impl Default for Bindings {
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
             // Default is empty because A = Shift, Enter maps Shift directly to
-            // Run/Sprint on GTA VI's Classic scheme without crouching.
+            // Run/Sprint on the game's Classic scheme without crouching.
             ("Sprint", &[][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
@@ -151,6 +177,11 @@ impl Default for Bindings {
             ("LookDown", &["K"][..]),
             ("LookLeft", &["J"][..]),
             ("LookRight", &["L"][..]),
+            ("ToggleNeuralRendering", &["F3"][..]),
+            ("ToggleOnFoot", &["F5"][..]),
+            ("ToggleCursorLock", &["F6"][..]),
+            ("ToggleFirstPerson", &["F7"][..]),
+            ("CycleAutoCenter", &["F8"][..]),
         ] {
             keys.insert(
                 action.to_owned(),
@@ -321,10 +352,7 @@ fn parse_file(text: &str, compat: bool) -> Result<Bindings> {
         native_actions: defaults.native_actions,
         wheel_weapon_switch: defaults.wheel_weapon_switch,
         sprint_mode: "click".to_owned(),
-        keys: ACTION_KEYS
-            .iter()
-            .map(|&k| (k.to_owned(), Vec::new()))
-            .collect(),
+        keys: no_keys(),
         others: Vec::new(),
         extra_lines: Vec::new(),
         extra_keys: BTreeMap::new(),
@@ -443,10 +471,7 @@ pub fn validate_and_normalize(mut b: Bindings) -> Result<Bindings> {
         .context("Vehicle auto-center must be auto, off, or on")?
         .to_owned();
 
-    let mut normalized_keys: BTreeMap<String, Vec<String>> = ACTION_KEYS
-        .iter()
-        .map(|&k| (k.to_owned(), Vec::new()))
-        .collect();
+    let mut normalized_keys = no_keys();
     for (action, list) in b.keys {
         let Some(canon) = canonical_action(&action) else {
             bail!("Unknown keybind action '{action}'");
@@ -486,7 +511,7 @@ pub fn format_ini(b: &Bindings) -> String {
     out.push_str("# Multiple keys for one button are separated by commas. Mouse1 = left, Mouse2 = right.\n");
     out.push_str("# A-Z, 0-9, named keys (CapsLock, Shift, Ctrl, Alt, Mouse1..5, WheelUp/WheelDown, F1..F12,\n");
     out.push_str("# Num0..Num9, Arrows), or Windows virtual key codes such as 0xA2.\n");
-    out.push_str("# Live hotkeys: F5 = on-foot mode, F6 = cursor lock, F7 = first-person, F8 = auto-center, [/] = AimSensitivity\n");
+    out.push_str("# Live hotkeys: [/] = AimSensitivity, and the lines Toggle... and CycleAutoCenter (none turns one off)\n");
     out.push_str(&format!("Sensitivity = {}\n", b.sensitivity));
     out.push_str(&format!("NativeAim = {}\n", u8::from(b.native_aim)));
     out.push_str(&format!("AimSensitivity = {}\n", b.aim_sensitivity));
@@ -553,6 +578,19 @@ pub fn format_ini(b: &Bindings) -> String {
         "LookRight",
     ] {
         write_action(&mut out, action, false);
+    }
+    // (Without its line a hotkey has its usual key.)
+    for action in [
+        "ToggleNeuralRendering",
+        "ToggleOnFoot",
+        "ToggleCursorLock",
+        "ToggleFirstPerson",
+        "CycleAutoCenter",
+    ] {
+        write_action(&mut out, action, true);
+    }
+    if b.keys.contains_key(SCREENSHOT) {
+        write_action(&mut out, SCREENSHOT, true);
     }
     for line in &b.extra_lines {
         out.push_str(line);
@@ -663,6 +701,14 @@ mod tests {
     }
 
     #[test]
+    fn aircraft_keys_of_the_f10_menu_are_known_without_compatibility() {
+        let text = "MoveUp = W\nAircraftThrottle = LShift\nAircraftBrake = LCtrl\n";
+        let parsed = parse_file(text, false).unwrap();
+        let saved = format_ini(&validate_and_normalize(parsed).unwrap());
+        assert!(saved.contains("AircraftThrottle = LShift\n") && saved.contains("AircraftBrake = LCtrl\n"));
+    }
+
+    #[test]
     fn truekeys_and_third_party_bindings_parse_without_error() {
         let mut lines = vec![
             "# comment",
@@ -722,6 +768,36 @@ mod tests {
         assert!(parsed.keyboard_driving);
         assert_eq!(parsed.keys["Headlights"], vec!["H"]);
         assert_eq!(parsed.keys["Focus"], vec!["CapsLock", "Mouse4"]);
+    }
+
+    #[test]
+    fn hotkeys_are_usual_until_changed_and_stay_off() {
+        // A file from before has none of the lines.
+        let mut b = parse("MoveUp = W\n").unwrap();
+        assert_eq!(b.keys["ToggleNeuralRendering"], ["F3"]);
+        assert_eq!(b.keys["CycleAutoCenter"], ["F8"]);
+        b.keys.insert("ToggleNeuralRendering".into(), Vec::new());
+        b.keys.insert("ToggleFirstPerson".into(), vec!["home".into(), "F4".into()]);
+        let saved = format_ini(&validate_and_normalize(b).unwrap());
+        assert!(saved.contains("ToggleNeuralRendering = none\nToggleOnFoot = F5\nToggleCursorLock = F6\nToggleFirstPerson = Home, F4\n"));
+        // The game's menu writes the same lines, which are known without compatibility.
+        let again = parse_file(&saved, false).unwrap();
+        assert!(again.keys["ToggleNeuralRendering"].is_empty());
+        assert_eq!(format_ini(&again), saved);
+    }
+
+    #[test]
+    fn a_screenshot_line_is_written_only_once_set() {
+        // Without the line, `controls.ini` keeps counting, also after a launcher save.
+        for b in [Bindings::default(), parse("MoveUp = W\n").unwrap()] {
+            let saved = format_ini(&validate_and_normalize(b).unwrap());
+            assert!(!saved.contains("Screenshot"));
+        }
+        for (line, keys) in [("Screenshot = none\n", &[][..]), ("Screenshot = F9, Home\n", &["F9", "Home"][..])] {
+            let b = parse_file(&format!("MoveUp = W\n{line}"), false).unwrap();
+            assert_eq!(b.keys["Screenshot"], keys);
+            assert!(format_ini(&validate_and_normalize(b).unwrap()).contains(line), "{line}");
+        }
     }
 
     #[test]

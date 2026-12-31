@@ -15,6 +15,9 @@ use windows::core::Interface;
 use super::dlssg::Work;
 use super::fsr::{self, BACKEND, Backend, CREATE_GENERATOR, Header, Library, NONE, Named, THIS_VERSION, alone, describe};
 
+#[path = "fg_motion.rs"]
+mod guard;
+
 const CONFIGURE: u64 = 0x2_0002;
 const GENERATE: u64 = 0x2_0003;
 const PREPARE: u64 = 0x2_000C;
@@ -156,6 +159,7 @@ fn tried(offered: &[(u64, String)]) -> Vec<Option<u64>> {
 /// A context of the library's: for one thread at a time, whoever has the screen. It goes when the last list that used it has run: whoever records
 /// with it keeps it until then.
 pub(super) struct Context {
+    guard: Option<guard::Guard>,
     handle: *mut c_void,
     next: u64,
     pub(super) of: For,
@@ -190,8 +194,13 @@ impl Context {
         for version in tried(&offered) {
             match Self::making(fsr, device, of, version) {
                 Ok(mut handle) => {
-                    tracing::info!("frame generation: FSR's is made for {of:?}: {}", fsr::provider(fsr, &mut handle));
-                    return Ok(Context { handle, next: 0, of });
+                    let provider = fsr::provider(fsr, &mut handle);
+                    tracing::info!("frame generation: FSR's is made for {of:?}: {provider}");
+                    let guard = if guard::Guard::requested(&provider, of.marks) {
+                        guard::Guard::new(device, of.render, true)
+                            .map_err(|why| tracing::warn!("FSR FG motion guard unavailable: {why}")).ok()
+                    } else { None };
+                    return Ok(Context { handle, guard, next: 0, of });
                 }
                 Err(said) => {
                     why = format!("{of:?} is refused ({said})");
@@ -245,6 +254,13 @@ impl Context {
         };
         let [right, up, forward, at] = work.view.axes();
         let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+        let vectors = self.guard.as_ref().and_then(|guard| {
+            // SAFETY: this context and both input copies stay with the submitted list.
+            unsafe { guard.filter(list, &copies.depth, &copies.vectors, said.render, said.vectors_scale) }
+        });
+        if frame == 0 && self.guard.is_some() {
+            tracing::info!("FSR FG motion guard: Native, first frame filtered={}", vectors.is_some());
+        }
         let prepare = Prepare {
             header: alone(PREPARE),
             frame,
@@ -261,7 +277,7 @@ impl Context {
             // (The library's own unit, as AMD's sample has it.)
             meters: 0.0,
             depth: describe(&copies.depth),
-            vectors: describe(&copies.vectors),
+            vectors: describe(vectors.unwrap_or(&copies.vectors)),
             at,
             up,
             right,

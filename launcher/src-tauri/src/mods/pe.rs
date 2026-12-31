@@ -319,6 +319,19 @@ pub mod sample {
         data
     }
 
+    /// [`vise`], for tests that may not name a loader.
+    pub fn loader_plugin() -> Vec<u8> {
+        vise()
+    }
+
+    /// A plugin of the older hook, and the file whose presence makes `plugins\` its place, for
+    /// tests that may not name a loader.
+    pub fn hook_plugin() -> Vec<u8> {
+        dll(&["ViceHook.dll"])
+    }
+
+    pub const PLUGIN_FOLDER_LOADER: &str = "vise_core.dll";
+
     pub fn dll(imports: &[&str]) -> Vec<u8> {
         file(super::MACHINE_X64, super::FILE_IS_DLL, imports)
     }

@@ -1,0 +1,51 @@
+# Spot A (Evening): a dusk flythrough through dense streets.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark spot-a-dense
+wanted 0
+empty on
+player hide
+
+go spot-a-upper 1704.30 680.04 3.44 -
+invincible on
+clock 20:40
+weather am_sunny
+camera 1704.30 680.04 5.94 -6 186.8 50
+ready 120
+wait 5
+freeze on
+wait 1
+shot spot-a-upper-a
+wait 1
+shot spot-a-upper-b
+wait 1
+shot spot-a-upper-c
+freeze off
+clock 20:40
+ready 30
+wait 1
+glide 1745.57 336.41 6.00 -6 186.8 50
+measure spot-a-upper-glide 25
+
+go spot-a-lower 1745.57 336.41 4.00 -
+invincible on
+clock 20:40
+weather am_sunny
+camera 1745.57 336.41 6.00 -6 199.5 50
+ready 30
+wait 2
+shot spot-a-lower-a
+wait 1
+glide 1871.24 -19.01 5.50 -6 199.5 50
+measure spot-a-lower-glide 27
+
+go spot-a-east 1871.24 -19.01 3.00 -
+invincible on
+clock 20:40
+weather am_sunny
+camera 1871.24 -19.01 5.50 -6 270.2 50
+ready 30
+wait 2
+shot spot-a-east-a
+wait 1
+glide 1993.03 -18.69 4.50 -6 270.2 50
+measure spot-a-east-glide 24

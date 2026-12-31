@@ -6,6 +6,10 @@
 //! Tequila's hooks (immediately before the title's main thread starts).
 //! `LARP_NO_MODS=1` turns mod loading off.
 //!
+//! A mod that waits for the title image to be loaded is deferred like the
+//! others and told of the mapped image once it has loaded (`title_watch`):
+//! Windows reports a library's load only to callbacks registered before it.
+//!
 //! Ported from LarpCity's `apps/larp/src/mods.rs` (deferred loading adapted
 //! from `larp-more-better`). The folder is managed with `larp-modman`
 //! (`tequila-mods`, the launcher): `load-order.txt` in a mods folder sets the
@@ -24,6 +28,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod title_watch;
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -130,9 +137,30 @@ impl DeferredMods {
     }
 
     /// Loads all deferred mods and plugin hosts, then reports disabled mods
-    /// and the combined startup summary.
-    pub fn load(self) {
-        load_deferred_with(self, load_library, |event| {
+    /// and the combined startup summary. A mod that waits for the title's load
+    /// is told of the image mapped from the file `image`, `size` bytes at
+    /// `base`.
+    pub fn load(self, image: &Path, base: usize, size: u32) {
+        #[cfg(windows)]
+        let load = {
+            let title = title_watch::TitleImage { path: image, base, size };
+            let enabled = title_watch::enabled();
+            move |path: &Path| {
+                let watch = title_watch::before(path, enabled);
+                let loaded = load_library(path);
+                if let Some(watch) = watch {
+                    // SAFETY: the caller's mapped image; a loaded mod stays loaded.
+                    unsafe { watch.after(path, loaded.is_ok(), title) };
+                }
+                loaded
+            }
+        };
+        #[cfg(not(windows))]
+        let load = {
+            let _ = (image, base, size);
+            load_library
+        };
+        load_deferred_with(self, load, |event| {
             if let ModEvent::Loaded(ref path) = event {
                 notify_dualsense_mod(path);
             }
@@ -225,7 +253,7 @@ fn is_early_proxy(path: &Path) -> bool {
 }
 
 /// Splits `folders` (each one's load order and its `.dll` and `.asi` files, in
-/// search order) into early proxy DLLs and deferred native mods/plugin hosts.
+/// search order) into early proxy libraries and deferred native mods/plugin hosts.
 /// Deduplicates filenames case-insensitively across folders, preserving load
 /// order within each folder. In a folder with a plugin host (`vicehook.dll`),
 /// sibling `.asi` files are attached to that host entry.
@@ -652,7 +680,8 @@ fn report(event: ModEvent) {
 mod tests {
     use super::{
         DeferredEntry, DeferredMods, JOB_HOOK_PARENTS, JOB_HOOKS, ModEvent, error_meaning,
-        load_deferred_with, load_early_list, named_job_hooks, plan_folders, plan_from,
+        load_deferred_with, load_early_list, named_job_hooks,
+        plan_folders, plan_from,
         quiet_job_hooks,
     };
     use std::path::{Path, PathBuf};
@@ -915,6 +944,17 @@ mod tests {
             assert!(error_meaning(code).is_some());
         }
         assert_eq!(error_meaning(5), None);
+    }
+
+    #[test]
+    fn a_mod_that_waits_for_the_title_image_is_deferred_like_the_others() {
+        let temp = Temp::new("watch");
+        let text = "LdrRegisterDllNotification larp-image-";
+        let watcher = temp.write("mods/watcher.dll", text);
+        let asi = temp.write("mods/watcher.asi", text);
+        let (early, deferred) = plan_folders(vec![(Vec::new(), vec![asi.clone(), watcher.clone()])]);
+        assert!(early.is_empty());
+        assert_eq!(deferred, vec![DeferredEntry::Library(asi), DeferredEntry::Library(watcher)]);
     }
 
     #[test]

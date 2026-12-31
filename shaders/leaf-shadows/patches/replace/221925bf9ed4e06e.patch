@@ -1,0 +1,78 @@
+--- a/shaders/replace/221925bf9ed4e06e.compute.hlsl
++++ b/shaders/replace/221925bf9ed4e06e.compute.hlsl
+@@ -172,3 +172,3 @@ bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b16 = min(b13, 999999u);
+-        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, a8)))) ? 4294967295u : 0u;
++        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, _67)))) ? 4294967295u : 0u;
+     }
+@@ -280,3 +280,3 @@ bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b17 = b9 + b16;
+-        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, a7)))) ? 4294967295u : 0u;
++        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, _67)))) ? 4294967295u : 0u;
+     }
+@@ -387,3 +387,3 @@ bool site2_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b16 = min(b13, 999999u);
+-        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, a8)))) ? 4294967295u : 0u;
++        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, _67)))) ? 4294967295u : 0u;
+     }
+@@ -495,3 +495,3 @@ bool site3_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b17 = b9 + b16;
+-        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, a7)))) ? 4294967295u : 0u;
++        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, _67)))) ? 4294967295u : 0u;
+     }
+@@ -603,3 +603,3 @@ bool site4_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b17 = b9 + b16;
+-        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, a7)))) ? 4294967295u : 0u;
++        b13 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0))))), b15, b17, _67)))) ? 4294967295u : 0u;
+     }
+@@ -710,3 +710,3 @@ bool site5_commits(float cand_t, uint cand_instance_id, uint cand_contribution,
+         uint b16 = min(b13, 999999u);
+-        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, a8)))) ? 4294967295u : 0u;
++        b12 = (true && (true && (true && sun_leaf_commits((3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b16).Load<uint>((min(((b15 < b14) ? b5 : b15), 2147483584u) >> 2u) * 4 + 0))))), b16, b15, _67)))) ? 4294967295u : 0u;
+     }
+@@ -788,2 +788,3 @@ void comp_main()
+ {
++    sun_leaf_tables = asuint(_62_m0[1u].x);
+     uint4 _93 = asuint(_62_m0[1u]);
+@@ -1344,2 +1345,3 @@ void comp_main()
+                         float _1939 = asfloat(_1919);
++                        sun_leaf_width(_1939);
+                         float _1940 = (-0.0f) - _1939;
+@@ -2950,3 +2952,3 @@ void comp_main()
+                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site0_commits(rq.CandidateTriangleRayT(),
++                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site0_commits(rq.CandidateTriangleRayT(),
+                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _4011, _2194, _4005, _2192, _4006, _137, _2196, _4007, _68))
+@@ -4015,3 +4017,3 @@ void comp_main()
+                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site1_commits(rq.CandidateTriangleRayT(),
++                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site1_commits(rq.CandidateTriangleRayT(),
+                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _137, _8639, _9039, _8648, _9038, _8651, _9040, _68))
+@@ -8213,2 +8215,3 @@ void comp_main()
+                         float _22922 = asfloat(_22906);
++                        sun_leaf_width(_22922);
+                         float _22923 = (-0.0f) - _22922;
+@@ -9806,3 +9809,3 @@ void comp_main()
+                                             // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site2_commits(rq.CandidateTriangleRayT(),
++                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site2_commits(rq.CandidateTriangleRayT(),
+                                                 rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _24911, _23160, _24905, _23162, _24906, _137, _23178, _24907, _68))
+@@ -10847,3 +10850,3 @@ void comp_main()
+                                                     // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site3_commits(rq.CandidateTriangleRayT(),
++                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site3_commits(rq.CandidateTriangleRayT(),
+                                                         rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _137, _29337, _29737, _29346, _29736, _29349, _29738, _68))
+@@ -15042,2 +15045,3 @@ void comp_main()
+                     float _43592 = asfloat(_43576);
++                    sun_leaf_width(_43592);
+                     float _43593 = (-0.0f) - _43592;
+@@ -16640,3 +16644,3 @@ void comp_main()
+                                         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site4_commits(rq.CandidateTriangleRayT(),
++                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site4_commits(rq.CandidateTriangleRayT(),
+                                             rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _137, _43836, _45642, _43834, _45641, _43832, _45640, _68))
+@@ -17703,3 +17707,3 @@ void comp_main()
+                                                 // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
+-                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace()) && site5_commits(rq.CandidateTriangleRayT(),
++                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT()) && site5_commits(rq.CandidateTriangleRayT(),
+                                                     rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), _50624, _50228, _50618, _50219, _50619, _137, _50231, _50620, _68))

@@ -11,13 +11,16 @@
 
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use larp_modman::{DISABLED_DIR, mod_kind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     cache::write_json,
@@ -27,8 +30,10 @@ use super::{
         Conflict, InstallReport, InstalledMarketplaceMod, ModFile, ModKey, Places, StoredMod,
     },
 };
+use crate::mods::{ini, library};
 use crate::mods::install::{
-    SETTINGS, Step, Undo, check_writable, copy, has_extension, move_to_removed, same, target,
+    Item, SETTINGS, Step, Undo, check_writable, copy, follow_plugins, has_extension,
+    installed_target, move_to_removed, same,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,14 +137,14 @@ impl Entry {
 
     /// Where a file is now, and whether that is its place as an enabled one.
     fn locate(&self, path: &str) -> Result<Option<(PathBuf, bool)>> {
-        let own = target(&self.root, path)?;
+        let own = installed_target(&self.root, path)?;
         if own.is_file() {
             return Ok(Some((own, true)));
         }
         let Some(waiting) = self.waiting(path) else {
             return Ok(None);
         };
-        let waiting = target(&self.root, &waiting)?;
+        let waiting = installed_target(&self.root, &waiting)?;
         Ok(waiting.is_file().then_some((waiting, false)))
     }
 
@@ -211,6 +216,65 @@ pub fn first_file(places: &Places, key: &ModKey) -> Result<PathBuf> {
     bail!("This mod is not installed")
 }
 
+/// An installed mod, as the Mod Manager has to know it: its files that are on
+/// the disk now, also those waiting while it is disabled. Those are Marketplace's
+/// alone.
+pub struct Claim {
+    pub title: String,
+    pub version: Option<String>,
+    pub enabled: bool,
+    pub files: Vec<String>,
+}
+
+static MANIFEST: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(test)]
+thread_local!(pub static TEST_MANIFEST: std::cell::RefCell<Option<PathBuf>> = Default::default());
+
+/// Says once, at the start, where `marketplace-installed.json` is.
+pub fn set_manifest(path: PathBuf) {
+    let _ = MANIFEST.set(path);
+}
+
+fn manifest_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_MANIFEST.with(|path| path.borrow().clone()) {
+        return Some(path);
+    }
+    MANIFEST.get().cloned()
+}
+
+/// What Marketplace has beside this tequila.exe. Nothing when its list cannot be
+/// read: Marketplace reports that itself, and it must not stop the game.
+pub fn claims(root: &Path) -> Vec<Claim> {
+    let Some(manifest) = manifest_path() else {
+        return Vec::new();
+    };
+    let places = Places {
+        root: root.to_owned(),
+        manifest,
+    };
+    let claim = |entry: Entry| {
+        let enabled = entry.enabled().ok()??;
+        let files = entry
+            .files
+            .iter()
+            .filter(|file| matches!(entry.locate(&file.path), Ok(Some(_))))
+            .map(|file| file.path.clone())
+            .collect();
+        Some(Claim {
+            title: entry.title,
+            version: entry.version,
+            enabled,
+            files,
+        })
+    };
+    entries(&places)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(claim)
+        .collect()
+}
+
 /// What is installed, and what is known of it.
 pub struct New<'a> {
     pub own: &'a StoredMod,
@@ -233,6 +297,12 @@ pub fn install(
     let mut manifest = Manifest::read(&places.manifest)?;
     let key = &new.own.item.key;
     let old = manifest.at(places, key).map(|at| manifest.mods[at].clone());
+    let owned: Vec<&str> = old
+        .iter()
+        .flat_map(|old| &old.files)
+        .map(|file| file.path.as_str())
+        .collect();
+    let items = follow_plugins(root, &unpacked.items, &owned)?;
     let enabled = match &old {
         Some(old) => old.enabled()?.unwrap_or(true),
         None => true,
@@ -252,8 +322,7 @@ pub fn install(
         source_name: new.source_name.to_owned(),
         page_url: new.own.item.page_url.clone(),
         installed_at: new.now,
-        files: unpacked
-            .items
+        files: items
             .iter()
             .map(|item| {
                 Ok(Owned {
@@ -276,11 +345,21 @@ pub fn install(
             .flat_map(|old| &old.files)
             .any(|file| same(&file.path, path))
     };
+    // What the Mod Manager holds is not replaced: it could no longer restore it.
+    let held = library::settle(root)?;
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
+        if let Some((_, title)) = held.iter().find(|(path, _)| same(path, &item.rel)) {
+            bail!(
+                "{} belongs to {title} in Mod Manager. Remove it there first",
+                item.rel
+            );
+        }
+    }
     let mut in_the_way = Vec::new();
-    for item in unpacked.items.iter().filter(|item| !is_old(&item.rel)) {
+    for item in items.iter().filter(|item| !is_old(&item.rel)) {
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
         for place in std::iter::once(item.rel.clone()).chain(waiting) {
-            let path = target(root, &place)?;
+            let path = installed_target(root, &place)?;
             if path.symlink_metadata().is_err() {
                 continue;
             }
@@ -308,10 +387,10 @@ pub fn install(
     let mut kept = Vec::new();
     if let Some(old) = &old {
         kept = clear(old, &trash.0, &mut undo, |path| {
-            has_extension(path, SETTINGS) && unpacked.items.iter().any(|item| same(&item.rel, path))
+            has_extension(path, SETTINGS) && items.iter().any(|item| same(&item.rel, path))
         })?;
         for path in &kept {
-            report.notes.push(format!("Kept your existing {path}."));
+            report.notes.push(kept_note(path));
         }
     }
     for path in in_the_way {
@@ -319,12 +398,26 @@ pub fn install(
             .with_context(|| format!("Moving {} away", path.display()))?;
         undo.steps.push(Step::Moved(path, now));
     }
-    for item in &unpacked.items {
-        if kept.iter().any(|path| same(path, &item.rel)) {
+    for (index, item) in items.iter().enumerate() {
+        if let Some(path) = kept.iter().find(|path| same(path, &item.rel)) {
+            if let Some(old) = &old
+                && has_extension(path, &["ini"])
+                && merge_settings(places, old, path, item, &trash.0.join(format!("ini-{index}")), &mut undo)
+                    .with_context(|| format!("Merging {path}"))?
+            {
+                report.notes.retain(|note| *note != kept_note(path));
+                report.notes.push(format!("Merged your settings into {path}."));
+            }
             continue;
         }
-        copy(root, item, &target(root, &item.rel)?, false, &mut undo)
-            .with_context(|| format!("Copying {}", item.rel))?;
+        copy(
+            root,
+            item,
+            &installed_target(root, &item.rel)?,
+            false,
+            &mut undo,
+        )
+        .with_context(|| format!("Copying {}", item.rel))?;
     }
     if !enabled {
         switch(&entry, false, &mut undo)?;
@@ -361,12 +454,83 @@ pub fn install(
     }
     report.installed = Some(entry.shown(enabled));
     manifest.mods.push(entry.clone());
+    remember_defaults(places, unpacked)?;
     write_json(&places.manifest, &manifest)?;
     undo.keep();
     drop(trash);
     // (An older version may have had folders that the new one leaves empty.)
     remove_empty(root, &entry.folders);
     Ok(report)
+}
+
+fn kept_note(path: &str) -> String {
+    format!("Kept your existing {path}.")
+}
+
+/// Where the .ini files are kept as mods ship them, named by their SHA-256. An
+/// update compares with them to tell the player's changes from the author's.
+fn default_file(places: &Places, sha256: &str) -> Option<PathBuf> {
+    (sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())).then(|| {
+        places
+            .manifest
+            .with_file_name("marketplace-defaults")
+            .join(sha256)
+    })
+}
+
+fn remember_defaults(places: &Places, unpacked: &Unpacked) -> Result<()> {
+    for item in &unpacked.items {
+        if has_extension(&item.rel, &["ini"])
+            && let Some(path) = default_file(places, &hash_file(&item.from)?)
+        {
+            fs::create_dir_all(path.parent().context("No folder for defaults")?)?;
+            fs::copy(&item.from, path).context("Keeping the shipped settings")?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts the player's values into the new .ini, where the player's file is. The
+/// old one waits in side until the change is done. False when nothing is to be
+/// written, or the two are not plain .ini: the player's file then stays whole.
+fn merge_settings(
+    places: &Places,
+    old: &Entry,
+    path: &str,
+    item: &Item,
+    aside: &Path,
+    undo: &mut Undo,
+) -> Result<bool> {
+    let Some((current, _)) = old.locate(path)? else {
+        return Ok(false);
+    };
+    // Mods installed before defaults were kept have none: every value of the
+    // player's then wins.
+    let base = old
+        .files
+        .iter()
+        .find(|file| same(&file.path, path))
+        .and_then(|file| {
+            let bytes = fs::read(default_file(places, &file.sha256)?).ok()?;
+            (hex::encode(Sha256::digest(&bytes)) == file.sha256).then_some(bytes)
+        });
+    let user = fs::read(&current)?;
+    let Some(merged) = ini::merge(base.as_deref(), &user, &fs::read(&item.from)?) else {
+        return Ok(false);
+    };
+    if merged == user {
+        return Ok(false);
+    }
+    let mut source = tempfile::NamedTempFile::new()?;
+    source.write_all(&merged)?;
+    fs::rename(&current, aside)?;
+    undo.steps.push(Step::Moved(current.clone(), aside.to_owned()));
+    let source = Item {
+        from: source.path().to_owned(),
+        rel: item.rel.clone(),
+    };
+    copy(&places.root, &source, &current, false, undo)?;
+    Ok(true)
 }
 
 /// Deletes a mod's files and the folders it leaves empty. A file that is not the
@@ -379,6 +543,7 @@ pub fn uninstall(places: &Places, key: &ModKey) -> Result<()> {
     let at = manifest
         .at(places, key)
         .context("This mod is not installed")?;
+    library::settle(&places.root)?;
     let entry = manifest.mods.remove(at);
     if mods_dir.is_dir() {
         let trash = trash(&mods_dir)?;
@@ -471,7 +636,7 @@ fn switch(entry: &Entry, enabled: bool, undo: &mut Undo) -> Result<()> {
             continue;
         }
         let place = if enabled { &file.path } else { &waiting };
-        let to = target(&entry.root, place)?;
+        let to = installed_target(&entry.root, place)?;
         ensure!(
             to.symlink_metadata().is_err(),
             "{place} is there already. Remove one of the two on the Mods page"
@@ -511,7 +676,7 @@ fn remove_empty(root: &Path, folders: &[String]) {
     for folder in folders.into_iter().rev() {
         // (Read back from a file: checked again, and never followed as a link.)
         if check_place(&format!("{folder}/x")).is_ok()
-            && let Ok(path) = target(root, folder)
+            && let Ok(path) = installed_target(root, folder)
         {
             let _ = fs::remove_dir(path);
         }
@@ -648,6 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn updates_merge_the_players_ini_values() {
+        let bench = Bench::new();
+        let asi = sample::dll(&[]);
+        let first: &[u8] = b"[a]\r\nsize=1\r\nrate=1\r\n";
+        let second: &[u8] = b"; new\r\n[a]\r\nsize=1\r\nrate=2\r\nadded=3\r\n";
+        bench.put(9, "1.0", &[("One.asi", &asi), ("One.ini", first)], false).unwrap();
+        bench.write("mods/One.ini", b"[a]\r\nsize=9\r\nrate=1\r\n");
+        let report = bench.put(9, "2.0", &[("One.asi", &asi), ("One.ini", second)], false).unwrap();
+        assert_eq!(bench.read("mods/One.ini"), b"; new\r\n[a]\r\nsize=9\r\nrate=2\r\nadded=3\r\n");
+        assert_eq!(report.notes.iter().filter(|n| n.contains("One.ini")).count(), 1);
+        assert!(report.notes.iter().any(|n| n.contains("Merged your settings")));
+        // A file that is no .ini any more stays as the player has it.
+        bench.write("mods/One.ini", b"free text");
+        bench.put(9, "3.0", &[("One.asi", &asi), ("One.ini", first)], false).unwrap();
+        assert_eq!(bench.read("mods/One.ini"), b"free text");
+    }
+
+    #[test]
     fn a_mod_lives_from_install_to_uninstall_without_a_trace() {
         let bench = Bench::new();
         let (one, two) = (sample::dll(&[]), sample::dll(&["KERNEL32.dll"]));
@@ -717,6 +900,99 @@ mod tests {
         assert_eq!(bench.tree(), before);
         assert_eq!(bench.read("saves/slot1"), b"save");
         assert!(uninstall(&bench.places, &key(7)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_content_folders_stay_linked() {
+        let bench = Bench::new();
+        let shared = bench.tmp.path().join("shared");
+        for name in ["mods", "plugins", "scripts"] {
+            mods::install::junction(&bench.places.root.join(name), &shared.join(name));
+        }
+        let one = sample::dll(&[]);
+        let files: &[(&str, &[u8])] = &[("One.asi", &one), ("scripts/one/one.luau", b"v1")];
+        bench.put(7, "1.0", files, false).unwrap();
+        assert!(shared.join("mods/One.asi").is_file());
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        assert!(!shared.join("scripts/one/one.luau").exists());
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(shared.join("scripts/one/one.luau").is_file());
+        uninstall(&bench.places, &key(7)).unwrap();
+        assert!(!shared.join("mods/One.asi").exists());
+        for name in ["mods", "plugins", "scripts"] {
+            let meta = bench.places.root.join(name).symlink_metadata().unwrap();
+            assert!(meta.file_type().is_symlink(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_loader_plugin_meets_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let (plain, plugin) = (sample::dll(&[]), sample::loader_plugin());
+        bench.put(7, "1.0", &[("Cops.asi", &plain)], false).unwrap();
+        bench.write("plugins/Cops.asi", b"by hand");
+        let report = bench.put(7, "2.0", &[("Cops.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cops.asi".into(),
+                owner: None
+            }]
+        );
+        assert!(bench.has("mods/Cops.asi"));
+        bench.put(7, "2.0", &[("Cops.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cops.asi"), plugin);
+        assert!(!bench.has("mods/Cops.asi"));
+    }
+
+    #[test]
+    fn a_hook_plugin_goes_where_its_loader_reads() {
+        let plugin = sample::hook_plugin();
+        let bench = Bench::new();
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert!(bench.has("mods/Cash.asi"));
+
+        let bench = Bench::new();
+        bench.write(sample::PLUGIN_FOLDER_LOADER, b"loader");
+        bench.write("plugins/Cash.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Cash.asi", &plugin)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Cash.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Cash.asi", &plugin)], true).unwrap();
+        assert_eq!(bench.read("plugins/Cash.asi"), plugin);
+        assert!(!bench.has("mods/Cash.asi"));
+    }
+
+    #[test]
+    fn an_asi_follows_the_copy_in_plugins() {
+        let bench = Bench::new();
+        let plain = sample::dll(&[]);
+        bench.write("plugins/Dial.asi", b"by hand");
+        let report = bench.put(7, "1.0", &[("Dial.asi", &plain)], false).unwrap();
+        assert_eq!(
+            report.conflicts,
+            [Conflict {
+                path: "plugins/Dial.asi".into(),
+                owner: None
+            }]
+        );
+        bench.put(7, "1.0", &[("Dial.asi", &plain)], true).unwrap();
+        assert_eq!(bench.read("plugins/Dial.asi"), plain);
+        assert!(!bench.has("mods/Dial.asi"));
+
+        // Switched off, nothing is in plugins, and the update still belongs there.
+        set_enabled(&bench.places, &key(7), false).unwrap();
+        bench.put(7, "2.0", &[("Dial.asi", &plain)], false).unwrap();
+        set_enabled(&bench.places, &key(7), true).unwrap();
+        assert!(bench.has("plugins/Dial.asi"));
+        assert!(!bench.has("mods/Dial.asi"));
     }
 
     #[test]
@@ -843,5 +1119,97 @@ mod tests {
             assert!(uninstall(&bench.places, &key(1)).is_err(), "{evil}");
         }
         assert!(bench.has("tequila.exe"));
+    }
+    fn with_library(bench: &Bench) -> (PathBuf, PathBuf) {
+        TEST_MANIFEST.with(|path| *path.borrow_mut() = Some(bench.places.manifest.clone()));
+        let root = bench.places.root.clone();
+        (root.join("mods"), root)
+    }
+
+    fn view(dir: &Path) -> serde_json::Value {
+        serde_json::to_value(library::overview(dir)).unwrap()
+    }
+
+    fn pair() -> (Bench, Vec<u8>) {
+        let bench = Bench::new();
+        let asi = sample::dll(&[]);
+        bench
+            .put(1, "1", &[("mods/a.asi", &asi), ("scripts/a.luau", b"one")], false)
+            .unwrap();
+        (bench, asi)
+    }
+
+    #[test]
+    fn the_mod_manager_leaves_marketplace_files_alone() -> Result<()> {
+        let (bench, _) = pair();
+        let (dir, root) = with_library(&bench);
+        let shown = view(&dir);
+        assert_eq!(shown["packages"], serde_json::json!([]));
+        assert_eq!(shown["marketplace"][0]["enabled"], true);
+        // Presets and collections switched off what they saw as manual files.
+        library::action(&root, "preset", "Multiplayer", "")?;
+        library::action(&root, "adopt", "", "")?;
+        assert!(library::action(&root, "toggle", "a.luau", "").is_err());
+        assert!(bench.has("mods/a.asi") && bench.has("scripts/a.luau"));
+
+        set_enabled(&bench.places, &key(1), false)?;
+        assert_eq!(view(&dir)["marketplace"][0]["enabled"], false);
+        library::prepare(&mut std::process::Command::new("unused"), &root)?;
+        uninstall(&bench.places, &key(1))?;
+        assert_eq!(view(&dir)["marketplace"], serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn neither_replaces_the_others_files() -> Result<()> {
+        let (bench, asi) = pair();
+        let (_, root) = with_library(&bench);
+        let script = bench.tmp.path().join("a.luau");
+        fs::write(&script, "other")?;
+        for enabled in [true, false] {
+            set_enabled(&bench.places, &key(1), enabled)?;
+            let error = library::add(&root, std::slice::from_ref(&script), true, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("from Marketplace"), "{error}");
+        }
+
+        let other = bench.tmp.path().join("b.luau");
+        fs::write(&other, "library")?;
+        library::add(&root, &[other], false, None)?;
+        // Also while the Mod Manager has it switched off.
+        for _ in 0..2 {
+            let error = bench
+                .put(2, "1", &[("mods/b.asi", &asi), ("scripts/b.luau", b"market")], true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("in Mod Manager"), "{error}");
+            assert!(!bench.has("mods/b.asi"));
+            library::action(&root, "toggle", "b.luau", "")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_and_switched_off_marketplace_mods_go_back() -> Result<()> {
+        // As an older launcher left it: imported, or switched off there.
+        for op in ["adopt", "toggle"] {
+            let (bench, _) = pair();
+            let dir = bench.places.root.join("mods");
+            let root = bench.places.root.clone();
+            TEST_MANIFEST.with(|path| *path.borrow_mut() = None);
+            let id = if op == "adopt" { "" } else { "a.luau" };
+            library::action(&root, op, id, "")?;
+            with_library(&bench);
+            if op == "toggle" {
+                // Only the Mod Manager still has the script: it stays there.
+                assert_eq!(view(&dir)["packages"][0]["id"], "a.luau");
+                library::action(&root, "toggle", "a.luau", "")?;
+            }
+            assert_eq!(view(&dir)["packages"], serde_json::json!([]), "{op}");
+            uninstall(&bench.places, &key(1))?;
+            library::prepare(&mut std::process::Command::new("unused"), &root)?;
+        }
+        Ok(())
     }
 }

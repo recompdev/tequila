@@ -21,6 +21,20 @@ use super::sizes;
 const DRAWN: u32 = 7;
 const BUFFER: u32 = 1;
 
+// A mod can pass either a resource or a placed address. Do not call at() on
+// an arbitrary key. Track only live CPU-backed handset atlases.
+type Atlas = (usize, u64, [u32; 14]);
+static ATLASES: Mutex<Vec<Atlas>> = Mutex::new(Vec::new());
+
+fn atlas(of: &Of) -> bool {
+    super::files::handset_shape(&of.desc) && of.address != 0 && !super::files::is_handle(of.address)
+}
+
+pub(super) fn handset_atlas(api: usize) -> Option<(u64, [u32; 14])> {
+    ATLASES.lock().unwrap_or_else(PoisonError::into_inner).iter()
+        .find(|a| a.0 == api).map(|&(_, address, desc)| (address, desc))
+}
+
 /// What an object of the engine's is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum What {
@@ -230,6 +244,9 @@ pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
         place.write(Resource { head: Head::new(&RESOURCES), of, open: AtomicU32::new(0), turn, desktop_copy: Default::default(), asked, by: Default::default(), hears });
         &*place
     };
+    if atlas(&made.of) {
+        ATLASES.lock().unwrap_or_else(PoisonError::into_inner).push((place, address, made.of.desc));
+    }
     made.tell(|h, object| h.made(object, address, drawn));
     place
 }
@@ -318,6 +335,9 @@ extern "system" fn let_go(this: *const Resource) -> u32 {
     let of = unsafe { &*this };
     let left = of.head.references.fetch_sub(1, AcqRel) - 1;
     if left == 0 {
+        if atlas(&of.of) {
+            ATLASES.lock().unwrap_or_else(PoisonError::into_inner).retain(|a| a.0 != this as usize);
+        }
         if of.of.desc[0] != BUFFER {
             of.tell(|h, object| h.gone(object, of.of.address, of.of.desc[12] & DRAWN != 0));
         }

@@ -102,6 +102,38 @@ float4 volumeRow4(ByteAddressBuffer records, uint address)
     return asfloat(select(address >= limit, row.wwww, row));
 }
 
+// The plane rows start at byte 160 of a 512-byte light. Adding a row
+// offset through 384 cannot wrap, even with the 0..12 byte view bias.
+// The old wave shortcut only skipped selects when every lane chose row 6.
+// Fetch the chosen row directly and keep the y product, x/z MADs, add
+// and squared weights in the original order.
+float planeWeight(uint base, uint bias, uint index, float3 delta)
+{
+    uint address = min(base + 160u + 32u * index + bias, 0x7fffffc0u);
+    float4 plane = records0.Load<float4>(address);
+    precise float d = mad(delta.z, plane.z, mad(delta.x, plane.x, delta.y * plane.y));
+    precise float weight = saturate(d + plane.w);
+    return weight * weight;
+}
+
+float lightPlaneMask(uint base, uint bias, uint count, float3 delta, bool repeatSecond)
+{
+    if (count == 0u) return 1.0f;
+    precise float mask = planeWeight(base, bias, 0u, delta);
+    precise float repeatWeight = mask;
+    [loop] for (uint i = 1u; i < min(count, 8u); ++i)
+    {
+        precise float weight = planeWeight(base, bias, i, delta);
+        if (repeatSecond) repeatWeight = select(i == 1u, weight, repeatWeight);
+        mask = (weight * mask);
+    }
+    // The count is a byte. Beyond the eight rows, preserve the select
+    // chain's default row instead of reading the next field.
+    [loop] for (uint j = 8u; j < count; ++j)
+        mask = repeatWeight * mask;
+    return mask;
+}
+
 // High word of a 32-bit unsigned product for reciprocal correction.
 uint highProduct(uint x, uint y) { return uint((uint64_t(x) * y) >> 32); }
 
@@ -321,6 +353,8 @@ void main(uint3 group : SV_GroupID)
             precise float v648 = select(v647, 1.0f, 0.0f);
             if (0xffffffffu == v633) {
                 bool v652 = (10000.0f > v643);
+                // Share the exposure across lighting and the final history test.
+                precise float historyScale = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                 uint v654 = descriptors.Load((tableBase + 12u));
                 uint4 v660 = uintView(min((v654 & 0x0fffffffu), 0x000f423fu))[v229];
                 precise float v662 = f16tof32(v660.x);
@@ -525,7 +559,7 @@ void main(uint3 group : SV_GroupID)
                                 precise float v919 = mad(v872, v520, v755);
                                 uint v923 = select(v910, asuint(mad(v912, v864, 1.0f)), asuint(v915));
                                 uint v936 = (v923 ^ (0x80000000u & v515));
-                                uint v937 = (1840u + v251);
+                                uint v960 = records2.Load(1840u + v251);
                                 uint v939 = 0u;
                                 uint v940 = 0u;
                                 uint v941 = asuint(mad(v886, v918, v892.x));
@@ -538,7 +572,6 @@ void main(uint3 group : SV_GroupID)
                                     v950 = asfloat(v942);
                                     uint v966;
                                     if (or((abs(v950) >= 1.0f), or((abs(v947) >= 1.0f), (abs(v944) >= 1.0f)))) {
-                                        uint v960 = records2.Load(v937);
                                         uint v964 = select(((v960 + 0xffffffffu) > v940), 0xffffffffu, 0u);
                                         v966 = v964;
                                     } else {
@@ -611,7 +644,6 @@ void main(uint3 group : SV_GroupID)
                                 uint v1064 = select(v1063, v1020, v1050);
                                 uint v1065 = select(v1063, v1007, v1051);
                                 uint v1066 = select(v1063, v1053, v1052);
-                                uint v1067 = records2.Load(v937);
                                 uint v1077 = uint(float(v940));
                                 precise float v1080 = mad((float(v1066) - v999), v750, mad((float(int(v1065)) - v987), v514, ((float(v1064) - v984) * v520)));
                                 uint v1083 = (v1000 ^ (0x80000000u & v521));
@@ -621,7 +653,7 @@ void main(uint3 group : SV_GroupID)
                                 uint v1091 = select(v1084, v1053, v1066);
                                 uint v1092 = select(v1084, v1022, v1064);
                                 uint v1093 = select(v1084, v1001, v1065);
-                                precise float v1094 = select(((v1067 + 0xffffffffu) == v1077), v994, 0.0f);
+                                precise float v1094 = select(((v960 + 0xffffffffu) == v1077), v994, 0.0f);
                                 uint v1634, v1635, v1636, v1637, v1638, v1639;
                                 precise float v1640;
                                 if (!(1.0f > v1094)) {
@@ -650,6 +682,11 @@ void main(uint3 group : SV_GroupID)
                                     float4 v1125 = values11[v1124];
                                     uint v1127 = asuint(v1125.x);
                                     precise float v1347, v1348, v1349, v1350, v1351;
+                                    // The center and its neighbors share one cascade transform and atlas scale.
+                                    uint v1134 = (v1077 << 4u);
+                                    float4 v1150 = records2.Load<float4>((min((1508u + v1134), v261) + v251));
+                                    precise float v1158 = records2.Load<float>((min((1440u + v1134), v261) + v251));
+                                    float2 v1162 = records2.Load<float2>((1748u + v251));
                                     if (or((1u == ((v1127 >> 29u) & 1u)), (0xffffffffu == v1127))) {
                                         v1347 = 0.0f;
                                         v1348 = 0.0f;
@@ -657,10 +694,6 @@ void main(uint3 group : SV_GroupID)
                                         v1350 = 0.0f;
                                         v1351 = v779;
                                     } else {
-                                        uint v1134 = (v1077 << 4u);
-                                        float4 v1150 = records2.Load<float4>((min((1508u + v1134), v261) + v251));
-                                        precise float v1158 = records2.Load<float>((min((1440u + v1134), v261) + v251));
-                                        float2 v1162 = records2.Load<float2>((1748u + v251));
                                         precise float v1165 = mad(v1158, mad(((0.5f + float(v1110)) * v283), 2.0f, -1.0f), v1150.y);
                                         precise float v1166 = mad(v1158, mad(((0.5f + float(v1108)) * v283), 2.0f, -1.0f), v1150.x);
                                         precise float v1168 = (v1165 - v919);
@@ -681,7 +714,6 @@ void main(uint3 group : SV_GroupID)
                                         precise float v1193 = abs(v1183);
                                         precise float v1195 = min(v1192, v1193);
                                         precise float v1203 = select((v1195 == 0.0f), 0.0f, (v1195 * (1.0f / (5.42101086e-20f + max(v1192, v1193)))));
-                                        precise float v1210 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                         precise float v1213 = mad(mad(mad(v1203, -0.0251390971f, 0.0419038832f), v1203, 0.08817707f), v1203, -0.247333735f);
                                         precise float v1217 = mad(mad(v1213, v1203, 0.00615720171f), v1203, 0.636226535f);
                                         precise float v1218 = sqrt((1.0f - abs(v1191)));
@@ -727,9 +759,9 @@ void main(uint3 group : SV_GroupID)
                                         precise float v1337 = select(v1320, v1335, (v1319 * v1335));
                                         precise float v1339 = select(and(v1321, (8190u == v640)), v1319, v1337);
                                         precise float v1344 = select((0.200000003f > v1339), ((24.9999981f * (v1339 * v1339)) * v1339), v1339);
-                                        v1347 = (v1210 * v1272.x);
-                                        v1348 = (v1210 * v1272.y);
-                                        v1349 = (v1210 * v1272.z);
+                                        v1347 = (historyScale * v1272.x);
+                                        v1348 = (historyScale * v1272.y);
+                                        v1349 = (historyScale * v1272.z);
                                         v1350 = v1344;
                                         v1351 = v1271;
                                     }
@@ -743,7 +775,6 @@ void main(uint3 group : SV_GroupID)
                                         v1621 = v1350;
                                         v1622 = v1351;
                                     } else {
-                                        uint v1354 = (v1077 << 4u);
                                         bool v1359 = (8191u == v640);
                                         bool v1374 = (v1359 != true);
                                         uint v1377 = 0u;
@@ -771,16 +802,12 @@ void main(uint3 group : SV_GroupID)
                                                     v1608 = 0.0f;
                                                     v1609 = v1382;
                                                 } else {
-                                                    precise float v1434 = records2.Load<float>((min((v1354 + 1440u), v261) + v251));
-                                                    float4 v1436 = records2.Load<float4>((min((1508u + v1354), v261) + v251));
-                                                    float2 v1444 = records2.Load<float2>((1748u + v251));
-                                                    precise float v1447 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                                     precise float v1449 = float((1u | (10u * (127u & v1411))));
                                                     precise float v1450 = float((1u | (10u * ((v1411 >> 7u) & 1023u))));
-                                                    float4 v1458 = image18.SampleLevel(filter1, float2((v1444.x * (mad(asfloat(v936), 4.0f, 4.0f) + v1449)), (v1444.y * (mad(asfloat(v1083), 4.0f, 4.0f) + v1450))), 0.0f);
-                                                    precise float v1462 = mad(v1434, mad(((0.5f + float(v1398)) * v283), 2.0f, -1.0f), v1436.y);
-                                                    precise float v1463 = mad(v1434, mad(((0.5f + float(v1396)) * v283), 2.0f, -1.0f), v1436.x);
-                                                    precise float v1464 = mad(v1436.w, mad(((0.5f + float(v1403)) * v280), 2.0f, -1.0f), v1436.z);
+                                                    float4 v1458 = image18.SampleLevel(filter1, float2((v1162.x * (mad(asfloat(v936), 4.0f, 4.0f) + v1449)), (v1162.y * (mad(asfloat(v1083), 4.0f, 4.0f) + v1450))), 0.0f);
+                                                    precise float v1462 = mad(v1158, mad(((0.5f + float(v1398)) * v283), 2.0f, -1.0f), v1150.y);
+                                                    precise float v1463 = mad(v1158, mad(((0.5f + float(v1396)) * v283), 2.0f, -1.0f), v1150.x);
+                                                    precise float v1464 = mad(v1150.w, mad(((0.5f + float(v1403)) * v280), 2.0f, -1.0f), v1150.z);
                                                     precise float v1465 = (v1462 - v919);
                                                     precise float v1466 = (v1463 - v918);
                                                     precise float v1467 = (v1464 - v917);
@@ -809,7 +836,7 @@ void main(uint3 group : SV_GroupID)
                                                     uint v1523 = select(v1511, asuint((1.0f - v1514)), asuint((v1512 * v1507)));
                                                     precise float v1526 = asfloat((v1522 ^ (0x80000000u & asuint(v1479))));
                                                     precise float v1528 = asfloat((v1523 ^ (0x80000000u & asuint(v1483))));
-                                                    float4 v1535 = image12.GatherRed(filter1, float2((v1444.x * mad(4.0f, v1526, (4.0f + v1449))), (v1444.y * mad(4.0f, v1528, (4.0f + v1450)))));
+                                                    float4 v1535 = image12.GatherRed(filter1, float2((v1162.x * mad(4.0f, v1526, (4.0f + v1449))), (v1162.y * mad(4.0f, v1528, (4.0f + v1450)))));
                                                     precise float v1541 = max(mad(v1471, v1471, mad(v1469, v1469, (v1468 * v1468))), 1.17549435e-38f);
                                                     precise float v1542 = rsqrt(v1541);
                                                     precise float v1553 = select((abs(v1535.y) >= v1475), 1.0f, 0.0f);
@@ -837,9 +864,9 @@ void main(uint3 group : SV_GroupID)
                                                     precise float v1596 = select(v1359, v1594, (v1581 * v1594));
                                                     precise float v1597 = select(and(v1374, (8190u == v640)), v1581, v1596);
                                                     precise float v1602 = select((0.200000003f > v1597), ((24.9999981f * (v1597 * v1597)) * v1597), v1597);
-                                                    v1605 = (v1447 * v1458.x);
-                                                    v1606 = (v1447 * v1458.y);
-                                                    v1607 = (v1447 * v1458.z);
+                                                    v1605 = (historyScale * v1458.x);
+                                                    v1606 = (historyScale * v1458.y);
+                                                    v1607 = (historyScale * v1458.z);
                                                     v1608 = v1602;
                                                     v1609 = v1471;
                                                 }
@@ -861,7 +888,7 @@ void main(uint3 group : SV_GroupID)
                                             v1381 = v1608;
                                             v1382 = v1609;
                                         }
-                                        v1617 = (1428u + v1354);
+                                        v1617 = (1428u + v1134);
                                         v1618 = v1605;
                                         v1619 = v1606;
                                         v1620 = v1607;
@@ -956,7 +983,7 @@ void main(uint3 group : SV_GroupID)
                         }
                         float4 v1789 = records2.Load<float4>((1588u + v251));
                         float4 v1795 = records2.Load<float4>((1668u + v251));
-                        uint v1809 = (1840u + v251);
+                        uint v1832 = records2.Load(1840u + v251);
                         uint v1811 = 0u;
                         uint v1812 = 0u;
                         uint v1813 = asuint(mad(v1789.w, v1726, v1795.x));
@@ -969,7 +996,6 @@ void main(uint3 group : SV_GroupID)
                             v1822 = asfloat(v1814);
                             uint v1838;
                             if (or((abs(v1822) >= 1.0f), or((abs(v1819) >= 1.0f), (abs(v1816) >= 1.0f)))) {
-                                uint v1832 = records2.Load(v1809);
                                 uint v1836 = select(((v1832 + 0xffffffffu) > v1812), 0xffffffffu, 0u);
                                 v1838 = v1836;
                             } else {
@@ -1005,7 +1031,6 @@ void main(uint3 group : SV_GroupID)
                         precise float v1857 = frac(v1850);
                         precise float v1859 = select((v1857 >= 1.0f), 0.99999994f, v1857);
                         bool v1864 = (v1756 < v1859);
-                        uint v1865 = records2.Load(v1809);
                         bool v1868 = and((v1755 < v1853), v840);
                         bool v1869 = and((v1754 < v1856), v840);
                         bool v1870 = and(v1864, v840);
@@ -1016,7 +1041,7 @@ void main(uint3 group : SV_GroupID)
                         precise float v1877 = (v1876 - v1859);
                         uint v1878 = (1u ^ v1871);
                         precise float v1879 = ((v1872 - v1853) * v1705);
-                        uint v1881 = (v1865 + 0xffffffffu);
+                        uint v1881 = (v1832 + 0xffffffffu);
                         uint v1885 = select(and((0.0f > mad(v1877, v1711, mad((v1874 - v1856), v1707, v1879))), v840), v1878, v1871);
                         uint v1889 = select(v1868, 1u, 0u);
                         uint v1891 = (1u ^ v1889);
@@ -1076,22 +1101,22 @@ void main(uint3 group : SV_GroupID)
                             uint v1995 = asuint(v1993.x);
                             uint v2000 = (0x0001ffffu & v1995);
                             precise float v2326, v2327, v2328, v2329;
+                            uint v2003 = (v1948 << 4u);
+                            float4 v2021 = records2.Load<float4>((min((1508u + v2003), v261) + v251));
+                            precise float v2029 = records2.Load<float>((min((1440u + v2003), v261) + v251));
+                            float2 v2051 = records2.Load<float2>((1748u + v251));
                             if (or((1u == ((v1995 >> 29u) & 1u)), (0xffffffffu == v1995))) {
                                 v2326 = 0.0f;
                                 v2327 = 0.0f;
                                 v2328 = 0.0f;
                                 v2329 = 0.0f;
                             } else {
-                                uint v2003 = (v1948 << 4u);
                                 precise float v2014 = (1.02332771f * v1711);
                                 precise float v2015 = (0.858085215f * v1707);
-                                float4 v2021 = records2.Load<float4>((min((1508u + v2003), v261) + v251));
-                                precise float v2029 = records2.Load<float>((min((1440u + v2003), v261) + v251));
                                 uint v2031 = (v2000 * 56u);
                                 uint v2036 = ((biasWords.x >> 20u) & 12u);
                                 uint2 v2038 = records4.Load2(((v2031 + 48u) + v2036));
                                 uint4 v2043 = records4.Load4(((v2031 + 32u) + v2036));
-                                float2 v2051 = records2.Load<float2>((1748u + v251));
                                 precise float v2058 = (mad(v2029, mad(((0.5f + float(v1978)) * v283), 2.0f, -1.0f), v2021.y) - v1727);
                                 precise float v2059 = (mad(v2029, mad(((0.5f + float(v1975)) * v283), 2.0f, -1.0f), v2021.x) - v1726);
                                 precise float v2062 = (mad(v2021.w, mad(((0.5f + float(v1986)) * v280), 2.0f, -1.0f), v2021.z) - v1728);
@@ -1107,7 +1132,6 @@ void main(uint3 group : SV_GroupID)
                                 precise float v2079 = abs(v2069);
                                 precise float v2081 = min(v2078, v2079);
                                 precise float v2089 = select((v2081 == 0.0f), 0.0f, (v2081 * (1.0f / (5.42101086e-20f + max(v2078, v2079)))));
-                                precise float v2094 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                 precise float v2097 = mad(mad(mad(v2089, -0.0251390971f, 0.0419038832f), v2089, 0.08817707f), v2089, -0.247333735f);
                                 precise float v2101 = mad(mad(v2097, v2089, 0.00615720171f), v2089, 0.636226535f);
                                 precise float v2102 = sqrt((1.0f - abs(v2077)));
@@ -1151,11 +1175,11 @@ void main(uint3 group : SV_GroupID)
                                 precise float v2257 = select(v2068, 0.0f, (v2065 * v2058));
                                 precise float v2261 = mad((min(abs(v2154.z), v2220) - v2237), v2253, v2237);
                                 precise float v2270 = select(v2072, 0.0f, (v2065 * v2059));
-                                precise float v2272 = (log2((v2094 * max(0.0f, mad(f16tof32((v2038.x >> 16u)), v2221, v2231)))) * 0.5f);
+                                precise float v2272 = (log2((historyScale * max(0.0f, mad(f16tof32((v2038.x >> 16u)), v2221, v2231)))) * 0.5f);
                                 precise float v2273 = mad((mad((min(abs(v2154.y), v2220) - v2243), v2253, v2243) - v2261), v2153, v2261);
                                 precise float v2284 = select((v2273 >= sqrt(v2064)), 1.0f, 0.0f);
                                 uint v2286 = select(and((0u == (4u & (v1995 >> 29u))), v840), ((v1995 >> 17u) & 4095u), 8189u);
-                                precise float v2287 = exp2((log2((v2094 * max(0.0f, mad(f16tof32(v2038.y), v2221, v2234)))) * 0.5f));
+                                precise float v2287 = exp2((log2((historyScale * max(0.0f, mad(f16tof32(v2038.y), v2221, v2234)))) * 0.5f));
                                 precise float v2288 = (v2284 * max(0.0f, mad(v2077, v1711, mad(v2270, v1707, (v2257 * v1705)))));
                                 bool v2290 = (8191u == v640);
                                 uint v2307;
@@ -1176,7 +1200,7 @@ void main(uint3 group : SV_GroupID)
                                 precise float v2315 = select(v2309, (v2288 * v2313), v2313);
                                 precise float v2317 = select(and(v2309, (8190u == v640)), v2288, v2315);
                                 precise float v2323 = select(and((0.200000003f > v2317), v840), ((24.9999981f * (v2317 * v2317)) * v2317), v2317);
-                                v2326 = exp2((log2((v2094 * max(0.0f, v2250))) * 0.5f));
+                                v2326 = exp2((log2((historyScale * max(0.0f, v2250))) * 0.5f));
                                 v2327 = exp2(v2272);
                                 v2328 = v2287;
                                 v2329 = v2323;
@@ -1189,7 +1213,6 @@ void main(uint3 group : SV_GroupID)
                                 v2708 = v2329;
                             } else {
                                 precise float v2334 = (0.858085215f * v1707);
-                                uint v2336 = (v1948 << 4u);
                                 precise float v2339 = (v2334 * v1711);
                                 precise float v2340 = mad((v1711 * v1711), 0.743124902f, -0.247708291f);
                                 precise float v2341 = (1.02332771f * v1705);
@@ -1225,17 +1248,13 @@ void main(uint3 group : SV_GroupID)
                                             v2696 = 0.0f;
                                             v2697 = 0.0f;
                                         } else {
-                                            precise float v2421 = records2.Load<float>((min((v2336 + 1440u), v261) + v251));
-                                            float4 v2423 = records2.Load<float4>((min((1508u + v2336), v261) + v251));
                                             uint v2431 = (v2404 * 56u);
                                             uint4 v2433 = records4.Load4((v2431 + v2359));
                                             uint4 v2440 = records4.Load4(((v2431 + 16u) + v2359));
-                                            float2 v2446 = records2.Load<float2>((1748u + v251));
                                             uint4 v2456 = records4.Load4(((v2431 + 32u) + v2359));
-                                            precise float v2461 = (mad(v2421, mad(((0.5f + float(v2386)) * v283), 2.0f, -1.0f), v2423.x) - v1726);
-                                            precise float v2462 = (mad(v2423.w, mad(((0.5f + float(v2393)) * v280), 2.0f, -1.0f), v2423.z) - v1728);
-                                            precise float v2470 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
-                                            precise float v2475 = (mad(v2421, mad(((0.5f + float(v2388)) * v283), 2.0f, -1.0f), v2423.y) - v1727);
+                                            precise float v2461 = (mad(v2029, mad(((0.5f + float(v2386)) * v283), 2.0f, -1.0f), v2021.x) - v1726);
+                                            precise float v2462 = (mad(v2021.w, mad(((0.5f + float(v2393)) * v280), 2.0f, -1.0f), v2021.z) - v1728);
+                                            precise float v2475 = (mad(v2029, mad(((0.5f + float(v2388)) * v283), 2.0f, -1.0f), v2021.y) - v1727);
                                             precise float v2478 = mad(f16tof32((v2433.z >> 16u)), v2341, (f16tof32((v2433.x >> 16u)) * 0.886227548f));
                                             precise float v2482 = mad(f16tof32(v2433.z), v2341, mad(f16tof32((v2433.y >> 16u)), v2343, (f16tof32(v2433.x) * 0.886227548f)));
                                             precise float v2488 = mad(f16tof32(v2440.y), v2342, mad(f16tof32(v2433.w), v2341, (f16tof32(v2433.y) * 0.886227548f)));
@@ -1268,14 +1287,14 @@ void main(uint3 group : SV_GroupID)
                                             uint2 v2570 = records4.Load2(((v2431 + 48u) + v2359));
                                             precise float v2577 = asfloat((v2566 ^ (0x80000000u & asuint(v2514))));
                                             precise float v2580 = asfloat((v2567 ^ (0x80000000u & asuint(v2518))));
-                                            precise float v2583 = (v2446.x * mad(4.0f, v2577, (4.0f + float((1u | (10u * (127u & v2401)))))));
+                                            precise float v2583 = (v2051.x * mad(4.0f, v2577, (4.0f + float((1u | (10u * (127u & v2401)))))));
                                             precise float v2584 = frac(mad(v2577, 4.0f, 3.5f));
                                             precise float v2586 = select((v2584 >= 1.0f), 0.99999994f, v2584);
                                             precise float v2591 = mad(f16tof32((v2456.x >> 16u)), v2344, mad(f16tof32((v2440.z >> 16u)), v2339, v2494));
                                             precise float v2604 = mad(f16tof32((v2456.w >> 16u)), v2346, mad(f16tof32(v2456.w), v2345, mad(f16tof32(v2456.y), v2344, v2505)));
                                             precise float v2607 = mad(f16tof32((v2456.z >> 16u)), v2345, mad(f16tof32((v2456.y >> 16u)), v2346, v2591));
-                                            float4 v2608 = image12.GatherRed(filter1, float2(v2583, (v2446.y * mad(4.0f, v2580, (4.0f + float((1u | (10u * (v2404 >> 7u)))))))));
-                                            precise float v2613 = (3.46410155f * v2421);
+                                            float4 v2608 = image12.GatherRed(filter1, float2(v2583, (v2051.y * mad(4.0f, v2580, (4.0f + float((1u | (10u * (v2404 >> 7u)))))))));
+                                            precise float v2613 = (3.46410155f * v2029);
                                             precise float v2616 = select((v2613 == 0.0f), 0.0f, (v2613 * v283));
                                             precise float v2618 = mad(f16tof32(v2570.x), v2340, mad(f16tof32(v2456.z), v2345, mad(f16tof32(v2456.x), v2344, v2508)));
                                             precise float v2628 = min(abs(v2608.x), v2616);
@@ -1283,11 +1302,11 @@ void main(uint3 group : SV_GroupID)
                                             precise float v2639 = mad((min(abs(v2608.z), v2616) - v2634), v2586, v2634);
                                             precise float v2642 = frac(mad(v2580, 4.0f, 3.5f));
                                             precise float v2644 = select((v2642 >= 1.0f), 0.99999994f, v2642);
-                                            precise float v2650 = (log2((v2470 * max(0.0f, mad(f16tof32((v2570.x >> 16u)), v2340, v2607)))) * 0.5f);
+                                            precise float v2650 = (log2((historyScale * max(0.0f, mad(f16tof32((v2570.x >> 16u)), v2340, v2607)))) * 0.5f);
                                             precise float v2651 = mad((mad((min(abs(v2608.y), v2616) - v2628), v2586, v2628) - v2639), v2644, v2639);
                                             precise float v2660 = select((v2651 >= sqrt(v2500)), 1.0f, 0.0f);
                                             uint v2661 = select((0u == (4u & (v2401 >> 29u))), ((v2401 >> 17u) & 4095u), 8189u);
-                                            precise float v2662 = exp2((log2((v2470 * max(0.0f, mad(f16tof32(v2570.y), v2340, v2604)))) * 0.5f));
+                                            precise float v2662 = exp2((log2((historyScale * max(0.0f, mad(f16tof32(v2570.y), v2340, v2604)))) * 0.5f));
                                             precise float v2663 = (v2660 * max(0.0f, mad(v2522, v1711, mad(v2524, v1707, (v2526 * v1705)))));
                                             uint v2679;
                                             if (v2364) {
@@ -1306,7 +1325,7 @@ void main(uint3 group : SV_GroupID)
                                             precise float v2685 = select(v2348, v2683, (v2663 * v2683));
                                             precise float v2686 = select(and(v2364, and((8190u == v640), v840)), v2663, v2685);
                                             precise float v2691 = select((0.200000003f > v2686), ((24.9999981f * (v2686 * v2686)) * v2686), v2686);
-                                            v2694 = exp2((log2((v2470 * max(0.0f, v2618))) * 0.5f));
+                                            v2694 = exp2((log2((historyScale * max(0.0f, v2618))) * 0.5f));
                                             v2695 = exp2(v2650);
                                             v2696 = v2662;
                                             v2697 = v2691;
@@ -1351,7 +1370,6 @@ void main(uint3 group : SV_GroupID)
                             precise float v2732 = (1.02332771f * v1705);
                             precise float v2733 = (1.02332771f * v1711);
                             float3 v2735 = records2.Load<float3>((1996u + v251));
-                            precise float v2744 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                             precise float v2746 = mad(v2735.z, v1726, v2735.x);
                             precise float v2747 = mad(v2735.z, v1727, v2735.y);
                             float4 v2748 = layers13.SampleLevel(filter2, float3(v2746, v2747, 0.0f), 0.0f);
@@ -1374,9 +1392,9 @@ void main(uint3 group : SV_GroupID)
                             precise float v2815 = mad(v2773.y, v2805, mad(v2768.w, v2801, mad(v2768.y, v2800, mad(v2763.y, v2796, v2798))));
                             precise float v2816 = mad(v2773.w, v2801, mad(v2773.z, v2805, mad(v2768.z, v2800, mad(v2763.z, v2796, v2799))));
                             precise float v2825 = (asfloat(v1787) * (1.0f - v648));
-                            precise float v2835 = mad(mad(v2825, max(0.0f, (v2744 * mad(v2778.x, v2810, v2814))), (-v2721)), v2725, v2721);
-                            precise float v2836 = mad(mad(v2825, max(0.0f, (v2744 * mad(v2778.y, v2810, v2815))), (-v2722)), v2725, v2722);
-                            precise float v2837 = mad(mad(v2825, max(0.0f, (v2744 * mad(v2778.z, v2810, v2816))), (-v2723)), v2725, v2723);
+                            precise float v2835 = mad(mad(v2825, max(0.0f, (historyScale * mad(v2778.x, v2810, v2814))), (-v2721)), v2725, v2721);
+                            precise float v2836 = mad(mad(v2825, max(0.0f, (historyScale * mad(v2778.y, v2810, v2815))), (-v2722)), v2725, v2722);
+                            precise float v2837 = mad(mad(v2825, max(0.0f, (historyScale * mad(v2778.z, v2810, v2816))), (-v2723)), v2725, v2723);
                             v2840 = v2835;
                             v2841 = v2837;
                             v2842 = v2836;
@@ -1498,15 +1516,15 @@ void main(uint3 group : SV_GroupID)
                             precise float v3068 = select(and((0.0f < v3059.x), v840), 1.0f, 0.0f);
                             precise float v3071 = select(and((0u == v3062), (1.0f > v3059.x)), 1.0f, 0.0f);
                             precise float v3267, v3268, v3269;
+                            uint v3074 = (v2912 << 4u);
+                            float4 v3090 = records2.Load<float4>((min((1428u + v3074), v261) + v251));
+                            precise float v3098 = records2.Load<float>((min((1520u + v3074), v261) + v251));
+                            float2 v3102 = records2.Load<float2>((1748u + v251));
                             if (or((1u == v3062), (0xffffffffu == v3058))) {
                                 v3267 = v3071;
                                 v3268 = 0.0f;
                                 v3269 = 0.0f;
                             } else {
-                                uint v3074 = (v2912 << 4u);
-                                float4 v3090 = records2.Load<float4>((min((1428u + v3074), v261) + v251));
-                                precise float v3098 = records2.Load<float>((min((1520u + v3074), v261) + v251));
-                                float2 v3102 = records2.Load<float2>((1748u + v251));
                                 precise float v3108 = (3.46410155f * v3090.w);
                                 precise float v3109 = (mad(v3090.w, mad(((0.5f + float(v3042)) * v283), 2.0f, -1.0f), v3090.y) - v1727);
                                 precise float v3111 = (mad(v3090.w, mad(((0.5f + float(v3040)) * v283), 2.0f, -1.0f), v3090.x) - v1726);
@@ -1581,7 +1599,6 @@ void main(uint3 group : SV_GroupID)
                                 v3524 = v3268;
                                 v3525 = v3269;
                             } else {
-                                uint v3272 = (v2912 << 4u);
                                 bool v3273 = (8191u == v640);
                                 bool v3283 = (v3273 != true);
                                 uint v3287 = 0u;
@@ -1611,13 +1628,10 @@ void main(uint3 group : SV_GroupID)
                                             v3513 = 0.0f;
                                             v3514 = 0.0f;
                                         } else {
-                                            float4 v3347 = records2.Load<float4>((min((1428u + v3272), v261) + v251));
-                                            precise float v3352 = records2.Load<float>((min((v3272 + 1520u), v261) + v251));
-                                            float2 v3355 = records2.Load<float2>((1748u + v251));
-                                            precise float v3362 = (3.46410155f * v3347.w);
-                                            precise float v3363 = (mad(v3347.w, mad(((0.5f + float(v3307)) * v283), 2.0f, -1.0f), v3347.y) - v1727);
-                                            precise float v3364 = (mad(v3347.w, mad(((0.5f + float(v3305)) * v283), 2.0f, -1.0f), v3347.x) - v1726);
-                                            precise float v3365 = (mad(v3352, mad(((0.5f + float(v3312)) * v280), 2.0f, -1.0f), v3347.z) - v1728);
+                                            precise float v3362 = (3.46410155f * v3090.w);
+                                            precise float v3363 = (mad(v3090.w, mad(((0.5f + float(v3307)) * v283), 2.0f, -1.0f), v3090.y) - v1727);
+                                            precise float v3364 = (mad(v3090.w, mad(((0.5f + float(v3305)) * v283), 2.0f, -1.0f), v3090.x) - v1726);
+                                            precise float v3365 = (mad(v3098, mad(((0.5f + float(v3312)) * v280), 2.0f, -1.0f), v3090.z) - v1728);
                                             precise float v3368 = select((v3362 == 0.0f), 0.0f, (v3362 * v283));
                                             precise float v3371 = mad(v3365, v3365, mad(v3364, v3364, (v3363 * v3363)));
                                             precise float v3372 = rsqrt(v3371);
@@ -1643,8 +1657,8 @@ void main(uint3 group : SV_GroupID)
                                             uint v3431 = select(v3415, asuint((1.0f - v3418)), asuint((v3416 * v3407)));
                                             precise float v3436 = asfloat((v3430 ^ (0x80000000u & asuint(v3380))));
                                             precise float v3438 = asfloat((v3431 ^ (0x80000000u & asuint(v3376))));
-                                            precise float v3441 = (v3355.x * mad(4.0f, v3436, (4.0f + float((1u | (10u * (127u & v3320)))))));
-                                            precise float v3442 = (v3355.y * mad(4.0f, v3438, (4.0f + float((1u | (10u * ((v3320 >> 7u) & 1023u)))))));
+                                            precise float v3441 = (v3102.x * mad(4.0f, v3436, (4.0f + float((1u | (10u * (127u & v3320)))))));
+                                            precise float v3442 = (v3102.y * mad(4.0f, v3438, (4.0f + float((1u | (10u * ((v3320 >> 7u) & 1023u)))))));
                                             float4 v3443 = image17.GatherRed(filter1, float2(v3441, v3442));
                                             precise float v3449 = min(abs(v3443.w), v3368);
                                             precise float v3455 = min(abs(v3443.x), v3368);
@@ -1868,22 +1882,21 @@ void main(uint3 group : SV_GroupID)
                                         uint v3805 = asuint(v3803.x);
                                         uint v3810 = (0x0001ffffu & v3805);
                                         precise float v4145, v4146, v4147, v4148;
+                                        uint v3813 = (v3650 << 4u);
+                                        float4 v3831 = records2.Load<float4>((min((1508u + v3813), v261) + v251));
+                                        precise float v3839 = records2.Load<float>((min((1440u + v3813), v261) + v251));
+                                        float2 v3861 = records2.Load<float2>((1748u + v251));
                                         if (or((1u == ((v3805 >> 29u) & 1u)), (0xffffffffu == v3805))) {
                                             v4145 = 0.0f;
                                             v4146 = 0.0f;
                                             v4147 = 0.0f;
                                             v4148 = 0.0f;
                                         } else {
-                                            uint v3813 = (v3650 << 4u);
                                             precise float v3823 = (-1.02332771f * v1711);
-                                            float4 v3831 = records2.Load<float4>((min((1508u + v3813), v261) + v251));
-                                            precise float v3839 = records2.Load<float>((min((1440u + v3813), v261) + v251));
                                             uint v3841 = (v3810 * 56u);
                                             uint v3846 = ((biasWords.x >> 20u) & 12u);
                                             uint2 v3848 = records4.Load2(((v3841 + 48u) + v3846));
                                             uint4 v3853 = records4.Load4(((v3841 + 32u) + v3846));
-                                            float2 v3861 = records2.Load<float2>((1748u + v251));
-                                            precise float v3867 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                             precise float v3872 = mad(v3839, mad(((0.5f + float(v3788)) * v283), 2.0f, -1.0f), v3831.y);
                                             precise float v3874 = mad(v3839, mad(((0.5f + float(v3786)) * v283), 2.0f, -1.0f), v3831.x);
                                             precise float v3875 = (v3872 - v3579);
@@ -1948,10 +1961,10 @@ void main(uint3 group : SV_GroupID)
                                             precise float v4086 = mad((v4078 - v4079), v3972, v4079);
                                             precise float v4093 = frac(mad(v3963, 4.0f, 3.5f));
                                             precise float v4095 = select((v4093 >= 1.0f), 0.99999994f, v4093);
-                                            precise float v4098 = (log2((v3867 * max(0.0f, mad(f16tof32((v3848.x >> 16u)), v4044, v4049)))) * 0.5f);
+                                            precise float v4098 = (log2((historyScale * max(0.0f, mad(f16tof32((v3848.x >> 16u)), v4044, v4049)))) * 0.5f);
                                             precise float v4099 = mad((v4051 * v3882), v3578, mad((-v1707), (v4051 * v3879), (v3692 * (v4051 * v3878))));
                                             precise float v4105 = max(0.00100000005f, mad((mad(v3972, (v4075 - v4076), v4076) - v4086), v4095, v4086));
-                                            precise float v4106 = exp2((log2((v3867 * max(0.0f, mad(f16tof32(v3848.y), v4044, v4054)))) * 0.5f));
+                                            precise float v4106 = exp2((log2((historyScale * max(0.0f, mad(f16tof32(v3848.y), v4044, v4054)))) * 0.5f));
                                             precise float v4107 = (v4105 * max(0.0f, v4099));
                                             bool v4109 = (8191u == v3649);
                                             uint v4126;
@@ -1972,7 +1985,7 @@ void main(uint3 group : SV_GroupID)
                                             precise float v4134 = select(v4128, (v4107 * v4132), v4132);
                                             precise float v4136 = select(and(v4128, (8190u == v3649)), v4107, v4134);
                                             precise float v4142 = select(and((0.200000003f > v4136), v840), ((24.9999981f * (v4136 * v4136)) * v4136), v4136);
-                                            v4145 = exp2((log2((v3867 * max(0.0f, v4070))) * 0.5f));
+                                            v4145 = exp2((log2((historyScale * max(0.0f, v4070))) * 0.5f));
                                             v4146 = exp2(v4098);
                                             v4147 = v4106;
                                             v4148 = v4142;
@@ -1984,7 +1997,6 @@ void main(uint3 group : SV_GroupID)
                                             v4535 = v4147;
                                             v4536 = v4148;
                                         } else {
-                                            uint v4155 = (v3650 << 4u);
                                             precise float v4160 = ((-0.858085215f * v1705) * v3578);
                                             precise float v4161 = (-1.02332771f * v1705);
                                             precise float v4162 = (-1.02332771f * v1711);
@@ -2020,18 +2032,14 @@ void main(uint3 group : SV_GroupID)
                                                         v4524 = 0.0f;
                                                         v4525 = 0.0f;
                                                     } else {
-                                                        precise float v4245 = records2.Load<float>((min((v4155 + 1440u), v261) + v251));
-                                                        float4 v4247 = records2.Load<float4>((min((1508u + v4155), v261) + v251));
                                                         uint v4254 = (v4226 * 56u);
                                                         uint4 v4256 = records4.Load4((v4254 + v4180));
                                                         uint4 v4263 = records4.Load4(((v4254 + 16u) + v4180));
-                                                        float2 v4271 = records2.Load<float2>((1748u + v251));
-                                                        precise float v4274 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                                         uint4 v4279 = records4.Load4(((v4254 + 32u) + v4180));
                                                         uint2 v4286 = records4.Load2(((v4254 + 48u) + v4180));
-                                                        precise float v4293 = mad(v4245, mad(((0.5f + float(v4210)) * v283), 2.0f, -1.0f), v4247.y);
-                                                        precise float v4294 = mad(v4245, mad(((0.5f + float(v4208)) * v283), 2.0f, -1.0f), v4247.x);
-                                                        precise float v4295 = mad(v4247.w, mad(((0.5f + float(v4215)) * v280), 2.0f, -1.0f), v4247.z);
+                                                        precise float v4293 = mad(v3839, mad(((0.5f + float(v4210)) * v283), 2.0f, -1.0f), v3831.y);
+                                                        precise float v4294 = mad(v3839, mad(((0.5f + float(v4208)) * v283), 2.0f, -1.0f), v3831.x);
+                                                        precise float v4295 = mad(v3831.w, mad(((0.5f + float(v4215)) * v280), 2.0f, -1.0f), v3831.z);
                                                         precise float v4301 = (v4293 - v3579);
                                                         precise float v4302 = (v4294 - v3577);
                                                         precise float v4303 = (v4295 - v3580);
@@ -2062,7 +2070,7 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v4395 = select((v4303 == 0.0f), 0.0f, (v4303 * v4338));
                                                         bool v4406 = (-0.0f < v4395);
                                                         precise float v4409 = select((v4379 == 0.0f), 0.0f, (v4379 * (1.0f / (5.42101086e-20f + max(v4374, v4375)))));
-                                                        precise float v4412 = (log2((v4274 * max(0.0f, mad(f16tof32((v4286.x >> 16u)), v4166, v4372)))) * 0.5f);
+                                                        precise float v4412 = (log2((historyScale * max(0.0f, mad(f16tof32((v4286.x >> 16u)), v4166, v4372)))) * 0.5f);
                                                         precise float v4417 = sqrt((1.0f - abs(v4395)));
                                                         precise float v4424 = mad(mad(mad(v4409, -0.0251390971f, 0.0419038832f), v4409, 0.08817707f), v4409, -0.247333735f);
                                                         precise float v4427 = mad((v4384 * v4341), v3578, mad((-v1707), (v4384 * v4322), (v3692 * (v4384 * v4313))));
@@ -2074,10 +2082,10 @@ void main(uint3 group : SV_GroupID)
                                                         uint v4445 = select(v4406, asuint((1.0f - v4436)), asuint((v4434 * v4417)));
                                                         precise float v4448 = asfloat((v4444 ^ (0x80000000u & asuint(v4360))));
                                                         precise float v4451 = asfloat((v4445 ^ (0x80000000u & asuint(v4364))));
-                                                        precise float v4454 = (v4271.x * mad(4.0f, v4448, (4.0f + float((1u | (10u * (127u & v4223)))))));
+                                                        precise float v4454 = (v3861.x * mad(4.0f, v4448, (4.0f + float((1u | (10u * (127u & v4223)))))));
                                                         precise float v4455 = frac(mad(v4448, 4.0f, 3.5f));
                                                         precise float v4457 = select((v4455 >= 1.0f), 0.99999994f, v4455);
-                                                        float4 v4459 = image12.GatherRed(filter1, float2(v4454, (v4271.y * mad(4.0f, v4451, (4.0f + float((1u | (10u * (v4226 >> 7u)))))))));
+                                                        float4 v4459 = image12.GatherRed(filter1, float2(v4454, (v3861.y * mad(4.0f, v4451, (4.0f + float((1u | (10u * (v4226 >> 7u)))))))));
                                                         precise float v4470 = select((abs(v4459.y) >= v4351), 1.0f, 0.0f);
                                                         precise float v4471 = select((abs(v4459.x) >= v4351), 1.0f, 0.0f);
                                                         precise float v4477 = select((abs(v4459.z) >= v4351), 1.0f, 0.0f);
@@ -2087,7 +2095,7 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v4482 = frac(mad(v4451, 4.0f, 3.5f));
                                                         precise float v4484 = select((v4482 >= 1.0f), 0.99999994f, v4482);
                                                         precise float v4489 = max(0.00100000005f, mad((mad(v4457, (v4470 - v4471), v4471) - v4481), v4484, v4481));
-                                                        precise float v4490 = exp2((log2((v4274 * max(0.0f, mad(f16tof32(v4286.y), v4166, v4382)))) * 0.5f));
+                                                        precise float v4490 = exp2((log2((historyScale * max(0.0f, mad(f16tof32(v4286.y), v4166, v4382)))) * 0.5f));
                                                         precise float v4491 = (v4489 * max(0.0f, v4427));
                                                         uint v4507;
                                                         if (v4186) {
@@ -2106,7 +2114,7 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v4513 = select(v4169, v4511, (v4491 * v4511));
                                                         precise float v4514 = select(and(v4186, and((8190u == v3649), v840)), v4491, v4513);
                                                         precise float v4519 = select((0.200000003f > v4514), ((24.9999981f * (v4514 * v4514)) * v4514), v4514);
-                                                        v4522 = exp2((log2((v4274 * max(0.0f, v4387))) * 0.5f));
+                                                        v4522 = exp2((log2((historyScale * max(0.0f, v4387))) * 0.5f));
                                                         v4523 = exp2(v4412);
                                                         v4524 = v4490;
                                                         v4525 = v4519;
@@ -2151,7 +2159,6 @@ void main(uint3 group : SV_GroupID)
                                         precise float v4562 = (-1.02332771f * v1705);
                                         precise float v4563 = (-1.02332771f * v1711);
                                         float3 v4565 = records2.Load<float3>((1996u + v251));
-                                        precise float v4574 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                         precise float v4576 = mad(v4565.z, v754, v4565.x);
                                         precise float v4577 = mad(v4565.z, v755, v4565.y);
                                         float4 v4578 = layers13.SampleLevel(filter2, float3(v4576, v4577, 0.0f), 0.0f);
@@ -2172,9 +2179,9 @@ void main(uint3 group : SV_GroupID)
                                         precise float v4646 = mad(v4603.y, v4636, mad(v4598.w, v4632, mad(v4598.y, v4631, mad(v4593.y, v4625, v4628))));
                                         precise float v4647 = mad(v4603.w, v4632, mad(v4603.z, v4636, mad(v4598.z, v4631, mad(v4593.z, v4625, v4629))));
                                         precise float v4648 = mad(v4603.x, v4636, mad(v4598.x, v4631, mad(v4593.w, v4632, mad(v4593.x, v4625, v4627))));
-                                        precise float v4664 = mad(mad(v3549, max(0.0f, (v4574 * mad(v4608.y, v4645, v4646))), (-v4550)), v4553, v4550);
-                                        precise float v4665 = mad(mad(v3549, max(0.0f, (v4574 * mad(v4608.x, v4645, v4648))), (-v4549)), v4553, v4549);
-                                        precise float v4666 = mad(mad(v3549, max(0.0f, (v4574 * mad(v4608.z, v4645, v4647))), (-v4551)), v4553, v4551);
+                                        precise float v4664 = mad(mad(v3549, max(0.0f, (historyScale * mad(v4608.y, v4645, v4646))), (-v4550)), v4553, v4550);
+                                        precise float v4665 = mad(mad(v3549, max(0.0f, (historyScale * mad(v4608.x, v4645, v4648))), (-v4549)), v4553, v4549);
+                                        precise float v4666 = mad(mad(v3549, max(0.0f, (historyScale * mad(v4608.z, v4645, v4647))), (-v4551)), v4553, v4551);
                                         v4669 = v4665;
                                         v4670 = v4664;
                                         v4671 = v4666;
@@ -2295,15 +2302,15 @@ void main(uint3 group : SV_GroupID)
                                         precise float v4900 = select((0.0f < v4892.x), 1.0f, 0.0f);
                                         precise float v4903 = select(and((0u == v4895), (1.0f > v4892.x)), 1.0f, 0.0f);
                                         precise float v5105, v5106, v5107;
+                                        uint v4906 = (v4746 << 4u);
+                                        float4 v4922 = records2.Load<float4>((min((1428u + v4906), v261) + v251));
+                                        precise float v4930 = records2.Load<float>((min((1520u + v4906), v261) + v251));
+                                        float2 v4934 = records2.Load<float2>((1748u + v251));
                                         if (or((1u == v4895), (0xffffffffu == v4891))) {
                                             v5105 = v4903;
                                             v5106 = 0.0f;
                                             v5107 = 0.0f;
                                         } else {
-                                            uint v4906 = (v4746 << 4u);
-                                            float4 v4922 = records2.Load<float4>((min((1428u + v4906), v261) + v251));
-                                            precise float v4930 = records2.Load<float>((min((1520u + v4906), v261) + v251));
-                                            float2 v4934 = records2.Load<float2>((1748u + v251));
                                             precise float v4937 = mad(v4922.w, mad(((0.5f + float(v4875)) * v283), 2.0f, -1.0f), v4922.y);
                                             precise float v4939 = mad(v4922.w, mad(((0.5f + float(v4873)) * v283), 2.0f, -1.0f), v4922.x);
                                             precise float v4940 = (v4937 - v3579);
@@ -2383,7 +2390,6 @@ void main(uint3 group : SV_GroupID)
                                             v5368 = v5106;
                                             v5369 = v5107;
                                         } else {
-                                            uint v5110 = (v4746 << 4u);
                                             bool v5111 = (8191u == v3649);
                                             bool v5121 = (v5111 != true);
                                             uint v5125 = 0u;
@@ -2413,12 +2419,9 @@ void main(uint3 group : SV_GroupID)
                                                         v5357 = 0.0f;
                                                         v5358 = 0.0f;
                                                     } else {
-                                                        float4 v5185 = records2.Load<float4>((min((1428u + v5110), v261) + v251));
-                                                        precise float v5190 = records2.Load<float>((min((v5110 + 1520u), v261) + v251));
-                                                        float2 v5193 = records2.Load<float2>((1748u + v251));
-                                                        precise float v5197 = mad(v5185.w, mad(((0.5f + float(v5145)) * v283), 2.0f, -1.0f), v5185.y);
-                                                        precise float v5198 = mad(v5185.w, mad(((0.5f + float(v5143)) * v283), 2.0f, -1.0f), v5185.x);
-                                                        precise float v5199 = mad(v5190, mad(((0.5f + float(v5150)) * v280), 2.0f, -1.0f), v5185.z);
+                                                        precise float v5197 = mad(v4922.w, mad(((0.5f + float(v5145)) * v283), 2.0f, -1.0f), v4922.y);
+                                                        precise float v5198 = mad(v4922.w, mad(((0.5f + float(v5143)) * v283), 2.0f, -1.0f), v4922.x);
+                                                        precise float v5199 = mad(v4930, mad(((0.5f + float(v5150)) * v280), 2.0f, -1.0f), v4922.z);
                                                         precise float v5200 = (v5197 - v3579);
                                                         precise float v5201 = (v5198 - v3577);
                                                         precise float v5202 = (v5199 - v3580);
@@ -2447,8 +2450,8 @@ void main(uint3 group : SV_GroupID)
                                                         uint v5266 = select(v5250, asuint((1.0f - v5253)), asuint((v5251 * v5242)));
                                                         precise float v5271 = asfloat((v5265 ^ (0x80000000u & asuint(v5218))));
                                                         precise float v5273 = asfloat((v5266 ^ (0x80000000u & asuint(v5214))));
-                                                        precise float v5275 = (v5193.x * mad(4.0f, v5271, (4.0f + float((1u | (10u * (127u & v5158)))))));
-                                                        precise float v5276 = (v5193.y * mad(4.0f, v5273, (4.0f + float((1u | (10u * ((v5158 >> 7u) & 1023u)))))));
+                                                        precise float v5275 = (v4934.x * mad(4.0f, v5271, (4.0f + float((1u | (10u * (127u & v5158)))))));
+                                                        precise float v5276 = (v4934.y * mad(4.0f, v5273, (4.0f + float((1u | (10u * ((v5158 >> 7u) & 1023u)))))));
                                                         float4 v5279 = image17.GatherRed(filter1, float2(v5275, v5276));
                                                         precise float v5286 = max(mad(v5206, v5206, mad(v5204, v5204, (v5203 * v5203))), 1.17549435e-38f);
                                                         precise float v5287 = rsqrt(v5286);
@@ -3067,6 +3070,7 @@ void main(uint3 group : SV_GroupID)
                                 precise float v6604 = v6576;
                                 precise float v6605 = v6577;
                                 precise float v8676, v8677, v8678;
+                                precise float invLightScale = 1.0f / max(9.99999975e-05f, v6592);
                                 [loop] while (true) {
                                     uint v6624;
                                     if (v6602 == 0u) {
@@ -3136,6 +3140,8 @@ void main(uint3 group : SV_GroupID)
                                                 precise float v6716 = mad(v6703, v6702, (-(v6706 * v6699)));
                                                 precise float v6717 = (v6701 * v6673);
                                                 precise float v6718 = (v6701 * v6675);
+                                                // Only the separately clamped +24 load aliases +16 at the ceiling.
+                                                uint lightFlags = v6655 == 0x7fffffc0u ? v6656.x : v6656.z;
                                                 precise float v7251;
                                                 if ((v6656.z & 0x00020000u) != 0u) {
                                                     v7251 = 0.0f;
@@ -3144,129 +3150,18 @@ void main(uint3 group : SV_GroupID)
                                                     if (((v6723.y >> 24u) & 1u) != 0u) {
                                                         v7251 = 0.0f;
                                                     } else {
-                                                        float4 v6738 = records0.Load<float4>((min((v6643 | 192u), v6659) + v6646));
-                                                        float4 v6745 = records0.Load<float4>((min((v6643 | 224u), v6659) + v6646));
-                                                        float4 v6752 = records0.Load<float4>((min((v6643 | 256u), v6659) + v6646));
-                                                        float4 v6759 = records0.Load<float4>((min((v6643 | 288u), v6659) + v6646));
-                                                        float4 v6766 = records0.Load<float4>((min((v6643 | 320u), v6659) + v6646));
-                                                        float4 v6773 = records0.Load<float4>((min((v6643 | 352u), v6659) + v6646));
-                                                        float4 v6780 = records0.Load<float4>((min((v6643 | 384u), v6659) + v6646));
-                                                        bool v6785 = (v6589 != true);
-                                                        precise float v6920;
-                                                        if (v6785) {
-                                                            v6920 = 0.0f;
-                                                        } else {
-                                                            uint v6789 = min(((v6643 + 24u) + v6646), 0x7fffffc0u);
-                                                            uint v6790 = records0.Load(v6789);
-                                                            precise float v6795 = select(and((((v6790 >> 20u) & 1u) == 1u), v840), v648, 1.0f);
-                                                            precise float v6800 = select(and((((v6790 >> 21u) & 1u) == 1u), v840), (v6795 * v6590), v6795);
-                                                            precise float v6905;
-                                                            if ((v6790 & 0x01000000u) != 0u) {
-                                                                uint v6808 = records0.Load(min(((v6643 + 60u) + v6646), 0x7fffffc0u));
-                                                                precise float v6895;
-                                                                if (v6808 > 0x00ffffffu) {
-                                                                    uint v6813 = (v6808 >> 24u);
-                                                                    float4 v6818 = records0.Load<float4>(min(((v6643 + 160u) + v6646), 0x7fffffc0u));
-                                                                    precise float v6823 = (-v6673);
-                                                                    precise float v6825 = (-v6674);
-                                                                    precise float v6827 = (-v6675);
-                                                                    precise float v6830 = saturate((mad(v6827, v6818.z, mad(v6825, v6818.x, (v6823 * v6818.y))) + v6818.w));
-                                                                    precise float v6831 = (v6830 * v6830);
-                                                                    if (v6813 > 1u) {
-                                                                        uint v6835 = 0u;
-                                                                        uint v6836 = 1u;
-                                                                        precise float v6837 = v6831;
-                                                                        precise float v6889;
-                                                                        [loop] while (true) {
-                                                                            bool v6838 = (v6836 == 6u);
-                                                                            bool v6840 = WaveActiveAnyTrue((v6838 != true));
-                                                                            precise float v6872, v6873, v6874, v6875;
-                                                                            if (v6840) {
-                                                                                bool v6842 = (v6836 == 1u);
-                                                                                precise float v6843 = select(v6842, v6738.x, v6818.x);
-                                                                                precise float v6844 = select(v6842, v6738.w, v6818.w);
-                                                                                precise float v6845 = select(v6842, v6738.z, v6818.z);
-                                                                                precise float v6846 = select(v6842, v6738.y, v6818.y);
-                                                                                bool v6847 = (v6836 == 2u);
-                                                                                precise float v6848 = select(v6847, v6745.x, v6843);
-                                                                                precise float v6849 = select(v6847, v6745.w, v6844);
-                                                                                precise float v6850 = select(v6847, v6745.z, v6845);
-                                                                                precise float v6851 = select(v6847, v6745.y, v6846);
-                                                                                bool v6852 = (v6836 == 3u);
-                                                                                precise float v6853 = select(v6852, v6752.x, v6848);
-                                                                                precise float v6854 = select(v6852, v6752.w, v6849);
-                                                                                precise float v6855 = select(v6852, v6752.z, v6850);
-                                                                                precise float v6856 = select(v6852, v6752.y, v6851);
-                                                                                bool v6857 = (v6836 == 4u);
-                                                                                precise float v6858 = select(v6857, v6759.x, v6853);
-                                                                                precise float v6859 = select(v6857, v6759.w, v6854);
-                                                                                precise float v6860 = select(v6857, v6759.z, v6855);
-                                                                                precise float v6861 = select(v6857, v6759.y, v6856);
-                                                                                bool v6862 = (v6836 == 5u);
-                                                                                precise float v6863 = select(v6862, v6766.x, v6858);
-                                                                                precise float v6864 = select(v6862, v6766.w, v6859);
-                                                                                precise float v6865 = select(v6862, v6766.z, v6860);
-                                                                                precise float v6866 = select(v6862, v6766.y, v6861);
-                                                                                precise float v6867 = select(v6838, v6773.x, v6863);
-                                                                                precise float v6868 = select(v6838, v6773.w, v6864);
-                                                                                precise float v6869 = select(v6838, v6773.z, v6865);
-                                                                                precise float v6870 = select(v6838, v6773.y, v6866);
-                                                                                v6872 = v6867;
-                                                                                v6873 = v6868;
-                                                                                v6874 = v6869;
-                                                                                v6875 = v6870;
-                                                                            } else {
-                                                                                v6872 = v6773.x;
-                                                                                v6873 = v6773.w;
-                                                                                v6874 = v6773.z;
-                                                                                v6875 = v6773.y;
-                                                                            }
-                                                                            bool v6876 = (v6836 == 7u);
-                                                                            precise float v6877 = select(v6876, v6780.y, v6875);
-                                                                            precise float v6878 = select(v6876, v6780.x, v6872);
-                                                                            precise float v6880 = select(v6876, v6780.z, v6874);
-                                                                            precise float v6881 = select(v6876, v6780.w, v6873);
-                                                                            uint v6882 = (v6836 + 1u);
-                                                                            precise float v6887 = saturate((mad(v6827, v6880, mad(v6825, v6878, (v6823 * v6877))) + v6881));
-                                                                            v6889 = ((v6887 * v6887) * v6837);
-                                                                            uint v6890 = (v6835 + 1u);
-                                                                            if (or((v6882 >= v6813), (v6890 >= 4096u))) {
-                                                                                break;
-                                                                            }
-                                                                            v6835 = v6890;
-                                                                            v6836 = v6882;
-                                                                            v6837 = v6889;
-                                                                        }
-                                                                        v6895 = v6889;
-                                                                    } else {
-                                                                        v6895 = v6831;
-                                                                    }
-                                                                } else {
-                                                                    v6895 = 1.0f;
-                                                                }
-                                                                uint v6897 = records0.Load(v6789);
-                                                                precise float v6902 = select(and((((v6897 >> 27u) & 1u) == 1u), v840), (1.0f - v6895), v6895);
-                                                                v6905 = (v6902 * v6800);
-                                                            } else {
-                                                                v6905 = v6800;
-                                                            }
-                                                            uint v6907 = records0.Load(v6655);
-                                                            precise float v6917 = ((f16tof32((32736u & (v6907 >> 17u))) * v6905) * saturate(((1.0f / max(9.99999975e-05f, v6592)) * f16tof32(v6662.w))));
-                                                            v6920 = v6917;
-                                                        }
-                                                        uint v6921 = (v6723.x >> 16u);
-                                                        precise float v7247;
-                                                        if (and(v6589, v840)) {
-                                                            v7247 = v6920;
-                                                        } else {
+                                                        // Resolve the winning path before evaluating its mask. The
+                                                        // initial result survives only for the matching 8190 path.
+                                                        bool enabled = true;
+                                                        bool applyFlags = v840;
+                                                        if (!and(v6589, v840)) {
+                                                            uint v6921 = (v6723.x >> 16u);
                                                             bool v6925 = (v6921 != v640);
                                                             bool v6928 = (v645 != true);
                                                             bool v6930 = and((v6921 != 8189u), and((v6921 != 8191u), (v6921 != 0u)));
                                                             bool v6932 = and(or(v6930, v645), v6925);
-                                                            precise float v7105;
                                                             if (v6932) {
-                                                                uint v6935 = records0.Load(v6655);
-                                                                uint v6939 = ((v6935 >> 9u) & 511u);
+                                                                uint v6939 = ((v6656.x >> 9u) & 511u);
                                                                 uint v6965;
                                                                 if (or((511u == v6939), (((v6723.y >> 25u) & 1u) != 0u))) {
                                                                     v6965 = 0u;
@@ -3280,226 +3175,34 @@ void main(uint3 group : SV_GroupID)
                                                                         v6965 = v6961;
                                                                     }
                                                                 }
-                                                                if (0xffffffffu != v6965) {
-                                                                    v7105 = 0.0f;
-                                                                } else {
-                                                                    uint v6970 = min(((v6643 + 24u) + v6646), 0x7fffffc0u);
-                                                                    uint v6971 = records0.Load(v6970);
-                                                                    bool v6977 = select(v6589, and(v834, and(v645, v1701)), v645);
-                                                                    bool v6978 = select(v6930, v6785, v6977);
-                                                                    precise float v6980 = select(and((((v6971 >> 20u) & 1u) == 1u), v6978), v648, 1.0f);
-                                                                    precise float v6987 = select(and((((v6971 >> 21u) & 1u) == 1u), v6978), (v6980 * v6590), v6980);
-                                                                    precise float v7090;
-                                                                    if ((v6971 & 0x01000000u) != 0u) {
-                                                                        uint v6993 = records0.Load(min(((v6643 + 60u) + v6646), 0x7fffffc0u));
-                                                                        precise float v7080;
-                                                                        if (v6993 > 0x00ffffffu) {
-                                                                            uint v6998 = (v6993 >> 24u);
-                                                                            float4 v7003 = records0.Load<float4>(min(((v6643 + 160u) + v6646), 0x7fffffc0u));
-                                                                            precise float v7008 = (-v6673);
-                                                                            precise float v7010 = (-v6674);
-                                                                            precise float v7012 = (-v6675);
-                                                                            precise float v7015 = saturate((mad(v7012, v7003.z, mad(v7010, v7003.x, (v7008 * v7003.y))) + v7003.w));
-                                                                            precise float v7016 = (v7015 * v7015);
-                                                                            if (v6998 > 1u) {
-                                                                                uint v7020 = 0u;
-                                                                                uint v7021 = 1u;
-                                                                                precise float v7022 = v7016;
-                                                                                precise float v7074;
-                                                                                [loop] while (true) {
-                                                                                    bool v7023 = (v7021 == 6u);
-                                                                                    bool v7025 = WaveActiveAnyTrue((v7023 != true));
-                                                                                    precise float v7057, v7058, v7059, v7060;
-                                                                                    if (v7025) {
-                                                                                        bool v7027 = (v7021 == 1u);
-                                                                                        precise float v7028 = select(v7027, v6738.x, v7003.x);
-                                                                                        precise float v7029 = select(v7027, v6738.w, v7003.w);
-                                                                                        precise float v7030 = select(v7027, v6738.z, v7003.z);
-                                                                                        precise float v7031 = select(v7027, v6738.y, v7003.y);
-                                                                                        bool v7032 = (v7021 == 2u);
-                                                                                        precise float v7033 = select(v7032, v6745.x, v7028);
-                                                                                        precise float v7034 = select(v7032, v6745.w, v7029);
-                                                                                        precise float v7035 = select(v7032, v6745.z, v7030);
-                                                                                        precise float v7036 = select(v7032, v6745.y, v7031);
-                                                                                        bool v7037 = (v7021 == 3u);
-                                                                                        precise float v7038 = select(v7037, v6752.x, v7033);
-                                                                                        precise float v7039 = select(v7037, v6752.w, v7034);
-                                                                                        precise float v7040 = select(v7037, v6752.z, v7035);
-                                                                                        precise float v7041 = select(v7037, v6752.y, v7036);
-                                                                                        bool v7042 = (v7021 == 4u);
-                                                                                        precise float v7043 = select(v7042, v6759.x, v7038);
-                                                                                        precise float v7044 = select(v7042, v6759.w, v7039);
-                                                                                        precise float v7045 = select(v7042, v6759.z, v7040);
-                                                                                        precise float v7046 = select(v7042, v6759.y, v7041);
-                                                                                        bool v7047 = (v7021 == 5u);
-                                                                                        precise float v7048 = select(v7047, v6766.x, v7043);
-                                                                                        precise float v7049 = select(v7047, v6766.w, v7044);
-                                                                                        precise float v7050 = select(v7047, v6766.z, v7045);
-                                                                                        precise float v7051 = select(v7047, v6766.y, v7046);
-                                                                                        precise float v7052 = select(v7023, v6773.x, v7048);
-                                                                                        precise float v7053 = select(v7023, v6773.w, v7049);
-                                                                                        precise float v7054 = select(v7023, v6773.z, v7050);
-                                                                                        precise float v7055 = select(v7023, v6773.y, v7051);
-                                                                                        v7057 = v7052;
-                                                                                        v7058 = v7053;
-                                                                                        v7059 = v7054;
-                                                                                        v7060 = v7055;
-                                                                                    } else {
-                                                                                        v7057 = v6773.x;
-                                                                                        v7058 = v6773.w;
-                                                                                        v7059 = v6773.z;
-                                                                                        v7060 = v6773.y;
-                                                                                    }
-                                                                                    bool v7061 = (v7021 == 7u);
-                                                                                    precise float v7062 = select(v7061, v6780.y, v7060);
-                                                                                    precise float v7063 = select(v7061, v6780.x, v7057);
-                                                                                    precise float v7065 = select(v7061, v6780.z, v7059);
-                                                                                    precise float v7066 = select(v7061, v6780.w, v7058);
-                                                                                    uint v7067 = (v7021 + 1u);
-                                                                                    precise float v7072 = saturate((mad(v7012, v7065, mad(v7010, v7063, (v7008 * v7062))) + v7066));
-                                                                                    v7074 = ((v7072 * v7072) * v7022);
-                                                                                    uint v7075 = (v7020 + 1u);
-                                                                                    if (or((v7067 >= v6998), (v7075 >= 4096u))) {
-                                                                                        break;
-                                                                                    }
-                                                                                    v7020 = v7075;
-                                                                                    v7021 = v7067;
-                                                                                    v7022 = v7074;
-                                                                                }
-                                                                                v7080 = v7074;
-                                                                            } else {
-                                                                                v7080 = v7016;
-                                                                            }
-                                                                        } else {
-                                                                            v7080 = 1.0f;
-                                                                        }
-                                                                        uint v7082 = records0.Load(v6970);
-                                                                        precise float v7087 = select(and((((v7082 >> 27u) & 1u) == 1u), v6978), (1.0f - v7080), v7080);
-                                                                        v7090 = (v7087 * v6987);
-                                                                    } else {
-                                                                        v7090 = v6987;
-                                                                    }
-                                                                    uint v7092 = records0.Load(v6655);
-                                                                    precise float v7102 = ((f16tof32((32736u & (v7092 >> 17u))) * v7090) * saturate(((1.0f / max(9.99999975e-05f, v6592)) * f16tof32(v6662.w))));
-                                                                    v7105 = v7102;
-                                                                }
+                                                                enabled = (v6965 == 0xffffffffu);
+                                                                bool v6977 = select(v6589, and(v834, and(v645, v1701)), v645);
+                                                                applyFlags = select(v6930, !v6589, v6977);
                                                             } else {
-                                                                v7105 = v6920;
-                                                            }
-                                                            if (v6932) {
-                                                                v7247 = v7105;
-                                                            } else {
-                                                                uint v7109 = min(((v6643 + 24u) + v6646), 0x7fffffc0u);
-                                                                uint v7110 = records0.Load(v7109);
                                                                 bool v7115 = select(v6589, and(v834, v6928), v6928);
-                                                                bool v7116 = select(v6925, v7115, v6785);
-                                                                bool v7119 = select(v6930, (or(v6925, v6589) != true), v7116);
-                                                                precise float v7121 = select(and((((v7110 >> 20u) & 1u) == 1u), v7119), v648, 1.0f);
-                                                                precise float v7128 = select(and((((v7110 >> 21u) & 1u) == 1u), v7119), (v7121 * v6590), v7121);
-                                                                precise float v7231;
-                                                                if ((v7110 & 0x01000000u) != 0u) {
-                                                                    uint v7134 = records0.Load(min(((v6643 + 60u) + v6646), 0x7fffffc0u));
-                                                                    precise float v7221;
-                                                                    if (v7134 > 0x00ffffffu) {
-                                                                        uint v7139 = (v7134 >> 24u);
-                                                                        float4 v7144 = records0.Load<float4>(min(((v6643 + 160u) + v6646), 0x7fffffc0u));
-                                                                        precise float v7149 = (-v6673);
-                                                                        precise float v7151 = (-v6674);
-                                                                        precise float v7153 = (-v6675);
-                                                                        precise float v7156 = saturate((mad(v7153, v7144.z, mad(v7151, v7144.x, (v7149 * v7144.y))) + v7144.w));
-                                                                        precise float v7157 = (v7156 * v7156);
-                                                                        if (v7139 > 1u) {
-                                                                            uint v7161 = 0u;
-                                                                            uint v7162 = 1u;
-                                                                            precise float v7163 = v7157;
-                                                                            precise float v7215;
-                                                                            [loop] while (true) {
-                                                                                bool v7164 = (v7162 == 6u);
-                                                                                bool v7166 = WaveActiveAnyTrue((v7164 != true));
-                                                                                precise float v7198, v7199, v7200, v7201;
-                                                                                if (v7166) {
-                                                                                    bool v7168 = (v7162 == 1u);
-                                                                                    precise float v7169 = select(v7168, v6738.x, v7144.x);
-                                                                                    precise float v7170 = select(v7168, v6738.w, v7144.w);
-                                                                                    precise float v7171 = select(v7168, v6738.z, v7144.z);
-                                                                                    precise float v7172 = select(v7168, v6738.y, v7144.y);
-                                                                                    bool v7173 = (v7162 == 2u);
-                                                                                    precise float v7174 = select(v7173, v6745.x, v7169);
-                                                                                    precise float v7175 = select(v7173, v6745.w, v7170);
-                                                                                    precise float v7176 = select(v7173, v6745.z, v7171);
-                                                                                    precise float v7177 = select(v7173, v6745.y, v7172);
-                                                                                    bool v7178 = (v7162 == 3u);
-                                                                                    precise float v7179 = select(v7178, v6752.x, v7174);
-                                                                                    precise float v7180 = select(v7178, v6752.w, v7175);
-                                                                                    precise float v7181 = select(v7178, v6752.z, v7176);
-                                                                                    precise float v7182 = select(v7178, v6752.y, v7177);
-                                                                                    bool v7183 = (v7162 == 4u);
-                                                                                    precise float v7184 = select(v7183, v6759.x, v7179);
-                                                                                    precise float v7185 = select(v7183, v6759.w, v7180);
-                                                                                    precise float v7186 = select(v7183, v6759.z, v7181);
-                                                                                    precise float v7187 = select(v7183, v6759.y, v7182);
-                                                                                    bool v7188 = (v7162 == 5u);
-                                                                                    precise float v7189 = select(v7188, v6766.x, v7184);
-                                                                                    precise float v7190 = select(v7188, v6766.w, v7185);
-                                                                                    precise float v7191 = select(v7188, v6766.z, v7186);
-                                                                                    precise float v7192 = select(v7188, v6766.y, v7187);
-                                                                                    precise float v7193 = select(v7164, v6773.x, v7189);
-                                                                                    precise float v7194 = select(v7164, v6773.w, v7190);
-                                                                                    precise float v7195 = select(v7164, v6773.z, v7191);
-                                                                                    precise float v7196 = select(v7164, v6773.y, v7192);
-                                                                                    v7198 = v7193;
-                                                                                    v7199 = v7194;
-                                                                                    v7200 = v7195;
-                                                                                    v7201 = v7196;
-                                                                                } else {
-                                                                                    v7198 = v6773.x;
-                                                                                    v7199 = v6773.w;
-                                                                                    v7200 = v6773.z;
-                                                                                    v7201 = v6773.y;
-                                                                                }
-                                                                                bool v7202 = (v7162 == 7u);
-                                                                                precise float v7203 = select(v7202, v6780.y, v7201);
-                                                                                precise float v7204 = select(v7202, v6780.x, v7198);
-                                                                                precise float v7206 = select(v7202, v6780.z, v7200);
-                                                                                precise float v7207 = select(v7202, v6780.w, v7199);
-                                                                                uint v7208 = (v7162 + 1u);
-                                                                                precise float v7213 = saturate((mad(v7153, v7206, mad(v7151, v7204, (v7149 * v7203))) + v7207));
-                                                                                v7215 = ((v7213 * v7213) * v7163);
-                                                                                uint v7216 = (v7161 + 1u);
-                                                                                if (or((v7208 >= v7139), (v7216 >= 4096u))) {
-                                                                                    break;
-                                                                                }
-                                                                                v7161 = v7216;
-                                                                                v7162 = v7208;
-                                                                                v7163 = v7215;
-                                                                            }
-                                                                            v7221 = v7215;
-                                                                        } else {
-                                                                            v7221 = v7157;
-                                                                        }
-                                                                    } else {
-                                                                        v7221 = 1.0f;
-                                                                    }
-                                                                    uint v7223 = records0.Load(v7109);
-                                                                    precise float v7228 = select(and((((v7223 >> 27u) & 1u) == 1u), v7119), (1.0f - v7221), v7221);
-                                                                    v7231 = (v7228 * v7128);
-                                                                } else {
-                                                                    v7231 = v7128;
-                                                                }
-                                                                uint v7233 = records0.Load(v6655);
-                                                                precise float v7243 = ((f16tof32((32736u & (v7233 >> 17u))) * v7231) * saturate(((1.0f / max(9.99999975e-05f, v6592)) * f16tof32(v6662.w))));
-                                                                v7247 = v7243;
+                                                                bool v7116 = select(v6925, v7115, !v6589);
+                                                                applyFlags = select(v6930, !or(v6925, v6589), v7116);
                                                             }
                                                         }
-                                                        v7251 = v7247;
+                                                        v7251 = 0.0f;
+                                                        if (enabled) {
+                                                            precise float gain = select(and((lightFlags & 0x00100000u) != 0u, applyFlags), v648, 1.0f);
+                                                            gain = select(and((lightFlags & 0x00200000u) != 0u, applyFlags), gain * v6590, gain);
+                                                            if ((lightFlags & 0x01000000u) != 0u) {
+                                                                uint count = records0.Load(min(v6643 + 60u + v6646, 0x7fffffc0u)) >> 24u;
+                                                                precise float mask = lightPlaneMask(v6643, v6646, count, -float3(v6674, v6673, v6675), false);
+                                                                mask = select(and((lightFlags & 0x08000000u) != 0u, applyFlags), 1.0f - mask, mask);
+                                                                gain = mask * gain;
+                                                            }
+                                                            precise float strength = f16tof32(32736u & (v6656.x >> 17u)) * gain;
+                                                            v7251 = strength * saturate(invLightScale * f16tof32(v6662.w));
+                                                        }
                                                     }
                                                 }
-                                                uint v7255 = records0.Load(min(((v6643 + 24u) + v6646), 0x7fffffc0u));
-                                                uint v7257 = (v7255 >> 30u);
+                                                uint v7257 = (lightFlags >> 30u);
                                                 precise float v8642, v8643, v8644, v8645, v8646, v8647;
                                                 if (or((0.0f < v7251), (0.0f > v7251))) {
-                                                    uint v7264 = records0.Load(v6655);
-                                                    uint v7266 = ((v7264 >> 9u) & 511u);
+                                                    uint v7266 = ((v6656.x >> 9u) & 511u);
                                                     uint v7486;
                                                     precise float v7487;
                                                     if (v7266 != 511u) {
@@ -3609,7 +3312,7 @@ void main(uint3 group : SV_GroupID)
                                                         uint2 v7552 = records0.Load2(min(((v6643 + 64u) + v6646), 0x7fffffc0u));
                                                         uint3 v7558 = records0.Load3(min(((v6643 + 112u) + v6646), 0x7fffffc0u));
                                                         precise float v7563 = f16tof32(v7558.z);
-                                                        precise float v7564 = float(((v7264 >> 18u) & 15u));
+                                                        precise float v7564 = float(((v6656.x >> 18u) & 15u));
                                                         uint v7566 = (v7558.y >> 16u);
                                                         precise float v7567 = f16tof32((v7558.z >> 16u));
                                                         precise float v8505, v8506, v8507, v8508, v8509, v8510;
@@ -4231,7 +3934,7 @@ void main(uint3 group : SV_GroupID)
                                                             }
                                                         }
                                                         precise float v8520 = (0.00392156886f * float(((asuint(v7530.y) >> 9u) & 255u)));
-                                                        float4 v8529 = records3.Load<float4>((((v7264 & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
+                                                        float4 v8529 = records3.Load<float4>((((v6656.x & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
                                                         precise float v8534 = (v8529.x * v8529.w);
                                                         precise float v8535 = (v8529.y * v8529.w);
                                                         precise float v8536 = (v8529.z * v8529.w);
@@ -4259,7 +3962,7 @@ void main(uint3 group : SV_GroupID)
                                                             v8577 = v8535;
                                                             v8578 = v8534;
                                                         }
-                                                        bool v8580 = (((v7255 >> 18u) & 1u) == 1u);
+                                                        bool v8580 = (((lightFlags >> 18u) & 1u) == 1u);
                                                         bool v8581 = and(v6596, v840);
                                                         precise float v8586 = min(max(0.100000001f, ((1.0f / max(9.99999975e-05f, v6718)) * v6595)), v6711);
                                                         precise float v8587 = select(v8581, v8586, v6711);
@@ -5290,7 +4993,6 @@ void main(uint3 group : SV_GroupID)
                                                 v10231 = v10216.z;
                                             }
                                             float3 v10238 = records2.Load<float3>((1996u + v251));
-                                            precise float v10247 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                             precise float v10249 = mad(v10238.z, v9781, v10238.x);
                                             precise float v10250 = mad(v10238.z, v9782, v10238.y);
                                             float4 v10251 = layers23.SampleLevel(filter2, float3(v10249, v10250, 0.0f), 0.0f);
@@ -5317,9 +5019,9 @@ void main(uint3 group : SV_GroupID)
                                             precise float v10324 = select((v10305 == 0.0f), 0.0f, (v10305 * (1.0f / v10319)));
                                             precise float v10325 = (0.0795774683f * v10324);
                                             precise float v10330 = (v10320 * v9699);
-                                            precise float v10343 = mad((v10247 * (0.886227548f * (v10251.z - v10255.z))), v10279, (v10247 * (0.886227548f * v10255.z)));
-                                            precise float v10345 = mad((v10247 * (0.886227548f * (v10251.y - v10255.y))), v10279, (v10247 * (0.886227548f * v10255.y)));
-                                            precise float v10346 = mad((v10247 * (0.886227548f * (v10251.x - v10255.x))), v10279, (v10247 * (0.886227548f * v10255.x)));
+                                            precise float v10343 = mad((historyScale * (0.886227548f * (v10251.z - v10255.z))), v10279, (historyScale * (0.886227548f * v10255.z)));
+                                            precise float v10345 = mad((historyScale * (0.886227548f * (v10251.y - v10255.y))), v10279, (historyScale * (0.886227548f * v10255.y)));
+                                            precise float v10346 = mad((historyScale * (0.886227548f * (v10251.x - v10255.x))), v10279, (historyScale * (0.886227548f * v10255.x)));
                                             precise float v10350 = saturate((1.33333337f * (-0.25f + v10320)));
                                             precise float v10351 = (v10276.z * v9699);
                                             precise float v10355 = select(v10168, v10167, 1.0f);
@@ -5762,7 +5464,6 @@ void main(uint3 group : SV_GroupID)
                                                 float4 v11072 = constants0[162u];
                                                 uint4 v11074 = asuint(constants1[3u]);
                                                 float3 v11077 = records2.Load<float3>((1996u + v251));
-                                                precise float v11087 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                                 float4 v11090 = constants0[68u];
                                                 float4 v11093 = constants0[69u];
                                                 float4 v11097 = curve21.SampleLevel(filter2, exp2((0.25f * log2((0.000125000006f * v10438)))), 0.0f);
@@ -5789,9 +5490,9 @@ void main(uint3 group : SV_GroupID)
                                                 precise float v11156 = exp2((1.5f * log2(mad((-(v9574 + v9574)), v11123, mad(v11123, v11123, 1.0f)))));
                                                 precise float v11175 = select((v11138 == 0.0f), 0.0f, (v11138 * (1.0f / v11156)));
                                                 precise float v11176 = (0.0795774683f * v11175);
-                                                precise float v11198 = mad((v11087 * (0.886227548f * (v11119.y - v11115.y))), v11104, (v11087 * (0.886227548f * v11115.y)));
-                                                precise float v11199 = mad((v11087 * (0.886227548f * (v11119.x - v11115.x))), v11104, (v11087 * (0.886227548f * v11115.x)));
-                                                precise float v11200 = mad((v11087 * (0.886227548f * (v11119.z - v11115.z))), v11104, (v11087 * (0.886227548f * v11115.z)));
+                                                precise float v11198 = mad((historyScale * (0.886227548f * (v11119.y - v11115.y))), v11104, (historyScale * (0.886227548f * v11115.y)));
+                                                precise float v11199 = mad((historyScale * (0.886227548f * (v11119.x - v11115.x))), v11104, (historyScale * (0.886227548f * v11115.x)));
+                                                precise float v11200 = mad((historyScale * (0.886227548f * (v11119.z - v11115.z))), v11104, (historyScale * (0.886227548f * v11115.z)));
                                                 precise float v11201 = select(v10990, v10989, 1.0f);
                                                 precise float v11205 = ((v11198 * v11201) * v11106);
                                                 precise float v11206 = ((v11199 * v11201) * v11106);
@@ -5894,7 +5595,6 @@ void main(uint3 group : SV_GroupID)
                                     float2 v11364 = records2.Load<float2>((600u + v251));
                                     float4 v11367 = constants0[62u];
                                     float4 v11370 = constants0[145u];
-                                    precise float v11377 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                     precise float v11379 = (v768 - v11364.y);
                                     precise float v11380 = (v9296 - v11364.y);
                                     precise float v11381 = (v9295 - v11364.x);
@@ -5905,9 +5605,9 @@ void main(uint3 group : SV_GroupID)
                                     precise float v11394 = (sqrt(mad(v11386, v11386, mad(v11381, v11381, (v11380 * v11380)))) - v11370.z);
                                     bool v11401 = (0.0f < saturate(((v11393 - v11367.x) * v11367.z)));
                                     bool v11402 = (0.0f < saturate(((v11394 - v11367.x) * v11367.z)));
-                                    precise float v11403 = (v11377 * v11359.z);
-                                    precise float v11404 = (v11377 * v11359.y);
-                                    precise float v11405 = (v11377 * v11359.x);
+                                    precise float v11403 = (historyScale * v11359.z);
+                                    precise float v11404 = (historyScale * v11359.y);
+                                    precise float v11405 = (historyScale * v11359.x);
                                     bool v11407 = select(v11402, v11401, (v11401 != true));
                                     if (v11407) {
                                         v11429 = v11300;
@@ -6163,98 +5863,25 @@ void main(uint3 group : SV_GroupID)
                                                         precise float v11909 = mad(v11901, v11897, (-(v11899 * v11898)));
                                                         precise float v11911 = mad(v11900, v11898, (-(v11901 * v11896)));
                                                         precise float v11913 = mad(v11899, v11896, (-(v11900 * v11897)));
+                                                        uint v11918 = v11843 == 0x7fffffc0u ? v11844.x : v11844.z;
                                                         precise float v12078;
                                                         if ((v11844.z & 0x00020000u) != 0u) {
                                                             v12078 = 0.0f;
                                                         } else {
-                                                            uint v11917 = min(((v11834 + 24u) + v11788), 0x7fffffc0u);
-                                                            uint v11918 = records0.Load(v11917);
                                                             precise float v11922 = select((((v11918 >> 20u) & 1u) == 1u), 0.0f, 1.0f);
                                                             precise float v12064;
                                                             if ((v11918 & 0x01000000u) == 0u) {
                                                                 v12064 = v11922;
                                                             } else {
-                                                                uint v11926 = (v11862 >> 24u);
-                                                                precise float v12054;
-                                                                if (v11926 == 0u) {
-                                                                    v12054 = 1.0f;
-                                                                } else {
-                                                                    float4 v11933 = records0.Load<float4>(min(((v11834 + 160u) + v11788), 0x7fffffc0u));
-                                                                    precise float v11938 = (-v11866);
-                                                                    precise float v11940 = (-v11867);
-                                                                    precise float v11942 = (-v11871);
-                                                                    precise float v11944 = (mad(v11942, v11933.z, mad(v11940, v11933.x, (v11938 * v11933.y))) + v11933.w);
-                                                                    precise float v11945 = saturate(v11944);
-                                                                    precise float v11946 = (v11945 * v11945);
-                                                                    if (v11926 == 1u) {
-                                                                        v12054 = v11946;
-                                                                    } else {
-                                                                        float4 v11957 = records0.Load<float4>((min((v11834 | 192u), v11848) + v11788));
-                                                                        float4 v11964 = records0.Load<float4>((min((v11834 | 224u), v11848) + v11788));
-                                                                        float4 v11971 = records0.Load<float4>((min((v11834 | 256u), v11848) + v11788));
-                                                                        float4 v11978 = records0.Load<float4>((min((v11834 | 288u), v11848) + v11788));
-                                                                        float4 v11985 = records0.Load<float4>((min((v11834 | 320u), v11848) + v11788));
-                                                                        float4 v11992 = records0.Load<float4>((min((v11834 | 352u), v11848) + v11788));
-                                                                        float4 v11999 = records0.Load<float4>((min((v11834 | 384u), v11848) + v11788));
-                                                                        uint v12005 = 0u;
-                                                                        uint v12006 = 1u;
-                                                                        precise float v12007 = v11946;
-                                                                        precise float v12046;
-                                                                        [loop] while (true) {
-                                                                            bool v12008 = (v12006 == 2u);
-                                                                            precise float v12009 = select(v12008, v11964.x, v11957.x);
-                                                                            precise float v12010 = select(v12008, v11964.w, v11957.w);
-                                                                            precise float v12011 = select(v12008, v11964.z, v11957.z);
-                                                                            precise float v12012 = select(v12008, v11964.y, v11957.y);
-                                                                            bool v12013 = (v12006 == 3u);
-                                                                            precise float v12014 = select(v12013, v11971.x, v12009);
-                                                                            precise float v12015 = select(v12013, v11971.w, v12010);
-                                                                            precise float v12016 = select(v12013, v11971.z, v12011);
-                                                                            precise float v12017 = select(v12013, v11971.y, v12012);
-                                                                            bool v12018 = (v12006 == 4u);
-                                                                            precise float v12019 = select(v12018, v11978.x, v12014);
-                                                                            precise float v12020 = select(v12018, v11978.w, v12015);
-                                                                            precise float v12021 = select(v12018, v11978.z, v12016);
-                                                                            precise float v12022 = select(v12018, v11978.y, v12017);
-                                                                            bool v12023 = (v12006 == 5u);
-                                                                            precise float v12024 = select(v12023, v11985.x, v12019);
-                                                                            precise float v12025 = select(v12023, v11985.w, v12020);
-                                                                            precise float v12026 = select(v12023, v11985.z, v12021);
-                                                                            precise float v12027 = select(v12023, v11985.y, v12022);
-                                                                            bool v12028 = (v12006 == 6u);
-                                                                            precise float v12029 = select(v12028, v11992.x, v12024);
-                                                                            precise float v12030 = select(v12028, v11992.w, v12025);
-                                                                            precise float v12031 = select(v12028, v11992.z, v12026);
-                                                                            precise float v12032 = select(v12028, v11992.y, v12027);
-                                                                            bool v12033 = (v12006 == 7u);
-                                                                            precise float v12034 = select(v12033, v11999.y, v12032);
-                                                                            precise float v12035 = select(v12033, v11999.x, v12029);
-                                                                            precise float v12037 = select(v12033, v11999.z, v12031);
-                                                                            precise float v12038 = select(v12033, v11999.w, v12030);
-                                                                            uint v12039 = (v12006 + 1u);
-                                                                            precise float v12044 = saturate((mad(v11942, v12037, mad(v11940, v12035, (v11938 * v12034))) + v12038));
-                                                                            v12046 = ((v12044 * v12044) * v12007);
-                                                                            uint v12047 = (v12005 + 1u);
-                                                                            if (or((v12039 == v11926), (v12047 >= 4096u))) {
-                                                                                break;
-                                                                            }
-                                                                            v12005 = v12047;
-                                                                            v12006 = v12039;
-                                                                            v12007 = v12046;
-                                                                        }
-                                                                        v12054 = v12046;
-                                                                    }
-                                                                }
-                                                                uint v12056 = records0.Load(v11917);
-                                                                precise float v12060 = select((((v12056 >> 27u) & 1u) == 1u), (1.0f - v12054), v12054);
+                                                                // This path defaults to plane 1 for indices past 7.
+                                                                precise float v12054 = lightPlaneMask(v11834, v11788, v11862 >> 24u, -float3(v11867, v11866, v11871), true);
+                                                                precise float v12060 = select((((v11918 >> 27u) & 1u) == 1u), (1.0f - v12054), v12054);
                                                                 v12064 = (v11922 * v12060);
                                                             }
-                                                            uint v12065 = records0.Load(v11843);
                                                             precise float v12069 = ((1.0f / max(9.99999975e-05f, (4.99999987e-06f * v11723))) * f16tof32(v11851.w));
-                                                            v12078 = ((f16tof32((32736u & (v12065 >> 17u))) * v12064) * saturate(v12069));
+                                                            v12078 = ((f16tof32((32736u & (v11844.x >> 17u))) * v12064) * saturate(v12069));
                                                         }
-                                                        uint v12082 = records0.Load(min(((v11834 + 24u) + v11788), 0x7fffffc0u));
-                                                        uint v12084 = (v12082 >> 30u);
+                                                        uint v12084 = (v11918 >> 30u);
                                                         precise float v12598, v12599, v12600, v12601;
                                                         if (or((0.0f < v12078), (0.0f > v12078))) {
                                                             precise float v12093 = f16tof32(v11851.w);
@@ -6462,8 +6089,7 @@ void main(uint3 group : SV_GroupID)
                                                                 precise float v12194 = ((v12183 * v12184) * mad((-(v12177 * v12177)), mad(v12177, -2.0f, 3.0f), 1.0f));
                                                                 v12583 = ((v12101.x * v12193) * v12194);
                                                             }
-                                                            uint v12584 = records0.Load(v11843);
-                                                            float4 v12589 = records3.Load<float4>((((v12584 & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
+                                                            float4 v12589 = records3.Load<float4>((((v11844.x & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
                                                             v12598 = v12583;
                                                             v12599 = (v12589.z * v12589.w);
                                                             v12600 = (v12589.y * v12589.w);
@@ -7235,7 +6861,6 @@ void main(uint3 group : SV_GroupID)
                                             v13794 = v13779.z;
                                         }
                                         float3 v13801 = records2.Load<float3>((1996u + v251));
-                                        precise float v13810 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                         precise float v13812 = mad(v13801.z, v13346, v13801.x);
                                         precise float v13813 = mad(v13801.z, v13347, v13801.y);
                                         float4 v13814 = layers23.SampleLevel(filter2, float3(v13812, v13813, 0.0f), 0.0f);
@@ -7262,9 +6887,9 @@ void main(uint3 group : SV_GroupID)
                                         precise float v13886 = select((v13867 == 0.0f), 0.0f, (v13867 * (1.0f / exp2(v13871))));
                                         precise float v13887 = (0.0795774683f * v13886);
                                         precise float v13892 = (v13882 * v13264);
-                                        precise float v13905 = mad((v13810 * (0.886227548f * (v13814.z - v13818.z))), v13841, (v13810 * (0.886227548f * v13818.z)));
-                                        precise float v13907 = mad((v13810 * (0.886227548f * (v13814.y - v13818.y))), v13841, (v13810 * (0.886227548f * v13818.y)));
-                                        precise float v13908 = mad((v13810 * (0.886227548f * (v13814.x - v13818.x))), v13841, (v13810 * (0.886227548f * v13818.x)));
+                                        precise float v13905 = mad((historyScale * (0.886227548f * (v13814.z - v13818.z))), v13841, (historyScale * (0.886227548f * v13818.z)));
+                                        precise float v13907 = mad((historyScale * (0.886227548f * (v13814.y - v13818.y))), v13841, (historyScale * (0.886227548f * v13818.y)));
+                                        precise float v13908 = mad((historyScale * (0.886227548f * (v13814.x - v13818.x))), v13841, (historyScale * (0.886227548f * v13818.x)));
                                         precise float v13912 = saturate((1.33333337f * (-0.25f + v13882)));
                                         precise float v13913 = (v13838.z * v13264);
                                         precise float v13917 = select(v13725, v13732, 1.0f);
@@ -7705,7 +7330,6 @@ void main(uint3 group : SV_GroupID)
                                             float4 v14628 = constants0[162u];
                                             uint4 v14630 = asuint(constants1[3u]);
                                             float3 v14633 = records2.Load<float3>((1996u + v251));
-                                            precise float v14643 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                             precise float v14645 = (-1.44269502f * min(v14611, max(0.0f, mad(v14610, (v14562.w + v14575), (-v14609)))));
                                             float4 v14646 = constants0[68u];
                                             float4 v14649 = constants0[69u];
@@ -7732,9 +7356,9 @@ void main(uint3 group : SV_GroupID)
                                             precise float v14711 = ((v14040.z * v14048) * v14705);
                                             precise float v14731 = select((v14694 == 0.0f), 0.0f, (v14694 * (1.0f / exp2(v14708))));
                                             precise float v14732 = (0.0795774683f * v14731);
-                                            precise float v14754 = mad((v14643 * (0.886227548f * (v14676.x - v14672.x))), v14660, (v14643 * (0.886227548f * v14672.x)));
-                                            precise float v14755 = mad((v14643 * (0.886227548f * (v14676.y - v14672.y))), v14660, (v14643 * (0.886227548f * v14672.y)));
-                                            precise float v14756 = mad((v14643 * (0.886227548f * (v14676.z - v14672.z))), v14660, (v14643 * (0.886227548f * v14672.z)));
+                                            precise float v14754 = mad((historyScale * (0.886227548f * (v14676.x - v14672.x))), v14660, (historyScale * (0.886227548f * v14672.x)));
+                                            precise float v14755 = mad((historyScale * (0.886227548f * (v14676.y - v14672.y))), v14660, (historyScale * (0.886227548f * v14672.y)));
+                                            precise float v14756 = mad((historyScale * (0.886227548f * (v14676.z - v14672.z))), v14660, (historyScale * (0.886227548f * v14672.z)));
                                             precise float v14757 = select(v14541, v14548, 1.0f);
                                             precise float v14761 = ((v14754 * v14757) * v14662);
                                             precise float v14762 = ((v14755 * v14757) * v14662);
@@ -7848,7 +7472,6 @@ void main(uint3 group : SV_GroupID)
                                 float2 v14926 = records2.Load<float2>((600u + v251));
                                 float4 v14929 = constants0[62u];
                                 float4 v14932 = constants0[145u];
-                                precise float v14939 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                 precise float v14941 = (v768 - v14926.y);
                                 precise float v14942 = (v12879 - v14926.y);
                                 precise float v14943 = (v12878 - v14926.x);
@@ -7859,9 +7482,9 @@ void main(uint3 group : SV_GroupID)
                                 precise float v14957 = (sqrt(mad(v14948, v14948, mad(v14943, v14943, (v14942 * v14942)))) - v14932.z);
                                 bool v14964 = (0.0f < saturate((((sqrt(v14951) - v14932.z) - v14929.x) * v14929.z)));
                                 bool v14965 = (0.0f < saturate(((v14957 - v14929.x) * v14929.z)));
-                                precise float v14966 = (v14939 * v14920.z);
-                                precise float v14967 = (v14939 * v14920.y);
-                                precise float v14968 = (v14939 * v14920.x);
+                                precise float v14966 = (historyScale * v14920.z);
+                                precise float v14967 = (historyScale * v14920.y);
+                                precise float v14968 = (historyScale * v14920.x);
                                 bool v14970 = select(v14965, v14964, (v14964 != true));
                                 if (v14970) {
                                     v14993 = asuint(v14951);
@@ -8133,12 +7756,11 @@ void main(uint3 group : SV_GroupID)
                                                     precise float v15475 = mad(v15467, v15463, (-(v15465 * v15464)));
                                                     precise float v15477 = mad(v15466, v15464, (-(v15467 * v15462)));
                                                     precise float v15479 = mad(v15465, v15462, (-(v15466 * v15463)));
+                                                    uint v15484 = v15416 == 0x7fffffc0u ? v15417.x : v15417.z;
                                                     precise float v15553;
                                                     if ((v15417.z & 0x00020000u) != 0u) {
                                                         v15553 = 0.0f;
                                                     } else {
-                                                        uint v15483 = min(((v15407 + 24u) + v15359), 0x7fffffc0u);
-                                                        uint v15484 = records0.Load(v15483);
                                                         precise float v15488 = select((((v15484 >> 20u) & 1u) == 1u), 0.0f, 1.0f);
                                                         precise float v15539;
                                                         if ((v15484 & 0x01000000u) == 0u) {
@@ -8166,16 +7788,13 @@ void main(uint3 group : SV_GroupID)
                                                                 }
                                                                 v15529 = v15525;
                                                             }
-                                                            uint v15531 = records0.Load(v15483);
-                                                            precise float v15535 = select((((v15531 >> 27u) & 1u) == 1u), (1.0f - v15529), v15529);
+                                                            precise float v15535 = select((((v15484 >> 27u) & 1u) == 1u), (1.0f - v15529), v15529);
                                                             v15539 = (v15488 * v15535);
                                                         }
-                                                        uint v15540 = records0.Load(v15416);
                                                         precise float v15544 = ((1.0f / max(9.99999975e-05f, (4.99999987e-06f * v15264))) * f16tof32(v15424.w));
-                                                        v15553 = ((f16tof32((32736u & (v15540 >> 17u))) * v15539) * saturate(v15544));
+                                                        v15553 = ((f16tof32((32736u & (v15417.x >> 17u))) * v15539) * saturate(v15544));
                                                     }
-                                                    uint v15557 = records0.Load(min(((v15407 + 24u) + v15359), 0x7fffffc0u));
-                                                    uint v15559 = (v15557 >> 30u);
+                                                    uint v15559 = (v15484 >> 30u);
                                                     precise float v16083, v16084, v16085, v16086, v16087;
                                                     if (or((0.0f < v15553), (0.0f > v15553))) {
                                                         precise float v15569 = f16tof32(v15424.w);
@@ -8396,8 +8015,7 @@ void main(uint3 group : SV_GroupID)
                                                             v16067 = v15758;
                                                             v16068 = (v15758 * v15756);
                                                         }
-                                                        uint v16069 = records0.Load(v15416);
-                                                        float4 v16074 = records3.Load<float4>((((v16069 & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
+                                                        float4 v16074 = records3.Load<float4>((((v15417.x & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
                                                         v16083 = v16067;
                                                         v16084 = v16068;
                                                         v16085 = (v16074.z * v16074.w);
@@ -8671,13 +8289,12 @@ void main(uint3 group : SV_GroupID)
                         float2 v16342 = params1.Load<float2>((1760u + v16336));
                         float4 v16348 = image32.SampleLevel(filter2, float2(mad(v16342.x, mad(v16332, v16287, v16309), v16338.x), mad(v16342.y, mad(v16332, v16286, v16310), v16338.y)), 0.0f);
                         float2 v16354 = records2.Load<float2>((600u + v251));
-                        precise float v16360 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                         precise float v16362 = (v16310 - v16354.y);
                         precise float v16363 = (v16309 - v16354.x);
                         precise float v16368 = ((sqrt(mad(v16363, v16363, mad(v16362, v16362, v16324))) - v16313.z) - v16316.x);
-                        precise float v16371 = (v16360 * v16348.x);
-                        precise float v16372 = (v16360 * v16348.y);
-                        precise float v16373 = (v16360 * v16348.z);
+                        precise float v16371 = (historyScale * v16348.x);
+                        precise float v16372 = (historyScale * v16348.y);
+                        precise float v16373 = (historyScale * v16348.z);
                         precise float v16450, v16451;
                         uint v16452, v16453, v16454;
                         if (0.0f < saturate((v16368 * v16316.z))) {
@@ -8726,9 +8343,9 @@ void main(uint3 group : SV_GroupID)
                             precise float v16431 = select(v16423, -1.0f, v16430);
                             float4 v16432 = cubeMap26.SampleLevel(filter2, float3(v16424, v16426, v16431), 0.0f);
                             float4 v16437 = cubeMap27.SampleLevel(filter2, float3(v16424, v16426, v16431), 0.0f);
-                            v16450 = mad(v16437.x, v16371, (v16360 * v16432.x));
-                            v16451 = mad(v16437.y, v16372, (v16360 * v16432.y));
-                            v16452 = asuint(mad(v16437.z, v16373, (v16360 * v16432.z)));
+                            v16450 = mad(v16437.x, v16371, (historyScale * v16432.x));
+                            v16451 = mad(v16437.y, v16372, (historyScale * v16432.y));
+                            v16452 = asuint(mad(v16437.z, v16373, (historyScale * v16432.z)));
                             v16453 = asuint(v16432.x);
                             v16454 = asuint(v16437.x);
                         } else {
@@ -8846,7 +8463,6 @@ void main(uint3 group : SV_GroupID)
                                 precise float v16638 = select((v16632 == 0.0f), 0.0f, (v16632 * v16618));
                                 precise float v16639 = mad(v16599, float(int(v16628)), v16626);
                                 precise float v16642 = select((v16634 == 0.0f), 0.0f, (v16634 * v16618));
-                                precise float v16649 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                 precise float v16653 = select((v16639 == 0.0f), 0.0f, (v16639 * v16618));
                                 precise float v16654 = mad(v16599, float(int(v16635)), v16622);
                                 float4 v16655 = image19.SampleLevel(filter2, float2(v16642, v16638), 0.0f);
@@ -8863,9 +8479,9 @@ void main(uint3 group : SV_GroupID)
                                 precise float v16689 = mad(v16671.z, v16685, mad(v16667.z, v16681, mad(v16659.z, v16677, (v16655.z * v16676))));
                                 precise float v16690 = mad(v16671.y, v16685, mad(v16667.y, v16681, mad(v16659.y, v16677, (v16655.y * v16676))));
                                 precise float v16691 = mad(v16671.x, v16685, mad(v16667.x, v16681, mad(v16659.x, v16677, (v16655.x * v16676))));
-                                v16697 = (v16649 * v16689);
-                                v16698 = (v16649 * v16691);
-                                v16699 = (v16649 * v16690);
+                                v16697 = (historyScale * v16689);
+                                v16698 = (historyScale * v16691);
+                                v16699 = (historyScale * v16690);
                                 v16700 = asuint(v16581);
                                 v16701 = v16677;
                             }
@@ -8911,7 +8527,6 @@ void main(uint3 group : SV_GroupID)
                             uint v16748 = select(v16728, v16746, v16747);
                             uint v16749 = select(v16727, v16745, v16748);
                             precise float v16751 = (1.0f / abs((v16730 * 2.0f)));
-                            precise float v16761 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                             precise float v16763 = mad(((v16744 * v16751) + 1.5f), 2.0f, -3.0f);
                             precise float v16764 = mad(((v16737 * v16751) + 1.5f), 2.0f, -3.0f);
                             precise float v16765 = (-v16763);
@@ -8933,9 +8548,9 @@ void main(uint3 group : SV_GroupID)
                             precise float v16783 = select(v16775, -1.0f, v16782);
                             float4 v16784 = cubeMap33.SampleLevel(filter2, float3(v16776, v16778, v16783), 0.0f);
                             precise float v16788 = (1.0f - v16718);
-                            v16797 = mad(v16761, (v16784.z * v16788), v16707);
-                            v16798 = asuint(mad(v16761, (v16784.y * v16788), v16713));
-                            v16799 = mad(v16761, (v16784.x * v16788), v16709);
+                            v16797 = mad(historyScale, (v16784.z * v16788), v16707);
+                            v16798 = asuint(mad(historyScale, (v16784.y * v16788), v16713));
+                            v16799 = mad(historyScale, (v16784.x * v16788), v16709);
                         } else {
                             v16797 = v16707;
                             v16798 = v16708;
@@ -9515,7 +9130,6 @@ void main(uint3 group : SV_GroupID)
                                             v17744 = v17729.z;
                                         }
                                         float3 v17751 = records2.Load<float3>((1996u + v251));
-                                        precise float v17760 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                         precise float v17762 = mad(v17751.z, v17296, v17751.x);
                                         precise float v17763 = mad(v17751.z, v17297, v17751.y);
                                         float4 v17764 = layers23.SampleLevel(filter2, float3(v17762, v17763, 0.0f), 0.0f);
@@ -9542,9 +9156,9 @@ void main(uint3 group : SV_GroupID)
                                         precise float v17836 = select((v17817 == 0.0f), 0.0f, (v17817 * (1.0f / exp2(v17821))));
                                         precise float v17837 = (0.0795774683f * v17836);
                                         precise float v17842 = (v17832 * v17214);
-                                        precise float v17855 = mad((v17760 * (0.886227548f * (v17764.z - v17768.z))), v17791, (v17760 * (0.886227548f * v17768.z)));
-                                        precise float v17857 = mad((v17760 * (0.886227548f * (v17764.y - v17768.y))), v17791, (v17760 * (0.886227548f * v17768.y)));
-                                        precise float v17858 = mad((v17760 * (0.886227548f * (v17764.x - v17768.x))), v17791, (v17760 * (0.886227548f * v17768.x)));
+                                        precise float v17855 = mad((historyScale * (0.886227548f * (v17764.z - v17768.z))), v17791, (historyScale * (0.886227548f * v17768.z)));
+                                        precise float v17857 = mad((historyScale * (0.886227548f * (v17764.y - v17768.y))), v17791, (historyScale * (0.886227548f * v17768.y)));
+                                        precise float v17858 = mad((historyScale * (0.886227548f * (v17764.x - v17768.x))), v17791, (historyScale * (0.886227548f * v17768.x)));
                                         precise float v17862 = saturate((1.33333337f * (-0.25f + v17832)));
                                         precise float v17863 = (v17788.z * v17214);
                                         precise float v17867 = select(v17675, v17682, 1.0f);
@@ -9985,7 +9599,6 @@ void main(uint3 group : SV_GroupID)
                                             float4 v18577 = constants0[162u];
                                             uint4 v18579 = asuint(constants1[3u]);
                                             float3 v18582 = records2.Load<float3>((1996u + v251));
-                                            precise float v18592 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                             precise float v18594 = (-1.44269502f * min(v18560, max(0.0f, mad(v18559, (v18511.w + v18524), (-v18558)))));
                                             float4 v18595 = constants0[68u];
                                             float4 v18598 = constants0[69u];
@@ -10012,9 +9625,9 @@ void main(uint3 group : SV_GroupID)
                                             precise float v18660 = ((v17989.z * v17997) * v18654);
                                             precise float v18680 = select((v18643 == 0.0f), 0.0f, (v18643 * (1.0f / exp2(v18657))));
                                             precise float v18681 = (0.0795774683f * v18680);
-                                            precise float v18703 = mad((v18592 * (0.886227548f * (v18625.x - v18621.x))), v18609, (v18592 * (0.886227548f * v18621.x)));
-                                            precise float v18704 = mad((v18592 * (0.886227548f * (v18625.y - v18621.y))), v18609, (v18592 * (0.886227548f * v18621.y)));
-                                            precise float v18705 = mad((v18592 * (0.886227548f * (v18625.z - v18621.z))), v18609, (v18592 * (0.886227548f * v18621.z)));
+                                            precise float v18703 = mad((historyScale * (0.886227548f * (v18625.x - v18621.x))), v18609, (historyScale * (0.886227548f * v18621.x)));
+                                            precise float v18704 = mad((historyScale * (0.886227548f * (v18625.y - v18621.y))), v18609, (historyScale * (0.886227548f * v18621.y)));
+                                            precise float v18705 = mad((historyScale * (0.886227548f * (v18625.z - v18621.z))), v18609, (historyScale * (0.886227548f * v18621.z)));
                                             precise float v18706 = select(v18490, v18497, 1.0f);
                                             precise float v18710 = ((v18703 * v18706) * v18611);
                                             precise float v18711 = ((v18704 * v18706) * v18611);
@@ -10291,117 +9904,25 @@ void main(uint3 group : SV_GroupID)
                                                     precise float v19263 = mad(v19255, v19251, (-(v19253 * v19252)));
                                                     precise float v19265 = mad(v19254, v19252, (-(v19255 * v19250)));
                                                     precise float v19267 = mad(v19253, v19250, (-(v19254 * v19251)));
+                                                    uint v19272 = v19204 == 0x7fffffc0u ? v19205.x : v19205.z;
                                                     precise float v19450;
                                                     if ((v19205.z & 0x00020000u) != 0u) {
                                                         v19450 = 0.0f;
                                                     } else {
-                                                        uint v19271 = min(((v19195 + 24u) + v19149), 0x7fffffc0u);
-                                                        uint v19272 = records0.Load(v19271);
                                                         precise float v19276 = select((((v19272 >> 20u) & 1u) == 1u), 0.0f, 1.0f);
                                                         precise float v19436;
                                                         if ((v19272 & 0x01000000u) == 0u) {
                                                             v19436 = v19276;
                                                         } else {
                                                             uint v19283 = records0.Load(min(((v19195 + 60u) + v19149), 0x7fffffc0u));
-                                                            precise float v19426;
-                                                            if (v19283 < 0x01000000u) {
-                                                                v19426 = 1.0f;
-                                                            } else {
-                                                                uint v19288 = (v19283 >> 24u);
-                                                                float4 v19292 = records0.Load<float4>(min(((v19195 + 160u) + v19149), 0x7fffffc0u));
-                                                                precise float v19297 = (-v19220);
-                                                                precise float v19299 = (-v19221);
-                                                                precise float v19301 = (-v19225);
-                                                                precise float v19303 = (mad(v19301, v19292.z, mad(v19299, v19292.x, (v19297 * v19292.y))) + v19292.w);
-                                                                precise float v19304 = saturate(v19303);
-                                                                precise float v19305 = (v19304 * v19304);
-                                                                if (v19288 < 2u) {
-                                                                    v19426 = v19305;
-                                                                } else {
-                                                                    float4 v19316 = records0.Load<float4>((min((v19195 | 192u), v19209) + v19149));
-                                                                    float4 v19323 = records0.Load<float4>((min((v19195 | 224u), v19209) + v19149));
-                                                                    float4 v19330 = records0.Load<float4>((min((v19195 | 256u), v19209) + v19149));
-                                                                    float4 v19337 = records0.Load<float4>((min((v19195 | 288u), v19209) + v19149));
-                                                                    float4 v19344 = records0.Load<float4>((min((v19195 | 320u), v19209) + v19149));
-                                                                    float4 v19351 = records0.Load<float4>((min((v19195 | 352u), v19209) + v19149));
-                                                                    float4 v19358 = records0.Load<float4>((min((v19195 | 384u), v19209) + v19149));
-                                                                    uint v19364 = 0u;
-                                                                    uint v19365 = 1u;
-                                                                    precise float v19366 = v19305;
-                                                                    precise float v19418;
-                                                                    [loop] while (true) {
-                                                                        bool v19367 = (v19365 == 6u);
-                                                                        bool v19369 = WaveActiveAnyTrue((v19367 != true));
-                                                                        precise float v19401, v19402, v19403, v19404;
-                                                                        if (v19369) {
-                                                                            bool v19371 = (v19365 == 1u);
-                                                                            precise float v19372 = select(v19371, v19316.x, v19292.x);
-                                                                            precise float v19373 = select(v19371, v19316.w, v19292.w);
-                                                                            precise float v19374 = select(v19371, v19316.z, v19292.z);
-                                                                            precise float v19375 = select(v19371, v19316.y, v19292.y);
-                                                                            bool v19376 = (v19365 == 2u);
-                                                                            precise float v19377 = select(v19376, v19323.x, v19372);
-                                                                            precise float v19378 = select(v19376, v19323.w, v19373);
-                                                                            precise float v19379 = select(v19376, v19323.z, v19374);
-                                                                            precise float v19380 = select(v19376, v19323.y, v19375);
-                                                                            bool v19381 = (v19365 == 3u);
-                                                                            precise float v19382 = select(v19381, v19330.x, v19377);
-                                                                            precise float v19383 = select(v19381, v19330.w, v19378);
-                                                                            precise float v19384 = select(v19381, v19330.z, v19379);
-                                                                            precise float v19385 = select(v19381, v19330.y, v19380);
-                                                                            bool v19386 = (v19365 == 4u);
-                                                                            precise float v19387 = select(v19386, v19337.x, v19382);
-                                                                            precise float v19388 = select(v19386, v19337.w, v19383);
-                                                                            precise float v19389 = select(v19386, v19337.z, v19384);
-                                                                            precise float v19390 = select(v19386, v19337.y, v19385);
-                                                                            bool v19391 = (v19365 == 5u);
-                                                                            precise float v19392 = select(v19391, v19344.x, v19387);
-                                                                            precise float v19393 = select(v19391, v19344.w, v19388);
-                                                                            precise float v19394 = select(v19391, v19344.z, v19389);
-                                                                            precise float v19395 = select(v19391, v19344.y, v19390);
-                                                                            precise float v19396 = select(v19367, v19351.x, v19392);
-                                                                            precise float v19397 = select(v19367, v19351.w, v19393);
-                                                                            precise float v19398 = select(v19367, v19351.z, v19394);
-                                                                            precise float v19399 = select(v19367, v19351.y, v19395);
-                                                                            v19401 = v19396;
-                                                                            v19402 = v19397;
-                                                                            v19403 = v19398;
-                                                                            v19404 = v19399;
-                                                                        } else {
-                                                                            v19401 = v19351.x;
-                                                                            v19402 = v19351.w;
-                                                                            v19403 = v19351.z;
-                                                                            v19404 = v19351.y;
-                                                                        }
-                                                                        bool v19405 = (v19365 == 7u);
-                                                                        precise float v19406 = select(v19405, v19358.y, v19404);
-                                                                        precise float v19407 = select(v19405, v19358.x, v19401);
-                                                                        precise float v19409 = select(v19405, v19358.z, v19403);
-                                                                        precise float v19410 = select(v19405, v19358.w, v19402);
-                                                                        uint v19411 = (v19365 + 1u);
-                                                                        precise float v19416 = saturate((mad(v19301, v19409, mad(v19299, v19407, (v19297 * v19406))) + v19410));
-                                                                        v19418 = ((v19416 * v19416) * v19366);
-                                                                        uint v19419 = (v19364 + 1u);
-                                                                        if (or((v19411 >= v19288), (v19419 >= 4096u))) {
-                                                                            break;
-                                                                        }
-                                                                        v19364 = v19419;
-                                                                        v19365 = v19411;
-                                                                        v19366 = v19418;
-                                                                    }
-                                                                    v19426 = v19418;
-                                                                }
-                                                            }
-                                                            uint v19428 = records0.Load(v19271);
-                                                            precise float v19432 = select((((v19428 >> 27u) & 1u) == 1u), (1.0f - v19426), v19426);
+                                                            precise float v19426 = lightPlaneMask(v19195, v19149, v19283 >> 24u, -float3(v19221, v19220, v19225), false);
+                                                            precise float v19432 = select((((v19272 >> 27u) & 1u) == 1u), (1.0f - v19426), v19426);
                                                             v19436 = (v19276 * v19432);
                                                         }
-                                                        uint v19437 = records0.Load(v19204);
                                                         precise float v19441 = ((1.0f / max(9.99999975e-05f, (4.99999987e-06f * v19083))) * f16tof32(v19212.w));
-                                                        v19450 = ((f16tof32((32736u & (v19437 >> 17u))) * v19436) * saturate(v19441));
+                                                        v19450 = ((f16tof32((32736u & (v19205.x >> 17u))) * v19436) * saturate(v19441));
                                                     }
-                                                    uint v19454 = records0.Load(min(((v19195 + 24u) + v19149), 0x7fffffc0u));
-                                                    uint v19456 = (v19454 >> 30u);
+                                                    uint v19456 = (v19272 >> 30u);
                                                     precise float v19978, v19979, v19980, v19981;
                                                     if (or((0.0f < v19450), (0.0f > v19450))) {
                                                         precise float v19466 = f16tof32(v19212.w);
@@ -10613,8 +10134,7 @@ void main(uint3 group : SV_GroupID)
                                                             v19654 = v19570;
                                                             v19963 = ((v19479.x * v19654) * v19653);
                                                         }
-                                                        uint v19964 = records0.Load(v19204);
-                                                        float4 v19969 = records3.Load<float4>((((v19964 & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
+                                                        float4 v19969 = records3.Load<float4>((((v19205.x & 511u) << 4u) + ((biasWords.x >> 22u) & 12u)));
                                                         v19978 = v19963;
                                                         v19979 = (v19969.z * v19969.w);
                                                         v19980 = (v19969.y * v19969.w);
@@ -10769,7 +10289,6 @@ void main(uint3 group : SV_GroupID)
                                 uint v20157 = select(v20147, 1u, 0u);
                                 uint v20158 = select(v20136, v20156, v20157);
                                 uint v20159 = select(v20135, v20155, v20158);
-                                precise float v20169 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                 precise float v20171 = mad(((v20152 * v20154) + 1.5f), 2.0f, -3.0f);
                                 precise float v20172 = mad(((v20145 * v20154) + 1.5f), 2.0f, -3.0f);
                                 precise float v20173 = (-v20171);
@@ -10791,12 +10310,12 @@ void main(uint3 group : SV_GroupID)
                                 precise float v20191 = select(v20183, -1.0f, v20190);
                                 float4 v20192 = cubeMap26.SampleLevel(filter2, float3(v20184, v20186, v20191), 0.0f);
                                 float4 v20196 = cubeMap27.SampleLevel(filter2, float3(v20184, v20186, v20191), 0.0f);
-                                v20210 = mad(v20196.x, v20108, (v20169 * v20192.x));
+                                v20210 = mad(v20196.x, v20108, (historyScale * v20192.x));
                                 v20211 = (v20196.z * v20107);
                                 v20212 = (v20196.x * v20106);
                                 v20213 = (v20196.y * v20111);
-                                v20214 = mad(v20196.z, v20109, (v20169 * v20192.z));
-                                v20215 = mad(v20196.y, v20110, (v20169 * v20192.y));
+                                v20214 = mad(v20196.z, v20109, (historyScale * v20192.z));
+                                v20215 = mad(v20196.y, v20110, (historyScale * v20192.y));
                             } else {
                                 v20210 = v20108;
                                 v20211 = v20107;
@@ -10847,13 +10366,12 @@ void main(uint3 group : SV_GroupID)
                             float2 v20272 = params1.Load<float2>((1760u + v20266));
                             float4 v20278 = image32.SampleLevel(filter2, float2(mad(v20272.x, mad(v20262, v16287, v20251), v20268.x), mad(v20272.y, mad(v20262, v16286, v20252), v20268.y)), 0.0f);
                             float2 v20285 = records2.Load<float2>((600u + v251));
-                            precise float v20291 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                             precise float v20293 = (v20252 - v20285.y);
                             precise float v20294 = (v20251 - v20285.x);
                             precise float v20296 = mad(v20294, v20294, mad(v20293, v20293, v20254));
-                            precise float v20303 = (v20291 * v20278.x);
-                            precise float v20305 = (v20291 * v20278.y);
-                            precise float v20307 = (v20291 * v20278.z);
+                            precise float v20303 = (historyScale * v20278.x);
+                            precise float v20305 = (historyScale * v20278.y);
+                            precise float v20307 = (historyScale * v20278.z);
                             if (0.0f >= saturate((((sqrt(v20296) - v16313.z) - v16316.x) * v16316.z))) {
                                 v20384 = v16286;
                                 v20385 = v16287;
@@ -10912,9 +10430,9 @@ void main(uint3 group : SV_GroupID)
                                 precise float v20363 = select(v20355, -1.0f, v20362);
                                 float4 v20364 = cubeMap26.SampleLevel(filter2, float3(v20356, v20358, v20363), 0.0f);
                                 float4 v20370 = cubeMap27.SampleLevel(filter2, float3(v20356, v20358, v20363), 0.0f);
-                                precise float v20377 = mad(v20370.x, v20303, (v20291 * v20364.x));
-                                precise float v20379 = mad(v20370.y, v20305, (v20291 * v20364.y));
-                                precise float v20381 = mad(v20370.z, v20307, (v20291 * v20364.z));
+                                precise float v20377 = mad(v20370.x, v20303, (historyScale * v20364.x));
+                                precise float v20379 = mad(v20370.y, v20305, (historyScale * v20364.y));
+                                precise float v20381 = mad(v20370.z, v20307, (historyScale * v20364.z));
                                 v20384 = v20377;
                                 v20385 = v20379;
                                 v20386 = v20294;
@@ -11034,7 +10552,6 @@ void main(uint3 group : SV_GroupID)
                                     precise float v20569 = select((v20557 == 0.0f), 0.0f, (v20557 * v20540));
                                     float4 v20570 = image19.SampleLevel(filter2, float2(v20561, v20565), 0.0f);
                                     precise float v20574 = (1.0f - v20516);
-                                    precise float v20580 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                     precise float v20584 = select((v20566 == 0.0f), 0.0f, (v20566 * v20540));
                                     float4 v20585 = image19.SampleLevel(filter2, float2(v20569, v20565), 0.0f);
                                     precise float v20589 = (v20574 * v20518);
@@ -11046,9 +10563,9 @@ void main(uint3 group : SV_GroupID)
                                     precise float v20610 = mad(v20595.z, v20606, mad(v20591.z, v20599, mad(v20585.z, v20590, (v20570.z * v20589))));
                                     precise float v20611 = mad(v20595.y, v20606, mad(v20591.y, v20599, mad(v20585.y, v20590, (v20570.y * v20589))));
                                     precise float v20612 = mad(v20595.x, v20606, mad(v20591.x, v20599, mad(v20585.x, v20590, (v20570.x * v20589))));
-                                    v20618 = (v20580 * v20610);
-                                    v20619 = (v20580 * v20612);
-                                    v20620 = (v20580 * v20611);
+                                    v20618 = (historyScale * v20610);
+                                    v20619 = (historyScale * v20612);
+                                    v20620 = (historyScale * v20611);
                                 }
                                 v20626 = (v20620 * v20409);
                                 v20627 = (v20619 * v20409);
@@ -11087,7 +10604,6 @@ void main(uint3 group : SV_GroupID)
                                 uint v20665 = select(v20644, v20661, v20664);
                                 precise float v20667 = (1.0f / abs((v20647 * 2.0f)));
                                 precise float v20668 = (1.0f - v20635);
-                                precise float v20678 = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                                 precise float v20680 = mad(((v20660 * v20667) + 1.5f), 2.0f, -3.0f);
                                 precise float v20681 = mad(((v20653 * v20667) + 1.5f), 2.0f, -3.0f);
                                 precise float v20682 = (-v20680);
@@ -11108,9 +10624,9 @@ void main(uint3 group : SV_GroupID)
                                 precise float v20699 = select(v20689, 1.0f, v20698);
                                 precise float v20700 = select(v20692, -1.0f, v20699);
                                 float4 v20701 = cubeMap33.SampleLevel(filter2, float3(v20693, v20695, v20700), 0.0f);
-                                v20713 = mad(v20678, (v20701.y * v20668), v20626);
-                                v20714 = mad(v20678, (v20701.x * v20668), v20627);
-                                v20715 = mad(v20678, (v20701.z * v20668), v20628);
+                                v20713 = mad(historyScale, (v20701.y * v20668), v20626);
+                                v20714 = mad(historyScale, (v20701.x * v20668), v20627);
+                                v20715 = mad(historyScale, (v20701.z * v20668), v20628);
                             }
                             precise float v20718 = records2.Load<float>((1824u + v251));
                             precise float v20721 = records2.Load<float>((1832u + v251));
@@ -11136,7 +10652,6 @@ void main(uint3 group : SV_GroupID)
                 precise float sampleLuma = mad(0.0720999986f, asfloat(v20777), mad(0.212500006f, asfloat(v20778), (0.715399981f * asfloat(v20779))));
                 float4 v20786 = image46.Load(int3(v474, v475, 0u));
                 float4 meter = image39.Load(int3(0u, 0u, 0u));
-                precise float historyScale = params0.Load<float>((8u + ((biasWords.x & 3u) << 2u)));
                 float4 v20799 = constants3[33u];
                 precise float v20805 = mad(0.212500006f, (historyScale * v20786.x), (0.715399981f * (historyScale * v20786.y)));
                 precise float historyLuma = mad(0.0720999986f, (historyScale * v20786.z), v20805);

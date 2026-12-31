@@ -74,12 +74,28 @@ Result main(Varyings input)
     uint v42 = 28u + v27;
     float3 v43 = root130.Load<float3>(v42);
     float v47 = mad(v10, v39.x, -1.0f);
-    uint v48 = v14.z + 4u;
     float v49 = -v12;
     float v50 = mad(v49, v39.y, 1.0f);
-    uint v51 = min(v48, v23);
-    uint v52 = v51 + v22;
-    uint v53 = table0.Load<uint>(v52);
+    // The five texture slots of the material are adjacent words. Read them together
+    // where all are inside the address clamp; at the limit each word clamps separately.
+    uint v53, v78, v89, v93, v216;
+    [branch] if (v14.z <= v23 && v23 - v14.z >= 16u)
+    {
+        uint4 slots = table0.Load4(v14.z + v22);
+        v216 = slots.x;
+        v53 = slots.y;
+        v78 = slots.z;
+        v89 = slots.w;
+        v93 = table0.Load(v14.z + 16u + v22);
+    }
+    else
+    {
+        v216 = table0.Load(min(v14.z, v23) + v22);
+        v53 = table0.Load(min(v14.z + 4u, v23) + v22);
+        v78 = table0.Load(min(v14.z + 8u, v23) + v22);
+        v89 = table0.Load(min(v14.z + 12u, v23) + v22);
+        v93 = table0.Load(min(v14.z + 16u, v23) + v22);
+    }
     float v55 = mad(v50, v34.y, v34.z);
     float v56 = mad(v34.x, v47, v55);
     float v57 = mad(v50, v29.y, v29.z);
@@ -92,23 +108,11 @@ Result main(Varyings input)
     float4 v69 = asfloat(cb128[v68]);
     uint v71 = 15u + zero;
     uint4 v72 = cb128[v71];
-    uint v74 = v14.z + 8u;
     float v75 = mad(input.uv4.x, input.uv4.x, v65);
-    uint v76 = min(v74, v23);
-    uint v77 = v76 + v22;
-    uint v78 = table0.Load<uint>(v77);
     float v81 = mad(input.uv4.z, input.uv4.z, v75);
     float v82 = max(v81, 1.17549435e-38f);
     float v83 = rsqrt(v82);
     float v84 = v83 * input.uv4.x;
-    uint v85 = v14.z + 12u;
-    uint v86 = v14.z + 16u;
-    uint v87 = min(v85, v23);
-    uint v88 = v87 + v22;
-    uint v89 = table0.Load<uint>(v88);
-    uint v91 = min(v86, v23);
-    uint v92 = v91 + v22;
-    uint v93 = table0.Load<uint>(v92);
     float v95 = v83 * input.uv4.y;
     float v96 = v83 * input.uv4.z;
     float v98 = input.uv1.y * input.uv4.z;
@@ -221,9 +225,6 @@ Result main(Varyings input)
             uint v210 = asuint(v209);
             v213 = v210;
         }
-        uint v214 = min(v14.z, v23);
-        uint v215 = v214 + v22;
-        uint v216 = table0.Load<uint>(v215);
         float v219 = asfloat(v213);
         float v220 = trunc(v219);
         float v221 = asfloat(v72.z);
@@ -246,27 +247,14 @@ Result main(Varyings input)
         }
         else
         {
-            uint v229 = asuint(v223);
-            uint v230 = asuint(v224);
             float v231 = mad(0.0199999996f, v223, -0.0f);
             float v232 = mad(0.0199999996f, v224, -0.0f);
-            uint v233 = QuadReadLaneAt(v229, 2u);
-            uint v234 = QuadReadLaneAt(v230, 1u);
             float4 v235 = table4.SampleLevel(v177, float3(v231, v232, 0.0f), 0.0f);
-            uint v237 = QuadReadLaneAt(v229, 0u);
-            uint v238 = QuadReadLaneAt(v229, 1u);
-            float v239 = asfloat(v233);
-            float v240 = asfloat(v237);
-            float v241 = v239 - v240;
-            float v242 = asfloat(v238);
-            float v243 = v242 - v240;
-            uint v244 = QuadReadLaneAt(v230, 0u);
-            uint v245 = QuadReadLaneAt(v230, 2u);
-            float v246 = asfloat(v234);
-            float v247 = asfloat(v244);
-            float v248 = v246 - v247;
-            float v249 = asfloat(v245);
-            float v250 = v249 - v247;
+            // Lane 1 minus 0 and lane 2 minus 0 are the two coarse derivatives.
+            float v241 = ddy_coarse(v223);
+            float v243 = ddx_coarse(v223);
+            float v248 = ddx_coarse(v224);
+            float v250 = ddy_coarse(v224);
             float v251 = 8.0f * v235.x;
             float v252 = frac(v251);
             bool v253 = v252 >= 1.0f;
@@ -491,7 +479,6 @@ Result main(Varyings input)
     float v495 = v56 * input.pos.w;
     float v496 = v59 * input.pos.w;
     float v497 = v60 * input.pos.w;
-    SamplerState v502 = SamplerDescriptorHeap[64u];
     float v505 = saturate(v402);
     uint v506 = 1u + zero;
     float4 v507 = asfloat(cb128[v506]);
@@ -504,10 +491,6 @@ Result main(Varyings input)
     float v518 = root128.Load<float>(v517);
     uint v520 = 8u + zero;
     float4 v521 = asfloat(cb128[v520]);
-    uint v523 = 384u + v516;
-    float4 v524 = root128.Load<float4>(v523);
-    uint v529 = 400u + v516;
-    float4 v530 = root128.Load<float4>(v529);
     float v535 = mad(v408, v510, 1.0f);
     uint v536 = shifts >> 4u;
     uint v537 = v536 & 12u;
@@ -517,15 +500,106 @@ Result main(Varyings input)
     float v542 = mad(v541, v413, v535);
     float v544 = input.uv3.x - v512.x;
     float v546 = input.uv3.y - v512.y;
-    float v547 = v530.z - v530.y;
     float v548 = v518 * v544;
     float v549 = v518 * v546;
-    float v550 = mad(v524.y, v544, v524.w);
-    float v551 = mad(v524.z, v546, v530.x);
     float v552 = mad(v521.w, v548, -0.0f);
     float v553 = mad(v521.w, v549, -0.0f);
-    float4 v554 = table3.SampleLevel(v502, float2(v550, v551), 0.0f);
     float4 v556 = table1.SampleLevel(v177, float2(v552, v553), 0.0f);
+    uint v614 = v515 << 2u;
+    uint v672 = 504u + v614;
+    uint v673 = root128.Load<uint>(v672);
+    float v763 = abs(v538);
+    bool v764 = v763 > 0.0f;
+    uint v765 = v673 >> 16u;
+    float v766 = f16tof32(v765);
+    float v768 = 0.503921568f - v766;
+    // The program gives both of these weights 0 where v538 is not 0, whatever the two
+    // fetches return, so they are made only where they count. The block stands behind
+    // the fetch of table1: at most other places it cost some of what the rest gains.
+    float v670 = 0.0f;
+    float v771 = 0.0f;
+    [branch] if (!v764)
+    {
+        SamplerState v502 = SamplerDescriptorHeap[64u];
+        uint v523 = 384u + v516;
+        float4 v524 = root128.Load<float4>(v523);
+        uint v529 = 400u + v516;
+        float4 v530 = root128.Load<float4>(v529);
+        float v547 = v530.z - v530.y;
+        float v550 = mad(v524.y, v544, v524.w);
+        float v551 = mad(v524.z, v546, v530.x);
+        float4 v554 = table3.SampleLevel(v502, float2(v550, v551), 0.0f);
+        bool v597 = v493.x != 4785u;
+        float v598 = mad(v547, v554.x, v530.y);
+        float v599 = mad(v556.x, 2.0f, -1.0f);
+        float v600 = mad(v530.w, v599, v598);
+        float v608;
+        if (v597)
+        {
+            v608 = 0.0f;
+        }
+        else
+        {
+            float v603 = -0.125f + input.colour0.y;
+            float v604 = 8.0f * v603;
+            float v605 = saturate(v604);
+            v608 = v605;
+        }
+        uint v615 = 536u + v614;
+        float4 v616 = root128.Load<float4>(v615);
+        uint v620 = asuint(v616.z);
+        uint v622 = asuint(v616.w);
+        float v623 = mad(v616.x, v544, 0.5f);
+        float v624 = mad(v616.x, v546, 0.5f);
+        float v625 = f16tof32(v622);
+        float4 v626 = table2.SampleLevel(v177, float2(v623, v624), 0.0f);
+        uint v629 = v622 >> 16u;
+        float v630 = f16tof32(v629);
+        uint v631 = v620 >> 16u;
+        float v632 = min(v626.x, v625);
+        float v633 = max(v626.x, v625);
+        float v634 = min(v633, v630);
+        float v635 = max(v632, v634);
+        float v636 = f16tof32(v631);
+        float v637 = f16tof32(v620);
+        uint v638 = 232u + v614;
+        float v639 = root128.Load<float>(v638);
+        float v641 = min(v626.y, v637);
+        float v642 = max(v626.y, v637);
+        float v643 = min(v642, v636);
+        float v644 = max(v641, v643);
+        float v645 = 1.0f - v616.y;
+        float v646 = v644 - v616.y;
+        float v647 = 1.0f / v645;
+        uint v648 = asuint(v647);
+        uint v649 = 0x7fffffffu & v648;
+        bool v650 = isinf(v647);
+        uint v651 = select(v650, v649, v648);
+        float v652 = asfloat(v651);
+        float v653 = v652 * v646;
+        bool v654 = v646 == 0.0f;
+        float v655 = select(v654, 0.0f, v653);
+        float v656 = saturate(v655);
+        float v657 = mad(v608, 2.0f, -1.0f);
+        float v658 = max(0.0f, v657);
+        float v659 = v658 * v656;
+        float v660 = mad(v524.x, v659, v600);
+        float v661 = 20.0f * v554.x;
+        float v662 = saturate(v661);
+        float v663 = sqrt(v656);
+        float v664 = v660 * v662;
+        float v665 = saturate(v664);
+        float v666 = v656 * v656;
+        float v667 = -v656;
+        float v668 = mad(v667, v656, v663);
+        float v669 = mad(v668, v608, v666);
+        v670 = v669 * v665;
+        float v671 = input.uv1.z - v639;
+        float v675 = 1.53846157f * v671;
+        float v676 = saturate(v675);
+        float v677 = v676 * v635;
+        v771 = mad(v677, v768, -0.0f);
+    }
     float v558 = mad(v497, v497, -0.0f);
     float v559 = mad(v496, v496, v558);
     float v560 = mad(v495, v495, v559);
@@ -563,80 +637,8 @@ Result main(Varyings input)
     float v594 = mad(v407, v588, -0.0f);
     float v595 = mad(v412, v542, -0.0f);
     float v596 = mad(v592, v591, -0.0f);
-    bool v597 = v493.x != 4785u;
-    float v598 = mad(v547, v554.x, v530.y);
-    float v599 = mad(v556.x, 2.0f, -1.0f);
-    float v600 = mad(v530.w, v599, v598);
-    float v608;
-    if (v597)
-    {
-        v608 = 0.0f;
-    }
-    else
-    {
-        float v603 = -0.125f + input.colour0.y;
-        float v604 = 8.0f * v603;
-        float v605 = saturate(v604);
-        v608 = v605;
-    }
     bool v612 = 4785u == v493.x;
     float v613 = max(input.uv1.z, v449);
-    uint v614 = v515 << 2u;
-    uint v615 = 536u + v614;
-    float4 v616 = root128.Load<float4>(v615);
-    uint v620 = asuint(v616.z);
-    uint v622 = asuint(v616.w);
-    float v623 = mad(v616.x, v544, 0.5f);
-    float v624 = mad(v616.x, v546, 0.5f);
-    float v625 = f16tof32(v622);
-    float4 v626 = table2.SampleLevel(v177, float2(v623, v624), 0.0f);
-    uint v629 = v622 >> 16u;
-    float v630 = f16tof32(v629);
-    uint v631 = v620 >> 16u;
-    float v632 = min(v626.x, v625);
-    float v633 = max(v626.x, v625);
-    float v634 = min(v633, v630);
-    float v635 = max(v632, v634);
-    float v636 = f16tof32(v631);
-    float v637 = f16tof32(v620);
-    uint v638 = 232u + v614;
-    float v639 = root128.Load<float>(v638);
-    float v641 = min(v626.y, v637);
-    float v642 = max(v626.y, v637);
-    float v643 = min(v642, v636);
-    float v644 = max(v641, v643);
-    float v645 = 1.0f - v616.y;
-    float v646 = v644 - v616.y;
-    float v647 = 1.0f / v645;
-    uint v648 = asuint(v647);
-    uint v649 = 0x7fffffffu & v648;
-    bool v650 = isinf(v647);
-    uint v651 = select(v650, v649, v648);
-    float v652 = asfloat(v651);
-    float v653 = v652 * v646;
-    bool v654 = v646 == 0.0f;
-    float v655 = select(v654, 0.0f, v653);
-    float v656 = saturate(v655);
-    float v657 = mad(v608, 2.0f, -1.0f);
-    float v658 = max(0.0f, v657);
-    float v659 = v658 * v656;
-    float v660 = mad(v524.x, v659, v600);
-    float v661 = 20.0f * v554.x;
-    float v662 = saturate(v661);
-    float v663 = sqrt(v656);
-    float v664 = v660 * v662;
-    float v665 = saturate(v664);
-    float v666 = v656 * v656;
-    float v667 = -v656;
-    float v668 = mad(v667, v656, v663);
-    float v669 = mad(v668, v608, v666);
-    float v670 = v669 * v665;
-    float v671 = input.uv1.z - v639;
-    uint v672 = 504u + v614;
-    uint v673 = root128.Load<uint>(v672);
-    float v675 = 1.53846157f * v671;
-    float v676 = saturate(v675);
-    float v677 = v676 * v635;
     uint v678 = 764u + v614;
     float4 v679 = root128.Load<float4>(v678);
     uint v684 = 780u + v614;
@@ -724,12 +726,6 @@ Result main(Varyings input)
         v761 = 1.0f;
         v762 = v719;
     }
-    float v763 = abs(v538);
-    bool v764 = v763 > 0.0f;
-    uint v765 = v673 >> 16u;
-    float v766 = f16tof32(v765);
-    float v768 = 0.503921568f - v766;
-    float v771 = mad(v677, v768, -0.0f);
     float v772 = -v556.x;
     float v773 = mad(v772, v396, 1.0f);
     uint v774 = shifts & 3u;
@@ -843,8 +839,7 @@ Result main(Varyings input)
     float v896 = mad(v889, v895, v891);
     float v897 = 1.0f - v884;
     uint v898 = select(v893, v892, v876);
-    float v899 = select(v764, 0.0f, v771);
-    float v900 = max(v899, v894);
+    float v900 = max(v771, v894);
     float v901 = mad(v896, v891, v894);
     float v902 = asfloat(v898);
     float v903 = v902 * v854;
@@ -853,8 +848,7 @@ Result main(Varyings input)
     float v906 = v900 * v761;
     float v907 = saturate(v906);
     float v908 = v872 * v901;
-    float v909 = select(v764, 0.0f, v720);
-    float v910 = max(v909, v908);
+    float v910 = max(v720, v908);
     float v911 = min(v761, v910);
     float v912 = max(v907, v911);
     float v913 = saturate(v912);
@@ -913,13 +907,10 @@ Result main(Varyings input)
     float v966 = mad(5.58823776f, v964, input.pos.x);
     float v967 = 0.00583714992f * v965;
     float v968 = mad(0.0671105608f, v966, v967);
+    // Pixel positions are above 0, so both fractions are below 1 without a clamp.
     float v969 = frac(v968);
-    bool v970 = v969 >= 1.0f;
-    float v971 = select(v970, 0.99999994f, v969);
-    float v972 = 52.9829178f * v971;
+    float v972 = 52.9829178f * v969;
     float v973 = frac(v972);
-    bool v974 = v973 >= 1.0f;
-    float v975 = select(v974, 0.99999994f, v973);
     float v976 = v946.y - v946.x;
     float v977 = mad(v976, v958, v946.x);
     float v978 = v977 * v956;
@@ -930,37 +921,16 @@ Result main(Varyings input)
     }
     else
     {
-        uint v980 = asuint(v447);
-        uint v981 = asuint(v448);
-        uint v982 = asuint(v449);
-        uint v983 = QuadReadLaneAt(v981, 0u);
-        uint v984 = QuadReadLaneAt(v981, 1u);
-        uint v985 = QuadReadLaneAt(v981, 2u);
-        uint v986 = QuadReadLaneAt(v980, 0u);
-        uint v987 = QuadReadLaneAt(v980, 1u);
-        uint v988 = QuadReadLaneAt(v980, 2u);
-        uint v989 = QuadReadLaneAt(v982, 0u);
-        uint v990 = QuadReadLaneAt(v982, 1u);
-        uint v991 = QuadReadLaneAt(v982, 2u);
         uint v992 = 1568u + v944;
         float v993 = root129.Load<float>(v992);
-        float v995 = asfloat(v984);
-        float v996 = asfloat(v983);
-        float v997 = v995 - v996;
-        float v998 = asfloat(v985);
-        float v999 = v998 - v996;
-        float v1000 = asfloat(v987);
-        float v1001 = asfloat(v986);
-        float v1002 = v1000 - v1001;
-        float v1003 = asfloat(v988);
-        float v1004 = v1003 - v1001;
+        float v997 = ddx_coarse(v448);
+        float v999 = ddy_coarse(v448);
+        float v1002 = ddx_coarse(v447);
+        float v1004 = ddy_coarse(v447);
         float v1005 = v997 * v997;
         float v1006 = v999 * v999;
-        float v1007 = asfloat(v990);
-        float v1008 = asfloat(v989);
-        float v1009 = v1007 - v1008;
-        float v1010 = asfloat(v991);
-        float v1011 = v1010 - v1008;
+        float v1009 = ddx_coarse(v449);
+        float v1011 = ddy_coarse(v449);
         float v1012 = mad(v1002, v1002, v1005);
         float v1013 = mad(v1004, v1004, v1006);
         float v1014 = v993 + 1.0f;
@@ -1095,7 +1065,7 @@ Result main(Varyings input)
     uint v1156 = v1154 | v1155;
     uint v1157 = v1103 & 255u;
     float v1158 = float(v1157);
-    float v1159 = mad(v975, 0.00784313772f, -0.00392156886f);
+    float v1159 = mad(v973, 0.00784313772f, -0.00392156886f);
     float v1160 = asfloat(v1156);
     float v1161 = mad(v1160, 0.5f, 0.5f);
     float v1162 = saturate(v1161);

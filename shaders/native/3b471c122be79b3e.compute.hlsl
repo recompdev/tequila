@@ -1,6 +1,8 @@
 // 3b471c122be79b3e, compute. Frustum and hierarchical depth culling with atomic list append.
 // BINDS: 2b5799969c905409
 // Numbered temporaries follow the packed form-zero SSA values for comparison.
+// The dispatches logged in the game hold 530 groups at most, so their time is the length
+// of the chain of reads. Reads that do not need each other's results start together.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3b471c122be79b3e.compute.dxil shaders/native/3b471c122be79b3e.compute.hlsl
 SamplerState pointSampler : register(s0);
 cbuffer Roots : register(b0) { uint4 roots[3]; }
@@ -65,27 +67,54 @@ Transform loadTransform(uint slot, bool raw, uint bias, uint at)
     return m;
 }
 
-// Four 2x2 footprints share one mip query and texel origin. Gather only
-// complete, interior level-zero quads. Center on the corner between texels
-// so sampler addressing and subtexel quantization cannot move the footprint.
-float depthQuad(float previous, float2 base, uint mip, int2 count, uint2 size)
+// The rows both visibility tests read: world to view, projection, world to clip.
+struct View
 {
-    int2 lo = int2(min(max(base, 0), float2(size) - 1));
-    int2 hi = int2(min(max(base + 1, 0), float2(size) - 1));
-    float4 z;
-    [branch] if (mip == 0 && all(hi > lo)) {
-        z = hierarchy.GatherRed(pointSampler, float2(hi) / float2(size));
-    } else {
-        z.x = hierarchy.Load(int3(lo.x, hi.y, mip)).x;
-        z.y = hierarchy.Load(int3(hi, mip)).x;
-        z.z = hierarchy.Load(int3(hi.x, lo.y, mip)).x;
-        z.w = hierarchy.Load(int3(lo, mip)).x;
-    }
+    uint3 view0, view1, view2, view3;
+    uint2 proj0;
+    uint3 proj1, proj2, proj3;
+    uint proj4;
+    uint4 clip0, clip1, clip2, clip3;
+};
+
+View loadView(uint viewBias)
+{
+    View v;
+    v.view0 = viewData.Load3(12u + viewBias);
+    v.view1 = viewData.Load3(28u + viewBias);
+    v.view2 = viewData.Load3(44u + viewBias);
+    v.view3 = viewData.Load3(60u + viewBias);
+    v.proj0 = viewData.Load2(76u + viewBias);
+    v.proj1 = viewData.Load3(88u + viewBias);
+    v.proj2 = viewData.Load3(104u + viewBias);
+    v.proj3 = viewData.Load3(120u + viewBias);
+    v.proj4 = viewData.Load(136u + viewBias);
+    v.clip0 = viewData.Load4(140u + viewBias);
+    v.clip1 = viewData.Load4(156u + viewBias);
+    v.clip2 = viewData.Load4(172u + viewBias);
+    v.clip3 = viewData.Load4(188u + viewBias);
+    return v;
+}
+
+// Texels in the order a gather returns them.
+float4 quadLoads(int x0, int x1, int y0, int y1, uint mip)
+{
+    return float4(hierarchy.Load(int3(x0, y1, mip)).x, hierarchy.Load(int3(x1, y1, mip)).x,
+                  hierarchy.Load(int3(x1, y0, mip)).x, hierarchy.Load(int3(x0, y0, mip)).x);
+}
+
+float quadMin(float previous, float4 z, int2 count)
+{
     float bottom = min(count.y > 1 ? z.x : previous, all(count > 1) ? z.y : previous);
     float top = min(count.x > 1 ? z.z : previous, z.w);
     return min(min(previous, bottom), top);
 }
 
+// Four 2x2 footprints share one mip query and texel origin. Ask for all of them
+// before using any: a footprint more than two texels wide or high then waits for
+// the card once, not once a quad. Gather only complete, interior level-zero quads.
+// Center on the corner between texels so sampler addressing and subtexel
+// quantization cannot move the footprint.
 float minDepth(int2 count, float2 uv, float lod)
 {
     if (any(count <= 0)) return 1;
@@ -94,21 +123,43 @@ float minDepth(int2 count, float2 uv, float lod)
     uint levels;
     hierarchy.GetDimensions(mip, size.x, size.y, levels);
     precise float2 base = floor(mad(uv, float2(size), -0.5f));
-    float z = depthQuad(1, base, mip, count, size);
-    if (count.x > 2) z = depthQuad(z, base + float2(2, 0), mip, count - int2(2, 0), size);
-    if (count.y > 2) z = depthQuad(z, base + float2(0, 2), mip, count - int2(0, 2), size);
-    if (all(count > 2)) z = depthQuad(z, base + 2, mip, count - 2, size);
+    float2 last = float2(size) - 1;
+    int2 lo = int2(min(max(base, 0), last)), hi = int2(min(max(base + 1, 0), last));
+    int2 lo2 = int2(min(max(base + 2, 0), last)), hi2 = int2(min(max(base + 3, 0), last));
+    bool wide = any(count > 2);
+    float4 near, right = 1, below = 1, corner = 1;
+    [branch] if (mip == 0 && all(hi > lo) && all(hi2 > lo2)) {
+        [branch] if (wide) {
+            right = hierarchy.GatherRed(pointSampler, float2(hi2.x, hi.y) / float2(size));
+            below = hierarchy.GatherRed(pointSampler, float2(hi.x, hi2.y) / float2(size));
+            corner = hierarchy.GatherRed(pointSampler, float2(hi2) / float2(size));
+        }
+        near = hierarchy.GatherRed(pointSampler, float2(hi) / float2(size));
+    } else {
+        [branch] if (wide) {
+            right = quadLoads(lo2.x, hi2.x, lo.y, hi.y, mip);
+            below = quadLoads(lo.x, hi.x, lo2.y, hi2.y, mip);
+            corner = quadLoads(lo2.x, hi2.x, lo2.y, hi2.y, mip);
+        }
+        near = quadLoads(lo.x, hi.x, lo.y, hi.y, mip);
+    }
+    float z = quadMin(1, near, count);
+    if (count.x > 2) z = quadMin(z, right, count - int2(2, 0));
+    if (count.y > 2) z = quadMin(z, below, count - int2(0, 2));
+    if (all(count > 2)) z = quadMin(z, corner, count - 2);
     return z;
 }
 
 // All four draw paths project the same eight corners. Preserve the
 // packed MAD order, including the conservative near-plane fallback.
-bool depthVisibility(float centerX, float centerY, float centerZ, float radius, uint viewBias, uint flags)
+bool depthVisibility(float centerX, float centerY, float centerZ, float radius, View v, uint flags)
 {
-    float4 v1469 = asfloat(viewData.Load4((140u + viewBias)));
-    float4 v1475 = asfloat(viewData.Load4((156u + viewBias)));
-    float4 v1481 = asfloat(viewData.Load4((172u + viewBias)));
-    float4 v1487 = asfloat(viewData.Load4((188u + viewBias)));
+    // Only draws with the depth test may read the depth size: a root view has no bounds.
+    float2 v1630 = asfloat(drawData.Load2(68u + (flags & 12u)));
+    float4 v1469 = asfloat(v.clip0);
+    float4 v1475 = asfloat(v.clip1);
+    float4 v1481 = asfloat(v.clip2);
+    float4 v1487 = asfloat(v.clip3);
     precise float v1492 = (centerX - radius);
     precise float v1493 = (radius + centerX);
     precise float v1494 = (centerY - radius);
@@ -186,7 +237,6 @@ bool depthVisibility(float centerX, float centerY, float centerZ, float radius, 
         precise float v1622 = mad(v1475.y, v1494, v1604);
         precise float v1623 = mad(v1475.x, v1496, v1603);
         precise float v1624 = mad(v1475.y, v1496, v1604);
-        float2 v1630 = asfloat(drawData.Load2((68u + (flags & 12u))));
         precise float v1633 = (v1487.x + mad(v1481.x, v1497, v1607));
         precise float v1634 = (v1487.x + mad(v1481.x, v1497, v1621));
         precise float v1635 = (v1487.y + mad(v1481.y, v1497, v1622));
@@ -273,19 +323,19 @@ bool depthVisibility(float centerX, float centerY, float centerZ, float radius, 
     return true;
 }
 
-bool insideFrustum(float centerX, float centerY, float centerZ, float radius, uint viewBias)
+bool insideFrustum(float centerX, float centerY, float centerZ, float radius, View v)
 {
     if (!(0.0f < radius)) return false;
     // Test the four side planes, stopping at the first rejection.
-    float2 v1307 = asfloat(viewData.Load2((76u + viewBias)));
-    float3 v1311 = asfloat(viewData.Load3((88u + viewBias)));
-    float3 v1316 = asfloat(viewData.Load3((104u + viewBias)));
-    precise float v1321 = asfloat(viewData.Load((136u + viewBias)));
-    float3 v1324 = asfloat(viewData.Load3((120u + viewBias)));
-    float3 v1329 = asfloat(viewData.Load3((12u + viewBias)));
-    float3 v1334 = asfloat(viewData.Load3((28u + viewBias)));
-    float3 v1339 = asfloat(viewData.Load3((44u + viewBias)));
-    float3 v1344 = asfloat(viewData.Load3((60u + viewBias)));
+    float2 v1307 = asfloat(v.proj0);
+    float3 v1311 = asfloat(v.proj1);
+    float3 v1316 = asfloat(v.proj2);
+    precise float v1321 = asfloat(v.proj4);
+    float3 v1324 = asfloat(v.proj3);
+    float3 v1329 = asfloat(v.view0);
+    float3 v1334 = asfloat(v.view1);
+    float3 v1339 = asfloat(v.view2);
+    float3 v1344 = asfloat(v.view3);
     precise float v1348 = (v1311.x + v1307.x);
     precise float v1349 = (v1316.x + v1311.y);
     precise float v1350 = (v1321 + v1324.y);
@@ -351,41 +401,41 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     uint4 dispatch = roots[2u];
     uint batch = (group.x + dispatch.x);
     uint viewBias = ((dispatch.y & 3u) << 2u);
-    uint v22 = viewData.Load(viewBias);
-    uint record = (v22 + (batch * 24u));
+    uint2 viewWords = viewData.Load2(viewBias); // draw records, transforms
+    float4 v252 = asfloat(viewData.Load4(204 + viewBias)); // camera and its tile, of the same block
+    uint record = (viewWords.x + (batch * 24u));
     uint v27 = viewKinds.Load(v7);
     bool rawScene = (v27 & 0x3fffffffu) != 0;
 
-    // First five words of a 24-byte draw. Preserve the per-word clamp
+    // All six words of a 24-byte draw. Preserve the per-word clamp
     // (including unsigned wrap) when the raw view reaches its ceiling.
     uint4 header;
-    uint bin;
+    uint bin, remapWord;
     uint sceneLimit = 0x7fffffc0u - sceneBias;
     [branch] if (rawScene) {
         ByteAddressBuffer data = ResourceDescriptorHeap[sceneSlot];
-        [branch] if (record <= sceneLimit && sceneLimit - record >= 12) {
+        [branch] if (record <= sceneLimit && sceneLimit - record >= 20) {
             header = data.Load4(record + sceneBias);
+            uint2 tail = data.Load2(record + 16 + sceneBias);
+            bin = tail.x;
+            remapWord = tail.y;
         } else {
             [unroll] for (uint i = 0; i < 4; ++i)
                 header[i] = data.Load(min(record + 4 * i, sceneLimit) + sceneBias);
+            bin = data.Load(min(record + 16, sceneLimit) + sceneBias);
+            remapWord = data.Load(min(record + 20, sceneLimit) + sceneBias);
         }
-        bin = data.Load(min(record + 16, sceneLimit) + sceneBias);
     } else {
         [unroll] for (uint i = 0; i < 4; ++i) header[i] = constantWord(sceneSlot, record + 4 * i);
         bin = constantWord(sceneSlot, record + 16);
+        remapWord = constantWord(sceneSlot, record + 20);
     }
     uint draw = header.x, format = header.y, baseWord = header.z, range = header.w;
 
-    // Reject padded lanes before loading transforms.
     uint objectIndex = (range & 65535u) + tid.x;
     uint meshSlot = min(draw & 0x00ffffffu, 0x0009423eu);
     uint meshBias = viewOffsets.Load(meshSlot << 2);
     bool rawMesh = (viewKinds.Load(meshSlot << 2) & 0x3fffffffu) != 0;
-    uint3 mesh;
-    [branch] if (rawMesh) mesh = rawView(meshSlot).Load3(meshBias);
-    else mesh = constantView(meshSlot).data[0].xyz;
-    if (objectIndex >= (mesh.x & 0x1ffff)) return;
-
     bool direct = int(bin) >= 0;
     uint instanceMask, instanceStride, remapBase, remapOffset;
     if (direct) {
@@ -394,22 +444,18 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         remapBase = 0u;
         remapOffset = 0u;
     } else {
-        uint v164 = (record + 20u);
-        uint v189;
-        if (rawScene) v189 = rawView(sceneSlot).Load(min(v164, sceneLimit) + sceneBias);
-        else v189 = constantWord(sceneSlot, v164);
         uint v190 = (baseWord >> 24u);
         instanceMask = v190;
         instanceStride = 0u;
-        remapBase = ((v189 << 4u) & 0x0ffffff0u);
-        remapOffset = (((v189 >> 24u) << 8u) | v190);
+        remapBase = ((remapWord << 4u) & 0x0ffffff0u);
+        remapOffset = (((remapWord >> 24u) << 8u) | v190);
     }
     uint transformIndex = (format & 0x00ffffffu);
     uint baseOffset = ((baseWord << 4u) & 0x0ffffff0u);
     bool cameraRelative = (format & 0x40000000u) != 0;
     uint transformOffset;
     if (!cameraRelative) {
-        transformOffset = viewData.Load(4 + viewBias) + transformIndex * 48;
+        transformOffset = viewWords.y + transformIndex * 48;
     } else {
         uint instance = range >> 16;
         if (instanceStride != 0) {
@@ -420,9 +466,31 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         transformOffset = instance * ((format >> 22) & 252) + (transformIndex << 4);
     }
 
-    Transform m = loadTransform(sceneSlot, rawScene, sceneBias, transformOffset);
+    // The transform is the same for the whole group and does not depend on the mesh.
+    // Read both at once, then reject padded lanes.
+    uint3 mesh;
+    Transform m;
+    uint tileWord;
+    [branch] if (rawMesh && rawScene && transformOffset <= sceneLimit && sceneLimit - transformOffset >= 100u) {
+        ByteAddressBuffer scene = ResourceDescriptorHeap[sceneSlot];
+        mesh = rawView(meshSlot).Load3(meshBias);
+        m.a = scene.Load4(transformOffset + sceneBias);
+        m.b = scene.Load4(transformOffset + sceneBias + 16);
+        m.c = scene.Load4(transformOffset + sceneBias + 32);
+        tileWord = scene.Load(transformOffset + sceneBias + 100);
+    } else {
+        [branch] if (rawMesh) mesh = rawView(meshSlot).Load3(meshBias);
+        else mesh = constantView(meshSlot).data[0].xyz;
+        m = loadTransform(sceneSlot, rawScene, sceneBias, transformOffset);
+        tileWord = 0;
+        [branch] if (cameraRelative && int(format) < 0) {
+            uint at = transformOffset + 100;
+            if (rawScene) tileWord = rawView(sceneSlot).Load(min(at, sceneLimit) + sceneBias);
+            else tileWord = constantWord(sceneSlot, at);
+        }
+    }
+    if (objectIndex >= (mesh.x & 0x1ffff)) return;
     if (cameraRelative) {
-        float4 v252 = asfloat(viewData.Load4(204 + viewBias));
         uint v520 = asuint(v252.w);
         uint v521 = uint(int(v520 << 16u) >> 16u);
         precise float v522 = asfloat(m.a.w);
@@ -437,13 +505,9 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             v583 = asuint(mad(32.0f, (v573 - float(int(v521))), mad(-32.0f, v573, v523)));
             v584 = asuint(mad(32.0f, (v572 - float(int(v526))), mad(-32.0f, v572, v525)));
         } else {
-            uint v529 = (transformOffset + 100u);
-            uint v554;
-            if (rawScene) v554 = rawView(sceneSlot).Load(min(v529, sceneLimit) + sceneBias);
-            else v554 = constantWord(sceneSlot, v529);
-            uint v564 = asuint((v523 + float(int(((uint(int(v554 << 16u) >> 16u) - v521) << 5u)))));
+            uint v564 = asuint((v523 + float(int(((uint(int(tileWord << 16u) >> 16u) - v521) << 5u)))));
             v583 = v564;
-            v584 = asuint((v525 + float(int(((uint(int(v554) >> 16u) - v526) << 5u)))));
+            v584 = asuint((v525 + float(int(((uint(int(tileWord) >> 16u) - v526) << 5u)))));
         }
         m.a.w = v583;
         m.b.w = v584;
@@ -498,6 +562,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
     if (!earlyAppend && ((draw >> 24) & 7) != 0) {
         uint packedRadius = rawView(meshSlot).Load(min(12 + objectOffset, meshLimit) + meshBias);
         uint2 bounds = rawView(meshSlot).Load2((min(20 + objectOffset, meshLimit) + meshBias));
+        View v = loadView(viewBias);
         precise float v1176, v1177, v1178, v1179;
         bool hasCone;
         if ((draw & 0x01000000u) && (bounds.y >> 14) != 0) {
@@ -573,8 +638,8 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
             }
             if (!v1293) return;
         }
-        if ((flags & 2) && !insideFrustum(centerX, centerY, centerZ, radius, viewBias)) return;
-        if ((flags & 4) && !depthVisibility(centerX, centerY, centerZ, radius, viewBias, dispatch.y)) return;
+        if ((flags & 2) && !insideFrustum(centerX, centerY, centerZ, radius, v)) return;
+        if ((flags & 4) && !depthVisibility(centerX, centerY, centerZ, radius, v, dispatch.y)) return;
     }
 
     // Append exactly once to the selected bin.

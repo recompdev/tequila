@@ -1,7 +1,12 @@
 // BINDS: 383953c54bfa85fb
 // Height fog and bilateral volumetric resolve. Four primary taps in
 // source order, then the original nine-tap search and froxel fallback.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo 577248728544d74b.compute.dxil shaders/native/577248728544d74b.compute.hlsl
 #include "view_heap_layout.hlsli"
+
+#ifndef LARP_PC_5772_SEARCH
+#define LARP_PC_5772_SEARCH 1
+#endif
 
 cbuffer UserData : register(b0, space0)
 {
@@ -68,6 +73,17 @@ float rcp_1_to_4(uint count)
     const uint p2 = 0x3f800000u - ((count & 6u) << 22);
     return asfloat(select(count == 3u, 0x3eaaaaabu, p2));
 }
+
+#if LARP_PC_5772_SEARCH
+float2 searchUV(float2 uv, float2 texel, uint tap)
+{
+    const uint shift = 2u * tap;
+    const float ofx = float(int(TAP_X << shift) >> 30);
+    const float ofy = float(int(TAP_Y << shift) >> 30);
+    precise float2 p = mad(texel, float2(ofx, ofy), uv);
+    return p;
+}
+#endif
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
@@ -234,6 +250,30 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
         else
         {
+#if LARP_PC_5772_SEARCH
+            // Overlap the nine depth tests. Only the first four matches
+            // need color, in the original order. Recreate their coordinates
+            // from the mask instead of keeping nine pairs live.
+            uint accepted = 0u;
+            [unroll]
+            for (uint i = 0u; i < 9u; ++i)
+            {
+                const float2 p = searchUV(float2(u, v), texel, i);
+                const float s = lowZ.SampleLevel(s1, p, 0.0f).x;
+                accepted |= uint(abs(s - Z) < 0.25f * max(K_EPS5, s)) << i;
+            }
+            [loop]
+            while ((accepted != 0u) & (count != 4u))
+            {
+                const float2 p = searchUV(float2(u, v), texel, firstbitlow(accepted));
+                const float3 tapI = lowI.SampleLevel(s1, p, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, p, 0.0f).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
+                accepted &= accepted - 1u;
+                count += 1u;
+            }
+#else
             [loop]
             for (uint shift = 0; (shift < 18u) & (count != 4u); shift += 2u)
             {
@@ -251,6 +291,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     count += 1u;
                 }
             }
+#endif
         }
         if (count != 0u)
         {

@@ -121,7 +121,15 @@ const BRIGHT: u32 = 12;
 /// Somebody who wants to have what the window shows.
 pub(crate) trait Shots: Send {
     fn wants(&self, frame: u64) -> bool;
+    /// Whether this capture is a Photo Mode photo and must exclude Tequila overlay panes.
+    fn photo(&self, _frame: u64) -> bool {
+        false
+    }
     fn take(&self, frame: u64, shot: Shot);
+    /// Whether that frame is shown without our panels, so that the picture of it has none.
+    fn bare(&self, _frame: u64) -> bool {
+        false
+    }
 }
 
 /// What the window showed.
@@ -138,6 +146,7 @@ pub(crate) struct Shot {
 pub(crate) struct Screen(Arc<Mutex<State>>);
 
 struct State {
+    _antilag: Option<Arc<super::antilag::Driver>>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// The one the window's buffers belong to, if that is not the engine's: a present waits for all that its queue was given before, and with pictures
@@ -199,6 +208,7 @@ impl Screen {
             over,
             sheets: Sheets::default(),
             pass: Pass::new(device)?,
+            _antilag: super::antilag::attach(device),
             air: Air::new(device)?,
             chain: None,
             turn: Arc::default(),
@@ -445,7 +455,7 @@ impl State {
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         let dlss = request.0 > 0 && request.1 == generate::Generator::Dlss;
-        let proxied = !intel && streamline::takes_window(dlss);
+        let proxied = !intel && streamline::takes_window(dlss, request.0 > 0 && request.1 == generate::Generator::Fsr);
         // A cutscene pause (Ok(0)) keeps the same chain. An unavailable generator leaves the ordinary canvas alone.
         let fit = request.0 != 0 && borderless() && (intel || dlss && proxied || generate::wanted_by(request).is_ok());
         let canvas = present_canvas(picture_is, meant, self.inside, fit);
@@ -508,7 +518,7 @@ impl State {
             return Ok(false);
         }
         self.generated.worked = None;
-        self.catch_up()?;
+        if as_ever && self.overlaps(request) { self.goes_on_showing()? } else { self.catch_up()? }
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if resize(chain) {
             let _its = lock(&turn);
@@ -521,6 +531,7 @@ impl State {
             through.asked(dlss);
         }
         let panes = match (&mut chain.streamline, &self.sheets.growth) {
+            _ if self.shots.bare(frame) => Vec::new(),
             (Some(through), Some(growth)) => {
                 // A proxy always uses the engine queue. Only complete sets of panels are published.
                 match through.panels.ready(&mut self.sheets.all, growth, self.air.done(By::Engine), || (self.over)(size)) {
@@ -542,6 +553,10 @@ impl State {
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), apart, size: picture_is, canvas, format, panes: &panes };
         let looked = self.shots.wants(frame);
         let made = self.generates(&engines, looked, request, &mut ended)?;
+        if !made {
+            // (This one is shown as it is, behind all of the last.)
+            self.catch_up()?;
+        }
         if made || self.whose == Whose::Own {
             // (Nothing was made of it beside the next frame.)
             ended.take().inspect(|l| l.goes_on());
@@ -572,6 +587,11 @@ impl State {
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
+            // (These two take it in `COMMON` alone. The window's own passes read it at home.)
+            let opened = super::neural::asked() || warp::wanted();
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             // (Before the interface and the panels come over it.)
             let worked = match self.generated.worked.take() {
                 Some(worked) => {
@@ -595,6 +615,9 @@ impl State {
                 _ if self.generated.on() || chain.intel.is_some() => None,
                 _ => self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, apart, &mut flight.keeps),
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             if let Some(Intel { proxy, bare }) = &mut chain.intel {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
                 let laid = Laid { under: Part { texture, format: format_of_it, bright }, over: None, white, shines: None };
@@ -616,9 +639,22 @@ impl State {
                 under: Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright },
                 over: ui,
                 white,
-                shines: hdr::laid_as_light(chain.bright, picture_is),
+                shines: hdr::laid_as_light(chain.bright),
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid)?;
+            let want_shot = self.shots.wants(frame);
+            let clean_photo = want_shot && self.shots.photo(frame);
+            let mut now = Use::Target;
+            let mut read = None;
+            if clean_photo {
+                barrier(&list, buffer, now, Use::CopiedFrom);
+                now = Use::CopiedFrom;
+                read = Some(read_back(&self.device, &list, buffer)?);
+                if !panes.is_empty() {
+                    barrier(&list, buffer, now, Use::Target);
+                    now = Use::Target;
+                }
+            }
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done);
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white()));
@@ -627,14 +663,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
+            if want_shot && !clean_photo {
                 barrier(&list, buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
-            };
+                read = Some(read_back(&self.device, &list, buffer)?);
+            }
             barrier(&list, buffer, now, Use::Shown);
             read
         };
@@ -675,6 +708,7 @@ impl State {
         if let Some(through) = &mut chain.streamline {
             through.asks(told.as_mut());
         }
+        super::antilag::rendered();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
             Some(told) => {
@@ -690,8 +724,8 @@ impl State {
         let began = Instant::now();
         let paced = self.generated.on() || chain.intel.is_some() || makes;
         let (done, mut more) = match &mut chain.intel {
-            Some(intel) => intel.proxy.presenting(|| out.present(paced)),
-            None => (out.present(paced), 0),
+            Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
+            None => (out.present(paced, false), 0),
         };
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
@@ -701,6 +735,7 @@ impl State {
         }
         done?;
         frames::given_with(more);
+        super::rr::sync_glass_rays();
         self.shown += 1;
         Ok(true)
     }
@@ -1441,13 +1476,20 @@ impl Out {
     }
 
     /// Generated frames have their own pacing, but still honour explicit VSync.
-    fn present(&self, paced: bool) -> Result<(), String> {
-        let even = !paced && refresh::wait(&self.swap, frames::drawn());
+    fn present(&self, paced: bool, generated: bool) -> Result<(), String> {
+        hdr::refresh_metadata(&self.swap);
+        let even = if paced {
+            refresh::clear_holds();
+            false
+        } else {
+            refresh::wait(&self.swap, frames::drawn())
+        };
         let interval = if self.loose { 0 } else { refresh::interval() };
         let how = present_flags(interval, !even && !self.loose && self.past_refresh());
         // (With V-Sync a frame of a lower limit stays for a whole number of refreshes.)
         let alone = interval != 0 && !paced && !even && super::generate::wanted().unwrap_or(0) == 0 && !warp::wanted();
         let held = vblanks::held(self.window, alone);
+        super::antilag::present(generated);
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         unsafe { self.swap.Present(interval * held, how) }.ok().map_err(err("a present"))?;
         vblanks::drain_window(&self.swap, held);
@@ -1579,6 +1621,10 @@ struct Pass {
     made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// A single snapshot for both RenoDX activation and the independently calibrated game interface.
+    renodx_ui: fn() -> Option<f32>,
+    #[cfg(test)]
+    test_lut_graded: bool,
 }
 
 impl Pass {
@@ -1697,6 +1743,9 @@ impl Pass {
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
                 wanted: Wanted::now,
+                renodx_ui: hdr::renodx_ui,
+                #[cfg(test)]
+                test_lut_graded: false,
             })
         }
     }
@@ -1824,6 +1873,7 @@ impl Pass {
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
         const RENODX: u32 = 64;
+        const LUT_GRADED: u32 = 128;
         let coverage = format == DXGI_FORMAT_R8_UNORM;
         let pipeline = self.pipeline(device, format, if coverage { Draw::Coverage } else { Draw::Picture })?;
         let beside_the_window = coverage || n >= IN_THE_AIR as u32;
@@ -1856,8 +1906,15 @@ impl Pass {
                 true if !bright => UNDER_IS_BRIGHT,
                 _ => 0,
             };
-            if bright && hdr::is_renodx() {
+            let ui_nits = if bright { (self.renodx_ui)() } else { None };
+            if ui_nits.is_some() {
                 what |= RENODX;
+                let graded = hdr::lut_active();
+                #[cfg(test)]
+                let graded = graded || self.test_lut_graded;
+                if graded {
+                    what |= LUT_GRADED;
+                }
             }
             if let Some(over) = &laid.over {
                 what |= COVERED
@@ -1889,7 +1946,7 @@ impl Pass {
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let constants: [u32; TEXEL_WORDS] = [
                 slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), ui_nits.or(laid.shines).unwrap_or(0.0).to_bits(), red, green, blue,
                 hdr::peak().to_bits(), first, last,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
@@ -1919,9 +1976,18 @@ impl Shots for Asked {
         pictures::wanted(frame)
     }
 
+    fn photo(&self, frame: u64) -> bool {
+        pictures::photo(frame)
+    }
+
     fn take(&self, frame: u64, shot: Shot) {
         let bend = pictures::photo(frame);
         pictures::give(frame, move || Self::texels(&shot, bend));
+    }
+
+    /// (The game's Photo Mode hides its own interface, too. Our screenshot key keeps the panels.)
+    fn bare(&self, frame: u64) -> bool {
+        pictures::photo(frame)
     }
 }
 

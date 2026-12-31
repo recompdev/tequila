@@ -3,6 +3,11 @@
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo bad01f53f53248e5.compute.dxil shaders/native/bad01f53f53248e5.compute.hlsl
 #include "words.hlsli"
 
+// Rebuild with -D TILE_WAVE_REDUCTION=0 for the original two partials and masked votes.
+#ifndef TILE_WAVE_REDUCTION
+#define TILE_WAVE_REDUCTION 1
+#endif
+
 cbuffer Roots : register(b0, space0) { uint4 c[2]; }
 cbuffer Projection : register(b128, space1) { float4 projection[4096]; }
 cbuffer Mask : register(b129, space1) { uint4 mask[4096]; }
@@ -88,7 +93,11 @@ void classify(uint2 p, float denom, float kind, float alpha, float material, boo
     if (vote != 0 && (bit & 0x181c00a0u) != 0) counts += 1u << 20;
 }
 
+#if TILE_WAVE_REDUCTION
+groupshared uint2 bottomTotals;
+#else
 groupshared uint2 partial[2];
+#endif
 
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
@@ -154,11 +163,21 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         if (d.w > 0) classify(p, denominators.w, k.w, a.w, m.w, (left & top) != 0, s, counts, flags);
     }
     const uint2 totals = uint2(WaveActiveSum(counts), WaveActiveBitOr(flags));
+#if TILE_WAVE_REDUCTION
+    // Thread zero already has its wave's totals, even if it isn't the first lane.
+    if (halfTile != 0 && WaveIsFirstLane()) bottomTotals = totals;
+#else
     if (WaveIsFirstLane()) partial[halfTile] = totals;
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (tid == 0) {
+#if TILE_WAVE_REDUCTION
+        const uint sum = totals.x + bottomTotals.x;
+        const uint votes = totals.y | bottomTotals.y;
+#else
         const uint sum = partial[0].x + partial[1].x;
         const uint votes = partial[0].y | partial[1].y;
+#endif
         const uint n = sum & 1023, t = (sum >> 10) & 1023, bucket = uint((sum >> 20) != 0);
         kindMask[group.xy] = asfloat(votes);
         const uint fallback = n + t == 256 ? 0 : force ? 8 : 1;
@@ -186,6 +205,21 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         const uint bin = min(grid.x - 1, uint(float(grid.x) * saturate(mul0(distance, invLimit))));
         bitsSet |= uint(distance <= farZ) << (bin & 31);
     }
+#if TILE_WAVE_REDUCTION
+    // Bit 2 of the lane selects the left or right 8x8 region. Reduce with
+    // just that region's 16 lanes active. Lanes 0 and 4 write the two results.
+    uint3 selected = 0;
+    [unroll] for (uint side = 0; side < 2; ++side) {
+        [branch] if (((lane >> 2) & 1) == side) {
+            selected = uint3(WaveActiveBitOr(bitsSet), WaveActiveMin(lo), WaveActiveMax(hi));
+        }
+    }
+    if ((lane & ~4u) != 0) return;
+    const uint2 at = (q >> 2) & 0x1fffffffu;
+    bins[at] = asfloat(selected.x);
+    lower[at] = asfloat(selected.y);
+    upper[at] = asfloat(selected.z);
+#else
     [unroll] for (uint side = 0; side < 2; ++side) {
         const bool here = ((lane >> 2) & 1) == side;
         const uint vote = WaveActiveBitOr(here ? bitsSet : 0u);
@@ -198,4 +232,5 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
             upper[at] = asfloat(last);
         }
     }
+#endif
 }

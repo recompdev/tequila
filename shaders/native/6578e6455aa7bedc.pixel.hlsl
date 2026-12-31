@@ -181,6 +181,7 @@ void main(float4 position : SV_Position)
     bool v224 = v41.x > 0.0f;
     precise float3 tinted = tint.w * (tint.xyz - linearRGB) + linearRGB;
     float4 normalData = gbuffer2[pixel];
+    float4 v3807 = gbuffer4[pixel];
     float4 v242 = surface7.Load(int3(pixel, 0));
     bool v259 = 0.007843138f < v242.x;
     float3 normal = unpackNormal(normalData.yzw);
@@ -1003,7 +1004,12 @@ void main(float4 position : SV_Position)
     if (v293) {
         bool v1752 = or((0u != (v1737 | v219)), (or((2u == v219), (0u == v1736))));
         bool v1753 = and((or((4u != v219), (!(0.0f < v931)))), v1752);
-        if (v1753) {
+        // v2157 is reach.z times two factors of 0 to 1, times reach.x. Where the
+        // surface faces the view more than that allows, v2163 fails whatever the
+        // noise and the nine depths say, so read neither for it.
+        float3 reach = records.Load<float3>(1684u + v39);
+        float facing = saturate(mad(v703, v699, mad(v701, v697, (v702 * v698))));
+        if (and(v1753, facing <= saturate(reach.y * saturate(reach.z * reach.x)))) {
             float v1759 = v53.x + -1.0f;
             float v1760 = v53.y + -1.0f;
             float v1761 = float(asint(pixel.y));
@@ -1152,7 +1158,7 @@ void main(float4 position : SV_Position)
             float v2152 = v2137 * -v2118;
             float v2157 = saturate((((v2066.z * saturate(v2147)) * saturate(v2141)) * v2066.x));
             float v2159 = saturate(mad(v2141, v699, mad(v2152, v697, (v2143 * v698))));
-            bool v2163 = saturate(mad(v703, v699, mad(v701, v697, (v702 * v698)))) <= saturate((v2066.y * v2157));
+            bool v2163 = facing <= saturate((v2066.y * v2157));
             float v2189, v2190, v2191, v2192, v2193;
             if (and(v2163, (v2159 <= v2157))) {
                 float v2168 = v698 - v2143;
@@ -2191,12 +2197,8 @@ void main(float4 position : SV_Position)
     } else {
         v3712 = v324;
     }
-    if (!v2293) {
-        if (and((1u == ((v930 >> 13u) & 1u)), (0.02f < v2240))) {
-            float4 v3720 = gbuffer2[pixel];
-            gbuffer2[pixel] = float4(v2241, v3720.y, v3720.z, v3720.w);
-        }
-    }
+    // The title also writes gbuffer2 for flag 0x2000 without v2293. That puts back
+    // the texel it has just read.
     if (v1733) {
         gbuffer1[pixel] = float4(1.0f, v242.y, 0.22500002f, 0.0f);
     }
@@ -2275,7 +2277,6 @@ void main(float4 position : SV_Position)
         }
     }
     bool v3806 = 0.02f < v2240;
-    float4 v3807 = gbuffer4[pixel];
     gbuffer4[pixel] = float4(v3807.x, v2236, v3807.z, v3807.w);
     if (or(v3806, v408)) {
         uint packed = packNormal(float3(v1726, v1727, v1728));

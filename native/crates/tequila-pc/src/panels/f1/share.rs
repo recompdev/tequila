@@ -31,10 +31,10 @@ use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 /// The columns a note has in the classic panel's one line.
 const NOTE_COLUMNS: usize = 74;
 
-/// The file the export writes, beside `settings.ini`.
-pub(super) const FILE_NAME: &str = "tequila-settings-export.ini";
+/// The files the export writes, beside `settings.ini`: `*` is the date and time ([`stamped`]). The import goes by what is in a file, not by its name.
+pub(super) const FILE_NAME: &str = "tequila-settings-export-*.ini";
 /// The file of F1 > Settings > Export controls: key bindings and controller bindings only.
-pub(super) const CONTROLS_FILE_NAME: &str = "tequila-controls-export.ini";
+pub(super) const CONTROLS_FILE_NAME: &str = "tequila-controls-export-*.ini";
 
 /// The next import (its dialog) applies only key bindings and controller bindings.
 static CONTROLS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -607,9 +607,19 @@ fn shorten_tail(text: &str, width: usize) -> String {
     format!("...{tail}")
 }
 
+/// `name` with the PC's own date and time in the place of `*`, so that no export writes over an earlier one: `2026-12-31_23-05-09`.
+fn stamped(name: &str, [year, month, day, hour, minute, second]: [u16; 6]) -> String {
+    name.replace('*', &format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}"))
+}
+
+fn now() -> [u16; 6] {
+    let t = crate::player::save_share::now();
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond]
+}
+
 /// Where the export is written: beside `settings.ini`.
 pub(super) fn export_path(s: &State) -> PathBuf {
-    s.path.with_file_name(FILE_NAME)
+    s.path.with_file_name(stamped(FILE_NAME, now()))
 }
 
 /// Writes the export and shows it in Explorer; the note says where.
@@ -621,7 +631,7 @@ pub(super) fn export(s: &State) -> String {
 /// bindings and macros, in [`CONTROLS_FILE_NAME`] beside `settings.ini`.
 pub(super) fn export_controls(s: &State) -> String {
     let entries = snapshot(s).into_iter().filter(is_binding).collect();
-    write_export(entries, s.path.with_file_name(CONTROLS_FILE_NAME))
+    write_export(entries, s.path.with_file_name(stamped(CONTROLS_FILE_NAME, now())))
 }
 
 fn write_export(entries: Vec<Entry>, path: PathBuf) -> String {
@@ -834,5 +844,19 @@ fn open_import_dialog(s: &State) -> String {
         crate::panels::f1::base::core::i18n::text("share.choose").to_owned()
     } else {
         crate::panels::f1::base::core::i18n::text("share.dialog_busy").to_owned()
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn exports_are_named_by_the_local_date_and_time() {
+        let at = [2026, 12, 31, 23, 5, 9];
+        assert_eq!(stamped(FILE_NAME, at), "tequila-settings-export-2026-12-31_23-05-09.ini");
+        assert_eq!(stamped(CONTROLS_FILE_NAME, at), "tequila-controls-export-2026-12-31_23-05-09.ini");
+        let name = stamped(FILE_NAME, now());
+        assert!(name.len() == "tequila-settings-export-2026-12-31_23-05-09.ini".len() && !name.contains(['*', ':']), "{name}");
     }
 }

@@ -1,3 +1,8 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I native/crates/tequila-pc/shaders/pt -Fo pt_reuse_cells.dxil native/crates/tequila-pc/shaders/pt/pt_reuse_cells.hlsl
+#ifndef PT_CELL_GROUPING
+#define PT_CELL_GROUPING 1
+#endif
+
 #include "pt_reuse_live.hlsli"
 
 RWStructuredBuffer<LightReservoir> light_current : register(u2, space2);
@@ -36,11 +41,38 @@ bool Disturbed(float3 center) {
     return false;
 }
 
+#if PT_CELL_GROUPING
+// A group fills four cells of 16 reservoirs each. Only place zero checks
+// the moved lights. For long lists, put all 64 such checks in one group
+// per 16 groups. Exchange group zero's other places with the other groups'
+// place zero. This is its own inverse and leaves the other 15/16 of each
+// nonzero group's reads and writes contiguous.
+uint ReservoirIndex(uint index) {
+    if (pt_disturbed_count < 16u) return index;
+    uint group = (index >> 6u) & 15u;
+    uint place = index & 15u;
+    if (group == 0u || place == 0u) {
+        uint swap_bits = group ^ place;
+        index ^= (swap_bits << 6u) | swap_bits;
+    }
+    return index;
+}
+
+void FlushCellTally(uint i) {
+    uint found = WaveActiveSum(pt_tally[i]);
+    if (WaveIsFirstLane() && found != 0u) pt_diag.InterlockedAdd(4u * i, found);
+}
+#endif
+
 [RootSignature(PT_REUSE_SCENE_ROOT)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint index = id.x;
     if (index >= PT_ALL_CELL_RESERVOIRS) return;
+#if PT_CELL_GROUPING
+    // Use the logical index for the RNG, history, output and serial stamp.
+    index = ReservoirIndex(index);
+#endif
     PtClearTally();
 
     uint cell = index / PT_CELL_RESERVOIRS;
@@ -114,5 +146,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         light_current[PT_ALL_CELL_RESERVOIRS] = stamp;
         PtTally(TALLY_CELLS);
     }
+#if PT_CELL_GROUPING
+    // These are the only four tallies written by this pass.
+    FlushCellTally(TALLY_CELLS);
+    FlushCellTally(TALLY_LIGHT_REUSED);
+    FlushCellTally(TALLY_LIGHT_VANISHED);
+    FlushCellTally(TALLY_DIRTY_CELLS);
+#else
     PtFlushTally();
+#endif
 }

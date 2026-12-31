@@ -2,7 +2,7 @@
 use super::Lane;
 use super::config::{Override, Params};
 
-pub(super) const WORDS: usize = 56;
+pub(super) const WORDS: usize = 60;
 #[cfg(test)]
 pub(crate) const TITLE_VIEW_BYTES: usize = 0x54;
 

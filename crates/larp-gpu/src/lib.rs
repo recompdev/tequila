@@ -55,6 +55,7 @@ pub(crate) mod pacing;
 pub(crate) mod present_queue;
 #[allow(dead_code)]
 pub(crate) mod ramtrim;
+mod leaf_shadows;
 pub(crate) mod raw_shadows;
 #[allow(dead_code)]
 pub(crate) mod rrdecode;
@@ -133,6 +134,7 @@ mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod reno4;
 pub mod hdr;
 mod finals;
 pub mod cardzones;
@@ -194,6 +196,7 @@ mod stall;
 mod busythreads;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
+pub(crate) mod stream6;
 pub mod streamed;
 #[allow(dead_code)]
 pub(crate) mod keptagain;

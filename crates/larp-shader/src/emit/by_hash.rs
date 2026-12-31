@@ -5,7 +5,7 @@
 //!
 //! Three kinds of rule, each with the key available where it is consulted:
 //!
-//! - Replaced code ([`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`]): a stretch of the program's GFX10 code is
+//! - Replaced code ([`CODE`], [`SUN_TILE_PACK`], [`WATER_TAPS`], [`NO_ABERRATION`]): a stretch of the program's GFX10 code is
 //!   swapped for other GFX10 code before decoding (a program may have several such stretches),
 //!   on a host of 32-lane waves or on every host as the rule says ([`replace_code`],
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
@@ -171,6 +171,61 @@ fn water_tap_rules(
         .filter(move |r| r.len == len && r.fnv == fnv && enabled())
 }
 
+// `LARP_CHROMATIC_ABERRATION=0` takes chromatic aberration out of the lens of binoculars and scopes and out of the blurs under menus (unset: as the title has it).
+// These passes take red, green and blue from different places of the picture. The lens (PS_LensDistortion,
+// 9932994fa054f8b4) and the two blurs under menus, one of which is the handheld camera's too
+// (PS_GaussianAberrativePrePass, 7a69d5e670f6a4a8, and e29d8cdb39de3711) read the picture two or three times, a
+// step apart, and weigh the reads by channel. With no step every read lands on the same place: the weights add
+// up to one, so the colours come back whole and the lens keeps its shape. What the title does with it as things
+// happen (focus, adrenaline, drugs, damage, photo mode's own slider), lens flares and glass stay as they are.
+// After PengVIn 8ac24572 (crates/pengvin-gpu/src/d3d12x/aberration.rs), GPL-3.0-or-later, which edits the
+// pipelines' own copies as well; the places were found anew in the programs Tequila translates.
+const NO_ABERRATION: &[Code] = &[
+    // The lens: the far end of the spectrum reads where the near end does, x and y.
+    Code {
+        len: 1088,
+        fnv: 0x034d_950b_8851_e23d,
+        from: 0x300,
+        to: 0x308,
+        every_host: true,
+        words: &[0x7E0C_0304], // v_mov_b32 v6, v4 (v_fma_f32 v6, ..., which adds the step)
+    },
+    Code {
+        len: 1088,
+        fnv: 0x034d_950b_8851_e23d,
+        from: 0x314,
+        to: 0x31c,
+        every_host: true,
+        words: &[0x7E0E_0305], // v_mov_b32 v7, v5
+    },
+    // The blurs: the length of the step.
+    Code {
+        len: 576,
+        fnv: 0x1f6d_1bd7_0ed7_f0af,
+        from: 0x90,
+        to: 0x98,
+        every_host: true,
+        words: &[0x7E00_0280], // v_mov_b32 v0, 0 (a v_fma_f32)
+    },
+    Code {
+        len: 768,
+        fnv: 0xb64b_b9eb_5b5a_c904,
+        from: 0x184,
+        to: 0x188,
+        every_host: true,
+        words: &[0x7E02_0280], // v_mov_b32 v1, 0 (a v_sub_f32)
+    },
+];
+
+fn no_aberration() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LARP_CHROMATIC_ABERRATION").ok().as_deref().map(str::trim) == Some("0"))
+}
+
+fn aberration_rules(len: usize, fnv: u64, off: impl Fn() -> bool) -> impl Iterator<Item = &'static Code> {
+    NO_ABERRATION.iter().filter(move |r| r.len == len && r.fnv == fnv && off())
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules for a program's GFX10 code as stored, on this host, in the table's
@@ -182,6 +237,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(aberration_rules(len, fnv, no_aberration))
 }
 
 fn code_rules_with(
@@ -697,6 +753,23 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// The two builds of `CS_DefragHeap_ProcessFreeRequests`, which puts freed places of the visibility
+/// heap together. It goes as many rounds as the number of its lists has bits, with a wait of the
+/// whole group in each, and takes that number from the frame's constants without a look: of 0 the
+/// lowest set bit is -1, and it goes 4,294,967,295 rounds, which no driver lets a card finish. With
+/// `lower::with_first_bits_of_nothing` it is 0 there, and there is nothing to do. From Darner
+/// 210767a8 by trustno1-coder (GPL-3.0-or-later).
+const FIRST_BITS_OF_NOTHING: &[u64] = &[0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+
+/// Whether the program in `c` is one of [`FIRST_BITS_OF_NOTHING`].
+pub(super) fn first_bits_of_nothing(c: &Container) -> bool {
+    first_bits_of_nothing_of(hash(c))
+}
+
+fn first_bits_of_nothing_of(h: u64) -> bool {
+    FIRST_BITS_OF_NOTHING.contains(&h)
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -1094,6 +1167,8 @@ const HAIR_SHADOWS: &[u64] = include!("by_hash/hair_shadows.rs");
 /// ([`crate::paired_shadows`]) decides ([`rule_of`]).
 const CASCADES_ALPHA_CB: u64 = include!("by_hash/cascades_alpha_cb.rs");
 const CASCADES_CB: u64 = 0xbe6c_e5d8_49d5_1127;
+/// The other four of the sun's tiled shadow writers (`whole.rs`), under the same switch.
+const CASCADES_PAIRS: [u64; 4] = [0xf133_e35e_fed2_a48a, 0x20b7_8ee1_2ecd_b57d, 0xce79_e9eb_a7ae_0348, 0xfa0b_d10a_35bf_ef3c];
 /// The constant-cost RT local shadow classifier, wave-wide when the #432 routes are unpaired.
 const RT_LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
 
@@ -1366,6 +1441,7 @@ fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rul
     if let Some(mode) = tune.and_then(|t| t.wave_mode)
         && !matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER | SHADOW_RENDER_TILED_CASCADES)
         && !TILED_SHADOW_PAIRS.contains(&h)
+        && !CASCADES_PAIRS.contains(&h)
     {
         return mode.to_rule();
     }
@@ -1377,6 +1453,9 @@ fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rul
 fn rule_with(h: u64, paired: bool, stripped: bool, hair: HairShadows) -> Option<Rule> {
     if matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER) && !paired {
         return (h == RT_LOCAL_SHADOW_CLASSIFIER).then_some(Rule::WaveWide);
+    }
+    if CASCADES_PAIRS.contains(&h) && !paired {
+        return None;
     }
     if HAIR_SHADOWS.contains(&h) {
         match hair {
@@ -1563,6 +1642,14 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         f.u64(NAMED_ROWS_TAG);
         any = true;
     }
+    if let Some(tag) = super::hdr_join::cache_tag(h) {
+        f.u64(u64::from_le_bytes(*b"tqhdr4_2"));
+        f.u64(tag);
+        if super::hdr_join::uses_join_ir(tag) {
+            f.0.update(super::hdr_join::digest());
+        }
+        any = true;
+    }
     if road_gradients_of(h) {
         f.u64(ROAD_GRADIENTS_TAG);
         any = true;
@@ -1660,6 +1747,10 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     any |= raw_sites::feed_rr_raw(h, &mut f);
     if idle_lds_reads_of(h) {
         f.u64(5);
+        any = true;
+    }
+    if first_bits_of_nothing_of(h) {
+        f.u64(u64::from_le_bytes(*b"no_bits0"));
         any = true;
     }
     if stripped_gone_of(h) {
@@ -2101,7 +2192,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 25] = [
+        let tables: [(&str, Vec<u64>); 26] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
@@ -2116,6 +2207,7 @@ mod loops_open_tests {
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("OWN_WALKS", OWN_WALKS.to_vec()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("FIRST_BITS_OF_NOTHING", FIRST_BITS_OF_NOTHING.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
             ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
@@ -2137,6 +2229,15 @@ mod loops_open_tests {
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
+    }
+
+    /// The two builds of the visibility heap's clean-up, and no other, take no rounds for a number of nothing.
+    #[test]
+    fn no_rounds_for_a_number_of_nothing_in_the_heaps_clean_up_only() {
+        for h in [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512] {
+            assert!(first_bits_of_nothing_of(h), "{h:016x}");
+        }
+        assert!(!first_bits_of_nothing_of(0) && !first_bits_of_nothing_of(0xfd67_a8f1_ed9d_bd52));
     }
 
     /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
@@ -2171,7 +2272,9 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
+            // the six #432 routes, paired by default
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0xf133e35efed2a48a,
+            0x20b78ee12ecdb57d, 0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c,
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
@@ -2182,10 +2285,10 @@ mod tiled_shadow_tests {
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
         );
-        // The four other #432 routes, plus the translated fallback for plain Cascades.
-        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
-            assert_eq!(super::rule_of(h), None, "{h:016x}");
+        // The translated fallback for plain Cascades, and the way back for the four.
+        assert_eq!(super::rule_of(0x191ecaed66eea3b1), None);
+        for h in super::CASCADES_PAIRS.into_iter().chain([0x191ecaed66eea3b1]) {
+            assert_eq!(super::rule_with(h, false, false, super::HairShadows::Default), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
     }
@@ -2848,6 +2951,71 @@ mod rr_raw_tests {
             assert_eq!(raw_digest(h), NO_RULES);
             for keep in [0x444, 0x744, 0x440] {
                 assert_eq!(with_rr_raw(RrRaw { keep }, || raw_digest(h)), NO_RULES, "{h:016x}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod aberration_tests {
+    use super::{CODE, NO_ABERRATION, S_NOP, aberration_rules, apply_code_rules};
+
+    /// Three programs and no other, only when it is asked for: a register takes its neighbour's value or nought, whole
+    /// instructions at a time, and what the table every host has does to these programs lies elsewhere in them.
+    #[test]
+    fn the_split_of_colours_goes_only_when_asked_and_only_from_its_passes() {
+        const V_MOV_B32: u32 = 0x7e00_0200;
+        let keys: Vec<(usize, u64)> = NO_ABERRATION.iter().map(|r| (r.len, r.fnv)).collect();
+        assert_eq!(keys, [(1088, 0x034d_950b_8851_e23d), (1088, 0x034d_950b_8851_e23d), (576, 0x1f6d_1bd7_0ed7_f0af), (768, 0xb64b_b9eb_5b5a_c904)]);
+        for rule in NO_ABERRATION {
+            assert!(rule.every_host && rule.from % 4 == 0 && matches!(rule.to - rule.from, 4 | 8), "{:#x}", rule.from);
+            let [word] = rule.words else { panic!("one instruction each") };
+            // v_mov_b32 of a register (256 and on) or of nought (128), into a register.
+            assert_eq!(word & 0xff00_fe00, V_MOV_B32, "{word:#x}");
+            assert!(matches!(word & 0x1ff, 128 | 256..=511), "{word:#x}");
+            // (The lens has a rule of every host's for its first instructions: no stretch of the two is the other's.)
+            assert!(!CODE.iter().any(|r| r.len == rule.len && r.fnv == rule.fnv && r.from < rule.to && rule.from < r.to), "{:#018x}", rule.fnv);
+            assert_eq!(aberration_rules(rule.len, rule.fnv, || false).count(), 0);
+        }
+        assert_eq!(aberration_rules(1088, 0x034d_950b_8851_e23d, || true).count(), 2);
+        assert_eq!(aberration_rules(1088, 0x034d_950b_8851_e23e, || true).count(), 0);
+        // An instruction of two words leaves no half behind.
+        let mut code: Vec<u8> = std::iter::repeat_n(0xd507_0000u32.to_le_bytes(), 144).flatten().collect();
+        apply_code_rules(&mut code, aberration_rules(576, 0x1f6d_1bd7_0ed7_f0af, || true));
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!([word(0x8c), word(0x90), word(0x94), word(0x98)], [0xd507_0000, 0x7e00_0280, S_NOP, 0xd507_0000]);
+    }
+}
+
+#[cfg(test)]
+mod cable_tests {
+    use super::{CODE, Code};
+
+    /// A power cable keeps its own width in this frame and in the last, and its coverage counts twice: one word each, on
+    /// every host, and nothing else of these programs is touched.
+    #[test]
+    fn cables_keep_their_width_and_most_of_their_pixels() {
+        const S_WAITCNT_LGKMCNT: u32 = 0xbf8c_c07f;
+        // The length and the key of the code; where the word stands, the title's, and ours.
+        const PROGRAMS: [(usize, u64, &[(usize, u32, u32)]); 4] = [
+            (2240, 0x9843_5f7c_a605_b139, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
+            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x563e_2c80), (0x724, 0x5624_3ef0, 0x5624_3e80)]),
+            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x5640_2680), (0x768, 0x5668_34f0, 0x5668_3480)]),
+        ];
+        for (len, fnv, words) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            assert_eq!(rules.len(), words.len(), "{fnv:#018x}");
+            for (rule, &(at, title, ours)) in rules.iter().zip(words) {
+                assert_eq!((rule.from, rule.to, rule.words, rule.every_host), (at, at + 4, &[ours][..], true), "{fnv:#018x}");
+                if title == S_WAITCNT_LGKMCNT {
+                    // v_add_f32 of one register (the coverage) to itself, right behind where it is interpolated.
+                    let register = ours >> 17 & 0xff;
+                    assert_eq!((ours >> 25, ours & 0x1ff, ours >> 9 & 0xff), (3, 0x100 | register, register), "{fnv:#018x}");
+                } else {
+                    // v_fmac_f32: 0 in the place of 0.5; what it adds to stays as it is.
+                    assert_eq!((title >> 9, title & 0x1ff, ours & 0x1ff), (ours >> 9, 0xf0, 0x80), "{fnv:#018x}");
+                }
             }
         }
     }

@@ -8,6 +8,9 @@ use super::{haptics, playstation};
 // Even generations are audible. Invalidate requests on each edge so even
 // a mute/unmute between worker ticks cannot replay a held effect.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The strength itself (0 to 10), for feedback of our own that the title
+/// does not scale ([`scale`]).
+static LEVEL: AtomicU32 = AtomicU32::new(10);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct Feedback(u32);
@@ -45,6 +48,9 @@ impl Feedback {
 /// Only the title's settings manager publishes this value. Hardware I/O
 /// stays on the output threads, even when the title stops issuing requests.
 pub(crate) fn set_feedback_strength(strength: u32) {
+    if strength <= 10 {
+        LEVEL.store(strength, Ordering::Relaxed);
+    }
     let previous = Feedback::current();
     let next = previous.with_strength(strength);
     if previous != next {
@@ -59,6 +65,12 @@ pub(crate) fn set_feedback_strength(strength: u32) {
             "controller feedback: applied in-game Vibration & Haptics Strength"
         );
     }
+}
+
+/// The strength from 0 to 1, for the motors in an Xbox pad's triggers
+/// (`impulse`). Not for [`Feedback::motors`]: the title scales those.
+pub(super) fn scale() -> f32 {
+    LEVEL.load(Ordering::Relaxed) as f32 / 10.0
 }
 
 /// Latest motor request. Zero is an empty mailbox, distinct from an

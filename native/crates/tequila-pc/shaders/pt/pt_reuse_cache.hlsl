@@ -1,3 +1,7 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I . -Fo pt_reuse_cache_resolve.dxil pt_reuse_cache.hlsl
+#if !defined(PT_LEAN) && !defined(PT_CLEAR_CACHE) // A reset is rare, and no faster for it.
+#define PT_LEAN 1
+#endif
 #include "pt_reuse_cache.hlsli"
 
 [RootSignature(PT_REUSE_SCENE_ROOT)]

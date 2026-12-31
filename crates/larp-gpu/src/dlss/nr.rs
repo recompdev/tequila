@@ -31,7 +31,7 @@
 //!
 //! - a pass of ours makes the "proxy" the model is shown: the picture as
 //!   8-bit, display-encoded colour at the model's working size ([`scale`]:
-//!   100%, 75%, 50% or 25% of each side). An HDR10 picture is
+//!   25% to 100% of each side). An HDR10 picture is
 //!   brought to linear light relative to the paper white and pressed into
 //!   the proxy's range by one hue-keeping scalar;
 //! - the model is evaluated on the proxy;
@@ -96,7 +96,10 @@ const GIVE_UP_AFTER: u32 = 8;
 // Zero is off, one is waiting for the runtime check. Values above one
 // identify a specific activation, so a late probe cannot undo an F10 edit.
 const PENDING: u64 = 1;
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// The scale until another is asked. Above it the picture hardly comes closer to that of the full
+/// size, while the cost goes on growing with the number of pixels.
+const USUAL_SCALE: f32 = 0.7;
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(USUAL_SCALE.to_bits());
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -348,27 +351,18 @@ pub(crate) fn epoch() -> u64 {
     }
 }
 
-/// The model's working scale, each side as a part of the picture's: one
-/// of the scales it is offered ([`SCALES`]), the nearest to what is asked.
+/// The model's working scale, each side as a part of the picture's: the
+/// nearest step of 5% to what is asked, from 25% to 100%.
 pub fn ask_scale(scale: Option<f64>) {
     let bits = scale
         .filter(|v| v.is_finite())
-        .map_or(1.0, |v| nearest_scale(v as f32))
+        .map_or(USUAL_SCALE, |v| nearest_scale(v as f32))
         .to_bits();
     ASKED_SCALE.store(bits, Relaxed);
 }
 
-/// Fractions of each output dimension, largest first to break ties.
-pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
-
 fn nearest_scale(v: f32) -> f32 {
-    let mut best = SCALES[0];
-    for s in SCALES {
-        if (s - v).abs() < (best - v).abs() {
-            best = s;
-        }
-    }
-    best
+    (v.clamp(0.25, 1.0) * 20.0).round() / 20.0
 }
 
 pub fn scale() -> f32 {
@@ -431,6 +425,21 @@ static LEVELS: [AtomicU32; 4] = [
     AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits()),
     AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits()),
 ];
+static PRESET: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.preset);
+static STYLE: AtomicU32 = AtomicU32::new(Tuning::DEFAULT.style);
+
+/// Which of DLSS 5's neural models (`DLSSNR.Hint.Render.Preset`): 0 to 3. A change recreates the feature.
+pub fn ask_preset(preset: Option<u32>) {
+    let preset = preset.map_or(Tuning::DEFAULT.preset, |v| v.min(3));
+    if PRESET.swap(preset, Relaxed) != preset {
+        let _ = EPOCH.fetch_update(Relaxed, Relaxed, |e| (e > PENDING).then_some(e + 1));
+    }
+}
+
+/// Which look DLSS 5 applies (`DLSSNR.Style`): 0 standard, 1 natural, 2 cinematic, 3.
+pub fn ask_style(style: Option<u32>) {
+    STYLE.store(style.map_or(Tuning::DEFAULT.style, |v| v.min(3)), Relaxed);
+}
 
 /// How the model works from the next frame on, 0 to 1 (skin below 0: as the model likes). Not
 /// chosen: as [`Tuning::DEFAULT`] has it. The rows are Beer 0.15.6's (GPL-3.0-or-later).
@@ -472,6 +481,8 @@ impl Tuning {
     fn asked() -> Tuning {
         let level = |of: Level| f32::from_bits(LEVELS[of as usize].load(Relaxed));
         Tuning {
+            preset: PRESET.load(Relaxed),
+            style: STYLE.load(Relaxed),
             intensity: level(Level::Intensity),
             local_structure: level(Level::Structure),
             local_tone: level(Level::Tone),
@@ -2398,6 +2409,15 @@ mod tests {
             ask_level(of, None);
         }
         assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+        ask_preset(Some(2));
+        ask_style(Some(1));
+        assert_eq!((Tuning::asked().preset, Tuning::asked().style), (2, 1));
+        ask_preset(Some(9));
+        ask_style(Some(9));
+        assert_eq!((Tuning::asked().preset, Tuning::asked().style), (3, 3));
+        ask_preset(None);
+        ask_style(None);
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
     }
 
     #[test]
@@ -3039,7 +3059,10 @@ mod tests {
     #[test]
     fn quarter_scale_keeps_even_dimensions_and_the_model_minimum() {
         assert_eq!(nearest_scale(0.25), 0.25);
-        assert_eq!(nearest_scale(0.375), 0.5);
+        assert_eq!(nearest_scale(0.6), 0.6);
+        assert_eq!(nearest_scale(0.62), 0.6);
+        assert_eq!([0.0, 0.1, 1.5].map(nearest_scale), [0.25, 0.25, 1.0]);
+        assert_eq!(work_size([3840, 2160], 0.6), [2304, 1296]);
         assert_eq!(work_size([1920, 1080], 0.25), [480, 270]);
         assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
         assert_eq!(work_size([320, 180], 0.25), [80, 64]);
@@ -3125,7 +3148,7 @@ mod tests {
     #[test]
     fn disabled_by_default_and_reset_does_not_request_guides() {
         assert!(!asked());
-        assert_eq!(scale(), 1.0);
+        assert_eq!(scale(), USUAL_SCALE);
         assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());

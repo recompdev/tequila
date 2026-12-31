@@ -5,6 +5,9 @@
 // mad(a, b, -0) keeps DXC from reassociating a separately rounded product.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 731a39171b568298.compute.dxil shaders/native/731a39171b568298.compute.hlsl
 
+#ifndef LARP_PC_731A_READS
+#define LARP_PC_731A_READS 1
+#endif
 #ifndef LARP_PC_731A_NOISE
 #define LARP_PC_731A_NOISE 1
 #endif
@@ -237,12 +240,23 @@ float3 composite(float3 base, float3 mid, float3 farLayer, float a, float b)
     return mad(b, farLayer - first, first);
 }
 
+bool packedOutput()
+{
+    return (asuint(frame[150].w) & 32) != 0;
+}
+
+// Table 1 entries 13 and 10 hold the packed and float output views.
+uint halfOutput(uint outputTable, bool packed)
+{
+    return tables.Load(((outputTable >> 5) << 2) + (packed ? 52 : 40));
+}
+
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint dispatch = group.x + ud[1].z;
-#if LARP_PC_731A_CONSTANTS
+#if LARP_PC_731A_CONSTANTS || LARP_PC_731A_READS
     uint outputTable = ud[1].y;
 #endif
     uint tile = asuint(tiles[min(grid.x * grid.y + (dispatch >> 2), 134217727u)].x);
@@ -251,6 +265,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint2 limit = scene.Load2(900 + sceneBias) - 1;
     uint slice = scene.Load(1520 + sceneBias) & 7;
     float4 size = screen.Load<float4>(68 + screenBias);
+
+#if LARP_PC_731A_READS
+    // Every quadrant writes the half-resolution output. Fetch its uniform
+    // descriptor alongside the scene reads, before the per-pixel work.
+    bool packed = packedOutput();
+    uint descriptor = halfOutput(outputTable, packed);
+#endif
 
     // U traversal places quadrants 1 and 2 on the right (bit 0 XOR bit 1).
     uint quadrantX = ((dispatch << 3) ^ (dispatch << 2)) & 8;
@@ -339,12 +360,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     if ((lane & 9) == 0)
     {
         uint2 dst = pixel >> 1;
-        bool packed = (asuint(frame[150].w) & 32) != 0;
-        // Table 1 entries 13 and 10 hold the packed and float output views.
+#if !LARP_PC_731A_READS
+        bool packed = packedOutput();
 #if !LARP_PC_731A_CONSTANTS
         uint outputTable = ud[1].y;
 #endif
-        uint descriptor = tables.Load(((outputTable >> 5) << 2) + (packed ? 52 : 40));
+        uint descriptor = halfOutput(outputTable, packed);
+#endif
         float3 low = composite(halfColor.Load(int3(dst, 0)).rgb, mid, farLayer, a, b);
         low = select(fade > 0, mad(filtered - low, fade, low), low);
         RWTexture2D<float4> output = ResourceDescriptorHeap[min(descriptor & 0x0fffffffu, 999999u)];

@@ -8,9 +8,19 @@
 //! From Tequila (`crates/larp-hle/src/settings.rs`, `hold_lod_scale`), as larp-more-better v0.8.1 holds it (GPL-3.0-or-later). The scale at the
 //! start of the levels of detail is from VK v0.9.1 (`lod_initialized`, GPL-3.0-or-later), which has it from ToLIManl (VIctory-Hydra).
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, Hooks};
+
+/// Whether opt-in frame-rate adaptive draw distance is enabled (`LARP_AUTO_DRAW=1` or `PROSECCO_AUTO_DRAW=1`, off by default).
+fn auto_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        ["LARP_AUTO_DRAW", "PROSECCO_AUTO_DRAW"]
+            .into_iter()
+            .any(|name| std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+    })
+}
 
 /// What starts the engine's levels of detail: it takes nothing, and puts one into four numbers, the first of which is the scale.
 /// `sub rsp, 28h; vbroadcastss xmm0, [1.0]`.
@@ -22,7 +32,11 @@ const AT_START: &str = "LARP_DRAW_DISTANCE_AT_START";
 struct Scale {
     /// Where the engine has it (nought: not known).
     at: AtomicUsize,
-    /// The one that is wanted (an `f32`'s bits; nought: the engine's own).
+    /// The player's chosen scale (an `f32`'s bits; nought: the engine's own).
+    player: AtomicU32,
+    /// Dynamic percentage (`50..=100`, `u32::MAX` when inactive) from [`Auto`].
+    auto_percent: AtomicU32,
+    /// The effective one that is wanted (an `f32`'s bits; nought: the engine's own).
     wanted: AtomicU32,
     /// The one we put there last, and the engine's own it stands for. (The engine starts it on another thread than the one that shows frames.)
     held: Mutex<(u32, u32)>,
@@ -34,6 +48,111 @@ static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// The player's distance of the objects' detail; none: the engine's own.
 pub(crate) fn set(scale: Option<f64>) {
     SCALE.set(scale);
+}
+
+/// Opt-in frame-rate adaptive draw distance (`LARP_AUTO_DRAW=1` or `PROSECCO_AUTO_DRAW=1`, off by default),
+/// ported from Prosecco v6.5 `overlay::autodraw` (GPL-3.0-or-later).
+struct Auto {
+    percent: u32,
+    recent: [f64; 3],
+    seen: usize,
+    calm: u32,
+    wait: u32,
+    since_up: u32,
+    since_down: u32,
+    settle: u32,
+    away: u32,
+}
+
+impl Auto {
+    const FLOOR: u32 = 50;
+    const LOW: f64 = 26.0;
+    const HIGH: f64 = 33.0;
+    const DOWN_STEP: u32 = 10;
+    const UP_STEP: u32 = 5;
+    const WAIT: u32 = 2;
+    const WAIT_MOST: u32 = 16;
+    const REGRET: u32 = 4;
+    const FORGIVEN: u32 = 24;
+    const SETTLE: u32 = 4;
+
+    const fn new() -> Self {
+        Self { percent: 100, recent: [0.0; 3], seen: 0, calm: 0, wait: Self::WAIT, since_up: u32::MAX, since_down: 0, settle: Self::SETTLE, away: 0 }
+    }
+
+    fn elsewhere(&mut self) {
+        self.away = self.away.saturating_add(1);
+        if self.away >= 1 {
+            (self.settle, self.seen, self.calm) = (Self::SETTLE, 0, 0);
+        }
+    }
+
+    fn window(&mut self, fps: f64, cap: u32) -> Option<u32> {
+        let at = self.percent.clamp(Self::FLOOR, 100);
+        self.percent = at;
+        self.since_up = self.since_up.saturating_add(1);
+        self.since_down = self.since_down.saturating_add(1);
+        self.away = 0;
+        if self.settle > 0 {
+            self.settle -= 1;
+            return None;
+        }
+        if self.since_down >= Self::FORGIVEN {
+            self.wait = Self::WAIT;
+        }
+        self.recent.rotate_left(1);
+        self.recent[2] = fps;
+        self.seen += 1;
+        if self.seen < self.recent.len() {
+            return None;
+        }
+        let mut sorted = self.recent;
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[1];
+        let (mut low, mut high) = (Self::LOW, Self::HIGH);
+        if cap > 0 && f64::from(cap) <= Self::HIGH {
+            high = f64::from(cap) - 0.7;
+            low = low.min(f64::from(cap) - 2.0);
+        }
+        if median < low && fps < low {
+            self.calm = 0;
+            if at == Self::FLOOR {
+                return None;
+            }
+            if self.since_up <= Self::REGRET {
+                self.wait = (self.wait * 2).min(Self::WAIT_MOST);
+            }
+            (self.since_down, self.seen) = (0, 0);
+            self.percent = at.saturating_sub(Self::DOWN_STEP).max(Self::FLOOR);
+            return Some(self.percent);
+        }
+        self.calm = if median >= high { self.calm + 1 } else { 0 };
+        if self.calm < self.wait || at == 100 {
+            return None;
+        }
+        (self.calm, self.since_up, self.seen) = (0, 0, 0);
+        self.percent = (at + Self::UP_STEP).min(100);
+        Some(self.percent)
+    }
+}
+
+static AUTO: Mutex<Auto> = Mutex::new(Auto::new());
+
+/// Called once per 5-second frame-rate report window from `render::frames::shown()`.
+pub(crate) fn observe_rate(fps: f64, draws_per_frame: f64, cap: u32) {
+    if !auto_on() || !fps.is_finite() {
+        return;
+    }
+    let mut auto = AUTO.lock().unwrap_or_else(PoisonError::into_inner);
+    if draws_per_frame < 1500.0 {
+        auto.elsewhere();
+        return;
+    }
+    if let Some(percent) = auto.window(fps, cap) {
+        SCALE.auto_percent.store(if percent >= 100 { u32::MAX } else { percent }, Relaxed);
+        SCALE.update_wanted();
+        tracing::info!(percent, fps = format_args!("{fps:.1}"), draws = draws_per_frame as u64, "the engine: adaptive draw distance (AUTO_DRAW)");
+    }
 }
 
 /// With `now` there, ours `put` last, `own` the engine's: what to write, if anything, and the engine's own from here on.
@@ -50,11 +169,31 @@ fn step(want: u32, now: u32, put: u32, own: u32) -> (Option<u32>, u32) {
 
 impl Scale {
     const fn new() -> Self {
-        Self { at: AtomicUsize::new(0), wanted: AtomicU32::new(0), held: Mutex::new((0, 0)) }
+        Self {
+            at: AtomicUsize::new(0),
+            player: AtomicU32::new(0),
+            auto_percent: AtomicU32::new(u32::MAX),
+            wanted: AtomicU32::new(0),
+            held: Mutex::new((0, 0)),
+        }
+    }
+
+    fn update_wanted(&self) {
+        let pick_bits = self.player.load(Relaxed);
+        let auto_pct = self.auto_percent.load(Relaxed);
+        if auto_pct >= 100 {
+            self.wanted.store(pick_bits, Relaxed);
+            return;
+        }
+        let base = if pick_bits == 0 { 1.0f32 } else { f32::from_bits(pick_bits) };
+        let limited = base.min(base * (auto_pct as f32 / 100.0));
+        self.wanted.store(limited.to_bits(), Relaxed);
     }
 
     fn set(&self, scale: Option<f64>) {
-        self.wanted.store(scale.filter(|v| *v > 0.0).map_or(0, |v| (v as f32).to_bits()), Relaxed);
+        let bits = scale.filter(|v| *v > 0.0).map_or(0, |v| (v as f32).to_bits());
+        self.player.store(bits, Relaxed);
+        self.update_wanted();
     }
 
     /// Puts the wanted one there if another stands there.
@@ -93,22 +232,27 @@ extern "system" fn started() {
     let original: extern "system" fn() = unsafe { std::mem::transmute(ORIGINAL.load(Acquire)) };
     original();
     SCALE.hold();
+    // START also rebuilt the model table. Share this hook and leave the draw scale independent.
+    super::model_detail::started();
 }
 
+/// Returns whether the table can be updated immediately after the engine initializes it.
+///
 /// # Safety
 /// The program of this build is mapped at `base` and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize, hooks: &Hooks) -> Result<bool, String> {
     SCALE.at.store(base + super::known(hooks.lod_scale, "the scale of its distances")?, Release);
     if !super::enabled(AT_START) {
         tracing::info!("the engine: the scale of its distances is the player's from the first frame on ({AT_START})");
-        return Ok(());
+        return Ok(false);
     }
     // SAFETY: by contract; the function takes nothing and nobody looks at what it returns.
     if let Err(why) = unsafe { super::before(base, &START, started as *const () as usize, &ORIGINAL, "the start of its distances") } {
         // (Every frame puts the scale back all the same.)
         tracing::warn!("{why}; the player's distance counts from the first frame on");
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -237,5 +381,19 @@ mod tests {
         // SAFETY: bytes of the test's own, which nobody runs.
         assert!(unsafe { super::super::before(code.as_mut_ptr() as usize, &f, there_started as *const () as usize, &original, "") }.is_err());
         assert_eq!((code, original.load(Relaxed)), (before, 0));
+    }
+
+    #[test]
+    fn adaptive_draw_distance_steps_down_below_26_and_recovers_gradually() {
+        let mut auto = Auto { settle: 0, ..Auto::new() };
+        for _ in 0..10 {
+            assert_eq!(auto.window(28.0, 60), None);
+        }
+        assert_eq!(auto.window(24.0, 60), None);
+        assert_eq!(auto.window(24.0, 60), Some(90));
+        assert_eq!(auto.window(35.0, 60), None);
+        assert_eq!(auto.window(35.0, 60), None);
+        assert_eq!(auto.window(35.0, 60), None);
+        assert_eq!(auto.window(35.0, 60), Some(95));
     }
 }

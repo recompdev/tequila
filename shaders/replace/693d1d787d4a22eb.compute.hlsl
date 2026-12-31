@@ -93,6 +93,7 @@ static const uint _75[50] = { 0u, 0u, 1u, 1u, 0u, 1u, 1u, 0u, 3212902400u, 32148
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "sun_leaf_alpha.hlsli"
 ByteAddressBuffer view_strides : register(t255, space1);
 cbuffer _60_62 : register(b0, space0)
 {
@@ -193,7 +194,10 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
     ByteAddressBuffer materials = heap_ByteAddressBuffer(views.materials.x);
     uint2 header = materials.Load2(record);
     if ((header.y & 32u) == 0u)
-        return (header.x & 7u) == 3u;
+    {
+        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace());
+        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _68);
+    }
 
     uint instanceID = rq.CandidateInstanceID();
     uint instance = ((instanceID >> 10u) & 8191u) * 68u + views.instances.y;
@@ -7364,7 +7368,7 @@ if (rq.Proceed())
                                     uint _102922;
                                     if (WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _31947)))))
                                     {
-                                        _102922 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_27665 ? false : _31947)))))) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _102922 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_27665 ? false : _31947)))))) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                     }
                                     else
                                     {
@@ -14271,7 +14275,7 @@ if (rq.Proceed())
                                     uint _101591;
                                     if (WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _63134)))))
                                     {
-                                        _101591 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_58872 ? false : _63134)))))) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                        _101591 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_58872 ? false : _63134)))))) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                     }
                                     else
                                     {
@@ -20939,7 +20943,7 @@ if (rq.Proceed())
                                 uint _100344;
                                 if (WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : _94129)))))
                                 {
-                                    _100344 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_89891 ? false : _94129)))))) ? 0u : 1u) != 0u))))) ? 16u : 0u;
+                                    _100344 = (_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (((WaveActiveAnyTrue(_397 ? false : (_399 ? false : (_401 ? false : (_402 ? false : (_89891 ? false : _94129)))))) ? 0u : 1u) != 0u))))) ? SUN_LEAF_MARK : 0u;
                                 }
                                 else
                                 {

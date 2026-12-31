@@ -1,3 +1,10 @@
+// PT_LEAN=1 gives every pixel the same bits with fewer rounds of reads, fewer wave sums
+// and no counters in memory. A kernel asks for it before its includes; the others keep
+// their programs. `-D PT_LEAN=0` gives any kernel the plain path again.
+#ifndef PT_LEAN
+#define PT_LEAN 0
+#endif
+
 cbuffer PtFrame : register(b0, space0) {
     float3 ray_x;       float depth_num;
     float3 ray_y;       float depth_mul;
@@ -14,7 +21,9 @@ cbuffer PtFrame : register(b0, space0) {
 #ifdef PT_SUN_ALPHA
     uint   sun_slot_meta_count; uint sun_bias_bound;
     uint   sun_surface_depth_slot; uint sun_height_slot; uint sun_flags_slot; uint sun_instance_bytes;
-    uint   sun_projection_bytes;
+    uint   sun_projection_bytes; uint sun_cloud_tex_slot;
+    uint   sun_pad0; uint sun_pad1;
+    float3 sun_eye; float sun_pad2;
 #endif
 #ifdef STANDALONE_OCCLUSION
     float  horizon_width;   uint contact_mask;
@@ -122,6 +131,9 @@ float NearWeight(float3 P) {
 bool Counts(uint2 px) { return all((px & 15u) == 0u); }
 
 void AddCounts(uint counts[STAT_WORDS]) {
+#if PT_LEAN // A loop would keep the counts in memory all through the kernel.
+    [unroll]
+#endif
     for (uint i = 0u; i < STAT_TICK; ++i) {
         if (counts[i] != 0u) stats.InterlockedAdd(4u * i, counts[i]);
     }
@@ -172,11 +184,21 @@ uint OwenScramble(uint reversed, uint seed) {
 }
 
 uint SobolSecondReversed(uint index) {
+#if PT_LEAN
+    // The loop's result has bit j set where an odd number of the set bits k of the index
+    // have C(k, j) odd, so where j is a subset of k. Five steps sum over the supersets.
+    index ^= index >> 16u;
+    index ^= (index >> 8u) & 0x00FF00FFu;
+    index ^= (index >> 4u) & 0x0F0F0F0Fu;
+    index ^= (index >> 2u) & 0x33333333u;
+    return index ^ ((index >> 1u) & 0x55555555u);
+#else
     uint bits = 0u;
     for (uint v = 0x80000000u; index != 0u; index >>= 1u, v ^= v >> 1u) {
         if (index & 1u) bits ^= v;
     }
     return reversebits(bits);
+#endif
 }
 
 float2 OwenSobol2(uint index, uint2 seeds) {

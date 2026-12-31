@@ -10,7 +10,7 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 - **Draw distance (`draw_scale`) at `100%`:** matches the title's intended draw distance out of the box (still configurable in the launcher if you have CPU and VRAM headroom).
 - **Pipeline retention (`LARP_KEEP_GRAPHICS_PIPELINES=drawn`):** keeps compiled graphics pipelines in RAM once drawn while releasing unused ones, pausing automatically under 4 GiB free RAM (`LARP_KEEP_MIN_FREE_MB`). Set `=0` on 16 GB RAM PCs if RAM runs short.
-- **Automatic CPU worker scaling (`LARP_SUBRENDER_WORKERS=auto`):** uses **8 recording workers** on CPUs with **16+ logical threads** (automatically synchronizing title async compute off safely) and **5 workers** below 16 threads. Set `LARP_SUBRENDER_WORKERS=5` to keep 5 workers explicitly.
+- **Automatic CPU worker scaling (`LARP_SUBRENDER_WORKERS=auto`):** uses **8 recording workers** on CPUs with **24+ logical threads** (automatically synchronizing title async compute off safely), or **16+** when Async Compute is off (`async_compute_enabled = off` in `settings.ini` or `LARP_ASYNC_COMPUTE=0` from the launcher), and **5 workers** otherwise. Set `LARP_SUBRENDER_WORKERS=5` to keep 5 workers explicitly.
 - **Tequila 0.2 smoothness defaults:** hybrid P/E-core thread policy (`HybridAuto`), spin-then-yield lock handling, tuned thin command-list workers, `LARP_SUBMIT_AHEAD=0` (opt-in), and `LARP_REFLEX_FRAME_LIMIT=0` so Reflex does not fight the frame cap.
 - **8–12 GB VRAM & multi-GPU safety:** refusal parking (`LARP_REFUSAL_PARK=1`), `< 10 GiB` alias-pool sharing, bounded single-retry OOM commit give-back, `< 15 GiB` texheap-hole guard, `< 9.5 GiB` Ray Reconstruction deferral under Frame Generation, and vendor-scoped NVIDIA/AMD/Intel paths.
 - **Visual & stability guards:** live pre-DLSS `mip_bias` rewriting, DLSS SR/RR transparency masking, FSR FG pre-UI hudless output, automatic DLSS-G pause while F10 is open, visual clamps against broken `[untested]` shadow/VRS/foliage toggles, and crash/WDDM paging-stall watchdogs.
@@ -37,6 +37,7 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 - **Console Profile:** **Series X** (or **Series S** on 6–8 GB VRAM GPUs)
 - **PS5 Pro Preset:** safe on all tiers — automatically picks **medium** texture streaming below 14 GiB VRAM and keeps broken `[untested]` shadow/VRS/foliage options off
+- **PS5 Pro RT Preset:** the same with the shadows of the sun and of lamps ray traced: a better picture for fewer FPS
 - **VRAM Mip Cache:** **`Auto`** on 8–12 GB GPUs, up to **`2048` MB** on 16 GB+ GPUs
 - **Subrender Workers:** **`Auto`**
 - **Ray Tracing:** **`Hardware`**
@@ -46,9 +47,10 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 ## 4. Recommended `settings.ini` Highlights
 
-- **Keep `rt_directional_shadows = low` and `rt_local_shadows = low`:** clean shadows without hair halos or 8×8/16×16 local shadow blocks.
+- **Ray-traced sun shadows:** `rt_directional_shadows = high` with `directional_shadow_quality = low`, as in the PS5 Pro RT preset. `low` costs less: the shadow maps do all the work then, so use `directional_shadow_quality = high` with it.
+- **Ray-traced lamp shadows:** `rt_local_shadows = high` with `local_shadow_quality = low`, as in the PS5 Pro RT preset. With `rt_local_shadows = low` the shadow maps do all the work: leave `local_shadow_quality` at `high`.
 - **Keep `directional_screen_space_shadow_quality = 0`, `vrs_enabled = off`, `tree_tessellation_enabled = off`:** enforced safely by default in v0.4.0 to prevent shadow clipping, coarse 2×2 edges, and tree flicker.
-- **Leave `local_shadow_quality` and `directional_shadow_quality` at `high`:** raising `local_shadow_quality` to `ultra` consumes ~1.8 GB extra static VRAM.
+- **Leave `directional_shadow_quality` at `high`:** raising `local_shadow_quality` to `ultra` consumes ~1.8 GB extra static VRAM.
 - **Texture streaming:** `medium` on 8–12 GB GPUs, `high` or `ultra` on 16 GB+ GPUs.
 
 ---

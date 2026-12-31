@@ -5,21 +5,24 @@
 //! ([`Drawn`]), and the next start makes that at once, as much of it as may stay ([`super::pipelines::KEPT`]), what was drawn with last first.
 //! The rest is a step of its own ([`super::prepare`]), as other games of the PC have it: everything is compiled once and kept on disk
 //! ([`super::compiled`]), and from there a pipeline takes some thousandths of a second.
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::{Map, Sum};
 use super::pipelines::{key_into, with_key};
+use super::slow::{self, On};
 
 const FILE: &str = "drawn.bin";
 /// In front of the file. Behind it each pipeline: the length of the engine's description (u32), whether it was drawn with the quad mask
@@ -35,6 +38,81 @@ const NAMES: [u8; 16] = [0xff; 16];
 const LISTS: usize = 256 << 10;
 const WAITING: usize = 1024;
 type Set<T> = HashSet<T, BuildHasherDefault<Sum>>;
+
+/// Backends with fixed bias have no shared shadow states. Where the renderer supports
+/// dynamic bias, its inherent `Pipelines::listed` takes precedence, including the
+/// device check and the player's choice. Never infer support from the list on disk.
+#[allow(dead_code)]
+trait FixedBias {
+    fn listed(&self, _: &Pipeline) -> bool { false }
+}
+
+impl FixedBias for super::pipelines::Pipelines {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StateScan {
+    Descriptions,
+    Fixed,
+    Listed,
+}
+
+thread_local! {
+    // The one startup producer calls Programs::ahead, often_split and preload::likely
+    // in turn. Keep its device choice there, away from trials and other devices.
+    static PRELOAD: std::cell::Cell<StateScan> = const { std::cell::Cell::new(StateScan::Descriptions) };
+}
+
+impl StateScan {
+    pub(super) fn for_device(pipelines: &super::pipelines::Pipelines) -> Self {
+        if !super::programs::state_scan() {
+            return Self::Descriptions;
+        }
+        // Query the key policy once, without asking the driver to make anything.
+        let mut g = created::plain();
+        g.rasterizer.DepthBiasClamp = 1.0;
+        let shadow = Pipeline { graphics: Some(g), vertex: Some(1), mesh: None, compute: None, pixel: None, form: 0 };
+        if pipelines.listed(&shadow) { Self::Listed } else { Self::Fixed }
+    }
+
+    pub(super) fn begin_preload(self) {
+        PRELOAD.set(self);
+    }
+
+    /// Use a representative which itself has a dynamic bias. A fixed, zero-bias
+    /// pipeline must never compare equal to it. Leave every original description
+    /// intact for the maker, the recorder and the lists of what was drawn with.
+    fn shadow(self, p: &Pipeline, quad: bool) -> Option<Name> {
+        if self != Self::Listed {
+            return None;
+        }
+        let g = p.graphics.as_ref()?;
+        let r = &g.rasterizer;
+        if r.DepthBiasClamp == 0.0 || !r.DepthBiasClamp.is_finite() || !r.SlopeScaledDepthBias.is_finite() {
+            return None;
+        }
+        let steps = super::formats::depth_bias(g.depth_format, r.DepthBias);
+        if f64::from(steps as f32) != f64::from(steps) {
+            return None;
+        }
+        let mut shape = p.clone();
+        let r = &mut shape.graphics.as_mut()?.rasterizer;
+        r.DepthBias = 0;
+        r.DepthBiasClamp = 1.0;
+        r.SlopeScaledDepthBias = 0.0;
+        Some(name_of(&shape, quad))
+    }
+
+    fn name(self, p: &Pipeline, quad: bool) -> Name {
+        self.shadow(p, quad).unwrap_or_else(|| name_of(p, quad))
+    }
+
+    /// Said and frequent_split have already excluded repeated description names.
+    /// Only shared shadows can still occur twice, including across those lists.
+    pub(super) fn first_shadow(self) -> impl FnMut(&Wanted) -> bool {
+        let mut seen = Set::default();
+        move |(p, quad)| self.shadow(p, *quad).is_none_or(|name| seen.insert(name))
+    }
+}
 
 /// What was drawn with on Tequila's own long drives through the map, by the classic version and this one: names ([`name_of`]) and nothing else, sixteen
 /// bytes each, what was drawn with in the most runs in front. Whoever goes somewhere new, and fast, would wait for the disk at every other street
@@ -71,7 +149,17 @@ pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline
 /// Like [`often`], keeping driving-stall and `met.bin` priority entries separate from the general `often.bin`
 /// list so startup queues them before speculative compute programs.
 pub(super) fn often_split<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> (Vec<Wanted>, Vec<Wanted>) {
-    frequent_split(names, all, drawn, super::preload::paced(), super::dlss_inputs::says("LARP_PC_STUTTER_GUARD"))
+    let (mut priority, mut others) = frequent_split(names, all, drawn, super::preload::paced(), super::dlss_inputs::says("LARP_PC_STUTTER_GUARD"));
+    // Filter before the caller takes a prefix by the number actually queued.
+    if PRELOAD.get() == StateScan::Listed {
+        let mut first = StateScan::Listed.first_shadow();
+        for of in drawn {
+            first(of);
+        }
+        priority.retain(&mut first);
+        others.retain(first);
+    }
+    (priority, others)
 }
 
 #[cfg(test)]
@@ -189,6 +277,79 @@ pub(crate) struct Drawn {
     writer: Option<JoinHandle<()>>,
     asynchronous: bool,
     skipped: Arc<AtomicUsize>,
+    /// What earlier runs drew with, and its place among that: what was drawn with last has the first.
+    before: Map<Name, usize>,
+    stands: Mutex<Stands>,
+}
+
+/// A form of a pipeline that play asked for and the start had not.
+struct Asked {
+    when: Instant,
+    name: Name,
+    /// The same without the quad mask.
+    whole: Name,
+    quad: bool,
+    programs: [Option<u64>; 4],
+}
+
+/// Which pipelines stand still at the lock of Windows' file while somebody plays ([`On::Stood`] says only for how long), for the log. They are made one
+/// after the other behind the game, and who makes them does not say which it was: so it is one of those named, the more surely the fewer there are.
+#[derive(Default)]
+struct Stands {
+    /// The latest since the last line, and how many there were before them.
+    asked: VecDeque<Asked>,
+    earlier: usize,
+    /// How long all stood that ever did (nanoseconds), as of the last look. None: nobody has looked yet, and what stood was the start's.
+    seen: Option<u64>,
+    /// In play, and in how many lines.
+    all: Duration,
+    lines: usize,
+}
+
+impl Stands {
+    /// So many are named in a line, and so many lines there are in a run.
+    const NAMED: usize = 8;
+    const LINES: usize = 32;
+
+    fn ask(&mut self, of: Asked) {
+        if self.asked.len() == Self::NAMED {
+            self.asked.pop_front();
+            self.earlier += 1;
+        }
+        self.asked.push_back(of);
+    }
+
+    /// `stood`: how long all did so far. A line, if that is more than at the last look. `tier`: what lists say of one.
+    fn look(&mut self, now: Instant, stood: u64, tier: impl Fn(&Asked) -> String) -> Option<String> {
+        let more = Duration::from_nanos(stood.saturating_sub(self.seen.replace(stood).unwrap_or(stood)));
+        if more.is_zero() {
+            return None;
+        }
+        self.all += more;
+        self.lines += 1;
+        let (asked, earlier) = (std::mem::take(&mut self.asked), std::mem::take(&mut self.earlier));
+        if self.lines > Self::LINES {
+            return None;
+        }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let mut line = format!("pipelines from disk stood still at Windows' file for {:.1} ms, {:.1} since play began; ", ms(more), ms(self.all));
+        if asked.is_empty() {
+            line.push_str("play had asked for none that the start had not");
+        } else {
+            let _ = write!(line, "of what play had asked for and the start had not, one of {}:", asked.len() + earlier);
+        }
+        for (i, of) in asked.iter().rev().enumerate() {
+            line.push_str(if i == 0 { " " } else { "; " });
+            for (stage, hash) in ["cs", "ms", "vs", "ps"].iter().zip(of.programs) {
+                let _ = hash.map(|hash| write!(line, "{stage}={hash:016x} "));
+            }
+            let _ = write!(line, "({}{}, asked for {:.0} ms ago)", if of.quad { "with the quad mask, " } else { "" }, tier(of), ms(now.saturating_duration_since(of.when)));
+        }
+        if earlier != 0 && !asked.is_empty() {
+            let _ = write!(line, "; and {earlier} before these");
+        }
+        Some(line)
+    }
 }
 
 /// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
@@ -290,6 +451,9 @@ impl Drawn {
             file.write_all(TAG).map_err(of)?;
         }
         let known = said.names.keys().copied().collect();
+        let mut place = vec![0; order.len()];
+        order.iter().enumerate().for_each(|(at, &i)| place[i] = at);
+        let before = said.names.iter().map(|(name, &i)| (*name, place[i])).collect();
         let (to_write, waiting) = sync_channel::<Append>(WAITING);
         let skipped = Arc::<AtomicUsize>::default();
         let missed = skipped.clone();
@@ -316,6 +480,8 @@ impl Drawn {
             writer: Some(writer),
             asynchronous: super::dlss_inputs::says("LARP_PC_DRAWN_ASYNC"),
             skipped,
+            before,
+            stands: Mutex::default(),
         };
         Ok((drawn, order.iter().map(|&i| said.met[i].0.clone()).collect()))
     }
@@ -339,23 +505,67 @@ impl Drawn {
         }
     }
 
-    /// Something is drawn with a pipeline. `words`: how the engine described it.
-    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
+    /// Something is drawn with a pipeline. `words`: how the engine described it. Whether nobody ever drew with it.
+    pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) -> bool {
         let name = name_of(of, quad);
+        if super::frames::world_drawn() && super::preload::knows() {
+            self.asks(of, quad, name);
+        }
         if self.known.read().unwrap_or_else(PoisonError::into_inner).contains(&name) {
-            return;
+            return false;
         }
         if !self.known.write().unwrap_or_else(PoisonError::into_inner).insert(name) {
-            return;
+            return false;
         }
         if !self.append(Entry::Pipeline(words.into(), u32::from(quad))) {
             // Allow a subsequent observation to retry after a burst.
             self.known.write().unwrap_or_else(PoisonError::into_inner).remove(&name);
         }
+        true
+    }
+
+    /// Somebody plays, and one of the engine's objects is drawn with for the first time, or with the quad mask for the first time. With the whole form
+    /// the other one is asked for, too, where that may fade ([`super::programs::Programs`]).
+    fn asks(&self, of: &Pipeline, quad: bool, name: Name) {
+        self.look();
+        let fades = (!quad && may_fade(of)).then(|| (name_of(of, true), true));
+        let whole = if quad { name_of(of, false) } else { name };
+        for (name, quad) in [(name, quad)].into_iter().chain(fades) {
+            if super::preload::is_new(name) {
+                let programs = [of.compute, of.mesh, of.vertex, of.pixel];
+                self.stands.lock().unwrap_or_else(PoisonError::into_inner).ask(Asked { when: Instant::now(), name, whole, quad, programs });
+            }
+        }
+    }
+
+    /// Whether something stood still since the last look, for the log.
+    fn look(&self) {
+        let stood = slow::sums()[On::Stood as usize];
+        let line = self.stands.lock().unwrap_or_else(PoisonError::into_inner).look(Instant::now(), stood, |of| self.tier(of));
+        if let Some(line) = line {
+            tracing::info!("PC renderer: {line}");
+        }
+    }
+
+    /// What lists say of a pipeline, the likeliest first.
+    fn tier(&self, of: &Asked) -> String {
+        let all = self.before.len();
+        if let Some(at) = self.before.get(&of.name) {
+            format!("drawn with in earlier runs, number {} of {all} by how lately", at + 1)
+        } else if let Some(at) = self.before.get(&of.whole) {
+            format!("drawn with whole in earlier runs, number {} of {all} by how lately", at + 1)
+        } else if let Some(at) = OFTEN.as_chunks::<16>().0.iter().position(|name| [of.name, of.whole].contains(&Name::from_le_bytes(*name))) {
+            format!("others drew with it, number {} of {} by how often", at + 1, OFTEN.len() / 16)
+        } else {
+            "in no list".into()
+        }
     }
 
     /// These were drawn with in the last minutes, the latest first: the next start makes them before others.
     pub(crate) fn lately(&self, names: &[Name]) {
+        if super::frames::world_drawn() && super::preload::knows() {
+            self.look();
+        }
         if !names.is_empty() {
             self.append(Entry::Lately(names.into()));
         }
@@ -425,26 +635,32 @@ fn fixed_kind(p: &Pipeline) -> Option<Kind<Targets>> {
     Some((p.mesh.is_some(), p.pixel.is_some(), targets, g.depth_format.0))
 }
 
-pub(super) fn in_order_fast(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
-    order(all, drawn, fixed_kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten())
+pub(super) fn in_order_fast(all: Vec<Pipeline>, drawn: Vec<Wanted>, scan: StateScan) -> Vec<(u8, Wanted)> {
+    order(all, drawn, scan, fixed_kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten())
 }
 
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
 /// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that something was drawn with so,
 /// and of the world's ([`WORLD`]).
 pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
-    order(all, drawn, kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>().into_iter())
+    in_order_for(all, drawn, PRELOAD.get())
+}
+
+pub(super) fn in_order_for(all: Vec<Pipeline>, drawn: Vec<Wanted>, scan: StateScan) -> Vec<(u8, Wanted)> {
+    order(all, drawn, scan, kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>().into_iter())
 }
 
 fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
-    all: Vec<Pipeline>, drawn: Vec<Wanted>, kind: fn(&Pipeline) -> Option<Kind<T>>, programs: fn(&Pipeline) -> I,
+    all: Vec<Pipeline>, mut drawn: Vec<Wanted>, scan: StateScan, kind: fn(&Pipeline) -> Option<Kind<T>>, programs: fn(&Pipeline) -> I,
 ) -> Vec<(u8, Wanted)> {
     let seen: Set<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
     let mut known = Set::with_capacity_and_hasher(drawn.len() + all.len(), Default::default());
-    known.extend(drawn.iter().map(|(p, quad)| name_of(p, *quad)));
+    // Keep the first (most recent) representative before assigning scan slots.
+    // The old path kept duplicate explicit requests for a later cache check.
+    drawn.retain(|(p, quad)| known.insert(scan.name(p, *quad)) || scan == StateScan::Descriptions);
     let mut rest: Vec<(u8, Pipeline)> = all
         .into_iter()
-        .filter(|p| known.insert(name_of(p, false)))
+        .filter(|p| known.insert(scan.name(p, false)))
         .map(|p| {
             let mut total = 0;
             let among = programs(&p).inspect(|_| total += 1).filter(|h| seen.contains(h)).count();
@@ -454,7 +670,7 @@ fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
     rest.sort_by_key(|r| r.0);
     let fading: Set<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
     let whole = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
-    let fades = whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true)));
+    let fades = whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(scan.name(p, true)));
     let masked: Vec<_> = fades.map(|p| (4, (p.clone(), true))).collect();
     drawn.into_iter().map(|of| (0, of)).chain(rest.into_iter().map(|(when, p)| (when, (p, false)))).chain(masked).collect()
 }
@@ -465,7 +681,6 @@ mod tests {
     use super::*;
     use crate::render::compiled::tests::folder;
     use crate::render::pipelines::{KEPT, Pipelines, STAYS};
-    use std::time::{Duration, Instant};
 
     /// A compute pipeline's description, as the engine's are written down; and one of a vertex and a pixel program.
     fn compute(hash: u64) -> Vec<u8> {
@@ -487,6 +702,104 @@ mod tests {
     }
     fn hashes(all: &[Wanted]) -> Vec<(u64, u64, bool)> {
         all.iter().map(|(p, quad)| (p.compute.or(p.vertex).unwrap(), p.pixel.unwrap_or(0), *quad)).collect()
+    }
+
+    fn shadow(bias: i32, clamp: f32, slope: f32) -> Pipeline {
+        let mut p = of(&pair(7, 8));
+        let r = &mut p.graphics.as_mut().unwrap().rasterizer;
+        (r.DepthBias, r.DepthBiasClamp, r.SlopeScaledDepthBias) = (bias, clamp, slope);
+        p
+    }
+
+    #[test]
+    fn state_scan_preserves_fixed_bias_and_all_other_state() {
+        let a = shadow(2, 0.25, 1.0);
+        let b = shadow(-10, 0.5, 3.0);
+        let listed = StateScan::Listed;
+        let key = listed.name(&a, false);
+        assert_eq!(key, listed.name(&b, false));
+        assert_ne!(key, listed.name(&b, true));
+        let mut mask = b.clone();
+        mask.graphics.as_mut().unwrap().sample_mask = 3;
+        assert_ne!(key, listed.name(&mask, false));
+        assert_eq!(listed.name(&a, true), listed.name(&mask, true));
+        for p in [shadow(0, 0.0, 0.0), shadow(2, -0.0, 1.0), shadow(2, f32::NAN, 1.0),
+                  shadow(2, 0.5, f32::INFINITY), shadow((1 << 24) + 1, 0.5, 1.0), mask] {
+            assert_ne!(key, listed.name(&p, false));
+        }
+        for scan in [StateScan::Fixed, StateScan::Descriptions] {
+            assert_ne!(scan.name(&a, false), scan.name(&b, false));
+        }
+        assert_ne!(name_of(&a, false), name_of(&b, false));
+        assert_eq!(StateScan::Descriptions.name(&a, false), name_of(&a, false));
+    }
+
+    #[test]
+    fn state_scan_keeps_the_first_request_and_distinct_forms_in_both_orders() {
+        let a = shadow(2, 0.25, 1.0);
+        let b = shadow(-10, 0.5, 3.0);
+        let cs = Pipeline::compute(9, 1);
+        let all = vec![a.clone(), b.clone(), Pipeline::compute(9, 0)];
+        let drawn = vec![(b.clone(), false), (a, false), (cs.clone(), false), (cs, false), (b.clone(), true)];
+        let names = |v: Vec<(u8, Wanted)>| v.iter().map(|(t, (p, q))| (*t, name_of(p, *q))).collect::<Vec<_>>();
+        for (scan, total) in [(StateScan::Descriptions, 7), (StateScan::Fixed, 6), (StateScan::Listed, 4)] {
+            let fast = names(in_order_fast(all.clone(), drawn.clone(), scan));
+            assert_eq!(fast, names(in_order_for(all.clone(), drawn.clone(), scan)));
+            assert_eq!(fast.len(), total);
+            assert_eq!(fast[0], (0, name_of(&b, false)));
+            assert!(fast.contains(&(0, name_of(&b, true))));
+            assert!(fast.contains(&(1, name_of(&Pipeline::compute(9, 0), false))));
+        }
+    }
+
+    #[test]
+    fn state_scan_filters_before_priority_prefixes_and_preload_truncation() {
+        let (a, b, c) = (shadow(1, 0.5, 1.0), shadow(2, 0.5, 1.0), shadow(3, 0.5, 1.0));
+        let other = of(&pair(17, 18));
+        let named = vec![(a, false)];
+        let names: Vec<_> = [&b, &c, &other].into_iter().flat_map(|p| name_of(p, false).to_le_bytes()).collect();
+        for (scan, expected) in [(StateScan::Listed, 1), (StateScan::Fixed, 3), (StateScan::Descriptions, 3)] {
+            scan.begin_preload();
+            let all = vec![b.clone(), c.clone(), other.clone()];
+            let (priority, others) = often_split(&names, &all, &named);
+            assert_eq!(priority.len() + others.len(), expected);
+            let more = super::super::preload::likely(all, named.clone(), 1);
+            assert_eq!(more.len(), 1);
+            assert_eq!(more[0].0.vertex, if expected == 1 { other.vertex } else { b.vertex });
+        }
+    }
+
+    /// Only reads the two lists. Time ordering separately from file I/O, cloning,
+    /// cache probes and driver work. Compare against the full description order.
+    #[test]
+    #[ignore = "needs TEQUILA_TEST_PACK and TEQUILA_TEST_KEPT"]
+    fn state_scan_of_the_engine_lists() {
+        let list = super::super::pack::tests::real().with_extension("pipelines");
+        let folder = std::path::PathBuf::from(std::env::var_os("TEQUILA_TEST_KEPT").unwrap());
+        let all = created::pipelines(&list).unwrap();
+        let drawn = met_in(&std::fs::read(folder.join(FILE)).unwrap());
+        let mut named = drawn.clone();
+        named.extend(often(OFTEN, &all, &drawn));
+        let old = in_order_fast(all.clone(), named.clone(), StateScan::Descriptions);
+        for (label, scan) in [("fixed", StateScan::Fixed), ("listed", StateScan::Listed)] {
+            let mut first = scan.first_shadow();
+            let count = drawn.iter().filter(|of| first(of)).count();
+            let mut seen = Set::default();
+            let names = |(tier, (p, q)): &(u8, Wanted)| (*tier, name_of(p, *q));
+            let expected: Vec<_> = old.iter().filter(|(_, (p, q))| seen.insert(scan.name(p, *q))).map(names).collect();
+            let new = in_order_fast(all.clone(), named.clone(), scan);
+            assert_eq!(new.iter().map(names).collect::<Vec<_>>(), expected);
+            println!("{label}: {} of {} drawn, {} of {} scan slots", count, drawn.len(), new.len(), old.len());
+            let mut times = [Vec::new(), Vec::new()];
+            for way in [0, 1, 1, 0, 1, 0, 0, 1] {
+                let (all, named) = (all.clone(), named.clone());
+                let start = Instant::now();
+                let order = in_order_fast(all, named, [StateScan::Descriptions, scan][way]);
+                times[way].push(start.elapsed().as_micros());
+                assert_eq!(order.len(), [old.len(), new.len()][way]);
+            }
+            println!("{label} ordering in us, descriptions then states: {times:?}");
+        }
     }
 
     /// What this process has in ordinary memory and on the card, in MiB.
@@ -1057,6 +1370,7 @@ mod tests {
         let (to_write, waiting) = sync_channel(1);
         let drawn = Drawn {
             known: RwLock::default(), to_write: Some(to_write), writer: None, asynchronous: true, skipped: Arc::default(),
+            before: Map::default(), stands: Mutex::default(),
         };
         let note = |hash| drawn.note(&of(&compute(hash)), false, &compute(hash));
         note(1);
@@ -1081,7 +1395,7 @@ mod tests {
             let (mut drawn, before) = Drawn::open(&at).unwrap();
             // (Each is on its way to the file before the next: how full the queue may be is another test's.)
             drawn.asynchronous = false;
-            hashes.for_each(|hash| drawn.note(&of(&compute(hash)), false, &compute(hash)));
+            hashes.for_each(|hash| _ = drawn.note(&of(&compute(hash)), false, &compute(hash)));
             before
         };
         assert!(drive(1..20).is_empty());
@@ -1157,7 +1471,7 @@ mod tests {
             let (drawn, all) = Drawn::open(&at).expect("a list");
             (drawn, all.iter().map(|(p, _)| p.compute.unwrap()).collect::<Vec<_>>())
         };
-        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| d.note(&of(&compute(h)), false, &compute(h)));
+        let note = |d: &Drawn, all: &[u64]| all.iter().for_each(|&h| _ = d.note(&of(&compute(h)), false, &compute(h)));
         let (drawn, _) = open();
         note(&drawn, &[1, 2, 3, 4, 5]);
         drawn.lately(&[]);
@@ -1201,7 +1515,7 @@ mod tests {
         let whole = [(1, 2, true), (3, 4, false), (1, 4, false), (1, 2, false), (1, 9, false), (8, 9, false), (7, 0, false)];
         // One faded, so all of its kind may; a compute program draws nothing.
         let masked = [(3, 4, true), (1, 4, true), (1, 9, true), (8, 9, true)];
-        let fast = in_order_fast(all.to_vec(), drawn.clone());
+        let fast = in_order_fast(all.to_vec(), drawn.clone(), StateScan::Fixed);
         let came = in_order(all.to_vec(), drawn);
         let names = |order: &[(u8, Wanted)]| order.iter().map(|(tier, (p, quad))| (*tier, name_of(p, *quad))).collect::<Vec<_>>();
         assert_eq!(names(&came), names(&fast));
@@ -1220,6 +1534,64 @@ mod tests {
         g.targets.RTFormats[..3].iter_mut().zip(WORLD[2]).for_each(|(to, f)| to.0 = *f);
         g.depth_format.0 = WORLD_DEPTH;
         assert_eq!(hashes(in_order(vec![of(&pair(1, 2)), world], Vec::new())), [(1, 2, false), (5, 6, false), (5, 6, true)]);
+    }
+
+    #[test]
+    fn a_line_names_what_play_asked_for_since_the_last_one() {
+        let now = Instant::now();
+        let asked = |hash: u64, quad, ago| Asked {
+            when: now.checked_sub(Duration::from_millis(ago)).unwrap(), name: Name::from(hash), whole: 0, quad, programs: [None, Some(hash), None, Some(9)],
+        };
+        let mut stands = Stands::default();
+        let tier = |of: &Asked| format!("tier {}", of.name);
+        // What stood until somebody plays was the start's.
+        assert_eq!(stands.look(now, 700_000_000, tier), None);
+        stands.ask(asked(1, true, 40));
+        assert_eq!(stands.look(now, 700_000_000, tier), None);
+        stands.ask(asked(2, false, 5));
+        assert_eq!(
+            stands.look(now, 784_000_000, tier).as_deref(),
+            Some("pipelines from disk stood still at Windows' file for 84.0 ms, 84.0 since play began; of what play had asked for and the start had not, one of 2: \
+                  ms=0000000000000002 ps=0000000000000009 (tier 2, asked for 5 ms ago); \
+                  ms=0000000000000001 ps=0000000000000009 (with the quad mask, tier 1, asked for 40 ms ago)")
+        );
+        assert_eq!(stands.look(now, 784_000_000, tier), None);
+        assert_eq!(
+            stands.look(now, 804_500_000, tier).as_deref(),
+            Some("pipelines from disk stood still at Windows' file for 20.5 ms, 104.5 since play began; play had asked for none that the start had not")
+        );
+        // Only the latest are named, and the log does not fill up with it.
+        (0..20).for_each(|hash| stands.ask(asked(hash, false, 0)));
+        let line = stands.look(now, 805_500_000, tier).unwrap();
+        assert!(line.contains("one of 20: ms=0000000000000013 ") && line.ends_with("; and 12 before these") && !line.contains("tier 11,"), "{line}");
+        let lines = (1..100).filter(|n| stands.look(now, 805_500_000 + n * 1_000_000, tier).is_some()).count();
+        assert_eq!(lines, Stands::LINES - 3);
+    }
+
+    #[test]
+    fn a_pipeline_that_stood_has_the_tier_of_the_best_list_it_is_in() {
+        let at = folder("drawn-tiers");
+        let _ = std::fs::remove_dir_all(&at);
+        let (drawn, _) = Drawn::open(&at).unwrap();
+        for hash in [1, 2, 3] {
+            drawn.note(&of(&pair(hash, 9)), false, &pair(hash, 9));
+        }
+        drawn.lately(&[name_of(&of(&pair(3, 9)), false)]);
+        // (What this run meets first is of no earlier one.)
+        assert!(drawn.before.is_empty());
+        drop(drawn);
+        let (drawn, _) = Drawn::open(&at).unwrap();
+        let tier = |name, whole| drawn.tier(&Asked { when: Instant::now(), name, whole, quad: name != whole, programs: [None; 4] });
+        let [whole, masked] = [false, true].map(|quad| name_of(&of(&pair(3, 9)), quad));
+        assert_eq!(tier(whole, whole), "drawn with in earlier runs, number 1 of 3 by how lately");
+        assert_eq!(tier(masked, whole), "drawn with whole in earlier runs, number 1 of 3 by how lately");
+        let first = name_of(&of(&pair(1, 9)), false);
+        assert_eq!(tier(first, first), "drawn with in earlier runs, number 2 of 3 by how lately");
+        let often = Name::from_le_bytes(OFTEN.as_chunks::<16>().0[6]);
+        assert_eq!([tier(often, often), tier(5, often)], [format!("others drew with it, number 7 of {} by how often", OFTEN.len() / 16), format!("others drew with it, number 7 of {} by how often", OFTEN.len() / 16)]);
+        assert_eq!(tier(5, 5), "in no list");
+        drop(drawn);
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     #[test]

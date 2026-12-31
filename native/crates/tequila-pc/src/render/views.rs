@@ -45,6 +45,9 @@ use crate::d3d::err;
 use crate::system::pieces;
 use crate::title::get;
 
+#[path = "fade.rs"]
+pub(super) mod fade;
+
 /// Slots of the title's records (`view_heap_layout.hlsli`: the numbers are built into the programs).
 pub(crate) const TITLE: u32 = 606_782;
 /// Beside the length of a buffer view: it is one for writing.
@@ -308,7 +311,7 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 #[derive(Clone)]
 enum Keep {
     Ours(Arc<Tex>),
-    File(FileTexture),
+    File(FileTexture, Option<fade::Levels>),
 }
 
 /// A descriptor can reach its window even after the object is gone or the
@@ -436,16 +439,55 @@ struct Shown {
     turn: u32,
 }
 
+/// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
+/// the slot's view writes the address without it, and whoever changes what the slot keeps takes it away under the same lock it is set under.
+const SEEN_KEPT: usize = 1;
+
+/// Whether a slot where this stands has to be looked at: it shows a texture, and its view or what it keeps has changed since it was found right.
+#[inline]
+fn unsure(stands: usize) -> bool {
+    // (Not two branches: slots with a texture and without lie side by side in no order.)
+    (stands != 0) & (stands & SEEN_KEPT == 0)
+}
+
 /// Table callbacks also arrive individually on the engine's recording threads.
 /// Count each outcome once and keep different writers off the same cache line.
+/// The kinds of persistent views are counted here too ([`Counts::one`]).
 #[repr(align(64))]
 #[derive(Default)]
 struct ReadyWrites {
     own: AtomicU64,
     borrowed: AtomicU64,
+    records: AtomicU64,
+    buffers: AtomicU64,
+    constants: AtomicU64,
 }
+const _: () = assert!(size_of::<ReadyWrites>() == 64);
 
 const WRITERS: usize = 32;
+
+/// The first [`WRITERS`] threads have one each, all others take turns at as many more. (While `LARP_PC_VIEWS_TEX_OPT=0` all take turns at the first.)
+struct Lines([ReadyWrites; 2 * WRITERS]);
+
+impl Default for Lines {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| ReadyWrites::default()))
+    }
+}
+
+/// The line of [`Counts::ready`] that this thread counts in: below [`WRITERS`] it is the only one.
+#[inline]
+fn own_line() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local!(static LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) });
+    LINE.with(|line| {
+        if line.get() == usize::MAX {
+            let n = NEXT.fetch_add(1, Relaxed);
+            line.set(if n < WRITERS { n } else { WRITERS + n % WRITERS });
+        }
+        line.get()
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -481,7 +523,7 @@ pub(crate) struct Counts {
     long: AtomicU64,
     /// Constants that begin between two multiples of 256 bytes.
     off: AtomicU64,
-    ready: [ReadyWrites; WRITERS],
+    ready: Lines,
     /// Places that borrowed a view and got their own because the other place was written anew.
     given: AtomicU64,
     /// Textures of ours nobody held any more but a place that was given back, and their bytes.
@@ -500,12 +542,30 @@ impl Counts {
     fn ready_writes(&self, optimize: bool) -> &ReadyWrites {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         thread_local!(static WRITER: usize = NEXT.fetch_add(1, Relaxed) % WRITERS);
-        &self.ready[if optimize { WRITER.with(|&i| i) } else { 0 }]
+        &self.ready.0[if optimize { WRITER.with(|&i| i) } else { 0 }]
+    }
+
+    /// Counts one more on this thread's own line. Where nobody else writes there, it takes no locked instruction: behind the writes to the heap the
+    /// programs see, such a one waits until they are out. (After EngineHook's counters, `enginehook-telemetry/src/counter.rs`, GPL-3.0-or-later.)
+    #[inline]
+    fn one(&self, each: impl FnOnce(&ReadyWrites) -> &AtomicU64) {
+        let line = own_line();
+        let count = each(&self.ready.0[line]);
+        if line < WRITERS {
+            count.store(count.load(Relaxed) + 1, Relaxed);
+        } else {
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// What all writers counted of one kind, and what was counted for all of them at once.
+    fn all(&self, together: &AtomicU64, each: impl Fn(&ReadyWrites) -> &AtomicU64) -> u64 {
+        together.load(Relaxed) + self.ready.0.iter().map(|w| each(w).load(Relaxed)).sum::<u64>()
     }
 
     fn entries(&self) -> (u64, u64) {
-        let own: u64 = self.ready.iter().map(|w| w.own.load(Relaxed)).sum();
-        let borrowed: u64 = self.ready.iter().map(|w| w.borrowed.load(Relaxed)).sum();
+        let own: u64 = self.ready.0.iter().map(|w| w.own.load(Relaxed)).sum();
+        let borrowed: u64 = self.ready.0.iter().map(|w| w.borrowed.load(Relaxed)).sum();
         (own + borrowed, borrowed)
     }
 }
@@ -521,6 +581,16 @@ fn defer_views(value: Option<&str>, wine: impl FnOnce() -> bool) -> bool {
 fn defer_on_wine() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
     *DEFER.get_or_init(|| defer_views(std::env::var("LARP_PC_DEFER_VIEWS").ok().as_deref(), crate::panels::f1::base::rig::on_wine))
+}
+
+fn sweep_opt_word(value: Option<&str>) -> bool {
+    super::dlss_inputs::unless_off(value)
+}
+
+/// `LARP_PC_VIEWS_SWEEP_OPT=0`: [`Views::look_through`] locks a shard for every occupied slot again instead of grouping by shard.
+fn sweep_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| sweep_opt_word(std::env::var("LARP_PC_VIEWS_SWEEP_OPT").ok().as_deref()))
 }
 
 struct Visible {
@@ -607,6 +677,7 @@ struct Options {
     ring: bool,
     retire: bool,
     metadata: bool,
+    tex: bool,
     /// See [`fallback_sampler`].
     clamp: bool,
 }
@@ -625,6 +696,7 @@ impl Options {
             ring: on("LARP_PC_VIEWS_RING"),
             retire: on("LARP_PC_VIEWS_RETIRE"),
             metadata: on("LARP_PC_VIEWS_METADATA"),
+            tex: on("LARP_PC_VIEWS_TEX_OPT"),
             clamp: on("LARP_PC_SAMPLER_CLAMP"),
         }
     }
@@ -657,7 +729,7 @@ pub(crate) struct Views {
     /// For [`super::overlap`].
     len_of: Box<[AtomicU32]>,
     texture_of: Box<[AtomicU32]>,
-    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not ([`SEEN_KEPT`]).
     stands_in: Box<[AtomicUsize]>,
     /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
     vacant: Mutex<VecDeque<(u64, u32)>>,
@@ -687,6 +759,7 @@ pub(crate) struct Views {
     /// and publish changes under the shard lock. Buffer-to-buffer writes only read it.
     kept: Option<Box<[AtomicBool]>>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    fades: Option<fade::Fades>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -736,10 +809,11 @@ impl ReadKey {
     // Adapted from VK v0.9.2 FedTableSrvCache (GPL-3.0-or-later). Different
     // lengths at one base would otherwise compete for the same two slots.
     #[inline]
-    fn index(&self, spread: bool) -> usize {
-        // Mix after hashing so equal-length reads retain exactly the old
-        // collision pattern, even for regularly spaced aligned addresses.
-        let base = (self.address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    fn index(&self, spread: bool, shifted: bool) -> usize {
+        // Shifted raw views can end at the same byte. Use their actual
+        // starts so they leave room for other reads of the aligned base.
+        let start = if spread && shifted { self.address | u64::from(self.shift) } else { self.address };
+        let base = (start.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
         if spread { base ^ (self.count.wrapping_mul(0x9e37_79b9) >> 26) as usize } else { base }
     }
 }
@@ -751,20 +825,102 @@ impl ReadKey {
 struct ReadSet([(ReadKey, u32); 2]);
 const _: () = assert!(size_of::<ReadSet>() == 64);
 
+/// Only decoded SRVs from records enter this cache. A raw view starts on
+/// 16 bytes, so its low bits can hold the shift. Records have 16 stride
+/// bits. Typed views need only the format (both stride and texel follow
+/// from it). Bit 47 separates the two, above every valid title address.
+#[derive(Clone, Copy, Default)]
+struct ReadSlot {
+    start: u64,
+    count: u32,
+    slot: u32,
+}
+
+impl ReadSlot {
+    #[inline]
+    fn start(key: ReadKey) -> u64 {
+        const TYPED: u64 = super::space::SPAN;
+        const _: () = assert!(TYPED == 1 << 47);
+        debug_assert!(key.address < TYPED);
+        if key.format == 0 {
+            debug_assert!(key.address & 15 == 0 && key.shift < 16 && key.stride <= u32::from(u16::MAX));
+            key.address | u64::from(key.shift) | u64::from(key.stride) << 48
+        } else {
+            key.address | TYPED | u64::from(key.format) << 48
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct FourReads([ReadSlot; 4]);
+const _: () = assert!(size_of::<FourReads>() == 64);
+
+/// Both layouts use one 4 KiB allocation per recorder. The valid mask
+/// invalidates all ways at a list boundary without clearing that storage.
+enum Recent {
+    Two(Box<[ReadSet; 64]>),
+    Four(Box<[FourReads; 64]>),
+}
+
+impl Recent {
+    #[inline]
+    fn find(&self, index: usize, key: ReadKey) -> Option<u32> {
+        match self {
+            Self::Two(sets) => sets[index].0.iter().find(|p| p.0 == key).map(|p| p.1),
+            Self::Four(sets) => {
+                let start = ReadSlot::start(key);
+                sets[index].0.iter().find(|p| p.start == start && p.count == key.count).map(|p| p.slot)
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, index: usize, key: ReadKey, slot: u32, keep: bool) {
+        match self {
+            Self::Two(sets) => {
+                let bucket = &mut sets[index].0;
+                bucket[1] = if keep { bucket[0] } else { Default::default() };
+                bucket[0] = (key, slot);
+            }
+            Self::Four(sets) => {
+                let bucket = &mut sets[index].0;
+                if keep {
+                    bucket.copy_within(..3, 1);
+                } else {
+                    // First insert in a list (or OPT2 off). No stale way may hit.
+                    bucket[1..].fill(ReadSlot::default());
+                }
+                bucket[0] = ReadSlot { start: ReadSlot::start(key), count: key.count, slot };
+            }
+        }
+    }
+}
+
 /// A recorder owns its blocks. Within a list an ordinary buffer SRV in one of them
 /// is immutable in both heaps. A slot used for a patch or a copy is never inserted.
 pub(super) struct DrawViews {
     block: u64,
     used: u32,
     valid: u64,
-    recent: Box<[ReadSet]>,
+    recent: Recent,
     written: u64,
     reused: u64,
 }
 
 impl DrawViews {
     pub(super) fn new() -> Self {
-        Self { block: 0, used: BLOCK, valid: 0, recent: vec![ReadSet::default(); 64].into_boxed_slice(), written: 0, reused: 0 }
+        static V2: OnceLock<bool> = OnceLock::new();
+        Self::with_cache(*V2.get_or_init(|| super::dlss_inputs::says("LARP_PC_VIEWS_V2")))
+    }
+
+    fn with_cache(v2: bool) -> Self {
+        let recent = if v2 {
+            Recent::Four(Box::new([FourReads::default(); 64]))
+        } else {
+            Recent::Two(Box::new([ReadSet::default(); 64]))
+        };
+        Self { block: 0, used: BLOCK, valid: 0, recent, written: 0, reused: 0 }
     }
 
     pub(super) fn begin(&mut self, new_frame: bool) {
@@ -806,6 +962,16 @@ impl Views {
     #[inline]
     pub(super) fn optimize2(&self) -> bool {
         self.options.opt2
+    }
+
+    /// Counts one more view of a kind: on this thread's own line, or (rollback) where all of them count.
+    #[inline]
+    fn one_more(&self, together: &AtomicU64, each: impl FnOnce(&ReadyWrites) -> &AtomicU64) {
+        if self.options.tex {
+            self.counts.one(each);
+        } else {
+            together.fetch_add(1, Relaxed);
+        }
     }
 
     /// `tables`: the buffer the draws' tables are written to (t252), longer than [`WORDS`].
@@ -864,6 +1030,7 @@ impl Views {
             whose: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            fades: fade::Fades::new(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -904,7 +1071,7 @@ impl Views {
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
     pub(crate) fn whole_file(&self, handle: u64) -> Option<FileTexture> {
         let t = self.files.now(handle, None, BRING)?;
-        self.past(Keep::File(t.clone()));
+        self.past(Keep::File(t.clone(), None));
         Some(t)
     }
 
@@ -955,7 +1122,7 @@ impl Views {
     /// made there: it need not make it twice. (The caller owns the slot, as for any write.)
     #[inline]
     fn write(&self, slot: u32, make: impl Fn(D3D12_CPU_DESCRIPTOR_HANDLE)) {
-        let write = |seen: &Heap| {
+        self.write_pair(slot, |seen| {
             make(self.plain.at(slot));
             if self.options.opt2 {
                 // SAFETY: one slot of our own heaps, written just now in the plain one.
@@ -963,7 +1130,12 @@ impl Views {
             } else {
                 make(seen.at(slot));
             }
-        };
+        });
+    }
+
+    // Also used when only the visible heap gets a fractional mip view.
+    #[inline]
+    fn write_pair(&self, slot: u32, write: impl FnOnce(&Heap)) {
         if let Some(d) = &self.deferred && slot < TITLE {
             let mut dirty = d.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let active = d.active.load(Relaxed);
@@ -1120,6 +1292,23 @@ impl Views {
         self.places.of(place)
     }
 
+    /// The view of a persistent place is looked at soon ([`super::gbuffer_fast`]): has the processor fetch what [`Self::bytes`], [`Self::word`],
+    /// [`Self::shift`] and [`Self::is_coming`] read, and what a copy of it is made from (`shown`: it is no view of constants, which need neither).
+    #[inline]
+    pub(super) fn soon(&self, place: u32, shown: bool) {
+        use super::gbuffer_fast::soon;
+        let slot = self.of(place);
+        let at = slot as usize;
+        soon(self.va_of.as_ptr().wrapping_add(at));
+        soon(self.short_of.as_ptr().wrapping_add(at));
+        if shown {
+            soon(self.shift_of.as_ptr().wrapping_add(at));
+            soon(self.waits.as_ptr().wrapping_add(at));
+            // (A handle is no more than a number to us. NVIDIA's is the descriptor's address; where a driver's is not, this asks in vain.)
+            soon(self.plain.at(slot).ptr as *const u64);
+        }
+    }
+
     /// Nerr beef-71 19a856a (GPL-3.0-or-later). A ready table may borrow its
     /// descriptor. Resolve that slot once and honour the same upload wait as slot_of.
     #[inline]
@@ -1202,6 +1391,12 @@ impl Views {
         self.turn(slot, None);
         self.texture(slot, copy, Some(&words), false);
         Some(words)
+    }
+    /// Shows what lies behind an atlas of the lamps' shadows ([`Textures::lamp_history`]) in a slot of the ring, to be read and written.
+    pub(super) fn lamp_history(&self, slot: u32, history: &ID3D12Resource) {
+        self.turn(slot, None);
+        // SAFETY: a slot nobody reads yet, and a texture that lives as long as the one it lies behind.
+        unsafe { self.device.CreateUnorderedAccessView(history, None, None, self.place(slot)) };
     }
     /// CPU-only partner of a ring UAV used with ClearUnorderedAccessView.
     pub(super) fn pt_plain(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -1331,8 +1526,21 @@ impl Views {
     fn constants(&self, slot: u32, address: u64, size: u32, says: &Says, last: bool) {
         let (mut va, mut short) = (0, 0);
         let mut desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // One lookup for memory that is there and stays: [`Self::stands`] has nothing to see to, and there is nothing to copy.
+        let there = if self.options.tex && address % 16 == 0 && size != 0 && !self.space.may_go(address) {
+            self.space.backed_view(address, size.into())
+        } else {
+            None
+        };
         // (The engine empties records of its pools with constants of nothing.)
         if address == 0 || size == 0 {
+        } else if let Some((at, named)) = there {
+            (va, short) = (at, short_word(named));
+            if va % 256 == 0 {
+                desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
+            } else {
+                self.counts.off.fetch_add(1, Relaxed);
+            }
         } else if address % 16 == 0 && self.space.place_of_any(address).is_some() {
             self.stands(slot, address, u64::from(size), says, last);
             va = self.space.va(address);
@@ -1521,6 +1729,9 @@ impl Views {
         let turn = self.advance_turn(slot);
         let before = self.replace_keep(&mut shard, slot, keep);
         drop(shard);
+        if matches!(before, Some(Keep::File(_, Some(_)))) {
+            self.cancel_fade(slot);
+        }
         if let Some(k) = before {
             self.past(k);
         }
@@ -1538,6 +1749,12 @@ impl Views {
             Some(k) => shard.insert(slot, k),
             None => shard.remove(&slot),
         };
+        // (It is set under the shard's lock only, which the caller has.)
+        if let Some(stands) = self.stands_in.get(slot as usize)
+            && stands.load(Relaxed) & SEEN_KEPT != 0
+        {
+            stands.fetch_and(!SEEN_KEPT, Release);
+        }
         if present != before.is_some() && let Some(kept) = &self.kept {
             kept[slot as usize].store(present, Release);
         }
@@ -1576,6 +1793,9 @@ impl Views {
     pub(crate) unsafe fn entry(&self, place: u32, record: u64) {
         // SAFETY: the caller's.
         let borrowed = unsafe { self.write_entry(place, record) };
+        if self.options.tex {
+            return self.counts.one(|counts| if borrowed { &counts.borrowed } else { &counts.own });
+        }
         let counts = self.counts.ready_writes(self.options.optimize);
         if borrowed { &counts.borrowed } else { &counts.own }.fetch_add(1, Relaxed);
     }
@@ -1589,58 +1809,68 @@ impl Views {
         let structure = scenes::on() && records::structure_of(&w).is_some();
         // A self-originating record cannot borrow. Go straight to the normal
         // record path, which takes making(place) when rebuilding its own view.
-        if place < TITLE && !structure && let Some(lender) = records::origin(&w) && (!self.options.opt3 || lender != place) {
-            let sum = sum.unwrap_or_else(|| records::sum(&w));
-            // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
-            // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
-            if self.options.opt2 && self.places.still_borrows(place, lender, sum) {
-                return true;
+        if place < TITLE && !structure && let Some(lender) = records::origin(&w) {
+            if let Some(id) = self.texture_of.get(lender as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0) {
+                self.textures.touch_id(id);
             }
-            let mut making = self.places.making(place);
-            if let Some(anew) = self.places.borrow(place, lender, sum) {
-                if anew {
-                    self.tell(place);
-                    // Its record is no longer of a structure: a later build must not write into the place's slot.
-                    self.scenes.forget(place);
-                    // making -> lent is the normal lock order. Keep making across the common case of no borrowers.
-                    // Never hold it while rebuilding another place, which can even belong to this same shard.
-                    let borrowers = if self.options.borrow { Some(self.places.written(place, 0)) } else { None };
-                    if borrowers.as_ref().is_none_or(|b| !b.is_empty()) {
-                        drop(making);
-                        let borrowers = borrowers.unwrap_or_else(|| self.places.written(place, 0));
-                        // SAFETY: the caller's.
-                        unsafe { self.give_views(place, borrowers, record) };
-                        making = self.places.making(place);
-                    }
-                    // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
-                    if self.of(place) != place {
-                        if self.guards.as_ref().is_some_and(|g| g.has(place))
-                            || self.kept.as_ref().map_or_else(
-                                || self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place),
-                                |kept| kept[place as usize].load(Acquire),
-                            )
-                        {
-                            // Programs can still find the old slot by number. Keep its texture or
-                            // writable range until no list reads it and vacate clears both heaps.
-                            // (It may stand there from an earlier time it borrowed: lists have read it since.)
-                            let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
-                            vacant.retain(|&(_, other)| other != place);
-                            vacant.push_back((self.frame.load(Relaxed), place));
-                        } else if self.options.borrow {
-                            // No keep to remove, and making excludes a new one. Invalidate delayed arrivals as turn(None) does.
-                            self.texture_of[place as usize].store(0, Relaxed);
-                            self.advance_turn(place);
-                        } else {
-                            self.turn(place, None);
-                        }
-                    }
-                    drop(making);
+            if !self.options.opt3 || lender != place {
+                let sum = sum.unwrap_or_else(|| records::sum(&w));
+                // As a rule the place borrows from there already. Then nothing is written, and nobody need be kept out.
+                // Never mutate `places` without holding `making(place)`: only a pure read-only check may skip the lock.
+                if self.options.opt2 && self.places.still_borrows(place, lender, sum) {
+                    return true;
                 }
-                return true;
+                let mut making = self.places.making(place);
+                if let Some(anew) = self.places.borrow(place, lender, sum) {
+                    if anew {
+                        self.tell(place);
+                        // Its record is no longer of a structure: a later build must not write into the place's slot.
+                        self.scenes.forget(place);
+                        // making -> lent is the normal lock order. Keep making across the common case of no borrowers.
+                        // Never hold it while rebuilding another place, which can even belong to this same shard.
+                        let borrowers = if self.options.borrow { Some(self.places.written(place, 0)) } else { None };
+                        if borrowers.as_ref().is_none_or(|b| !b.is_empty()) {
+                            drop(making);
+                            let borrowers = borrowers.unwrap_or_else(|| self.places.written(place, 0));
+                            // SAFETY: the caller's.
+                            unsafe { self.give_views(place, borrowers, record) };
+                            making = self.places.making(place);
+                        }
+                        // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
+                        if self.of(place) != place {
+                            if self.guards.as_ref().is_some_and(|g| g.has(place))
+                                || self.kept.as_ref().map_or_else(
+                                    || self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place),
+                                    |kept| kept[place as usize].load(Acquire),
+                                )
+                            {
+                                // Programs can still find the old slot by number. Keep its texture or
+                                // writable range until no list reads it and vacate clears both heaps.
+                                // (It may stand there from an earlier time it borrowed: lists have read it since.)
+                                let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
+                                vacant.retain(|&(_, other)| other != place);
+                                vacant.push_back((self.frame.load(Relaxed), place));
+                            } else if self.options.borrow {
+                                // No keep to remove, and making excludes a new one. Invalidate delayed arrivals as turn(None) does.
+                                self.texture_of[place as usize].store(0, Relaxed);
+                                self.advance_turn(place);
+                            } else {
+                                self.turn(place, None);
+                            }
+                        }
+                        drop(making);
+                    }
+                    return true;
+                }
             }
         }
         // SAFETY: the caller's.
         unsafe { self.record_with(place, record, sum.map(|s| (&w, s))) };
+        if place < TITLE
+            && let Some(id) = self.texture_of.get(place as usize).map(|t| t.load(Relaxed)).filter(|&id| id != 0)
+        {
+            self.textures.touch_id(id);
+        }
         false
     }
 
@@ -1663,38 +1893,135 @@ impl Views {
         }
     }
 
+    #[inline]
+    fn keep_matches(keep: Option<&Keep>, stood: usize) -> bool {
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == stood;
+        match keep {
+            Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.all().any(is)),
+            Some(Keep::File(t, _)) => is(t.resource()),
+            None => false,
+        }
+    }
+
     /// Whether the slot shows a texture that it does not keep alive.
     fn is_stale(&self, slot: u32) -> bool {
-        let stands = || self.stands_in[slot as usize].load(Acquire);
-        if stands() == 0 {
+        let stands = &self.stands_in[slot as usize];
+        if !unsure(stands.load(Acquire)) {
             return false;
         }
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
-        !match shard.get(&slot) {
-            Some(Keep::Ours(t)) => is(&t.resource) || t.twins().is_some_and(|t| t.all().any(is)),
-            Some(Keep::File(t)) => is(t.resource()),
+        !self.found_kept(shard.get(&slot), stands)
+    }
+
+    /// Whether what stands there is what the slot keeps, or nothing. If it is the texture itself, that is noted beside the address ([`SEEN_KEPT`]).
+    /// `keep`: the slot's, whose shard the caller has locked.
+    #[inline]
+    fn found_kept(&self, keep: Option<&Keep>, stands: &AtomicUsize) -> bool {
+        let stood = stands.load(Acquire) & !SEEN_KEPT;
+        if stood == 0 {
+            return true;
+        }
+        if !Self::keep_matches(keep, stood) {
+            return false;
+        }
+        // (What is beside a texture comes and goes while the slot keeps the texture: looked at every time.)
+        let itself = match keep {
+            Some(Keep::Ours(t)) => t.resource.as_raw() as usize == stood,
+            Some(Keep::File(..)) => true,
             None => false,
+        };
+        if self.options.tex && itself {
+            // (Not if somebody has just written another view: that one is looked at next time.)
+            let _ = stands.compare_exchange(stood, stood | SEEN_KEPT, Release, Relaxed);
+        }
+        true
+    }
+
+    fn evict_if_stale(&self, slot: u32) {
+        // (Whoever writes it has this, and may have been between the two.)
+        let _making = self.places.making(slot);
+        if self.is_stale(slot) {
+            if self.counts.stale.fetch_add(1, Relaxed) < 32 {
+                tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+            }
+            self.turn(slot, None);
+            self.null(slot, 4);
         }
     }
 
     /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
     /// memory that is gone, and lose the device. It shows nothing instead, and the log hears of it.
     fn look_through(&self, now: u64) {
+        self.look_through_with(now, sweep_opt());
+    }
+
+    fn look_through_with(&self, now: u64, batched: bool) {
         let each = TITLE.div_ceil(ROUND);
         let first = (now % u64::from(ROUND)) as u32 * each;
-        for slot in first..(first + each).min(TITLE) {
-            if !self.is_stale(slot) {
-                continue;
-            }
-            // (Whoever writes it has this, and may have been between the two.)
-            let _making = self.places.making(slot);
-            if self.is_stale(slot) {
-                if self.counts.stale.fetch_add(1, Relaxed) < 32 {
-                    tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+        let end = (first + each).min(TITLE);
+        if first >= end {
+            return;
+        }
+        if !batched {
+            for slot in first..end {
+                if self.is_stale(slot) {
+                    self.evict_if_stale(slot);
                 }
-                self.turn(slot, None);
-                self.null(slot, 4);
+            }
+            return;
+        }
+        thread_local! {
+            static SWEEP: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<u32>)> = const {
+                std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
+            };
+        }
+        let candidates = SWEEP.with_borrow_mut(|(nonzero, grouped, stale)| {
+            nonzero.clear();
+            let mut counts = [0usize; SHARDS];
+            for (i, atom) in self.stands_in[first as usize..end as usize].iter().enumerate() {
+                if unsure(atom.load(Acquire)) {
+                    let slot = first + i as u32;
+                    nonzero.push(slot);
+                    counts[slot as usize % SHARDS] += 1;
+                }
+            }
+            if nonzero.is_empty() {
+                return None;
+            }
+            let mut offsets = [0usize; SHARDS + 1];
+            for s in 0..SHARDS {
+                offsets[s + 1] = offsets[s] + counts[s];
+            }
+            let mut write = offsets;
+            grouped.resize(nonzero.len(), 0);
+            for &slot in nonzero.iter() {
+                let s = slot as usize % SHARDS;
+                grouped[write[s]] = slot;
+                write[s] += 1;
+            }
+            stale.clear();
+            for s in 0..SHARDS {
+                let (from, to) = (offsets[s], offsets[s + 1]);
+                if from == to {
+                    continue;
+                }
+                let shard = self.keeps[s].lock().unwrap_or_else(|e| e.into_inner());
+                for &slot in &grouped[from..to] {
+                    if !self.found_kept(shard.get(&slot), &self.stands_in[slot as usize]) {
+                        stale.push(slot);
+                    }
+                }
+            }
+            if stale.is_empty() {
+                None
+            } else {
+                stale.sort_unstable();
+                Some(stale.clone())
+            }
+        });
+        if let Some(found) = candidates {
+            for slot in found {
+                self.evict_if_stale(slot);
             }
         }
     }
@@ -1710,7 +2037,7 @@ impl Views {
 
     /// Only the caller's own record is stable across the call. A detached borrower's words are always read under its own lock.
     unsafe fn record_with(&self, place: u32, record: u64, cached: Option<(&Words, u64)>) {
-        self.counts.records.fetch_add(1, Relaxed);
+        self.one_more(&self.counts.records, |w| &w.records);
         if !self.options.tables || self.counts.highest.load(Relaxed) < u64::from(place) {
             self.counts.highest.fetch_max(u64::from(place), Relaxed);
         }
@@ -1837,21 +2164,42 @@ impl Views {
         {
             let _making = self.places.making(place);
             self.places.own(place);
-            // SAFETY: the caller's.
-            let says = match cached {
-                Some(words) => records::read(&self.shapes, words),
-                None => unsafe { self.read(record) },
-            };
-            match says {
-                Some(r) => self.describe(place, &r),
-                None => {
-                    self.scenes.forget(place);
-                    self.turn(place, None);
-                    self.null(place, 4);
+            if !(self.options.tex && cached.is_some_and(|words| self.own_read(place, words))) {
+                // SAFETY: the caller's.
+                let says = match cached {
+                    Some(words) => records::read(&self.shapes, words),
+                    None => unsafe { self.read(record) },
+                };
+                match says {
+                    Some(r) => self.describe(place, &r),
+                    None => {
+                        self.scenes.forget(place);
+                        self.turn(place, None);
+                        self.null(place, 4);
+                    }
                 }
             }
         }
         self.tell_borrowers(place);
+    }
+
+    /// The usual record of a ready table's own: bytes of memory that is there and stays, for shaders to read. The view is made from the words as they
+    /// are, and nothing of them has to be kept. `false`: it is another one, or [`Self::stands`] has to see to its memory. Nothing was written then.
+    #[inline]
+    fn own_read(&self, place: u32, w: &Words) -> bool {
+        if !placed_srv(w) {
+            return false;
+        }
+        let Some(v) = self.placed_buffer(w) else { return false };
+        let bytes = v.own_bytes();
+        if self.space.may_go(v.address) || !self.space.backed(v.address, bytes) {
+            return false;
+        }
+        self.scenes.forget(place);
+        self.turn(place, None);
+        self.one_more(&self.counts.buffers, |w| &w.buffers);
+        self.buffer_range(place, &v, bytes);
+        true
     }
 
     /// Writes what `r` describes into the slot (a file texture later).
@@ -1868,7 +2216,7 @@ impl Views {
         }
         match r {
             Says::Constant { address, size } => {
-                self.counts.constants.fetch_add(1, Relaxed);
+                self.one_more(&self.counts.constants, |w| &w.constants);
                 self.turn(slot, None);
                 self.constants(slot, self.space.title_address(*address), *size, r, last);
             }
@@ -2044,8 +2392,15 @@ impl Views {
 
     /// The object's texture was given back: the slots that show it show nothing until there is another, like those of one nothing was done with.
     pub(crate) fn rested(&self, object: usize) {
-        let Some(all) = self.large().remove(&object) else { return };
+        let mut all = self.large().remove(&object).unwrap_or_default();
+        if let Some(beside) = self.beside().remove(&object) {
+            all.extend(beside);
+        }
+        if all.is_empty() {
+            return;
+        }
         self.anew(object, all);
+        self.went.fetch_add(1, Release);
     }
 
     fn large(&self) -> MutexGuard<'_, Map<usize, Vec<Unborn>>> {
@@ -2129,16 +2484,14 @@ impl Views {
         if let Some(v) = view.or_else(|| self.draw_buffer(says.as_ref()?)) {
             // Twelve-byte texels may require a second window and additional tile
             // mappings. UAVs must register their write range even on a repeat.
-            let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. });
+            let cache = !v.unordered && !matches!(v.form, Form::Typed { texel: 12, .. }) && v.address < super::space::SPAN;
             let bytes = v.own_bytes();
             let key = ReadKey::of(&v);
-            let index = key.index(self.options.optimize && self.options.opt2);
+            let index = key.index(self.options.optimize && self.options.opt2, matches!(ring.recent, Recent::Four(_)));
             let bit = 1 << index;
-            // Aligned raw views with different shifts, lengths or strides
-            // often alternate at the same address. Probe the displaced SRV
-            // only on a miss. Both ways belong exclusively to this list.
-            if cache && ring.valid & bit != 0
-                && let Some(&(_, slot)) = ring.recent[index].0.iter().find(|p| p.0 == key)
+            let valid = ring.valid & bit != 0;
+            if cache && valid
+                && let Some(slot) = ring.recent.find(index, key)
                 && self.same_buffer(slot, &v, bytes)
             {
                 ring.reused += 1;
@@ -2153,9 +2506,7 @@ impl Views {
                 self.stand_draw(v.address, bytes);
             }
             if self.buffer_range(slot, &v, bytes) && cache {
-                let bucket = &mut ring.recent[index].0;
-                bucket[1] = if self.options.opt2 && ring.valid & bit != 0 { bucket[0] } else { Default::default() };
-                bucket[0] = (key, slot);
+                ring.recent.insert(index, key, slot, self.options.opt2 && valid);
                 ring.valid |= bit;
             }
             return slot;
@@ -2263,7 +2614,7 @@ impl Views {
     /// As [`Self::record`].
     pub(crate) unsafe fn own_bytes_shown(&self, record: u64) -> Option<(u64, u64)> {
         // SAFETY: the caller's.
-        unsafe { self.bytes_and_shift(record) }.map(|(address, bytes, shift)| (address + shift, bytes - shift))
+        unsafe { self.bytes_and_shift(record) }.map(|(address, bytes, shift)| (address + shift, bytes.saturating_sub(shift)))
     }
 
     unsafe fn bytes_and_shift(&self, record: u64) -> Option<(u64, u64, u64)> {
@@ -2292,7 +2643,7 @@ impl Views {
         let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t) => format!("tex{}", t.id),
-            Keep::File(t) => super::listing::file(t),
+            Keep::File(t, _) => super::listing::file(t),
         })
     }
 
@@ -2309,7 +2660,7 @@ impl Views {
                 Some((t.resource.clone(), t.view(None, false)?.0, Some(t)))
             }
             Keep::Ours(t) => Some((t.resource.clone(), t.view(None, false)?.0, Some(t.clone()))),
-            Keep::File(t) => Some((t.resource().clone(), t.words, None)),
+            Keep::File(t, _) => Some((t.resource().clone(), t.words, None)),
         }
     }
 
@@ -2402,7 +2753,7 @@ impl Views {
     }
 
     fn described_buffer(&self, slot: u32, words: &[u32; 10], unordered: bool, memory: u64, says: &Says, last: bool) {
-        self.counts.buffers.fetch_add(1, Relaxed);
+        self.one_more(&self.counts.buffers, |w| &w.buffers);
         match decode::buffer(words, unordered, memory) {
             Ok(v) => {
                 let bytes = v.own_bytes();
@@ -2513,7 +2864,7 @@ impl Views {
             match self.files.now(handle, words, BRING) {
                 Some(t) => {
                     self.texture(slot, t.resource(), Some(&t.words), false);
-                    self.past(Keep::File(t));
+                    self.past(Keep::File(t, None));
                 }
                 None => {
                     no_view();
@@ -2566,15 +2917,18 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
-        match &what {
-            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
-            None => self.null(slot, 4),
+        let (levels, fading) = self.fades.as_ref().map_or((None, false), |f| f.show(self, slot, what.as_ref()));
+        if !fading {
+            match &what {
+                Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
+                None => self.null(slot, 4),
+            }
         }
         let before = if what.is_none() && self.unkept(slot) {
             None
         } else {
             let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-            self.replace_keep(&mut shard, slot, what.map(Keep::File))
+            self.replace_keep(&mut shard, slot, what.map(|t| Keep::File(t, levels)))
         };
         self.waits_for(slot, coming);
         if let Some(k) = before {
@@ -2582,10 +2936,10 @@ impl Views {
         }
     }
 
-    /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
+    /// Named reads must also finish any fade before work that might run only once.
     #[inline]
     pub(crate) fn is_coming(&self, slot: u32) -> bool {
-        self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0)
+        self.waits.get(slot as usize).is_some_and(|w| w.load(Acquire) & WORTH != 0 || self.read_by_name(slot))
     }
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
@@ -2596,6 +2950,9 @@ impl Views {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
         let now = waits.load(Acquire);
+        if now & WORTH == 0 {
+            return self.finish_fade(slot);
+        }
         let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
@@ -2616,6 +2973,7 @@ impl Views {
                 tracing::info!("PC renderer: slot {slot} ({w:#x}) was waited for in vain: {}", self.files.said_of(slot));
             }
         }
+        self.finish_fade(slot);
     }
 
     /// The engine wrote sampler `slot`.
@@ -2692,6 +3050,9 @@ impl Views {
             d.rotate(self);
         }
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if let Some(fades) = &self.fades {
+            fades.advance(self);
+        }
         self.samplers_anew();
         self.places.frame();
         self.vacate(now);
@@ -2778,7 +3139,7 @@ impl Views {
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
-            c.records.load(Relaxed),
+            c.all(&c.records, |w| &w.records),
             c.highest.load(Relaxed),
             c.beyond.load(Relaxed),
             c.no_room.load(Relaxed),
@@ -2786,8 +3147,8 @@ impl Views {
             entries,
             same,
             c.given.load(Relaxed),
-            c.buffers.load(Relaxed),
-            c.constants.load(Relaxed),
+            c.all(&c.buffers, |w| &w.buffers),
+            c.all(&c.constants, |w| &w.constants),
             c.off.load(Relaxed),
             c.copied.load(Relaxed),
             c.copied_bytes.load(Relaxed) >> 10,
@@ -3061,6 +3422,10 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 }
 
 #[cfg(test)]
+#[path = "views_fade_tests.rs"]
+mod fade_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
@@ -3173,69 +3538,91 @@ mod tests {
     #[test]
     #[ignore = "parallel CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
     fn parallel_draw_view_cost() {
+        measure_draw_views(false);
+    }
+
+    #[test]
+    #[ignore = "parallel CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn parallel_views_v2_cost() {
+        measure_draw_views(true);
+    }
+
+    fn measure_draw_views(compare_v2: bool) {
         use std::hint::black_box;
         use std::sync::Barrier;
 
         const THREADS: usize = 4;
         const LISTS: usize = 512;
         const WIDTH: usize = 32;
-        const PASSES: usize = 2;
-        const CALLS: usize = THREADS * LISTS * WIDTH * PASSES;
         let gpu = Gpu::get().expect("D3D12 device");
         let mut v = lighting_views(&gpu);
         v.options.opt2 = true;
         let address = 9u64 << 30;
         v.space.hold(address, 65536).unwrap();
-        // Each group of four reads either uses four distinct bases or four
-        // lengths at one base. Keep both the workload and list boundaries
-        // identical. Call draw_slot directly in both modes to isolate the
-        // index change from the recorder's pre-existing uncached rollback.
-        for (label, groups, lengths) in [("equal lengths", 0, 1), ("distinct bases", 0, 4), ("mixed", 2, 4), ("shared bases", 8, 4)] {
+        // Exercise both the original range hash and the four-way cache in
+        // isolation. Shifted reads end together, with the same aligned count.
+        let cases: &[(&str, usize, usize, usize, bool)] = if compare_v2 {
+            &[
+                ("unique", 0, 1, 1, false), ("repeat", 0, 1, 2, false), ("mixed shifts", 2, 1, 2, false),
+                ("four shifts", 8, 1, 2, false), ("four strides", 8, 1, 2, true),
+            ]
+        } else {
+            &[("equal lengths", 0, 1, 2, false), ("distinct bases", 0, 4, 2, false), ("mixed", 2, 4, 2, false), ("shared bases", 8, 4, 2, false)]
+        };
+        for &(label, groups, lengths, passes, strides) in cases {
+            let calls = THREADS * LISTS * WIDTH * passes;
             let reads = [256, 512, 1024, 2048].map(|spacing| {
                 std::array::from_fn::<_, WIDTH, _>(|i| {
                     let base = if i / 4 < groups { i & !3 } else { i };
-                    placed_read(&v, address + base as u64 * spacing, 0, 32 + (i % lengths) as u32, 39, 0)
+                    if strides {
+                        let stride = 4 << (i % 4);
+                        return placed_read(&v, address + base as u64 * spacing, 0, 128 / stride, 0, stride);
+                    }
+                    let skip = if compare_v2 { i - base } else { 0 };
+                    placed_read(&v, address + base as u64 * spacing, skip as u64, (32 + i % lengths - skip) as u32, 39, 0)
                 })
             });
             let mut samples = [Vec::new(), Vec::new()];
             let mut writes = [0; 2];
-            for round in 0..14 {
+            for round in 0..18 {
                 for mode in [round % 2, 1 - round % 2] {
-                    v.options.optimize = mode != 0;
+                    v.options.optimize = compare_v2 || mode != 0;
+                    let four = compare_v2 && mode != 0;
                     // No commands are submitted. All recorders have retired
                     // before the next sample starts using these slots again.
                     v.blocks = Blocks::new(v.blocks.count);
                     let barrier = Barrier::new(THREADS);
                     let (v, reads, barrier) = (&v, &reads, &barrier);
-                    let mut elapsed = Duration::ZERO;
+                    let mut span: Option<(Instant, Instant)> = None;
                     let mut written = 0;
                     std::thread::scope(|scope| {
                         let workers: Vec<_> = (0..THREADS).map(|_| scope.spawn(move || {
-                            let mut ring = DrawViews::new();
+                            let mut ring = DrawViews::with_cache(four);
                             barrier.wait();
                             let start = Instant::now();
                             for list in 0..LISTS {
                                 ring.begin(false);
-                                for _ in 0..PASSES {
+                                for _ in 0..passes {
                                     for w in &reads[list % reads.len()] {
                                         // SAFETY: immutable records live until all workers finish.
                                         black_box(unsafe { v.draw_slot(&mut ring, black_box(w.as_ptr() as u64)) });
                                     }
                                 }
                             }
-                            (start.elapsed(), ring.written, ring.reused)
+                            (start, Instant::now(), ring.written, ring.reused)
                         })).collect();
                         for worker in workers {
-                            let (time, made, reused) = worker.join().unwrap();
-                            assert_eq!(made + reused, (CALLS / THREADS) as u64);
-                            elapsed = elapsed.max(time);
+                            let (start, end, made, reused) = worker.join().unwrap();
+                            assert_eq!(made + reused, (calls / THREADS) as u64);
+                            span = Some(span.map_or((start, end), |(a, b)| (a.min(start), b.max(end))));
                             written += made;
                         }
                     });
                     assert_eq!(v.blocks.over.load(Relaxed), 0);
                     writes[mode] = written;
                     if round >= 2 {
-                        samples[mode].push(elapsed.as_nanos() as f64 / CALLS as f64);
+                        let (start, end) = span.unwrap();
+                        samples[mode].push((end - start).as_nanos() as f64 / calls as f64);
                     }
                 }
             }
@@ -3243,9 +3630,388 @@ mod tests {
                 times.sort_by(f64::total_cmp);
                 let mid = times.len() / 2;
                 let median = (times[mid - 1] + times[mid]) / 2.0;
-                eprintln!("{THREADS} threads, {label}, spread={mode}: median {median:.2} ns/call, {} writes/{CALLS}", writes[mode]);
+                let option = if compare_v2 { "v2" } else { "spread" };
+                eprintln!("{THREADS} threads, {label}, {option}={mode}: median {median:.2} ns/call, {} writes/{calls}", writes[mode]);
             }
         }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The views with `LARP_PC_VIEWS_TEX_OPT` off and on, over the same memory and textures.
+    fn both_ways(gpu: &Gpu, space: &Arc<Space>, textures: &Arc<Textures>) -> [Arc<Views>; 2] {
+        [false, true].map(|tex| {
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).unwrap());
+            Views::with(&gpu.device, space.clone(), textures.clone(), tables, Files::new(&gpu.device).unwrap(), Options { tex, ..Options::new() }).unwrap()
+        })
+    }
+
+    /// Runs both ways in turns and prints what a call costs: the median, and the tenth of the samples others on the processor disturbed least.
+    fn in_turns(label: &str, rounds: usize, mut run: impl FnMut(usize) -> f64) {
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..rounds + 2 {
+            for mode in [round % 2, 1 - round % 2] {
+                let ns = run(mode);
+                if round >= 2 {
+                    samples[mode].push(ns);
+                }
+            }
+        }
+        samples.iter_mut().for_each(|s| s.sort_by(f64::total_cmp));
+        let [was, is] = [0, 1].map(|m| (samples[m][samples[m].len() / 2], samples[m][samples[m].len() / 10]));
+        eprintln!("{label}: median {:.1} -> {:.1} ns, best tenth {:.1} -> {:.1} ns ({:+.1} %)", was.0, is.0, was.1, is.1, (is.0 / was.0 - 1.0) * 100.0);
+    }
+
+    /// The same on some threads that stay, as the engine's do: what a call costs one of them until the last is done.
+    fn in_turns_on(label: &str, threads: u32, rounds: usize, calls: usize, run: impl Fn(usize, u32) + Sync) {
+        use std::sync::Barrier;
+        let (begins, ends) = (Barrier::new(threads as usize + 1), Barrier::new(threads as usize + 1));
+        let what = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let (begins, ends, what, run) = (&begins, &ends, &what, &run);
+                s.spawn(move || loop {
+                    begins.wait();
+                    let mode = what.load(Acquire);
+                    if mode > 1 {
+                        return;
+                    }
+                    run(mode, t);
+                    ends.wait();
+                });
+            }
+            in_turns(&format!("{label}, {threads} threads"), rounds, |mode| {
+                what.store(mode, Release);
+                begins.wait();
+                let start = Instant::now();
+                ends.wait();
+                start.elapsed().as_nanos() as f64 / calls as f64
+            });
+            what.store(2, Release);
+            begins.wait();
+        });
+    }
+
+    /// The end of a frame in the city: 48,681 slots show textures (the files' line of a VIrage run), some 130 of them are written anew in a frame.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn look_through_cost() {
+        const SHOWN: u32 = 48_681;
+        const ANEW: u32 = 130;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let all: Vec<_> = (0..1024).map(|n| textures.of(0x10_0000 + n * 16, &SMALL).unwrap()).collect();
+        let show = |v: &Views, n: u32| {
+            let (slot, tex) = (1 + n * 7, &all[n as usize * 37 % all.len()]);
+            v.turn(slot, Some(Keep::Ours(tex.clone())));
+            v.texture(slot, &tex.resource, None, false);
+        };
+        ways.iter().for_each(|v| (0..SHOWN).for_each(|n| show(v, n)));
+        // What the other threads' work leaves in the caches of this one.
+        let mut other = vec![1u64; 6 << 20];
+        for cold in [false, true] {
+            let mut frame = [0u64; 2];
+            in_turns(&format!("look_through, a frame, {}", if cold { "after other work" } else { "one behind the other" }), 24, |mode| {
+                let v = &ways[mode];
+                let mut spent = Duration::ZERO;
+                for _ in 0..ROUND {
+                    frame[mode] += 1;
+                    let now = frame[mode];
+                    (0..ANEW).for_each(|n| show(v, (now as u32 * 7919 + n * 373) % SHOWN));
+                    if cold {
+                        other.iter_mut().for_each(|w| *w = w.wrapping_mul(5));
+                        std::hint::black_box(&other);
+                    }
+                    let start = Instant::now();
+                    v.look_through(now);
+                    spent += start.elapsed();
+                    v.old.lock().unwrap().clear();
+                }
+                spent.as_nanos() as f64 / f64::from(ROUND)
+            });
+        }
+        assert!(ways.iter().all(|v| v.counts.stale.load(Relaxed) == 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// What a ready table has of its own, written anew in each frame at other addresses: buffers as a rule, one of constants in fourteen.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn own_entry_cost() {
+        // (Not in step with the 64 locks, so that the threads do not meet at each of them.)
+        const PLACES: u32 = 1000;
+        const FRAMES: usize = 48;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let address = 9u64 << 30;
+        space.hold(address, 16 << 20).unwrap();
+        for (label, constants) in [("buffers", 0), ("constants", 1), ("as in the city", 14)] {
+            // Three turns of the frames' heaps.
+            let turns: Vec<Vec<Words>> = (0..3).map(|turn| (0..PLACES * 4).map(|place| {
+                let at = address + turn * (5 << 20) + u64::from(place) * 256;
+                if constants != 0 && place % constants == 0 {
+                    return records::constants(at, 256, place);
+                }
+                let mut w = placed_read(&ways[0], at, u64::from(place % 4), 32, 39, 0);
+                w[1] = w[1] & 0xfff | place << 12;
+                w
+            }).collect()).collect();
+            for threads in [1, 4] {
+                in_turns_on(&format!("an entry of a table's own, {label}"), threads, 32, FRAMES * PLACES as usize, |mode, t| {
+                    for frame in 0..FRAMES {
+                        let heap = turns[frame % 3].as_ptr() as u64;
+                        // SAFETY: records that stay as they are; nobody borrows from them.
+                        (t * PLACES..(t + 1) * PLACES).for_each(|place| unsafe { ways[mode].entry(place, heap + 32 * u64::from(place)) });
+                    }
+                });
+            }
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Seven of eight entries of the ready tables hold a copy of a record they borrow the view of already.
+    #[test]
+    #[ignore = "CPU microbenchmark, run with optimized tequila-pc and --nocapture"]
+    fn borrowed_entry_cost() {
+        const PLACES: u32 = 1024;
+        let gpu = Gpu::get().expect("D3D12 device");
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let address = 9u64 << 30;
+        space.hold(address, 65536).unwrap();
+        // The lenders come first, four places have copies of each.
+        let mut memory: Vec<Words> = (0..PLACES).map(|place| records::constants(address + u64::from(place % 256) * 256, 256, place)).collect();
+        for n in 0..4 * PLACES {
+            memory.push(memory[(n * 7 % PLACES) as usize]);
+        }
+        let heap = memory.as_ptr() as u64;
+        // SAFETY: records that stay as they are, here and below.
+        ways.iter().for_each(|v| (0..5 * PLACES).for_each(|place| unsafe { v.entry(place, heap + 32 * u64::from(place)) }));
+        assert!(ways.iter().all(|v| (PLACES..5 * PLACES).all(|place| v.of(place) == (place - PLACES) * 7 % PLACES)));
+        for threads in [1, 4] {
+            in_turns_on("an entry that borrows", threads, 32, 64 * PLACES as usize, |mode, t| {
+                for _ in 0..64 {
+                    ((t + 1) * PLACES..(t + 2) * PLACES).for_each(|place| unsafe { ways[mode].entry(place, heap + 32 * u64::from(place)) });
+                }
+            });
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// More threads than there are lines: none of them loses a count.
+    #[test]
+    fn every_threads_views_are_counted_once() {
+        let counts = Counts::default();
+        std::thread::scope(|s| {
+            for t in 0..3 * WRITERS as u32 {
+                let counts = &counts;
+                s.spawn(move || (0..1000).for_each(|n| counts.one(|w| if (n + t) % 4 == 0 { &w.own } else { &w.borrowed })));
+            }
+        });
+        let all = 3000 * WRITERS as u64;
+        assert_eq!(counts.entries(), (all, all / 4 * 3));
+        counts.records.fetch_add(5, Relaxed);
+        counts.one(|w| &w.records);
+        assert_eq!(counts.all(&counts.records, |w| &w.records), 6);
+    }
+
+    const SMALL: [u32; 14] = [3, 0, 0, 0, 16, 0, 16, 1 | 1 << 16, 28, 1, 0, 0, 0, 0];
+
+    /// Whether a slot shows a texture it does not keep has the same answer whether the slot was looked at before or not, whatever is written in between,
+    /// in the right order or not.
+    #[test]
+    fn a_slot_found_right_is_looked_at_again_after_every_change() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let all = [1, 2, 3].map(|n| textures.of(n << 16, &SMALL).unwrap());
+        let mut seed = 1u64;
+        let mut any = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut found = [0; 2];
+        for step in 0..4000 {
+            let (slot, tex, what) = (1 + any(4) as u32, &all[any(3) as usize], any(8));
+            let answers = ways.each_ref().map(|v| {
+                match what {
+                    0 => _ = v.turn(slot, Some(Keep::Ours(tex.clone()))),
+                    1 => v.texture(slot, &tex.resource, None, false),
+                    2 | 3 => {
+                        v.turn(slot, Some(Keep::Ours(tex.clone())));
+                        v.texture(slot, &tex.resource, None, false);
+                    }
+                    4 => _ = v.turn(slot, None),
+                    5 => v.null(slot, 4),
+                    _ => {}
+                }
+                [1, 2, 3, 4].map(|s| v.is_stale(s))
+            });
+            assert_eq!(answers[0], answers[1], "step {step}: {what} in slot {slot}");
+            answers[1].iter().for_each(|&stale| found[usize::from(stale)] += 1);
+        }
+        assert!(found.iter().all(|&n| n > 1000), "{found:?}");
+        // Only the one way remembers, and only until the next change.
+        for (v, marks) in ways.iter().zip([0, SEEN_KEPT]) {
+            v.turn(9, Some(Keep::Ours(all[0].clone())));
+            v.texture(9, &all[0].resource, None, false);
+            let mark = || v.stands_in[9].load(Relaxed) & SEEN_KEPT;
+            assert_eq!((mark(), v.is_stale(9), mark(), v.is_stale(9)), (0, false, marks, false));
+            v.turn(9, None);
+            assert_eq!((mark(), v.is_stale(9), mark()), (0, true, 0));
+            // The frames' own look finds it, and nothing else.
+            for slot in 1..=4 {
+                v.turn(slot, None);
+                v.null(slot, 4);
+            }
+            (0..ROUND).for_each(|_| v.frame());
+            assert_eq!((v.is_stale(9), v.counts.stale.load(Relaxed)), (false, 1));
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Views are written and emptied by some threads while another looks through the slots: it finds none wrong, and remembers none as right that is not.
+    #[test]
+    fn slots_written_while_they_are_looked_through_are_never_taken_for_others() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let [_, v] = both_ways(&gpu, &space, &textures);
+        let all = [1, 2, 3].map(|n| textures.of(n << 16, &SMALL).unwrap());
+        let writing = AtomicUsize::new(3);
+        std::thread::scope(|s| {
+            for t in 0..3u32 {
+                let (v, all, writing) = (&v, &all, &writing);
+                s.spawn(move || {
+                    for n in 0..20_000u32 {
+                        let (slot, tex) = (1 + (n * 7 + t) % 200, &all[(n / 3 + t) as usize % 3]);
+                        let _making = v.places.making(slot);
+                        if n % 5 == 0 {
+                            v.turn(slot, None);
+                            v.null(slot, 4);
+                        } else {
+                            v.turn(slot, Some(Keep::Ours(tex.clone())));
+                            v.texture(slot, &tex.resource, None, false);
+                        }
+                    }
+                    writing.fetch_sub(1, Release);
+                });
+            }
+            while writing.load(Acquire) != 0 {
+                // (All of them lie in the part of this frame.)
+                v.look_through(0);
+            }
+        });
+        v.look_through(0);
+        assert_eq!(v.counts.stale.load(Relaxed), 0);
+        let mut seen = 0;
+        for slot in 1..=200 {
+            let stands = v.stands_in[slot as usize].load(Relaxed);
+            let shard = v.keeps[slot as usize % SHARDS].lock().unwrap();
+            let keeps = shard.get(&slot).map_or(0, |k| if let Keep::Ours(t) = k { t.resource.as_raw() as usize } else { 0 });
+            assert_eq!(stands, if keeps == 0 { 0 } else { keeps | SEEN_KEPT }, "slot {slot}");
+            seen += usize::from(stands != 0);
+        }
+        assert!(seen > 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Records of every kind, one written over the other in the same places: what programs and the recorder are told of them, what is remembered to be
+    /// done later, and what is counted, is the same with the short ways and without.
+    #[test]
+    fn a_tables_own_entries_say_the_same_with_and_without_the_short_ways() {
+        let Some(gpu) = Gpu::get() else { return };
+        pieces::open_with(&gpu.device).expect("a device that opens memory");
+        let piece = pieces::new(16 << 20, 0).expect("a piece") as u64;
+        let space = Arc::new(Space::new(&gpu.device).unwrap());
+        let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+        let ways = both_ways(&gpu, &space, &textures);
+        let (held, low, arena) = (9u64 << 30, 0x2ff3_0000u64, 40u64 << 30);
+        space.hold(held, 4 * 65536).unwrap();
+        space.hold(low, 65536).unwrap();
+        let cpu = space.arena(arena, 65536, 65536, 65536).unwrap() as u64;
+        // The title's own memory, shown to somebody who had an address alone: a buffer may take its place.
+        assert_eq!(space.show(piece + 512, 8, Wants::Always("a test")), Ok(true));
+        let object = crate::render::resources::tests::buffer(held, 65536);
+        let gone = crate::render::resources::tests::buffer(held + 65536, 65536);
+        let (name, old) = (Name::of(object), Name::of(gone));
+        assert_eq!(crate::render::objects::tests::call!(gone, 0x10), 0);
+        const PLACE: u32 = 700;
+        // Buffers have no number among the shapes, so the records of the one way are the other's.
+        let shapes = &ways[0].shapes;
+        let mut all = Vec::new();
+        for at in [held, held + 4, held + 65536 - 16, low + 256, arena + 512, cpu + 1024, piece + 256, 30 << 30, 0] {
+            for (format, stride, raw) in [(39, 0, 1), (0, 16, 0), (0, 12, 0), (42, 0, 0), (28, 0, 0), (6, 0, 0), (255, 0, 0)] {
+                for (first, count) in [(0u32, 16u32), (3, 40_000), (1, 0)] {
+                    for unordered in [false, true] {
+                        let mut d = [0; 16];
+                        (d[0], d[1], d[8]) = (format, decode::BUFFER, raw);
+                        if unordered {
+                            (d[2], d[4], d[5]) = (first, count, stride);
+                        } else {
+                            (d[2], d[4], d[6], d[7]) = (0x1688, first, count, stride);
+                        }
+                        (d[10], d[11]) = (at as u32, (at >> 32) as u32);
+                        all.push(records::placed(shapes, unordered, &[1; 14], &d, PLACE).unwrap());
+                    }
+                }
+            }
+            for (by, size) in [(0, 256), (16, 48), (256, 65536), (4, 256), (0, 0)] {
+                all.push(records::constants(at + by, size, PLACE));
+            }
+        }
+        for name in [name, old] {
+            all.push(records::of_object(false, name, None, PLACE).unwrap());
+            all.push(records::of_object(false, name, Some(&whole_buffer(128, false)), PLACE).unwrap());
+            all.push(records::of_object(true, name, Some(&whole_buffer(128, true)), PLACE).unwrap());
+        }
+        all.push(records::of_object(false, Name { object: 0, turn: 0 }, Some(&[0, 11, 0x1688, 0, 0x1000, 0, 0, 0, 0, 0]), PLACE).unwrap());
+        all.push([0; 8]);
+        let state = |v: &Views| {
+            let (at, c) = (PLACE as usize, &v.counts);
+            // (What was copied lies in memory of the one's own: there, in the same place.)
+            let copies = v.copies.lock().unwrap().as_ref().map_or((0, 0), |c| (c.memory.va, c.memory.short));
+            let (va, size) = v.bytes(PLACE);
+            let own = copies.0 != 0 && va.wrapping_sub(copies.0) < COPIES;
+            let (from, word) = if own { (copies.0, (copies.1 / 16) as u32) } else { (0, 0) };
+            let told = v.told[at].load(Relaxed) - (u64::from(word) | u64::from(word) << 32);
+            let shown = v.bytes_in(PLACE);
+            let mut nulls: Vec<_> = v.nulls.lock().unwrap().iter().map(|(k, n)| (k.clone(), *n)).collect();
+            nulls.sort();
+            (
+                (v.of(PLACE), own, (va - from, size), (shown.0 - from, shown.1, shown.2), v.shift(PLACE), v.word(PLACE, true) - word, v.texture_in(PLACE), told),
+                (v.stride_of.as_ref().map(|s| s[at].load(Relaxed)), v.turns[at].load(Relaxed), v.waits[at].load(Relaxed), v.stands_in[at].load(Relaxed)),
+                (v.bare.lock().unwrap().len(), v.loose.lock().unwrap().len(), v.scenes.of(PLACE), v.guards.as_ref().map(|g| g.has(PLACE))),
+                [c.all(&c.records, |w| &w.records), c.all(&c.buffers, |w| &w.buffers), c.all(&c.constants, |w| &w.constants)],
+                [&c.off, &c.long, &c.copied, &c.between, &c.empty].map(|n| n.load(Relaxed)),
+                nulls,
+            )
+        };
+        let mut short = 0;
+        let count = all.len();
+        for (n, w) in (0..3).flat_map(|n| (0..count).map(move |i| i * (2 * n + 1) % count)).map(|i| &all[i]).enumerate() {
+            let mut turn = ways.each_ref();
+            if n % 2 == 1 {
+                turn.reverse();
+            }
+            // SAFETY: the record stays as it is.
+            turn.iter().for_each(|v| unsafe { v.entry(PLACE, w.as_ptr() as u64) });
+            assert_eq!(state(&ways[0]), state(&ways[1]), "{n}: {w:x?}");
+            short += usize::from(ways[1].va(PLACE) != 0);
+        }
+        assert!(short > 400, "{short} show something");
+        // And both do the same with what was left for later.
+        std::thread::sleep(2 * ANNOUNCED);
+        ways.iter().for_each(|v| v.settle());
+        assert_eq!(state(&ways[0]), state(&ways[1]));
+        ways.iter().for_each(|v| v.moved(piece, 4096));
+        assert_eq!(state(&ways[0]), state(&ways[1]));
+        assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -3262,6 +4028,7 @@ mod tests {
         assert_eq!(options.defer, defer_on_wine());
         assert_eq!(options.opt2, super::super::dlss_inputs::says("LARP_PC_VIEWS_OPT2"));
         assert_eq!(options.opt3, super::super::dlss_inputs::says("LARP_PC_VIEWS_OPT3"));
+        assert_eq!(matches!(DrawViews::new().recent, Recent::Four(_)), super::super::dlss_inputs::says("LARP_PC_VIEWS_V2"));
     }
 
     #[test]
@@ -3726,13 +4493,67 @@ mod tests {
             let words = [0, decode::BUFFER, 0, 0, first, 0, count, stride, 0, 0];
             reads.push(decode::buffer(&words, false, 65536).unwrap());
         }
+        let packed = |k: ReadKey| (ReadSlot::start(k), k.count);
         for a in &reads {
             let key = ReadKey::of(a);
             assert!(key != ReadKey::default());
             for b in &reads {
                 assert_eq!(key == ReadKey::of(b), a == b, "{a:?} vs {b:?}");
+                assert_eq!(packed(key) == packed(ReadKey::of(b)), a == b, "{a:?} vs {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn one_cache_line_keeps_four_strides_and_clears_all_ways_at_once() {
+        let mut ring = DrawViews::with_cache(true);
+        let keys = [1, 4, 16, 65535].map(|stride| ReadKey {
+            address: super::super::space::SPAN - 128, count: 32, stride, shift: 0, format: 0,
+        });
+        let index = keys[0].index(true, true);
+        for (i, key) in keys.into_iter().enumerate() {
+            assert_eq!(key.index(true, true), index);
+            ring.recent.insert(index, key, RING + i as u32, i != 0);
+        }
+        for (i, key) in keys.into_iter().enumerate() {
+            assert_eq!(ring.recent.find(index, key), Some(RING + i as u32));
+        }
+        ring.recent.insert(index, keys[0], RING + 4, false);
+        assert_eq!(ring.recent.find(index, keys[0]), Some(RING + 4));
+        for key in &keys[1..] {
+            assert_eq!(ring.recent.find(index, *key), None);
+        }
+    }
+
+    #[test]
+    fn four_shifted_reads_survive_together_only_in_the_current_list() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut v = lighting_views(&gpu);
+        v.options.opt2 = true;
+        let address = 9u64 << 30;
+        v.space.hold(address, 65536).unwrap();
+        let reads = [0, 1, 2, 3].map(|i| placed_read(&v, address, i, 32 - i as u32, 39, 0));
+        for four in [false, true] {
+            let mut ring = DrawViews::with_cache(four);
+            let draw = |ring: &mut DrawViews, i: usize| {
+                // SAFETY: the four records live unchanged throughout the test.
+                let slot = unsafe { v.draw_slot(ring, reads[i].as_ptr() as u64) };
+                assert_eq!(v.shift(slot), i as u32);
+                assert_eq!(v.bytes_in(slot), (v.space.va(address + i as u64 * 4), 128, false));
+                slot
+            };
+            let first = [0, 1, 2, 3].map(|i| draw(&mut ring, i));
+            for (i, slot) in first.into_iter().enumerate() {
+                assert_eq!(draw(&mut ring, i) == slot, four);
+            }
+            assert_eq!((ring.written, ring.reused), if four { (4, 4) } else { (8, 0) });
+            ring.begin(false);
+            for i in [0, 3, 2, 1] {
+                assert!(!first.contains(&draw(&mut ring, i)));
+            }
+            assert_eq!(ring.written, if four { 8 } else { 12 });
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
@@ -4060,7 +4881,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let (textures, v) = thrifty(&gpu);
         let object = 0x7000;
-        let shows = |slots: [u32; 4]| slots.map(|s| v.stands_in[s as usize].load(Acquire));
+        let shows = |slots: [u32; 4]| slots.map(|s| v.stands_in[s as usize].load(Acquire) & !SEEN_KEPT);
         let raw = |r: &ID3D12Resource| r.as_raw() as usize;
         let sound = || assert!((50..55).all(|s| !v.is_stale(s)));
         // Before the texture is there, and after.
@@ -4855,7 +5676,7 @@ mod tests {
                 assert_eq!(v.ready_view(5000, false), (v.card(100).ptr, 0));
                 assert_eq!((words(5000), words(100)), ([100, 100 | 1 << 28], [100, 100 | 1 << 28]));
             }
-            assert_eq!(v.counts.buffers.load(Relaxed), 1, "one view for all of them");
+            assert_eq!(v.counts.all(&v.counts.buffers, |w| &w.buffers), 1, "one view for all of them");
             // The original is another view now: the copy goes on showing what it showed, in its own slot, and nobody has to say so.
             buffer(100, 6);
             v.record(100, at(100));
@@ -4992,6 +5813,171 @@ mod tests {
             v.frame();
             assert!(space.shadow_backed(address, 64));
         }
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn cold_alias_pool_targets_demote_rebirth_with_backoff_and_pin_on_recurrence() {
+        use super::super::textures::{COLD_REST_ROOMY, COLD_REST_TIGHT};
+        let Some(gpu) = Gpu::get() else { return };
+        if super::super::textures::cold_mode() == super::super::textures::ColdMode::Off {
+            return;
+        }
+        let (textures, v) = running(&gpu, false);
+        // 1024x1024 RGBA8 target (~4 MiB >= COLD_MIN_BYTES).
+        let shape = target(1024, 1024);
+        let object = 0xb000usize;
+        textures.mark_alias_object_for_test(object);
+        let tex = textures.of(object, &shape).expect("alias target");
+        let first_id = tex.id;
+        drop(tex);
+        v.own(200, object, &shape, None, false);
+        assert_eq!(v.shown(200), Some(format!("tex{first_id}")));
+
+        // On < 10 GiB cards, base rest window is COLD_REST_TIGHT (1,200 active world frames).
+        textures.advance_play_frame(COLD_REST_TIGHT - 1);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+        assert_eq!(there(&textures, object), None);
+        assert_eq!(v.shown(200), None);
+        assert!(!v.is_stale(200));
+
+        // A late return (>= 2 * COLD_REST_TIGHT) is not classified as a soon-return, so it doubles
+        // the required rest window (2 * COLD_REST_TIGHT) before pinning on a second return.
+        textures.advance_play_frame(COLD_REST_TIGHT * 2);
+        let second_id = textures.of(object, &shape).expect("reborn target").id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(v.shown(200), Some(format!("tex{second_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 1);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 0);
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "backoff holds reborn target for 2x rest");
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+
+        // Second total return pins the recurring target so steady-state play stops churning it.
+        textures.advance_play_frame(COLD_REST_TIGHT * 2);
+        let third_id = textures.of(object, &shape).expect("pinned target").id;
+        assert_eq!(v.shown(200), Some(format!("tex{third_id}")));
+        assert_eq!(textures.counts.cold_returned.load(Relaxed), 2);
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 1);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0, "pinned recurring target no longer churns");
+        assert_eq!(there(&textures, object), Some(third_id));
+
+        // An immediate soon-return (< 2 * COLD_REST_TIGHT) on < 10 GiB pins on the very first rebirth.
+        let tight_soon_obj = 0xb800usize;
+        textures.mark_alias_object_for_test(tight_soon_obj);
+        let ts1 = textures.of(tight_soon_obj, &shape).expect("tight soon alias target").id;
+        v.own(202, tight_soon_obj, &shape, None, false);
+        assert_eq!(v.shown(202), Some(format!("tex{ts1}")));
+        textures.advance_play_frame(COLD_REST_TIGHT);
+        assert!(textures.reclaim_cold_for_test(true) >= 4 << 20);
+        textures.advance_play_frame(10);
+        let ts2 = textures.of(tight_soon_obj, &shape).expect("tight soon reborn").id;
+        assert_eq!(v.shown(202), Some(format!("tex{ts2}")));
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 2);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(true), 0);
+
+        // On >= 10 GiB cards, a single soon-return also pins the recurring pass immediately.
+        let roomy_obj = 0xc000usize;
+        textures.mark_alias_object_for_test(roomy_obj);
+        let r1 = textures.of(roomy_obj, &shape).expect("roomy alias target").id;
+        v.own(201, roomy_obj, &shape, None, false);
+        assert_eq!(v.shown(201), Some(format!("tex{r1}")));
+        textures.advance_play_frame(COLD_REST_ROOMY - 1);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        textures.advance_play_frame(1);
+        assert!(textures.reclaim_cold_for_test(false) >= 4 << 20);
+        textures.advance_play_frame(30);
+        let r2 = textures.of(roomy_obj, &shape).expect("roomy reborn").id;
+        assert_eq!(v.shown(201), Some(format!("tex{r2}")));
+        assert_eq!(textures.counts.cold_pinned.load(Relaxed), 3);
+        textures.advance_play_frame(COLD_REST_ROOMY * 8);
+        assert_eq!(textures.reclaim_cold_for_test(false), 0);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn batched_look_through_matches_per_slot_stale_eviction_across_shards() {
+        assert!(sweep_opt_word(None));
+        for on in ["1", "on", "TRUE", "yes", "auto"] {
+            assert!(sweep_opt_word(Some(on)));
+        }
+        for off in ["0", "off", "FALSE", "no", " 0 "] {
+            assert!(!sweep_opt_word(Some(off)));
+        }
+
+        let Some(gpu) = Gpu::get() else { return };
+        if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
+            gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer");
+        }
+        let run_case = |batched: bool| {
+            let space = Arc::new(Space::new(&gpu.device).expect("space"));
+            let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+            let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+            let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("books")).expect("views");
+            let shape_color = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+            let shape_depth = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 118, 1, 0, 0, 6, 0];
+            let _t1 = v.textures.of(0x9100, &shape_color).expect("color 1");
+            let _t2 = v.textures.of(0x9101, &shape_color).expect("color 2");
+            let depth = v.textures.of(0x9102, &shape_depth).expect("depth");
+            v.textures.give_twins(&depth);
+
+            // Multiple slots in overlapping shards within round 0 (0..18962) and round 3 (3*each..4*each).
+            let each = TITLE.div_ceil(ROUND);
+            let live_slots = [17u32, 17 + SHARDS as u32, 42, each * 3 + 9];
+            let stale_unkept = [19u32, 19 + SHARDS as u32, 19 + 2 * SHARDS as u32, 88, each * 3 + 15];
+            let stale_mismatch = [33u32, 33 + SHARDS as u32];
+
+            for &slot in &live_slots {
+                v.own(slot, 0x9100, &shape_color, None, false);
+            }
+            // A twinned depth UAV shows its twin pointer while keeping Keep::Ours(depth): must NOT count as stale.
+            let twin_slot = 55u32;
+            v.own(twin_slot, 0x9102, &shape_depth, Some(&[56, 4, 0, 0, 0, 0, 0, 0, 0, 0]), true);
+            assert!(!v.is_stale(twin_slot));
+
+            for &slot in &stale_unkept {
+                v.own(slot, 0x9100, &shape_color, None, false);
+                v.turn(slot, None);
+                assert!(v.is_stale(slot));
+            }
+            for &slot in &stale_mismatch {
+                v.own(slot, 0x9101, &shape_color, None, false);
+                v.stands_in[slot as usize].store(0xdead_bee0, Release);
+                assert!(v.is_stale(slot));
+            }
+
+            // Round 0 sweeps only 0..each, leaving round 3 untouched.
+            v.look_through_with(0, batched);
+            let after_round0 = (
+                v.counts.stale.load(Relaxed),
+                live_slots.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+                v.stands_in[twin_slot as usize].load(Acquire) != 0,
+                stale_unkept.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+                stale_mismatch.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+            );
+            // Round 3 sweeps the remaining stale slot.
+            v.look_through_with(3, batched);
+            let after_round3 = (
+                v.counts.stale.load(Relaxed),
+                live_slots.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+                v.stands_in[twin_slot as usize].load(Acquire) != 0,
+                stale_unkept.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+                stale_mismatch.map(|s| v.stands_in[s as usize].load(Acquire) != 0),
+            );
+            (after_round0, after_round3)
+        };
+
+        let per_slot = run_case(false);
+        let batched = run_case(true);
+        assert_eq!(batched, per_slot);
+        assert_eq!(batched.0, (6, [true; 4], true, [false, false, false, false, true], [false, false]));
+        assert_eq!(batched.1, (7, [true; 4], true, [false; 5], [false, false]));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

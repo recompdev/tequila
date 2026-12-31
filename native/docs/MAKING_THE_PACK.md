@@ -87,7 +87,7 @@ the root signature and all, and hand on the same values. So nothing but the code
   8 x 8, so of two groups the last one won. For the pack they are compiled with `LARP_SUN_BLOCK`: one group traces both halves and writes once
   (`shaders/replace/sun_block.hlsli`, after LarpSandwich Native by MochaMishu). The classic version has the same fault and is built without it; its code is
   the same byte for byte.
-* **Pairs of lanes** for the tiled shadow programs (`TILED_SHADOW_PAIRS`) are the translator's default. `191ecaed66eea3b1` is ours; its translation (form 82)
+* **Pairs of lanes** for the tiled shadow programs (`TILED_SHADOW_PAIRS`, and the sun's in `CASCADES_PAIRS`) are the translator's default. `191ecaed66eea3b1` is ours; its translation (form 82)
   is not of that list and may show its edges in blocks.
 
 ### Measured (2026-12-24, NVIDIA, 32 lanes)
@@ -284,3 +284,9 @@ After that, 200 programs of each kind chosen at random; the pack of the step bef
 Not measured: what each is worth on the card, and whether the first shows as bright or black dots (an infinity read from memory is not seen).
 
 Not known without a run of the game: whether the picture is right, and what the views in the root signature are worth on the card.
+
+## Fine hair experiment (form 85)
+
+On by default. Launcher → Upscaling → Finer hair, or `LARP_PC_RENDER_HAIR=0`, turns it off for preparation and play. A change makes these two programs anew at the next start, or drops them. Classic has none of it.
+
+Only the strand vertex program and the hair blur pixel program get additional forms. Native selects them for DLSS (including DLAA) once their pipelines are ready. The original programs stay available for other upscalers, quad masking, shader overrides, and packs missing either matching form. To compare, use the same camera and resolution, checking fine strands close up and shimmer in motion.

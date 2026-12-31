@@ -298,8 +298,9 @@ fn shared_packed_inputs_follow_refits_and_same_address_rebuilds() {
     }
     let c = &s.d.r.rays.counts;
     let sharing = crate::render::rays::rt_opt();
-    assert_eq!(c.unpacked.load(Relaxed), if sharing { 4 } else { 8 });
-    assert_eq!(c.indices_reused.each_ref().map(|n| n.load(Relaxed)), if sharing { [2, 2] } else { [0, 0] });
+    // Refits keep their unpacked numbers. A build that shared another's output has none of its own, and unpacks them at its first refit.
+    assert_eq!(c.unpacked.load(Relaxed), 4);
+    assert_eq!(c.indices_reused.each_ref().map(|n| n.load(Relaxed)), if sharing { [2, 0] } else { [0, 0] });
     assert_eq!(c.repeated_files.load(Relaxed), 2);
     assert_eq!(c.updated.load(Relaxed), 4);
     if crate::render::recorder::structures::beside_on() {
@@ -589,6 +590,105 @@ fn rays_hit_what_was_described(pack_name: &str) {
     s.top(&[(0.0, 1, a_at), (0.0, 2, unbuilt), (0.0, 3, HIGH), (0.0, 4, small + 8), (f32::NAN, 5, small), (2.0, 6, small)]);
     let got = s.hits();
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+#[test]
+fn dynamic_packed_blas_reuses_unpacked_indices_and_update_scratch() {
+    let Some(mut s) = Scene::new("rays-dynamic") else { return };
+    let floats = |c: &[[f32; 3]]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    let verts = HIGH + 0x100;
+    s.d.write(verts, &floats(&[corners(0.0, 5.0), corners(2.0, 6.0)].concat()));
+
+    // Two packed blocks: block 0 starts at index offset 0 (corners 0, 1, 2), block 1 at 3 (corners 3, 4, 5).
+    let packed = HIGH + 0x504;
+    let blocks = [2, 2, 0, 0, 0, 0, 0, 0, 3, 0, 0, 1 << 7 | 2 << 14, 1 << 21 | 1 << 7 | 2 << 14];
+    s.d.write(packed, &blocks);
+    s.d.write(packed + 52, &[1 << 16, 2 | 3 << 16, 4 | 5 << 16]);
+
+    let geom = s.geometry([53, 6], [6, 6], 0, packed, verts, 12);
+    let size = s.size_object(SIZES);
+    s.d.write(SIZES, &[0, 0]);
+    let (rec, at) = s.record(ALLOW_UPDATE | ALLOW_COMPACTION | 4, &[geom], size);
+
+    // Initial build unpacks the packed index buffer once and queries prebuild sizes once.
+    // SAFETY: record of the test's.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_build = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_after_build = s.d.r.rays.counts.asked.load(Relaxed);
+    assert_eq!(unpacked_after_build, 1);
+
+    s.top(&[(0.0, 1, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(10000, 5.0, 2, 0.0), hit(10001, 6.0, 2, 2.0)));
+
+    // Refit: moved corners, the same indices.
+    s.d.write(verts, &floats(&[corners(0.0, 7.5), corners(2.0, 8.5)].concat()));
+    let asked_before_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec], &[at], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_build, "packed IB should not be unpacked again on refit");
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_refit, "update scratch size should be cached across refits");
+    s.top(&[(0.0, 2, at)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(20000, 7.5, 2, 0.0), hit(20001, 8.5, 2, 2.0)));
+
+    // A full rebuild unpacks and asks again.
+    let unpacked_before_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    let asked_before_rebuild = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec], &[at], &[0]) };
+    let unpacked_after_rebuild = s.d.r.rays.counts.unpacked.load(Relaxed);
+    assert_eq!(unpacked_after_rebuild, unpacked_before_rebuild + 1, "full rebuild should clear IB cache and re-unpack");
+    // Sizes remembered for the same inputs are not asked for again.
+    let asks_again = u64::from(!crate::render::recorder::structures::structures_opt());
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_rebuild + asks_again, "full rebuild should size itself again");
+    s.d.rec.segment();
+
+    // Made smaller, what is kept follows it.
+    let compact_size = s.d.memory(SIZES, 2)[0];
+    assert!(compact_size > 0x40);
+    let small = s.d.r.rays.take(compact_size.into()).unwrap();
+    // SAFETY: as above.
+    unsafe { s.d.rec.make_small(&[at], &[small]) };
+    assert!(s.d.r.rays.given_back(at, ""));
+    (0..8).for_each(|_| s.d.r.frame());
+    s.d.write(verts, &floats(&[corners(0.0, 3.0), corners(2.0, 4.0)].concat()));
+    let asked_before_compact_refit = s.d.r.rays.counts.asked.load(Relaxed);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec], &[small], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_after_rebuild, "cached IB should follow compaction");
+    assert_eq!(s.d.r.rays.counts.asked.load(Relaxed), asked_before_compact_refit, "cached update scratch should follow compaction");
+    s.top(&[(0.0, 3, small)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(30000, 3.0, 2, 0.0), hit(30001, 4.0, 2, 2.0)));
+    assert!(s.d.r.rays.counts.asked.load(Relaxed) > asked_after_build);
+
+    // If a full rebuild is recorded into a list that is never handed over (wasted), the next list's refit must re-unpack instead of reusing the
+    // unfilled buffer.
+    let (rec2, at2) = s.record(ALLOW_UPDATE | 4, &[geom], 0);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[0]) };
+    s.d.rec.segment();
+    let unpacked_before_wasted = s.d.r.rays.counts.unpacked.load(Relaxed);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[0]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_before_wasted + 1);
+    if let Some(open) = s.d.rec.open.take() {
+        // SAFETY: test-owned list closed before wasting.
+        let _ = unsafe { open.list.Close() };
+        s.d.r.lists.waste(open);
+    }
+    s.d.rec.worked = false;
+    s.d.write(verts, &floats(&[corners(0.0, 9.0), corners(2.0, 10.0)].concat()));
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[rec2], &[at2], &[1]) };
+    assert_eq!(s.d.r.rays.counts.unpacked.load(Relaxed), unpacked_before_wasted + 2, "refit after an unsubmitted rebuild list must re-unpack");
+    s.top(&[(0.0, 4, at2)]);
+    let got = s.hits();
+    assert_eq!((got[0], got[1]), (hit(40000, 9.0, 2, 0.0), hit(40001, 10.0, 2, 2.0)));
+
     s.d.rec.segment();
     s.d.quiet();
 }

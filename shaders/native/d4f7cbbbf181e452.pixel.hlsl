@@ -34,6 +34,25 @@ Texture2D<float4> data10 : register(t10, space2);
 Texture2D<float4> data8 : register(t8, space2);
 Texture2D<float4> data9 : register(t9, space2);
 
+// The layer stride is 128 bytes and the view shift is at most 12. The
+// triples at +20, +32 and +44 end at or before +64, the cap's offset
+// within a record. All three words fit or all clamp to the same word.
+// In the latter case end the load at the cap and broadcast its last word.
+float3 roadRow(uint address)
+{
+    float3 row = data0.Load<float3>(min(address, 0x7fffffb8u));
+    return address >= 0x7fffffc0u ? row.zzz : row;
+}
+
+// +112 and +116 both clamp in the final partial record. Only form the
+// first address before clamping since +116 plus the shift could wrap.
+uint2 roadTextures(uint record, uint shift)
+{
+    uint address = record + 112u + shift;
+    uint2 pair = data0.Load2(min(address, 0x7fffffbcu));
+    return address >= 0x7fffffc0u ? pair.yy : pair;
+}
+
 // UMul returns the high half in element zero.
 uint multiplyHigh(uint a, uint b)
 {
@@ -398,9 +417,8 @@ Output main(Input input)
             uint v596 = uint(v460);
             float v599 = mad(v514, v486, -v594);
             float v601 = mad(v530, v499, -v560);
-            float v605 = data0.Load<float>(min(((v566 + 32u) + v568), 0x7fffffc0u));
-            float v610 = data0.Load<float>(min(((v566 + 36u) + v568), 0x7fffffc0u));
-            float v615 = data0.Load<float>(min(((v566 + 40u) + v568), 0x7fffffc0u));
+            float3 row605 = roadRow(v566 + v568 + 32u);
+            float v605 = row605.x, v610 = row605.y, v615 = row605.z;
             bool v618 = v535 == (uint(mad(v591, v590, v542)));
             float v620 = float(v518);
             float v621 = float(v517);
@@ -466,9 +484,8 @@ Output main(Input input)
             float4 v725 = data0.Load<float4>(min((v716 + v718), 0x7fffffc0u));
             uint v731 = 0x7fffffc0u - v718;
             uint v734 = data0.Load((min((v716 + 120u), v731)) + v718);
-            float v739 = data0.Load<float>(min(((v716 + 32u) + v718), 0x7fffffc0u));
-            float v744 = data0.Load<float>(min(((v716 + 36u) + v718), 0x7fffffc0u));
-            float v749 = data0.Load<float>(min(((v716 + 40u) + v718), 0x7fffffc0u));
+            float3 row739 = roadRow(v716 + v718 + 32u);
+            float v739 = row739.x, v744 = row739.y, v749 = row739.z;
             bool v751 = 1.0f == v721;
             float v754 = mad((v751 ? v725.x : 64.0f), v210, (v751 ? v725.z : 0.0f));
             float v755 = v751 ? v725.y : 64.0f;
@@ -504,9 +521,8 @@ Output main(Input input)
             float v795 = data0.Load<float>(min(((v791 + 16u) + v718), 0x7fffffc0u));
             float4 v799 = data0.Load<float4>(min((v791 + v718), 0x7fffffc0u));
             uint v807 = data0.Load((min((v791 + 120u), v731)) + v718);
-            float v812 = data0.Load<float>(min(((v791 + 32u) + v718), 0x7fffffc0u));
-            float v817 = data0.Load<float>(min(((v791 + 36u) + v718), 0x7fffffc0u));
-            float v822 = data0.Load<float>(min(((v791 + 40u) + v718), 0x7fffffc0u));
+            float3 row812 = roadRow(v791 + v718 + 32u);
+            float v812 = row812.x, v817 = row812.y, v822 = row812.z;
             bool v824 = 1.0f == v795;
             float v825 = v824 ? v799.y : 64.0f;
             float v826 = v824 ? v799.w : 0.0f;
@@ -542,9 +558,8 @@ Output main(Input input)
             float v868 = data0.Load<float>(min(((v864 + 16u) + v718), 0x7fffffc0u));
             float4 v872 = data0.Load<float4>(min((v864 + v718), 0x7fffffc0u));
             uint v880 = data0.Load((min((v864 + 120u), v731)) + v718);
-            float v885 = data0.Load<float>(min(((v864 + 32u) + v718), 0x7fffffc0u));
-            float v890 = data0.Load<float>(min(((v864 + 36u) + v718), 0x7fffffc0u));
-            float v895 = data0.Load<float>(min(((v864 + 40u) + v718), 0x7fffffc0u));
+            float3 row885 = roadRow(v864 + v718 + 32u);
+            float v885 = row885.x, v890 = row885.y, v895 = row885.z;
             bool v897 = 1.0f == v868;
             float v900 = mad((v897 ? v872.x : 64.0f), v210, (v897 ? v872.z : 0.0f));
             float v901 = v897 ? v872.y : 64.0f;
@@ -643,15 +658,12 @@ Output main(Input input)
                 v1236 = 0.0f;
                 v1237 = 0.0f;
             } else {
-                float v1067 = data0.Load<float>(min(((v566 + 52u) + v718), 0x7fffffc0u));
-                uint v1072 = data0.Load(min(((v566 + 112u) + v718), 0x7fffffc0u));
-                float v1077 = data0.Load<float>(min(((v566 + 20u) + v718), 0x7fffffc0u));
-                float v1082 = data0.Load<float>(min(((v566 + 24u) + v718), 0x7fffffc0u));
-                float v1087 = data0.Load<float>(min(((v566 + 28u) + v718), 0x7fffffc0u));
-                float v1092 = data0.Load<float>(min(((v566 + 44u) + v718), 0x7fffffc0u));
-                float v1097 = data0.Load<float>(min(((v566 + 48u) + v718), 0x7fffffc0u));
-                uint v1102 = data0.Load((min((v566 + 116u), v731)) + v718);
-                Texture2D<float4> v1107 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1072))];
+                uint2 textureWords = roadTextures(v566, v718);
+                float3 row1077 = roadRow(v566 + v718 + 20u);
+                float v1077 = row1077.x, v1082 = row1077.y, v1087 = row1077.z;
+                float3 row1092 = roadRow(v566 + v718 + 44u);
+                float v1092 = row1092.x, v1097 = row1092.y, v1067 = row1092.z;
+                Texture2D<float4> v1107 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.x))];
                 float v1119, v1120, v1121;
                 if (v630) {
                     float4 v1111 = v1107.Sample(layerSampler, float2(mad(v677, v211, v678), v679));
@@ -688,7 +700,7 @@ Output main(Input input)
                 float v1171 = mad((mad((v1082 * v975.x), v1164, -v1157)), v1147, v1157);
                 float v1172 = mad((mad((v1082 * v975.y), v1164, -v1156)), v1147, v1156);
                 float v1173 = mad((mad((v1082 * v975.z), v1164, -v1158)), v1147, v1158);
-                Texture2D<float4> v1177 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1102))];
+                Texture2D<float4> v1177 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.y))];
                 float v1187, v1188;
                 if (v630) {
                     float4 v1181 = v1177.Sample(layerSampler, float2(mad(v677, v211, v678), v679));
@@ -741,15 +753,12 @@ Output main(Input input)
             } else {
                 uint v1241 = v457 << 7u;
                 uint v1244 = (rawShifts >> 28u) & 12u;
-                float v1247 = data0.Load<float>(min(((v1241 + 52u) + v1244), 0x7fffffc0u));
-                uint v1252 = data0.Load(min(((v1241 + 112u) + v1244), 0x7fffffc0u));
-                float v1257 = data0.Load<float>(min(((v1241 + 20u) + v1244), 0x7fffffc0u));
-                float v1262 = data0.Load<float>(min(((v1241 + 24u) + v1244), 0x7fffffc0u));
-                float v1267 = data0.Load<float>(min(((v1241 + 28u) + v1244), 0x7fffffc0u));
-                float v1272 = data0.Load<float>(min(((v1241 + 44u) + v1244), 0x7fffffc0u));
-                float v1277 = data0.Load<float>(min(((v1241 + 48u) + v1244), 0x7fffffc0u));
-                uint v1283 = data0.Load((min((v1241 + 116u), (0x7fffffc0u - v1244))) + v1244);
-                Texture2D<float4> v1288 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1252))];
+                uint2 textureWords = roadTextures(v1241, v1244);
+                float3 row1257 = roadRow(v1241 + v1244 + 20u);
+                float v1257 = row1257.x, v1262 = row1257.y, v1267 = row1257.z;
+                float3 row1272 = roadRow(v1241 + v1244 + 44u);
+                float v1272 = row1272.x, v1277 = row1272.y, v1247 = row1272.z;
+                Texture2D<float4> v1288 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.x))];
                 float v1300, v1301, v1302;
                 if (v630) {
                     float4 v1292 = v1288.Sample(layerSampler, float2(mad(v755, v211, v756), v757));
@@ -786,7 +795,7 @@ Output main(Input input)
                 float v1355 = mad((mad((mad((v1262 * v975.x), v1345, -v1338)), v1328, v1338)), v1238, v1232);
                 float v1356 = mad((mad((mad((v1262 * v975.y), v1345, -v1337)), v1328, v1337)), v1238, v1231);
                 float v1357 = mad((mad((mad((v1262 * v975.z), v1345, -v1339)), v1328, v1339)), v1238, v1230);
-                Texture2D<float4> v1361 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1283))];
+                Texture2D<float4> v1361 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.y))];
                 float v1371, v1372;
                 if (v630) {
                     float4 v1365 = v1361.Sample(layerSampler, float2(mad(v755, v211, v756), v757));
@@ -838,15 +847,12 @@ Output main(Input input)
             } else {
                 uint v1422 = v453 << 7u;
                 uint v1425 = (rawShifts >> 28u) & 12u;
-                float v1428 = data0.Load<float>(min(((v1422 + 52u) + v1425), 0x7fffffc0u));
-                uint v1433 = data0.Load(min(((v1422 + 112u) + v1425), 0x7fffffc0u));
-                float v1438 = data0.Load<float>(min(((v1422 + 20u) + v1425), 0x7fffffc0u));
-                float v1443 = data0.Load<float>(min(((v1422 + 24u) + v1425), 0x7fffffc0u));
-                float v1448 = data0.Load<float>(min(((v1422 + 28u) + v1425), 0x7fffffc0u));
-                float v1453 = data0.Load<float>(min(((v1422 + 44u) + v1425), 0x7fffffc0u));
-                float v1458 = data0.Load<float>(min(((v1422 + 48u) + v1425), 0x7fffffc0u));
-                uint v1464 = data0.Load((min((v1422 + 116u), (0x7fffffc0u - v1425))) + v1425);
-                Texture2D<float4> v1469 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1433))];
+                uint2 textureWords = roadTextures(v1422, v1425);
+                float3 row1438 = roadRow(v1422 + v1425 + 20u);
+                float v1438 = row1438.x, v1443 = row1438.y, v1448 = row1438.z;
+                float3 row1453 = roadRow(v1422 + v1425 + 44u);
+                float v1453 = row1453.x, v1458 = row1453.y, v1428 = row1453.z;
+                Texture2D<float4> v1469 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.x))];
                 float v1481, v1482, v1483;
                 if (v630) {
                     float4 v1473 = v1469.Sample(layerSampler, float2(mad(v825, v211, v826), v827));
@@ -883,7 +889,7 @@ Output main(Input input)
                 float v1536 = mad((mad((mad((v1443 * v975.x), v1526, -v1519)), v1509, v1519)), v1419, v1413);
                 float v1537 = mad((mad((mad((v1443 * v975.y), v1526, -v1518)), v1509, v1518)), v1419, v1412);
                 float v1538 = mad((mad((mad((v1443 * v975.z), v1526, -v1520)), v1509, v1520)), v1419, v1411);
-                Texture2D<float4> v1542 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1464))];
+                Texture2D<float4> v1542 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.y))];
                 float v1552, v1553;
                 if (v630) {
                     float4 v1546 = v1542.Sample(layerSampler, float2(mad(v825, v211, v826), v827));
@@ -935,15 +941,12 @@ Output main(Input input)
             } else {
                 uint v1603 = v595 << 7u;
                 uint v1606 = (rawShifts >> 28u) & 12u;
-                float v1609 = data0.Load<float>(min(((v1603 + 52u) + v1606), 0x7fffffc0u));
-                uint v1614 = data0.Load(min(((v1603 + 112u) + v1606), 0x7fffffc0u));
-                float v1619 = data0.Load<float>(min(((v1603 + 20u) + v1606), 0x7fffffc0u));
-                float v1624 = data0.Load<float>(min(((v1603 + 24u) + v1606), 0x7fffffc0u));
-                float v1629 = data0.Load<float>(min(((v1603 + 28u) + v1606), 0x7fffffc0u));
-                float v1634 = data0.Load<float>(min(((v1603 + 44u) + v1606), 0x7fffffc0u));
-                float v1639 = data0.Load<float>(min(((v1603 + 48u) + v1606), 0x7fffffc0u));
-                uint v1645 = data0.Load((min((v1603 + 116u), (0x7fffffc0u - v1606))) + v1606);
-                Texture2D<float4> v1650 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1614))];
+                uint2 textureWords = roadTextures(v1603, v1606);
+                float3 row1619 = roadRow(v1603 + v1606 + 20u);
+                float v1619 = row1619.x, v1624 = row1619.y, v1629 = row1619.z;
+                float3 row1634 = roadRow(v1603 + v1606 + 44u);
+                float v1634 = row1634.x, v1639 = row1634.y, v1609 = row1634.z;
+                Texture2D<float4> v1650 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.x))];
                 float v1662, v1663, v1664;
                 if (v630) {
                     float4 v1654 = v1650.Sample(layerSampler, float2(mad(v901, v211, v902), v903));
@@ -980,7 +983,7 @@ Output main(Input input)
                 float v1717 = mad((mad((mad((v1624 * v975.x), v1707, -v1700)), v1690, v1700)), v1600, v1594);
                 float v1718 = mad((mad((mad((v1624 * v975.y), v1707, -v1699)), v1690, v1699)), v1600, v1593);
                 float v1719 = mad((mad((mad((v1624 * v975.z), v1707, -v1701)), v1690, v1701)), v1600, v1592);
-                Texture2D<float4> v1723 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(v1645))];
+                Texture2D<float4> v1723 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(textureWords.y))];
                 float v1733, v1734;
                 if (v630) {
                     float4 v1727 = v1723.Sample(layerSampler, float2(mad(v901, v211, v902), v903));
@@ -3103,7 +3106,6 @@ Output main(Input input)
     uint v5922 = 0x7fffffffu & v5895;
     bool v5924 = isinf(v5894);
     float v5925 = mad(v5807, v5815.x, v5815.y);
-    bool v5927 = v5830 == 0u;
     precise float v5929 = 1.0f + (floor((v5890 == 0.0f) ? 0.0f : v5919));
     float v5931 = max((mad(v5918, v5918, (mad(v5911, v5911, (v5913 * v5913))))), 1.1754944e-38f);
     float v5932 = rsqrt(v5931);
@@ -3138,48 +3140,32 @@ Output main(Input input)
     precise float v5973 = v5960 * v5972;
     precise float v5974 = v5955 * v5972;
     precise float v5976 = v5972 * -v5951;
-    float v6160, v6161, v6162;
-    if (v5927) {
-        v6160 = 0.0f;
-        v6161 = 0.0f;
-        v6162 = 0.0f;
-    } else {
+    float v6160 = 0.0f, v6161 = 0.0f, v6162 = 0.0f;
+    {
         precise float v5978 = v196 - v5969;
         precise float v5979 = v5969 - v196;
-        uint v5981 = 0u;
-        uint v5982 = 0u;
-        float v5983 = 0.0f;
-        float v5984 = 0.0f;
-        float v5985 = 0.0f;
-        float v6151, v6152, v6153;
+        uint layerBias = (rawShifts >> 26u) & 12u;
+        uint layerCount = min(v5830, 128u);
 
-        // Preserve the bounded walk and its early exits.
-        [loop] for (;;) {
-            uint v5986 = v5982 * 144u;
-            uint v5989 = (rawShifts >> 26u) & 12u;
-            uint v5990 = 0x7fffffc0u - v5989;
-            float4 v5993 = data1.Load<float4>((min((v5986 + 128u), v5990)) + v5989);
+        // The last byte is at most 12 + 128 * 144 - 1, below the raw address clamp.
+        [loop] for (uint layer = 0u; layer < layerCount; ++layer) {
+            uint base = layerBias + layer * 144u;
+            float4 v5993 = data1.Load<float4>(base + 128u);
             uint v5997 = asuint(v5993.z);
-            float3 v6002 = data1.Load<float3>(min(v5986, v5990) + v5989);
-            float2 v6009 = data1.Load<float2>((min((v5986 + 24u), v5990)) + v5989);
+            float3 v6002 = data1.Load<float3>(base);
+            float2 v6009 = data1.Load<float2>(base + 24u);
             precise float v6012 = v200 - v6002.y;
             precise float v6013 = v196 - v6002.z;
             precise float v6014 = v198 - v6002.x;
-            float3 v6020 = data1.Load<float3>((min((v5986 + 64u), v5990)) + v5989);
+            float3 v6020 = data1.Load<float3>(base + 64u);
             precise float v6024 = v5993.y * v6013;
             precise float v6025 = v6009.x * v6014;
             Texture2D<float4> v6031 = ResourceDescriptorHeap[(min((asuint(v5993.w) & 0x7ffffffu), 0x9423eu))];
             float4 v6032 = v6031.SampleLevel(lookupSampler, float2(v6025, mad(-v6012, v6009.y, 1.0f)), v6024);
-            float3 v6038 = data1.Load<float3>((min((v5986 + 80u), v5990)) + v5989);
-            float3 v6045 = data1.Load<float3>((min((v5986 + 112u), v5990)) + v5989);
-            float3 v6051 = data1.Load<float3>(min((v5986 + 96u), v5990) + v5989);
+            float3 v6038 = data1.Load<float3>(base + 80u);
+            float3 v6045 = data1.Load<float3>(base + 112u);
+            float3 v6051 = data1.Load<float3>(base + 96u);
             bool v6057 = v5997 != 1u;
-            float2 v6060 = data1.Load<float2>((min((v5986 + 52u), v5990)) + v5989);
-            float v6066 = data1.Load<float>((min((v5986 + 60u), v5990)) + v5989);
-            float2 v6070 = data1.Load<float2>(min((v5986 + 36u), v5990) + v5989);
-            uint2 v9104 = read2(data1, v5989, v5986 + 44u);
-            float v6077 = asfloat(v9104.x);
-            float v6082 = asfloat(v9104.y);
             precise float v6083 = v6032.x - v6020.x;
             precise float v6084 = v6032.z - v6020.z;
             precise float v6085 = v6032.y - v6020.y;
@@ -3216,15 +3202,15 @@ Output main(Input input)
                 v6128 = ((v6094 == 0.0f) ? 0.0f : v6101);
                 v6129 = v6093;
             }
+            float3 v6060 = data1.Load<float3>(base + 52u);
+            float4 v6070 = data1.Load<float4>(base + 36u);
             precise float v6130 = v5978 - v6060.y;
-            precise float v6131 = v6082 + v5979;
-            precise float v6132 = v6077 * v6129;
-            uint v6133 = v5982 + 1u;
-            precise float v6134 = v6130 * v6066;
+            precise float v6131 = v6070.w + v5979;
+            precise float v6132 = v6070.z * v6129;
+            precise float v6134 = v6130 * v6060.z;
             float v6135 = saturate(v6134);
             precise float v6136 = v6131 * v6060.x;
             float v6137 = saturate(v6136);
-            bool v6138 = v6133 == v5830;
             precise float v6140 = v6070.x * v6137;
             precise float v6142 = v6070.y * v6135;
             precise float v6144 = 1.0f - max(v6135, v6137);
@@ -3233,20 +3219,10 @@ Output main(Input input)
             float v6148 = (0.0f < v6135) ? v6142 : v6140;
             precise float v6149 = v6148 * v6128;
             precise float v6150 = v6148 * v6127;
-            v6151 = mad(v6147, v6146, v5983);
-            v6152 = mad(v6149, v6146, v5985);
-            v6153 = mad(v6150, v6146, v5984);
-            uint v6154 = v5981 + 1u;
-            if (v6138 || (v6154 >= 128u)) break;
-            v5981 = v6154;
-            v5982 = v6133;
-            v5983 = v6151;
-            v5984 = v6153;
-            v5985 = v6152;
+            v6160 = mad(v6147, v6146, v6160);
+            v6162 = mad(v6149, v6146, v6162);
+            v6161 = mad(v6150, v6146, v6161);
         }
-        v6160 = v6151;
-        v6161 = v6153;
-        v6162 = v6152;
     }
     float v6163 = -v3888;
     SamplerState v6167 = SamplerDescriptorHeap[66u];

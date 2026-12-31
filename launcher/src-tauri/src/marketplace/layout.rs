@@ -4,7 +4,7 @@
 //! - `mods\`: `.dll` and `.asi` mods with what they need, by the same rules as
 //!   "Add files…" on the Mods page (`mods/install.rs`), and what a loader reads there.
 //! - `scripts\`, `plugins\`, `packages\`: what a mod loader reads. A lone `.luau` or
-//!   `.lua` file is a script.
+//!   `.lua` file is a script, and an `.asi` that a plugin loader would load is a plugin.
 //!
 //! Nothing can go anywhere else, so neither Tequila's own files nor the game's
 //! are within reach. Everything is checked before anything is written.
@@ -24,7 +24,7 @@ use tempfile::TempDir;
 use crate::mods::{
     install::{
         Item, LIMITS, Limits, PROGRAMS, Plan, file_part, has_extension, is_clutter, is_document,
-        is_engine_file, is_reserved, package, safe_path, same, spend, unzip, walk,
+        is_engine_file, is_reserved, package, safe_path, same, send_to_plugins, spend, unzip, walk,
     },
     pe,
 };
@@ -231,6 +231,7 @@ fn arrange(name: &str, files: Vec<Item>) -> Result<Unpacked> {
         ..item
     }));
     ensure!(!items.is_empty(), nothing_in(name));
+    send_to_plugins(&mut items)?;
 
     let mut seen = HashSet::new();
     for item in &items {
@@ -446,6 +447,38 @@ pub mod tests {
 
     fn refusal(entries: &[&str]) -> String {
         format!("{:#}", places(entries).unwrap_err())
+    }
+
+    #[test]
+    fn loader_plugins_go_to_plugins() {
+        let (plugin, plain) = (sample::loader_plugin(), sample::dll(&[]));
+        let rels = |path: &Path| -> Vec<String> {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let unpacked = unpack(path, &name).unwrap();
+            unpacked.items.into_iter().map(|item| item.rel).collect()
+        };
+        for prefix in ["", "mods/", "Cops 1.2/"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let names = ["Cops.asi", "Cops.ini", "Other.asi", "Helper.dll"]
+                .map(|name| format!("{prefix}{name}"));
+            let contents: [&[u8]; 4] = [&plugin, b"x=1", &plain, &plugin];
+            let entries: Vec<_> = names.iter().map(String::as_str).zip(contents).collect();
+            assert_eq!(
+                rels(&zip(&tmp.path().join("a.zip"), &entries)),
+                ["mods/Helper.dll", "mods/Other.asi", "plugins/Cops.asi", "plugins/Cops.ini"],
+                "{prefix}"
+            );
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let lone = tmp.path().join("Cops.asi");
+        fs::write(&lone, &plugin).unwrap();
+        assert_eq!(rels(&lone), ["plugins/Cops.asi"]);
+        // One inside a mod's own folder belongs to that mod.
+        let entries: &[(&str, &[u8])] = &[("Big.asi", &plain), ("Big/Extra.asi", &plugin)];
+        assert_eq!(
+            rels(&zip(&tmp.path().join("b.zip"), entries)),
+            ["mods/Big.asi", "mods/Big/Extra.asi"]
+        );
     }
 
     #[test]

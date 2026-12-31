@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::pad::{DOWN, LEFT_STICK, PADDLE_R1, PADS, PadState, RIGHT_STICK, X};
+use crate::pad::{DOWN, LEFT_STICK, PADDLE_R1, PADS, PadState, RIGHT_STICK, X, Y};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PadConnection {
@@ -13,6 +13,7 @@ pub(crate) enum PadConnection {
 }
 
 const SQUARE_DPAD_DOWN: u32 = X | DOWN;
+const TRIANGLE_DPAD_DOWN: u32 = Y | DOWN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bind {
@@ -20,16 +21,18 @@ pub enum Bind {
     SquareDpadDown,
     StickClicks,
     SteamGrip,
+    TriangleDpadDown,
 }
 
 static BIND: AtomicU8 = AtomicU8::new(Bind::Off as u8);
 
 impl Bind {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Off,
         Self::SquareDpadDown,
         Self::StickClicks,
         Self::SteamGrip,
+        Self::TriangleDpadDown,
     ];
 
     fn from_choice(choice: u8) -> Option<Self> {
@@ -44,6 +47,9 @@ impl Bind {
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text.trim().to_ascii_lowercase().as_str() {
             "square_dpad_down" | "square+dpad_down" | "x_dpad_down" | "3" => Self::SquareDpadDown,
+            "triangle_dpad_down" | "triangle+dpad_down" | "y_dpad_down" | "4" => {
+                Self::TriangleDpadDown
+            }
             "off" | "0" | "false" | "no" | "none" => Self::Off,
             "stick_clicks" | "1" => Self::StickClicks,
             "steam_grip" | "2" => Self::SteamGrip,
@@ -65,8 +71,17 @@ pub fn set_binding(choice: u8) {
 #[derive(Default)]
 struct Edge {
     connection: Option<PadConnection>,
+    bind: Option<Bind>,
     held: bool,
     suppress: u32,
+}
+
+fn chord_mask(bind: Bind) -> u32 {
+    match bind {
+        Bind::SquareDpadDown => SQUARE_DPAD_DOWN,
+        Bind::TriangleDpadDown => TRIANGLE_DPAD_DOWN,
+        _ => 0,
+    }
 }
 
 impl Edge {
@@ -89,9 +104,11 @@ impl Edge {
         let (down, blocked_by_trigger) = pad.map_or((false, false), |p| {
             (held(bind, p, grips), trigger_blocks(bind, p))
         });
-        if connection.is_none() || self.connection != connection || bind != Bind::SquareDpadDown {
+        let mask = chord_mask(bind);
+        if connection.is_none() || self.connection != connection || self.bind != Some(bind) || mask == 0 {
             self.suppress = 0;
         }
+        self.bind = Some(bind);
         let fire = self.step(
             connection,
             down,
@@ -99,13 +116,13 @@ impl Edge {
         );
         // A menu may open and close before the player releases the chord.
         // Keep tracking an existing hold, but never start one in the menu.
-        if bind == Bind::SquareDpadDown {
+        if mask != 0 {
             let raw_buttons = pad.map_or(0, |p| p.buttons);
             if fire {
-                self.suppress = SQUARE_DPAD_DOWN;
+                self.suppress = mask;
             } else if self.suppress != 0 {
                 // Re-pressing one half while the other is down must not toggle again.
-                self.suppress = raw_buttons & SQUARE_DPAD_DOWN;
+                self.suppress = raw_buttons & mask;
             }
         }
         (fire, self.suppress)
@@ -116,17 +133,19 @@ fn held(bind: Bind, pad: PadState, grips: u8) -> bool {
     match bind {
         Bind::Off => false,
         Bind::SquareDpadDown => pad.buttons & SQUARE_DPAD_DOWN == SQUARE_DPAD_DOWN,
+        Bind::TriangleDpadDown => pad.buttons & TRIANGLE_DPAD_DOWN == TRIANGLE_DPAD_DOWN,
         Bind::StickClicks => pad.buttons & (LEFT_STICK | RIGHT_STICK) == (LEFT_STICK | RIGHT_STICK),
         Bind::SteamGrip => grips & 1 != 0,
     }
 }
 
 /// `PadPressure` uses `L3 + R3` while either trigger is fully held (`>= 1.0`).
-/// Keep both `Bind::StickClicks` and `Bind::SquareDpadDown` from firing while
-/// RT/LT triggers are fully held.
+/// Keep chord bindings from firing while RT/LT triggers are fully held.
 fn trigger_blocks(bind: Bind, pad: PadState) -> bool {
-    matches!(bind, Bind::StickClicks | Bind::SquareDpadDown)
-        && (pad.left_trigger >= 1.0 || pad.right_trigger >= 1.0)
+    matches!(
+        bind,
+        Bind::StickClicks | Bind::SquareDpadDown | Bind::TriangleDpadDown
+    ) && (pad.left_trigger >= 1.0 || pad.right_trigger >= 1.0)
 }
 
 /// Owned by the input reader. A short chord sampled between frames is delivered once
@@ -224,6 +243,7 @@ mod tests {
     #[test]
     fn the_camera_bind_follows_the_menu_without_a_restart() {
         for (choice, bind) in [
+            (4, Bind::TriangleDpadDown),
             (3, Bind::SteamGrip),
             (2, Bind::StickClicks),
             (1, Bind::SquareDpadDown),
@@ -239,6 +259,13 @@ mod tests {
                 from_text(square_bind),
                 Bind::SquareDpadDown,
                 "{square_bind:?}"
+            );
+        }
+        for triangle_bind in ["triangle_dpad_down", "triangle+dpad_down", "y_dpad_down", "4"] {
+            assert_eq!(
+                from_text(triangle_bind),
+                Bind::TriangleDpadDown,
+                "{triangle_bind:?}"
             );
         }
         assert_eq!(from_text(" Steam_Grip "), Bind::SteamGrip);
@@ -396,6 +423,87 @@ mod tests {
         assert_eq!(
             edge.step_with_mask(Bind::SquareDpadDown, id, Some(partial_lt), 0, true),
             (true, X | DOWN)
+        );
+    }
+
+    #[test]
+    fn triangle_dpad_down_toggles_once_suppresses_chord_and_respects_triggers() {
+        let mut edge = Edge::default();
+        let id = Some(PadConnection::XInput);
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(PadState::default()), 0, true),
+            (false, 0)
+        );
+        // X + DOWN does not fire when bound to Triangle/Y + D-Pad Down.
+        let square_chord = PadState {
+            buttons: X | DOWN,
+            ..PadState::default()
+        };
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(square_chord), 0, true),
+            (false, 0)
+        );
+        // Single button presses pass through unmasked.
+        let just_y = PadState {
+            buttons: Y,
+            ..PadState::default()
+        };
+        let just_down = PadState {
+            buttons: DOWN,
+            ..PadState::default()
+        };
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(just_y), 0, true),
+            (false, 0)
+        );
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(just_down), 0, true),
+            (false, 0)
+        );
+        // Pressing Y/Triangle + D-Pad Down fires once and masks both bits while keeping unrelated buttons.
+        let chord = PadState {
+            buttons: Y | DOWN | A,
+            ..PadState::default()
+        };
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(chord), 0, true),
+            (true, Y | DOWN)
+        );
+        // Held chord stays suppressed without re-firing, including asymmetric release and pause.
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(chord), 0, true),
+            (false, Y | DOWN)
+        );
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(just_down), 0, false),
+            (false, DOWN)
+        );
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(PadState::default()), 0, true),
+            (false, 0)
+        );
+        // Full trigger blocks firing; partial trigger (< 1.0) still fires.
+        let lt_chord = PadState {
+            buttons: Y | DOWN,
+            left_trigger: 1.0,
+            ..PadState::default()
+        };
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(lt_chord), 0, true),
+            (false, 0)
+        );
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(PadState::default()), 0, true),
+            (false, 0)
+        );
+        let partial_rt = PadState {
+            buttons: Y | DOWN,
+            right_trigger: 0.5,
+            ..PadState::default()
+        };
+        assert_eq!(
+            edge.step_with_mask(Bind::TriangleDpadDown, id, Some(partial_rt), 0, true),
+            (true, Y | DOWN)
         );
     }
 

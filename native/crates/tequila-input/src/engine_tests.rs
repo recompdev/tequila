@@ -632,3 +632,26 @@ fn truekeys_gets_the_pad_the_engine_would_have_got() {
     refresh_truekeys_pad_calls();
     assert_eq!(program.update(), own);
 }
+
+#[test]
+fn fast_startup_auto_claim_binds_free_pad_once_without_a_press() {
+    let _program = program();
+    let book = at(BOOK) as Object;
+    let mut entry = Entry { name: NAME, device: 0, lock: [0; 0x20] };
+    let mut out = Entry { name: [0; 32], device: 0, lock: [0; 0x20] };
+    frame::show(PadState::REST);
+
+    // Without auto-claim or a button press, nothing is claimed.
+    unsafe { pressed_free_pad(book, &mut out, 1, &mut entry) };
+    assert_eq!(out.name, [0; 32]);
+
+    // Arming auto-claim binds the virtual pad on the next poll and clears itself.
+    claim_virtual_pad();
+    unsafe { pressed_free_pad(book, &mut out, 1, &mut entry) };
+    assert_eq!(out.name, NAME);
+
+    // Subsequent idle poll does not claim again.
+    out.name = [0; 32];
+    unsafe { pressed_free_pad(book, &mut out, 1, &mut entry) };
+    assert_eq!(out.name, [0; 32]);
+}

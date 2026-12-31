@@ -3,8 +3,8 @@
 //! Windows says how much of the card's memory this process has, and each part of ours how much it asked for. What lies between the two no sum of
 //! ours shows: the upscaler's library makes textures with the same device, and the driver keeps programs on the card. So all memory made with the
 //! device is written down here, whoever makes it, with the calls that led there, and struck out when it goes: each piece carries an object of ours
-//! that Direct3D lets go of together with it. What Windows counts beyond that is the driver's own. The log has the sums by library with the other
-//! lines, and a line for each jump of what is the driver's; the file has every place that has memory, the largest first.
+//! that Direct3D lets go of together with it. DXGI local usage minus tracked local allocations is an unattributed difference, not measured driver
+//! memory. The log has the sums by library and changes in that difference; the file has every live allocation site, largest first.
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
@@ -20,9 +20,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 
 /// Callers that are kept of one place.
 const DEEP: usize = 24;
-/// How often the driver's share is looked at, and how much it has to change by for a line.
+/// How often the unattributed difference is checked, and how far it must move for a line.
 const EVERY: Duration = Duration::from_millis(50);
-const JUMP: i64 = 16 << 20;
+const JUMP: i128 = 16 << 20;
 
 /// The memory of one place: how many pieces, and their bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -243,24 +243,55 @@ pub(super) fn start(device: &ID3D12Device) {
     }
 }
 
-/// What Windows counts and nobody made with the device: the driver's own.
-fn drivers() -> Option<i64> {
-    let ours = books()?.all[0].bytes;
-    Some(super::card::groups()?[0][1] as i64 - ours as i64)
+/// Different scopes and sampling times: this can be negative and is not an ownership measurement.
+fn residual(local: Option<[u64; 2]>, allocated: u64) -> Option<i128> {
+    local.map(|[used, _]| i128::from(used) - i128::from(allocated))
 }
 
-/// A line whenever the driver's own has grown or shrunk by much since the last one.
+fn sample_line([local, shared]: [Option<[u64; 2]>; 2], allocated: u64) -> String {
+    let segment = |value: Option<[u64; 2]>| value.map_or_else(
+        || "N/A".to_owned(),
+        |[used, budget]| format!("{}/{} MiB", used >> 20, budget >> 20),
+    );
+    let effective = local.map_or_else(|| "N/A".to_owned(), |[_, budget]| format!("{} MiB", super::limit::of(budget) >> 20));
+    let difference = residual(local, allocated).map_or_else(|| "N/A".to_owned(), |bytes| format!("{} MiB", bytes / (1 << 20)));
+    format!("DXGI usage/budget: LOCAL {}, NON_LOCAL {}; effective local budget: {effective}; LOCAL usage minus tracked local allocations: {difference}", segment(local), segment(shared))
+}
+
+/// Require consecutive valid readings to confirm a change from the first measured baseline.
+#[derive(Default)]
+struct Changes {
+    last: Option<i128>,
+    previous: Option<i128>,
+}
+
+impl Changes {
+    fn jump(&mut self, current: Option<i128>) -> Option<(i128, i128)> {
+        let previous = std::mem::replace(&mut self.previous, current);
+        let now = current?;
+        let last = self.last.get_or_insert(now);
+        let delta = now - *last;
+        if delta.abs() >= JUMP && previous.is_some_and(|v| {
+            let before = v - *last;
+            before.abs() >= JUMP && before.signum() == delta.signum() && (now - v).abs() < JUMP / 4
+        }) {
+            Some((std::mem::replace(last, now), now))
+        } else {
+            None
+        }
+    }
+}
+
+/// Report sustained changes in the difference, never treating a failed query as zero.
 fn watch() {
-    let (began, mut last, mut before) = (Instant::now(), 0i64, 0i64);
+    let (began, mut changes) = (Instant::now(), Changes::default());
     loop {
         std::thread::sleep(EVERY);
-        let Some(now) = drivers() else { continue };
-        // (Windows counts memory a moment after it is made: twice the same says that it has.)
-        if (now - last).abs() >= JUMP && (now - before).abs() < JUMP / 4 {
-            tracing::info!("the card's memory: the driver's own went from {} to {} MiB, {:.1} s after the device", last >> 20, now >> 20, began.elapsed().as_secs_f32());
-            last = now;
+        let allocated = books().map(|b| b.all[0].bytes);
+        let current = allocated.and_then(|bytes| residual(super::card::memory_used(), bytes));
+        if let Some((last, now)) = changes.jump(current) {
+            tracing::info!("the card's memory: LOCAL usage minus tracked local allocations went from {} to {} MiB, {:.1} s after the device", last / (1 << 20), now / (1 << 20), began.elapsed().as_secs_f32());
         }
-        before = now;
     }
 }
 
@@ -278,6 +309,9 @@ pub(super) fn line() -> Option<String> {
         let places: Vec<_> = b.by.iter().filter(|by| by.now[0].pieces + by.now[1].pieces != 0).map(|by| (by.callers.clone(), by.now, by.most)).collect();
         (b.all, places)
     };
+    // Resolve call stacks after sampling, and use the same tracked total in both the difference and the report.
+    let sampled_at = std::time::SystemTime::now();
+    let sample = sample_line(super::card::segments(), all[0].bytes);
     let mut libraries: HashMap<String, [Sum; 2]> = HashMap::new();
     for (callers, now, _) in &places {
         let sums = libraries.entry(library(callers)).or_default();
@@ -290,6 +324,10 @@ pub(super) fn line() -> Option<String> {
         let mut places = places;
         places.sort_by_key(|(_, now, _)| std::cmp::Reverse(now[0].bytes + now[1].bytes));
         let mut text = String::new();
+        if let Ok(at) = sampled_at.duration_since(std::time::UNIX_EPOCH) {
+            let _ = writeln!(text, "Sample time (Unix ms): {}", at.as_millis());
+        }
+        let _ = writeln!(text, "{sample}\nTracked allocations by creation site:");
         for (callers, [card, beside], most) in &places {
             let _ = writeln!(text, "{} KiB in {} on the card, {} KiB in {} beside it, at most {} KiB", card.bytes >> 10, card.pieces, beside.bytes >> 10, beside.pieces, most >> 10);
             callers.iter().for_each(|&at| _ = writeln!(text, "    {}", larp_loader::locate(at)));
@@ -302,19 +340,71 @@ pub(super) fn line() -> Option<String> {
     libraries.sort_by_key(|(_, [card, beside])| std::cmp::Reverse(card.bytes + beside.bytes));
     let named: Vec<_> = libraries.iter().map(|(name, [card, beside])| format!("{name} {} MiB in {} and {} beside in {}", card.bytes >> 20, card.pieces, beside.bytes >> 20, beside.pieces)).collect();
     Some(format!(
-        "the card's memory by who made it: {} MiB in {} pieces and {} beside in {}: {}; the driver's own {} MiB",
+        "tracked allocations by library: {} MiB in {} local pieces and {} MiB beside in {}: {}; {sample}",
         all[0].bytes >> 20,
         all[0].pieces,
         all[1].bytes >> 20,
         all[1].pieces,
-        named.join(", "),
-        drivers().unwrap_or(0) >> 20
+        named.join(", ")
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_difference_needs_a_measured_baseline_and_consecutive_valid_readings() {
+        let mut changes = Changes::default();
+        for sample in [None, Some(JUMP * 2), Some(JUMP * 2), Some(0), None, Some(0)] {
+            assert_eq!(changes.jump(sample), None);
+        }
+        assert_eq!(changes.jump(Some(0)), Some((JUMP * 2, 0)));
+        assert_eq!(changes.jump(Some(0)), None);
+    }
+
+    #[test]
+    fn a_difference_needs_two_crossings_of_the_threshold() {
+        const MIB: i128 = 1 << 20;
+        for direction in [1, -1] {
+            let mut changes = Changes::default();
+            for sample in [0, 15, 16, 0, 0] {
+                assert_eq!(changes.jump(Some(sample * MIB * direction)), None, "sample: {sample}, direction: {direction}");
+            }
+            let boundary = JUMP * direction;
+            assert_eq!(changes.jump(Some(boundary)), None);
+            assert_eq!(changes.jump(Some(boundary)), Some((0, boundary)));
+        }
+    }
+
+    #[test]
+    fn a_difference_restarts_confirmation_after_reversal_or_missing_reading() {
+        let mut changes = Changes::default();
+        let stable = -JUMP - JUMP / 4;
+        for sample in [Some(0), Some(JUMP), Some(-JUMP), None, Some(-JUMP), Some(stable)] {
+            // Opposite readings, missing readings, and a change of exactly four
+            // MiB between readings do not confirm a stable jump.
+            assert_eq!(changes.jump(sample), None);
+        }
+        assert_eq!(changes.jump(Some(stable)), Some((0, stable)));
+        let next = stable + JUMP;
+        assert_eq!(changes.jump(Some(next)), None);
+        assert_eq!(changes.jump(Some(next)), Some((stable, next)));
+    }
+
+    #[test]
+    fn ledger_does_not_attribute_a_missing_zero_or_negative_sample_to_the_driver() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(residual(None, MIB), None);
+        assert_eq!(residual(Some([2 * MIB, 8 * MIB]), 2 * MIB), Some(0));
+        assert_eq!(residual(Some([MIB, 8 * MIB]), 3 * MIB), Some(-i128::from(2 * MIB)));
+        let missing = sample_line([None, Some([0, 0])], MIB);
+        assert!(missing.contains("LOCAL N/A, NON_LOCAL 0/0 MiB"));
+        assert!(missing.ends_with("LOCAL usage minus tracked local allocations: N/A"));
+        let local = sample_line([Some([MIB, 8 * MIB]), None], 3 * MIB);
+        assert!(local.contains("LOCAL 1/8 MiB, NON_LOCAL N/A"));
+        assert!(local.ends_with("LOCAL usage minus tracked local allocations: -2 MiB"));
+    }
 
     #[test]
     fn what_goes_is_struck_out_where_it_was_made() {

@@ -22,10 +22,45 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the HDR join / RenoDX layer constants (larp-gpu `tonemap`) are bound:
-/// `b13 space50`, 32 dwords (128 bytes).
+/// `b13 space50`, 36 dwords (144 bytes).
 pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
 pub const LAYER_CONSTANTS_SPACE: u32 = 50;
-pub const LAYER_CONSTANTS_BYTES: u32 = 128;
+pub const LAYER_CONSTANTS_BYTES: u32 = 144;
+
+/// Whether DXIL container `dxil` binds the layer's constants: a CBV range in its PSV0
+/// resource bindings that holds `b13` of `space50` ([`LAYER_CONSTANTS_REGISTER`] /
+/// [`LAYER_CONSTANTS_SPACE`]). Matches [`Shader::layer_constants_handle`] and replacement
+/// shaders reading `RenoDXConfig`.
+pub fn declares_layer_constants(dxil: &[u8]) -> bool {
+    /// `PSVResourceType::CBV`.
+    const CBV: u32 = 2;
+    let Some(psv) = crate::dxbc::Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(crate::dxbc::FourCC::PSV0).map(|p| p.data))
+    else {
+        return false;
+    };
+    let word = |at: usize| {
+        psv.get(at..at.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let Some(at) = word(0).map(|info| 4 + info as usize) else {
+        return false;
+    };
+    // The record size follows the count only when there are records.
+    let (Some(count), Some(size)) = (word(at), word(at + 4)) else {
+        return false;
+    };
+    let size = size as usize;
+    size >= 16
+        && (0..count as usize).any(|i| {
+            let r = at + 8 + i * size;
+            word(r) == Some(CBV)
+                && word(r + 4) == Some(LAYER_CONSTANTS_SPACE)
+                && word(r + 8).is_some_and(|lower| lower <= LAYER_CONSTANTS_REGISTER)
+                && word(r + 12).is_some_and(|upper| upper >= LAYER_CONSTANTS_REGISTER)
+        })
+}
 /// Where Tier-3 promoted 1-DWORD root descriptor table SRVs (dynamic-offset raw
 /// buffers and static-table textures/typed buffers) are bound: `t0..` in this space.
 pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;

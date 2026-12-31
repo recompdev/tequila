@@ -3,6 +3,9 @@
 // Compile with -DQUAD_MASK for the quad variant (binding digest 690d85ca459f05a4).
 // Use the same form-0 root layout, address clamps and voxel filter as the
 // foliage pair. This material ends the volume test at the first matching grid.
+// It leaves out what cannot reach the output, with the same bits: grids a pixel
+// lies well outside of, the projected cover on slopes that take none, and a
+// tint of strength zero.
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b0e293b1b8fa5a77.pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo b0e293b1b8fa5a77.quad-mask-pixel.dxil shaders/native/b0e293b1b8fa5a77.pixel.hlsl
 #define VOXEL_FADE_ONLY
@@ -135,10 +138,16 @@ float linearChannel(float v) {
 }
 
 float3 tinted(Input i, float3 albedo, float blend, uint zero) {
-    float3 c = material[10 + zero].xyz;
-    float3 tint = float3(linearChannel(c.x), linearChannel(c.y), linearChannel(c.z));
-    float3 base = albedo * mad(blend, tint - i.color.xyz, i.color.xyz);
+    // Both strengths are the draw's constants and mostly zero.
+    float3 shade = i.color.xyz;
+    [branch] if (blend != 0) {
+        float3 c = material[10 + zero].xyz;
+        float3 tint = float3(linearChannel(c.x), linearChannel(c.y), linearChannel(c.z));
+        shade = mad(blend, tint - shade, shade);
+    }
+    float3 base = albedo * shade;
     float2 k = material[2 + zero].xy;
+    [branch] if (k.x == 0) return base;
     return mad(mad(k.y * luminance(base), i.tint.xyz, -base), k.x * i.tint.w, base);
 }
 
@@ -160,6 +169,64 @@ float3 positionAt(float4 pos, float2 invSize, uint cs) {
     float v = mad(-(pos.y + pos.y), invSize.y, 1);
     float3 ray = mad(float3(a.x, b.x, c.x), u, mad(v, float3(a.y, b.y, c.y), float3(a.z, b.z, c.z)));
     return mul_kept(ray, pos.w);
+}
+
+// gridAt() for a point that may lie within the radius of the grid. A point
+// farther out than that along one axis is told from the corners alone, before
+// the corrected reciprocals. The thousandth of the box taken off is far more
+// than the rounding of the distance.
+bool gridWithin(uint base, uint shift, float3 world, float radius, out Grid g) {
+    uint4 a, d;
+    float4 b, c, e;
+    [branch] if (base <= 2147483584u - shift - 76) {
+        uint at = base + shift;
+        a = grids.Load4(at);
+        b = grids.Load<float4>(at + 16);
+        c = grids.Load<float4>(at + 32);
+        d = grids.Load4(at + 48);
+        e = grids.Load<float4>(at + 64);
+    } else {
+        a = clampedRow(base, shift);
+        b = asfloat(clampedRow(base + 16, shift));
+        c = asfloat(clampedRow(base + 32, shift));
+        d = clampedRow(base + 48, shift);
+        e = asfloat(clampedRow(base + 64, shift));
+    }
+    g = (Grid)0;
+    g.mask = a.x;
+    g.axis = c.yzw;
+    float3 v = world - float3(b.x, c.x, asfloat(d.x));
+    g.pointLocal = mad(g.axis, v.z, mad(b.yzw, v.y, asfloat(a.yzw) * v.x));
+    g.lo = float3(asfloat(d.zw), e.x);
+    g.hi = e.yzw;
+    float3 span = g.hi - g.lo;
+    float3 outside = 0.5 * abs((g.pointLocal - g.lo) + (g.pointLocal - g.hi)) - abs(span) * 0.501;
+    bool beyond = max(max(outside.x, outside.y), outside.z) > radius * 1.001;
+    if (or(g.mask == 0xffffffffu, beyond)) return false;
+    g.size = (d.y >> uint3(0, 10, 20)) & 1023;
+    float3 width = select(span == 0, 0, span * (1.0 / float3(g.size)));
+    g.width = width;
+    g.invWidth = float3(cellReciprocal(width.x), cellReciprocal(width.y), cellReciprocal(width.z));
+    return true;
+}
+
+// The walk of voxelFade().
+float gridFade(uint list, float3 world, uint shifts) {
+    uint params = (shifts & 3) << 2, ls = (shifts >> 24) & 12;
+    uint gs = (shifts >> 26) & 12, ds = (shifts >> 28) & 12;
+    uint count = min(lists.Load(list + ls), 128u);
+    float radius = max(voxelParams.Load<float>(32 + params), 0);
+    [loop] for (uint j = 0; j < count; ++j) {
+        // list is a 16-bit index times 76, j < 128. The clamp cannot fire.
+        uint base = lists.Load(list + ls + 4 + 4 * j) * 84;
+        Grid g;
+        if (!gridWithin(base, gs, world, radius, g)) continue;
+        float3 p = voxelAt(g.pointLocal - g.lo, g);
+        float distance = gridDistance(p, g);
+        if (distance <= radius)
+            return 0 >= distance ? filteredFade(g, p, voxelParams.Load<float>(12 + params), ds) : 1;
+    }
+    return 1;
 }
 
 // The dither depends on the grid and one flat input only. Do the search
@@ -184,7 +251,7 @@ Output main(Input i) {
         ByteAddressBuffer properties = ResourceDescriptorHeap[prop.slot];
         uint list = (properties.Load(rawAt(id * 48 + 36, prop.base)) & 65535) * 76;
         if (!(lists.Load(list + 72 + ((shifts >> 24) & 12)) & 16))
-            visibility = voxelFade(list, flags, world, shifts);
+            visibility = gridFade(list, world, shifts);
     }
     bool invert = invertFade.Load(32 + ((shifts >> 22) & 12)) != 0;
     float alpha = invert ? mad(-visibility, i.coverage.x, 1) : visibility * i.coverage.x;
@@ -200,18 +267,25 @@ Output main(Input i) {
     // Its zero arm needs neither texture, nor the projection constants.
     float amount = 0;
     [branch] if (draw.Load<float>(drawShift) <= 0) {
-        uint2 proj = projection.Load2(532 + ps);
-        uint packed = projection.Load(504 + ps);
-        float projected = projectedMask(world, ps, proj.x, packed);
-        SamplerState maskSampler = SamplerDescriptorHeap[66];
-        float2 uv = mad(asfloat(proj.y), pointView.xy - origin.xy, 0.5);
-        float sampleMask = maskMap.SampleLevel(maskSampler, uv, 0).x;
-        uint bounds = projection.Load(548 + ps);
-        float low = f16tof32(bounds), high = f16tof32(bounds >> 16);
-        float m = max(min(sampleMask, low), min(max(sampleMask, low), high));
+        // Walls and undersides have a slope of zero, which multiplies the rest.
+        // One sample needs its neighbours, so a whole quad has to agree.
         float slope = saturate(1.53846157 * (i.normal.z - projection.Load<float>(232 + ps)));
-        float strength = 0.503921568 - f16tof32(packed >> 16);
-        amount = mul_kept(mul_kept(m, projected), slope) * strength;
+        uint covers = (uint)(slope > 0);
+        covers |= QuadReadAcrossX(covers);
+        covers |= QuadReadAcrossY(covers);
+        [branch] if (covers != 0) {
+            uint2 proj = projection.Load2(532 + ps);
+            uint packed = projection.Load(504 + ps);
+            float projected = projectedMask(world, ps, proj.x, packed);
+            SamplerState maskSampler = SamplerDescriptorHeap[66];
+            float2 uv = mad(asfloat(proj.y), pointView.xy - origin.xy, 0.5);
+            float sampleMask = maskMap.SampleLevel(maskSampler, uv, 0).x;
+            uint bounds = projection.Load(548 + ps);
+            float low = f16tof32(bounds), high = f16tof32(bounds >> 16);
+            float m = max(min(sampleMask, low), min(max(sampleMask, low), high));
+            float strength = 0.503921568 - f16tof32(packed >> 16);
+            amount = mul_kept(mul_kept(m, projected), slope) * strength;
+        }
     }
 
     uint mat = root[3 + zero].z;

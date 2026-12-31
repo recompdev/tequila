@@ -120,7 +120,9 @@ mod container;
 mod counted;
 mod f16native;
 #[allow(dead_code)]
-pub(crate) mod hdr_join;
+pub mod hdr_join;
+mod join;
+pub use hdr_join::set_ui_blit as set_reno4_ui;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
@@ -162,8 +164,8 @@ pub use shader::{
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
     USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    VIEW_STRIDE_BITS, declares_layer_constants, heap_view_slot, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -274,6 +276,7 @@ pub mod key {
     /// [`EffectiveSettings::kills`]).
     pub const LATER_SWITCHES: &[&str] = &[
         "LARP_AMD_FAST_FP",
+        "LARP_CHROMATIC_ABERRATION",
         "LARP_CUBE_ARRAYS",
         "LARP_HAIR_SHADOWS",
         "LARP_HOST_FLOAT",
@@ -1020,6 +1023,27 @@ pub fn link_pixel(original: &[u8], quad: bool, lean: bool) -> Result<HostShader,
         let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
         if lean { with_promote_cbvs_disabled(emit) } else { emit() }
     })
+}
+
+/// The translation of a mesh or pixel program whose 16-bit values go from one to the other two to a dword, as they do on the console: the host
+/// keeps room for every column a mesh program hands on, and with fewer it holds more of its groups at a time. A pair needs both so.
+/// `None`: no value between the two stages has 16 bits.
+pub fn translate_packed(original: &[u8], quad: bool, lean: bool) -> Result<Option<HostShader>, ShaderError> {
+    let c = Container::parse(original)?;
+    let halves = |name: FourCC| -> Result<bool, ShaderError> {
+        Ok(match c.part(name) {
+            Some(part) => signature(part.data)?.iter().any(|e| e.half && e.kind == 0 && e.comp == 9),
+            None => false,
+        })
+    };
+    if !(halves(FourCC::ISG1)? || halves(FourCC::OSG1)?) {
+        return Ok(None);
+    }
+    lower::with_packed_halves(|| {
+        let emit = || if quad { translate_quad_masked(original) } else { translate(original) };
+        if lean { with_promote_cbvs_disabled(emit) } else { emit() }
+    })
+    .map(Some)
 }
 
 /// Oversized mesh stages cache a depth-only form. A color pipeline must
@@ -2282,7 +2306,9 @@ fn emit_program(
     // served from LDS snapshots. Every other program is lowered as before.
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-            lower::with_snapshot_lane_reads(by_hash::snapshot_lane_reads(c), || lower::lower(&parts))
+            lower::with_snapshot_lane_reads(by_hash::snapshot_lane_reads(c), || {
+                lower::with_first_bits_of_nothing(by_hash::first_bits_of_nothing(c), || lower::lower(&parts))
+            })
         })
     })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));

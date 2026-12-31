@@ -3,6 +3,10 @@
 // Preserve both grid walks, list traversal, and moment accumulation order.
 // The first walk avoids zero-weight visibility queries. Two 32-lane waves
 // exchange the final clamp count through a single shared word.
+// What the second walk needs of an entry is the same for all 64 lanes. One lane
+// describes one entry for the group ahead of the walk, and every lane adds the
+// descriptions up in the order of the lists.
+// Keep the group's memory below 4096 bytes: an RTX 4080 loses 7 % above that.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8cb27ccf2d50c606.compute.dxil shaders/native/8cb27ccf2d50c606.compute.hlsl
 
 cbuffer UserData : register(b0) { uint4 ud[2]; };
@@ -29,11 +33,38 @@ RWBuffer<float4> tilePack  : register(u1, space2);
 RWBuffer<float4> tileCount : register(u2, space2);
 SamplerState smp : register(s0, space0);
 
-groupshared float3 nbr[64];
+// What every entry of the second walk is held against.
+struct Tile
+{
+    float3 m0, m1, m2;       // projection rows
+    float3 at;               // world position of the probe
+    float2 scale, ndc, size; // of a pixel, of the probe, of the grid under the weight
+    float depth, inverse;
+};
+
+// An entry of the second walk as every lane needs it.
+struct Entry
+{
+    float4 q0; // depth weight (-1: no entry), weight, way from the probe in x and y
+    float4 q1; // t1134, t1127, t1131, the way in z
+    float4 q2; // t1124, t1126, ex, ez
+    float4 q3; // ew, facing for the summary, unused, atlas index
+};
+
+groupshared float4 nbr[64]; // w is unused
 groupshared uint otherClamped;
-groupshared float3 tileBasis[3];
 groupshared float historyKey;
 groupshared uint historyMask;
+
+// First the first entries of the 25 or 9 cells around the probe, in the order of
+// the walk, then the others in the list of the probe's own cell.
+static const uint ENTRIES = 38u;
+groupshared float4 entry[ENTRIES * 4u];
+// For the tile's summary: facing times weight and the normalized colour of a
+// cell's first entry. All zero where it takes nothing, which adds nothing.
+groupshared float4 entrySum[25];
+groupshared float moment[7];
+groupshared Tile walk;
 
 static const float K2_255 = asfloat(0x3c008081u);
 static const float LUM_R = asfloat(0x3e59999au);
@@ -91,6 +122,132 @@ void octa(float x, float y, float z, out float u, out float v)
     v = px - py;
 }
 
+// Everything here is uniform over the tile.
+Entry describe(Tile t, uint3 e, uint idx)
+{
+    float ey = asfloat(e.y);
+    float hx1 = 0.5f + float(e.x & 8191u);
+    float hy1 = 0.5f + float((e.x >> 13) & 8191u);
+    float t1181 = t.size.x * mad(hx1, t.scale.x, -t.ndc.x);
+    float t1186 = t.size.y * mad(hy1, t.scale.y, -t.ndc.y);
+    float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
+    float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
+    float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
+    float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
+    float ew = e1 * er;
+    float ex = e0 * er;
+    float ez = e2 * er;
+    float d1139 = abs(ey - t.depth);
+    float t1139 = t.inverse == 0.0f ? 0.0f : d1139 * t.inverse;
+    float t1145 = saturate(mad(t1139, -4.0f, 1.0f));
+    float t1192 = lm1(t1145, 1.0f / mad(t1181, t1181, mad(t1186, t1186, 1.0f)));
+    float esg = ez >= 0.0f ? 1.0f : -1.0f;
+    float ra2 = 1.0f / mad(e2, er, esg);
+    float t1119 = ex * ra2;
+    float t1124 = ew * t1119;
+    float t1126 = mad(t1119, ex, -esg);
+    float t1127 = t1124 * esg;
+    float t1130 = ew * ra2;
+    float t1131 = ew * esg;
+    float t1134 = mad(t1130, t1131, -1.0f);
+    float vX = mad(t.scale.x * hx1, 2.0f, -1.0f);
+    float vY = mad(t.scale.y * hy1, -2.0f, 1.0f);
+    float epx = lm2(ey, mad(t.m0.x, vX, mad(t.m0.y, vY, t.m0.z)));
+    float epy = lm2(ey, mad(t.m1.x, vX, mad(t.m1.y, vY, t.m1.z)));
+    float epz = lm2(ey, mad(t.m2.x, vX, mad(t.m2.y, vY, t.m2.z)));
+    Entry o;
+    o.q0 = float4(t1145, t1192, epx - t.at.x, epy - t.at.y);
+    o.q1 = float4(t1134, t1127, t1131, epz - t.at.z);
+    o.q2 = float4(t1124, t1126, ex, ez);
+    o.q3 = float4(ew, 0.0f, 0.0f, asfloat(idx));
+    return o;
+}
+
+// Cosine between the way from the probe to a hit and the lane's direction. With a
+// normal squared length all factors are finite and the reciprocal is not zero, so
+// the legacy products are plain ones but for the sign of a zero, which the callers'
+// subtraction from a constant and saturate drop. Any other length takes the guards.
+float cosine(float3 h, float3 dir)
+{
+    float h2 = mad(h.z, h.z, mad(h.y, h.y, h.x * h.x));
+    float hr = rsqrt(h2);
+    // Precise, or a driver may factor hr out of the sum and round otherwise.
+    precise float3 g = h * hr;
+    precise float gd = g.x * dir.y;
+    float c = mad(g.z, dir.z, mad(g.y, dir.x, gd));
+    [branch]
+    if (asuint(h2) - 0x00800000u >= 0x7f000000u)
+        c = mad(lm2(h.z, hr), dir.z, mad(lm2(h.y, hr), dir.x, lm2(lm2(h.x, hr), dir.y)));
+    return c;
+}
+
+// The second walk's sums.
+struct Sums
+{
+    float A1, Wsum;
+    float R, G, B, R2, G2, B2, Rw, Gw, Bw;
+};
+
+// Adds an entry. No component of a decoded normal is zero, so no term of its frame
+// is, and a direction has at most two zero components: the sign of a zero product
+// never reaches ux, uy or uz, and their products need no zero test.
+void gather(inout Sums s, Entry e, float3 dir, float ownHit, float exposed, float lum, float2 tsz)
+{
+    float t1145 = e.q0.x;
+    uint idx = asuint(e.q3.w);
+    float t1192 = e.q0.y;
+    float t1295 = dir.x * e.q1.x;
+    float t1298 = dir.x * e.q2.x;
+    float t1301 = dir.x * e.q3.x;
+    float ux = mad(e.q1.z, dir.z, mad(e.q1.y, dir.y, t1295));
+    float uy = mad(e.q2.z, dir.z, mad(e.q2.y, dir.y, t1298));
+    float uz = mad(e.q2.w, dir.z, mad(e.q2.z, dir.y, t1301));
+    float ou1, ov1;
+    octa(ux, uy, uz, ou1, ov1);
+    float tyb = float((idx >> 5) & 134217720u);
+    float u1 = mad(ou1, 4.0f, 4.0f);
+    float v1 = mad(ov1, 4.0f, 4.0f);
+    float txb = float((idx << 3) & 2040u);
+    float3 smpc = radiance.SampleLevel(smp, float2(tsz.x * (min(max(u1, 0.5f), 7.5f) + txb),
+                                                  tsz.y * (min(max(v1, 0.5f), 7.5f) + tyb)), 0.0f).xyz;
+    // Issue the conditional hit load before consuming the radiance sample.
+    float wu = 0.0f < uz ? t1145 : 0.0f;
+    float t1457 = 0.0f;
+    // Zero depth weight makes t1192 +0. Saturate maps NaN
+    // to zero, so lm1(occ, +0) is +0 for every possible hit.
+    [branch]
+    if (wu != 0.0f)
+    {
+        float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
+                                                ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
+        float hx2 = mad(hd, dir.y, e.q0.w);
+        float hy2 = mad(hd, dir.x, e.q0.z);
+        float hz2 = mad(hd, dir.z, e.q1.w);
+        float cosg = cosine(float3(hx2, hy2, hz2), dir);
+        float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
+        t1457 = select(occ == 0.0f, 0.0f, occ * t1192);
+    }
+    float sG = lm2(exposed, smpc.y);
+    float sR = lm2(exposed, smpc.x);
+    float sB = lm2(exposed, smpc.z);
+    float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
+    // t1457 is finite: only its own zero can meet a non-finite reciprocal.
+    float t1462 = lm1(t1457, iw);
+    // t1145 is saturated (NaN becomes zero). Multiplication by
+    // the hemisphere's 0/1 mask is exact, and A1 starts at one.
+    s.A1 += wu;
+    s.Wsum = mad(t1457, iw, s.Wsum);
+    s.Rw = mad(t1462, sR, s.Rw);
+    s.Gw = mad(t1462, sG, s.Gw);
+    s.Bw = mad(t1462, sB, s.Bw);
+    s.G = mad(wu, sG, s.G);
+    s.R = mad(wu, sR, s.R);
+    s.B = mad(wu, sB, s.B);
+    s.B2 = mad(sB * sB, wu, s.B2);
+    s.R2 = mad(sR * sR, wu, s.R2);
+    s.G2 = mad(sG * sG, wu, s.G2);
+}
+
 [WaveSize(32)]
 [numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
@@ -132,14 +289,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float3 m0 = frame.Load<float3>(16u + ((shifts >> 2) & 12u));
     float3 m2 = frame.Load<float3>(40u + ((shifts >> 2) & 12u));
     float3 m1 = frame.Load<float3>(28u + ((shifts >> 2) & 12u));
-    // Save the projection before the first walk. The neighbourhood barrier below
-    // makes the rows visible to both waves before the second walk reads them.
-    if (gi == 0u)
-    {
-        tileBasis[0] = m0;
-        tileBasis[1] = m1;
-        tileBasis[2] = m2;
-    }
     float ndcY0 = scale.y * hy;
     float ndcX0 = scale.x * hx;
     float vy = mad(ndcY0, -2.0f, 1.0f);
@@ -293,9 +442,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t519 = mad(t514, t505, -1.0f);
                     float t521 = mad(t511, ex, -esg);
                     float t522 = esg * t518;
-                    float t563 = lm1(dirX, t519);
-                    float t566 = lm1(dirX, t518);
-                    float t569 = lm1(dirX, ew);
+                    float t563 = dirX * t519;
+                    float t566 = dirX * t518;
+                    float t569 = dirX * ew;
                     float ux = mad(t505, dirZ, mad(t522, dirY, t563));
                     float uy = mad(ex, dirZ, mad(t521, dirY, t566));
                     float uz = mad(ez, dirZ, mad(ex, dirY, t569));
@@ -325,16 +474,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         float hx2 = mad(hd, dirY, mad(ewy, edepth, -wpy));
                         float hy2 = mad(hd, dirX, mad(ewx, edepth, -wpx));
                         float hz2 = mad(hd, dirZ, mad(ewz, edepth, -wpz));
-                        float hr = rsqrt(mad(hz2, hz2, mad(hy2, hy2, hx2 * hx2)));
-                        float gx = lm2(hx2, hr);
-                        float gy = lm2(hy2, hr);
-                        float gz = lm2(hz2, hr);
-                        float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
-                        float vis = saturate(lm2(fade, cosg - cut));
-                        float w718 = vis == 0.0f ? 0.0f : t502 * vis;
-                        float up = 0.0f < uz ? 1.0f : 0.0f;
+                        float cosg = cosine(float3(hx2, hy2, hz2), float3(dirX, dirY, dirZ));
+                        // Where a legacy product is zero, a plain one is zero
+                        // or NaN, and saturate makes both zero.
+                        float vis = saturate(fade * (cosg - cut));
+                        float w718 = t502 * vis;
                         w724 = 0.0f < uz ? w718 : 0.0f;
-                        a394 = mad(w718, up, a394);
+                        a394 += w724;
                     }
                     a388 = mad(w724, pc.z, a388);
                     a389 = mad(w724, pc.y, a389);
@@ -395,175 +541,159 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         float n901 = lm2(ownScale, lm1(a385, iw387));
         float n902 = lm2(ownScale, lm1(a386, iw387));
         float n900 = lm2(ownScale, lm1(a384, iw387));
-        nbr[0] = float3(n901, n902, n900); // only read when pos387
+        nbr[0] = float4(n901, n902, n900, 0.0f); // only read when pos387
         historyKey = lm1(a392, 1.0f / a391); // only read when pos391
         uint flags = rec.z >> 24;
         bool compareKey = pos391 && (flags & 3u) != 1u && (flags & 7u) != 2u;
         historyMask = (compareKey ? 1u : 0u) | (pos387 ? 2u : 0u);
     }
     else
-        nbr[gi] = own;
-    GroupMemoryBarrierWithGroupSync();
+        nbr[gi] = float4(own, 0.0f);
 
     // Second walk: the (2r+1)^2 cells around the probe's cell. Lists of the other
     // cells contribute their first entry only.
     float s968 = t908 == 0u ? 0.0625f : 0.5f;
-    float2 tsz = grid.Load<float2>(1812u + ((shifts & 3u) << 2));
-    float sW = s968 * W;
-    float sH = s968 * H;
+    Tile self;
+    self.m0 = m0;
+    self.m1 = m1;
+    self.m2 = m2;
+    self.at = float3(wpx, wpy, wpz);
+    self.scale = scale;
+    self.ndc = float2(ndcX0, ndcY0);
+    self.size = float2(s968 * W, s968 * H);
+    self.depth = depth;
+    self.inverse = iz;
     // Only thread zero writes tileState/tilePack/tileCount. The seven summary
-    // moments never feed radiance, A1 or a wave vote. Keep their list order
-    // on that thread and spare the other wave the RGBE lookup and decode.
-    bool ownFirst = gi == 0u && (rec.x & (1u << 26)) != 0u;
+    // moments never feed radiance, A1 or a wave vote. They are summed in list
+    // order behind the walk, so that no lane holds them across it.
+    bool ownFirst = (rec.x & (1u << 26)) != 0u;
     uint centerLimit = (rec.x >> 31) != 0u ? listLimit : 0u;
-    float A0 = 0.0f, A1 = 1.0f, A2 = 0.0f, A3 = 0.0f, A4 = 0.0f, A5 = 0.0f, A6 = 0.0f, A7 = 0.0f;
-    float B = oB, G = oG, R = oR, R2 = oR * oR, B2 = oB * oB, G2 = oG * oG;
-    float Bw = lm2(oB, oW);
-    float Gw = lm2(oG, oW), Rw = lm2(oR, oW), Wsum = oW;
+    uint cells = r == 1 ? 9u : 25u;
+    if (gi == 0u)
+        walk = self;
+    if (gi < ENTRIES && (gi < cells || gi - cells + 1u < centerLimit))
+    {
+        // Exact thirds and fifths of the numbers below 9 and 25.
+        uint column = r == 1 ? (gi * 11u) >> 5 : (gi * 13u) >> 6;
+        int xo = gi < cells ? int(column) - r : 0;
+        int yo = gi < cells ? int(gi - column * (r == 1 ? 3u : 5u)) - r : 0;
+        uint k = gi < cells ? 0u : gi - cells + 1u;
+        int cx = xo + int(q1);
+        int cy = yo + int(q2);
+        uint idx = dims.x * uint(cy) + uint(cx) + cellStride * k;
+        // Reject apron cells before forming a raw load at a wrapped index.
+        bool inGrid = (cy | cx) >= 0 && uint(cx) < dims.x && uint(cy) < dims.y && count != 0;
+        uint3 e = 0;
+        [branch] if (inGrid) e = tiles.Load3(min(idx * 12u, tlim) + tsh);
+        Entry o = (Entry)0;
+        o.q0.x = -1.0f;
+        float4 sum = 0.0f;
+        // An entry: a cell inside the grid with a list, not its end marker.
+        [branch] if (inGrid && !(asfloat(e.y) < 0.0f))
+        {
+            o = describe(self, e, idx);
+            [branch] if (k == 0u && ownFirst && ((e.x >> 26) & 1u) == 1u)
+            {
+                uint rgbe = asuint(tileRgbe[min(idx, 134217727u)].x);
+                float ex2 = rgbeScale(rgbe);
+                float cg = float((rgbe >> 9) & 511u) * ex2;
+                float cb2 = float((rgbe >> 18) & 511u) * ex2;
+                float cr = float(rgbe & 511u) * ex2;
+                float eG = lm2(expo.x, cg);
+                float eR = lm2(cr, expo.x);
+                float eB = lm2(expo.x, cb2);
+                float iw = 1.0f / mad(mad(LUM_B, eB, mad(LUM_R, eR, LUM_G * eG)), lum, 1.0f);
+                float facing = saturate(mad(fz, o.q2.w, mad(o.q3.x, fy, o.q2.z * fx)));
+                o.q3.y = facing;
+                sum = float4(facing == 0.0f ? 0.0f : o.q0.y * facing, lm2(eR, iw), lm2(eG, iw), lm2(eB, iw));
+            }
+        }
+        entry[gi * 4u] = o.q0;
+        entry[gi * 4u + 1u] = o.q1;
+        entry[gi * 4u + 2u] = o.q2;
+        entry[gi * 4u + 3u] = o.q3;
+        if (gi < 25u)
+            entrySum[gi] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float2 tsz = grid.Load<float2>(1812u + ((shifts & 3u) << 2));
+    Sums s;
+    s.A1 = 1.0f;
+    s.B = oB;
+    s.G = oG;
+    s.R = oR;
+    s.R2 = oR * oR;
+    s.B2 = oB * oB;
+    s.G2 = oG * oG;
+    s.Bw = lm2(oB, oW);
+    s.Gw = lm2(oG, oW);
+    s.Rw = lm2(oR, oW);
+    s.Wsum = oW;
     // The second walk treats negative counts as unsigned list lengths.
     {
-        int xo = -r, yo = -r;
-        uint k = 0u;
-        [loop]
-        for (;;)
+        float3 dir = float3(dirX, dirY, dirZ);
+        uint last = count == 0 ? 0u : cells - 1u;
+        uint center = cells >> 1;
+        uint cell = 0u, k = 0u;
+        // The list of the center ends within the group's share, or may go on behind it.
+        [branch] if (centerLimit <= ENTRIES - cells + 1u || entry[ENTRIES * 4u - 4u].x < 0.0f)
         {
-            int cx = xo + int(q1);
-            int cy = yo + int(q2);
-            uint idx = dims.x * uint(cy) + uint(cx) + cellStride * k;
-            // Reject apron cells before forming a raw load at a wrapped index.
-            bool inGrid = (cy | cx) >= 0 && uint(cx) < dims.x && uint(cy) < dims.y && count != 0;
-            uint3 e = 0;
-            [branch] if (inGrid) e = tiles.Load3(min(idx * 12u, tlim) + tsh);
-            float ey = asfloat(e.y);
-            // An entry: a cell inside the grid with a list, not its end marker.
-            bool live = inGrid && !(ey < 0.0f);
-            if (live)
+            [loop]
+            for (;;)
             {
-                float hx1 = 0.5f + float(e.x & 8191u);
-                float hy1 = 0.5f + float((e.x >> 13) & 8191u);
-                float t1181 = sW * mad(hx1, scale.x, -ndcX0);
-                float t1186 = sH * mad(hy1, scale.y, -ndcY0);
-                float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
-                float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
-                float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
-                float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
-                float ew = e1 * er;
-                float ex = e0 * er;
-                float ez = e2 * er;
-                float d1139 = abs(ey - depth);
-                float t1139 = iz == 0.0f ? 0.0f : d1139 * iz;
-                float t1145 = saturate(mad(t1139, -4.0f, 1.0f));
-                float t1192 = lm1(t1145, 1.0f / mad(t1181, t1181, mad(t1186, t1186, 1.0f)));
-                [branch] if (k == 0u && ownFirst && ((e.x >> 26) & 1u) == 1u)
+                uint slot = (k == 0u ? cell : cells + k - 1u) * 4u;
+                Entry e;
+                e.q0 = entry[slot];
+                e.q3 = entry[slot + 3u];
+                bool live = e.q0.x >= 0.0f;
+                if (live && asuint(e.q3.w) != tile)
                 {
-                    uint rgbe = asuint(tileRgbe[min(idx, 134217727u)].x);
-                    float ex2 = rgbeScale(rgbe);
-                    float cg = float((rgbe >> 9) & 511u) * ex2;
-                    float cb2 = float((rgbe >> 18) & 511u) * ex2;
-                    float cr = float(rgbe & 511u) * ex2;
-                    float eG = lm2(expo.x, cg);
-                    float eR = lm2(cr, expo.x);
-                    float eB = lm2(expo.x, cb2);
-                    float t1244 = saturate(mad(fz, ez, mad(ew, fy, ex * fx)));
-                    float iw = 1.0f / mad(mad(LUM_B, eB, mad(LUM_R, eR, LUM_G * eG)), lum, 1.0f);
-                    float w1249 = t1244 == 0.0f ? 0.0f : t1192 * t1244;
-                    A0 = mad(t1192, t1244, A0);
-                    // Consume each normalized channel before computing the next.
-                    float nR = lm2(eR, iw);
-                    A3 = mad(w1249, nR, A3);
-                    A6 = mad(w1249, nR * nR, A6);
-                    float nG = lm2(eG, iw);
-                    A4 = mad(nG, w1249, A4);
-                    A7 = mad(w1249, nG * nG, A7);
-                    float nB = lm2(eB, iw);
-                    A2 = mad(nB, w1249, A2);
-                    A5 = mad(w1249, nB * nB, A5);
+                    e.q1 = entry[slot + 1u];
+                    e.q2 = entry[slot + 2u];
+                    gather(s, e, dir, ownHit, expo.x, lum, tsz);
                 }
-                if (idx != tile)
-                {
-                    float esg = ez >= 0.0f ? 1.0f : -1.0f;
-                    float ra2 = 1.0f / mad(e2, er, esg);
-                    float t1119 = ex * ra2;
-                    float t1124 = ew * t1119;
-                    float t1126 = mad(t1119, ex, -esg);
-                    float t1127 = t1124 * esg;
-                    float t1130 = ew * ra2;
-                    float t1131 = ew * esg;
-                    float t1134 = mad(t1130, t1131, -1.0f);
-                    float t1295 = lm1(dirX, t1134);
-                    float t1298 = lm1(dirX, t1124);
-                    float t1301 = lm1(dirX, ew);
-                    float ux = mad(t1131, dirZ, mad(t1127, dirY, t1295));
-                    float uy = mad(ex, dirZ, mad(t1126, dirY, t1298));
-                    float uz = mad(ez, dirZ, mad(ex, dirY, t1301));
-                    float ou1, ov1;
-                    octa(ux, uy, uz, ou1, ov1);
-                    float tyb = float((idx >> 5) & 134217720u);
-                    float u1 = mad(ou1, 4.0f, 4.0f);
-                    float v1 = mad(ov1, 4.0f, 4.0f);
-                    float txb = float((idx << 3) & 2040u);
-                    float3 smpc = radiance.SampleLevel(smp, float2(tsz.x * (min(max(u1, 0.5f), 7.5f) + txb),
-                                                                  tsz.y * (min(max(v1, 0.5f), 7.5f) + tyb)), 0.0f).xyz;
-                    // Issue the conditional hit load before consuming the radiance sample.
-                    float wu = 0.0f < uz ? t1145 : 0.0f;
-                    float t1457 = 0.0f;
-                    // Zero depth weight makes t1192 +0. Saturate maps NaN
-                    // to zero, so lm1(occ, +0) is +0 for every possible hit.
-                    [branch]
-                    if (wu != 0.0f)
-                    {
-                        float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
-                                                                ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
-                        float vX = mad(scale.x * hx1, 2.0f, -1.0f);
-                        float vY = mad(scale.y * hy1, -2.0f, 1.0f);
-                        float3 r0 = tileBasis[0];
-                        float epx = lm2(ey, mad(r0.x, vX, mad(r0.y, vY, r0.z)));
-                        float3 r1 = tileBasis[1];
-                        float epy = lm2(ey, mad(r1.x, vX, mad(r1.y, vY, r1.z)));
-                        float3 r2 = tileBasis[2];
-                        float epz = lm2(ey, mad(r2.x, vX, mad(r2.y, vY, r2.z)));
-                        float hx2 = mad(hd, dirY, epy - wpy);
-                        float hy2 = mad(hd, dirX, epx - wpx);
-                        float hz2 = mad(hd, dirZ, epz - wpz);
-                        float hr = rsqrt(mad(hz2, hz2, mad(hy2, hy2, hx2 * hx2)));
-                        float gx = lm2(hx2, hr);
-                        float gy = lm2(hy2, hr);
-                        float gz = lm2(hz2, hr);
-                        float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
-                        float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
-                        t1457 = select(occ == 0.0f, 0.0f, occ * t1192);
-                    }
-                    float sG = lm2(expo.x, smpc.y);
-                    float sR = lm2(expo.x, smpc.x);
-                    float sB = lm2(expo.x, smpc.z);
-                    float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
-                    float t1462 = lm2(t1457, iw);
-                    // t1145 is saturated (NaN becomes zero). Multiplication by
-                    // the hemisphere's 0/1 mask is exact, and A1 starts at one.
-                    A1 += wu;
-                    Wsum = mad(t1457, iw, Wsum);
-                    Rw = mad(t1462, sR, Rw);
-                    Gw = mad(t1462, sG, Gw);
-                    Bw = mad(t1462, sB, Bw);
-                    G = mad(wu, sG, G);
-                    R = mad(wu, sR, R);
-                    B = mad(wu, sB, B);
-                    B2 = mad(sB * sB, wu, B2);
-                    R2 = mad(sR * sR, wu, R2);
-                    G2 = mad(sG * sG, wu, G2);
-                }
+                // Only the center can extend its list, so the last cell always ends the walk.
+                bool more = live & (cell == center) & (k + 1u < centerLimit);
+                if (cell == last)
+                    break;
+                cell += more ? 0u : 1u;
+                k = more ? k + 1u : 0u;
             }
-            // All predicates are side-effect free. Reuse the increment for k below.
-            bool more = live & ((yo | xo) == 0) & (k + 1u < centerLimit);
-            // Only the center can extend its list, so the last row always advances.
-            if ((xo == r && yo == r) || count == 0)
-                break;
-            bool nextColumn = yo == r;
-            xo += nextColumn ? 1 : 0;
-            yo = nextColumn ? -r : (more ? yo : yo + 1);
-            k = more ? k + 1u : 0u;
+        }
+        else
+        {
+            [loop]
+            for (;;)
+            {
+                Entry e;
+                e.q0 = entry[cell * 4u];
+                e.q1 = entry[cell * 4u + 1u];
+                e.q2 = entry[cell * 4u + 2u];
+                e.q3 = entry[cell * 4u + 3u];
+                bool live = e.q0.x >= 0.0f;
+                if (k != 0u)
+                {
+                    // Every lane describes the others itself, from what the group
+                    // holds: nothing of this path stays in the registers of the one above.
+                    uint2 size = grid.Load2(1796u + ((shifts & 3u) << 2));
+                    uint idx = asuint(e.q3.w) + size.x * size.y * k;
+                    uint3 other = tiles.Load3(min(idx * 12u, tlim) + tsh);
+                    live = !(asfloat(other.y) < 0.0f);
+                    e = describe(walk, other, idx);
+                }
+                if (live && asuint(e.q3.w) != tile)
+                    gather(s, e, dir, ownHit, expo.x, lum, tsz);
+                bool more = live & (cell == center) & (k + 1u < centerLimit);
+                if (cell == last)
+                    break;
+                cell += more ? 0u : 1u;
+                k = more ? k + 1u : 0u;
+            }
         }
     }
+    float A1 = s.A1, B = s.B, G = s.G, R = s.R, R2 = s.R2, B2 = s.B2, G2 = s.G2;
+    float Bw = s.Bw, Gw = s.Gw, Rw = s.Rw, Wsum = s.Wsum;
 
     bool posW = 0.0f < Wsum;
     float invW = 1.0f / Wsum;
@@ -595,7 +725,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             // Recover the 8x8 lane coordinates from the flattened index
             // here instead of carrying them through both walks.
             uint xStart = (gi & 7u) - 1u, yStart = (gi >> 3) - 1u;
-            [loop]
+            [unroll]
             for (uint shift = 0u; shift < 18u; shift += 2u)
             {
                 // Packed two-bit coordinates in the original column order.
@@ -603,7 +733,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 uint qy = yStart + ((0x24924u >> shift) & 3u);
                 if (qx < 8u && qy < 8u && (qx | qy) != 0u)
                 {
-                    float3 c = nbr[qy * 8u + qx];
+                    float3 c = nbr[qy * 8u + qx].xyz;
                     n1776 = 1.0f + n1776;
                     float pR = lm2(expo.x, c.x);
                     float pG = lm2(expo.x, c.y);
@@ -669,6 +799,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             g2133 = 1.0f < fB ? fB2 : fB;
         }
     }
+    // Seven moments of the first entries for the tile's summary, a lane for each:
+    // weight, then red, green and blue with their squares. Each is one chain of sums
+    // in the order of the walk. The first takes the unrounded product.
+    if (gi < 7u)
+    {
+        float sum = 0.0f;
+        [branch] if (ownFirst)
+        {
+            uint channel = (gi + 1u) >> 1;
+            [loop]
+            for (uint n = 0u; n < cells; ++n)
+            {
+                float v = entrySum[n][channel];
+                if (gi == 0u)
+                    sum = mad(entry[n * 4u].y, entry[n * 4u + 3u].y, sum);
+                else
+                    sum = mad(entrySum[n].x, (gi & 1u) != 0u ? v : v * v, sum);
+            }
+        }
+        moment[gi] = sum;
+    }
     // The only earlier return is tile-uniform. All 64 lanes reach both barriers.
     uint waveClamped = WaveActiveCountBits(clamped);
     float expoY = expo.y;
@@ -703,6 +854,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         return;
 
     // Lane 0: the tile's summary.
+    float A0 = moment[0], A3 = moment[1], A6 = moment[2], A4 = moment[3], A7 = moment[4], A2 = moment[5], A5 = moment[6];
     uint hits = waveClamped + otherClamped;
     float t2256 = 0.0f;
     if (hits != 0u)
@@ -730,7 +882,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float oR2 = g1621, oG2 = g1624, oB2 = g1622;
     if ((flags & 2u) != 0u)
     {
-        float3 rgb = nbr[0];
+        float3 rgb = nbr[0].xyz;
         float tl = mad(LUM_B, rgb.z, mad(LUM_R, rgb.x, LUM_G * rgb.y));
         float lg = log2(1.0f - t2256);
         float vA7 = lm1(A7, invA0);

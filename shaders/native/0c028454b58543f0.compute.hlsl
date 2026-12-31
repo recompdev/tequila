@@ -73,8 +73,8 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
     const uint shifts = c[1].z, fs = (shifts & 3) << 2, vs = shifts & 12;
     const uint3 info = layout[0].xyz;
     const uint index = p.x + p.y * (info.z << 4);
+    // The barrier for these stands right before the atomics. The wait overlaps the reads.
     if (tid == 0) { tileFlags = 0; tileMax = 0; }
-    GroupMemoryBarrierWithGroupSync();
 
     if (index < 25) {
         dispatches.Store3((index << 5) + ((shifts >> 22) & 12), uint3(0, 1, 1));
@@ -88,7 +88,11 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         blocks.Store(at + 96, 0);
     }
 
+    // The candidate goes out with the depth. Behind the flags it would wait on its own.
+    const bool merging = (features[14].y & 1) != 0;
     float value = depth[p].x;
+    float z = 0;
+    [branch] if (merging) z = candidate[p].x;
     clear0[p] = 0;
     clear1[p] = asfloat((info.x & 65536) != 0 ? 255u : 0u);
     uint vote = 0;
@@ -99,8 +103,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
     }
 
     float accepted = 0;
-    if ((features[14].y & 1) != 0) {
-        const float z = candidate[p].x;
+    if (merging) {
         if (z != 0 && z > value) {
             const uint2 last = frame.Load2(fs + 900) - 1;
             if ((excluded[min(uint2(p.x, p.y >> 4), last)].x & (1u << local.y)) == 0) {
@@ -114,20 +117,23 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         }
     }
 
+    merged[p] = value;
+
     // Only the OR and max(0, accepted depths) survive the four wave-pair
     // reductions. Accepted depths passed an ordered comparison, so after
     // clamping to zero their bit patterns have unsigned numerical order.
     const uint waveFlags = WaveActiveBitOr(vote);
     const float waveMax = max(0.0f, WaveActiveMax(accepted));
+    GroupMemoryBarrierWithGroupSync();
     if (WaveIsFirstLane()) {
         InterlockedOr(tileFlags, waveFlags);
         if ((waveFlags & 2) != 0) InterlockedMax(tileMax, asuint(waveMax));
     }
-    AllMemoryBarrierWithGroupSync();
+    // Only the shared words are read back. No UAV is, so none has to be waited for.
+    GroupMemoryBarrierWithGroupSync();
     if (tid == 0) {
         const uint at = group.x + info.z * group.y + (info.y << 1);
         const uint quantized = uint(ceil(65535.0f * asfloat(tileMax)));
         tiles[min(at, 134217727u)] = asfloat((tileFlags << 16) | (quantized & 65535));
     }
-    merged[p] = value;
 }

@@ -97,6 +97,34 @@ impl Sheet {
         }
     }
 
+    /// Columns that stand on the row before `low`, one beside the other from `x0` to before `x1`: as high as `high` says, none higher than the box.
+    /// (Windows is waited for once, and not for each of them as with [`Self::fill`].)
+    pub(super) fn columns(&mut self, [x0, x1]: [u32; 2], low: u32, colour: Colour, high: impl Fn(u32) -> u32) {
+        let [w, h] = self.size;
+        let texels = self.canvas.texels();
+        for x in x0..x1.min(w) {
+            for y in low.saturating_sub(high(x - x0))..low.min(h) {
+                texels[(y * w + x) as usize] = texel(colour);
+            }
+        }
+    }
+
+    /// Only the ground, with the line on either side: what any row between the first and the last lies on.
+    pub(super) fn blank(&mut self, line: u32) {
+        let row = plain(self.size[0], line);
+        self.canvas.texels().chunks_exact_mut(row.len()).for_each(|to| to.copy_from_slice(&row));
+    }
+
+    /// Adds the rows from `from` on, as many as `high`, to `out`, as [`Self::texels`] has them. False: something lies above or below them on what was
+    /// [`Self::blank`], and they are not all there is.
+    pub(super) fn strip(&mut self, from: u32, high: u32, line: u32, ground: f32, out: &mut Vec<u32>) -> bool {
+        let (row, w) = (plain(self.size[0], line), self.size[0] as usize);
+        let (above, rest) = self.canvas.texels().split_at(from as usize * w);
+        let (rows, below) = rest.split_at(high as usize * w);
+        out.extend(rows.iter().map(laid(ground)));
+        above.chunks_exact(w).chain(below.chunks_exact(w)).all(|of| of.iter().zip(&row).all(|(&t, &p)| t & 0xff_ffff == p))
+    }
+
     /// The box's ground, a line around it, and the coloured bar along its top.
     pub(super) fn ground(&mut self, line: u32, bar: u32) {
         let [w, h] = self.size;
@@ -172,12 +200,22 @@ impl Sheet {
 
     /// The box as [`super::Pane`] has it: all of it covers, but for its ground, which does so much (0 to 1).
     pub(super) fn texels(&mut self, ground: f32) -> Vec<u32> {
-        let covers = (ground.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let part = |shift: u32, c: u8| (u32::from(c) * covers + 127) / 255 << shift;
-        let [r, g, b] = theme::BG;
-        let (plain, laid) = (texel(theme::BG), covers << 24 | part(16, r) | part(8, g) | part(0, b));
-        self.canvas.texels().iter().map(|&t| if t & 0xff_ffff == plain { laid } else { t | 0xff00_0000 }).collect()
+        self.canvas.texels().iter().map(laid(ground)).collect()
     }
+}
+
+/// A texel of a canvas as [`Sheet::texels`] has it.
+fn laid(ground: f32) -> impl Fn(&u32) -> u32 {
+    let covers = (ground.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let part = |shift: u32, c: u8| (u32::from(c) * covers + 127) / 255 << shift;
+    let [r, g, b] = theme::BG;
+    let (plain, laid) = (texel(theme::BG), covers << 24 | part(16, r) | part(8, g) | part(0, b));
+    move |&t| if t & 0xff_ffff == plain { laid } else { t | 0xff00_0000 }
+}
+
+/// A row of a box with nothing on it.
+fn plain(wide: u32, line: u32) -> Vec<u32> {
+    (0..wide).map(|x| texel(if x < line || x >= wide.saturating_sub(line) { theme::BORDER } else { theme::BG })).collect()
 }
 
 /// How wide a text is in the letters chosen now.

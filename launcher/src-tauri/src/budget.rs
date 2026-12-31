@@ -26,9 +26,11 @@ const VRAM_MODEL: &str = r#"{
   "kept_divisor": 24, "kept_min": 128, "kept_max": 512, "kept_percent": 85
 }"#;
 
-pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values) -> i64 {
+/// `in_file`: the Resolution chosen in the game's menu (`settings::chosen_resolution`), which `values` leaves out.
+pub(crate) fn estimate(hw: &Hardware, config: &Config, values: &Values, in_file: Option<&str>) -> i64 {
     let opt = &config.launch;
-    let output = crate::hardware::output_size(opt, hw.display_width.zip(hw.display_height));
+    let display = crate::hardware::launch_display(opt, hw.display_width.zip(hw.display_height), &hw.monitors);
+    let output = crate::hardware::output_size(opt, display, in_file);
     let mut s = Settings::from_choices(&opt.console, &output, |key| {
         values.get(key).cloned().unwrap_or_else(|| "default".into())
     });
@@ -244,7 +246,8 @@ impl Model {
             } else {
                 &s.upscaler_mode
             };
-            self.scales.get(mode).copied()
+            // (A render scale of the launcher's slider is a number.)
+            self.scales.get(mode).copied().or_else(|| crate::settings::custom_scale(mode).map(|scale| [scale, 1.0]))
         } else {
             s.scaling_mode.split_once('/').and_then(|(a, b)| {
                 let a = a.parse::<f64>().ok()?;
@@ -311,12 +314,7 @@ impl Model {
                 };
         }
         if nvidia && enabled && matches!(s.neural_rendering.as_str(), "on" | crate::settings::NR_FORCE) && !cfg!(target_os = "linux") {
-            let nr = match s.neural_rendering_scale.as_str() {
-                "25%" => 0.25,
-                "50%" => 0.5,
-                "75%" => 0.75,
-                _ => 1.0,
-            };
+            let nr = neural_part(&s.neural_rendering_scale);
             c.neural = self.neural_base
                 + (self.neural_rate * (out / (self.output_pixels / 1e6)) * nr * nr).round() as i64;
         }
@@ -346,6 +344,15 @@ impl Model {
         }
         c
     }
+}
+
+/// The part of each side Neural Rendering works at, as the game reads it: 75% or 0.75, and its default (70%) for anything but 25% to 100% in steps of 5%.
+fn neural_part(scale: &str) -> f64 {
+    let percent = match scale.strip_suffix('%') {
+        Some(n) => n.trim().parse::<f64>().ok(),
+        None => scale.trim().parse::<f64>().ok().map(|part| (part * 100.0).round()),
+    };
+    percent.filter(|n| (25.0..=100.0).contains(n) && n % 5.0 == 0.0).map_or(0.7, |n| n / 100.0)
 }
 
 #[cfg(test)]
@@ -444,6 +451,24 @@ mod tests {
         assert_eq!(cost, m.costs(&fsr, 8192, adapter(false)).fg);
         assert_eq!(cost, m.fg[0] + m.alternate_generator);
         assert_eq!(m.costs(&settings, 8192, adapter(true)).fg, m.fg[2]);
+    }
+
+    #[test]
+    fn neural_rendering_costs_what_its_resolution_takes() {
+        let parts = ["25%", "60%", "100%", "default", "", "7%", "62%", "400%", "0.55", "1"].map(neural_part);
+        assert_eq!(parts, [0.25, 0.6, 1.0, 0.7, 0.7, 0.7, 0.7, 0.7, 0.55, 1.0]);
+        let m = model();
+        let cost = |scale: &str| {
+            let s = Settings {
+                upscaler: "dlss".into(),
+                resolution: "3840x2160".into(),
+                neural_rendering: "on".into(),
+                neural_rendering_scale: scale.into(),
+                ..Settings::default()
+            };
+            m.costs(&s, 24576, adapter(true)).neural
+        };
+        assert!(cost("50%") < cost("60%") && cost("60%") < cost("default") && cost("default") < cost("75%"));
     }
 
     #[test]

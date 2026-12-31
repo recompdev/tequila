@@ -553,6 +553,7 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
 unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
     /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
     const PAUSES: u32 = 8;
+    crate::render::busy::here(crate::render::busy::Role::Jobs);
     if look.micros == 0 {
         return 0;
     }

@@ -1,3 +1,6 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I native/crates/tequila-pc/shaders/pt -Fo pt_gi_bounce.dxil native/crates/tequila-pc/shaders/pt/pt_gi_contact.hlsl
+// (dxcompiler 1.8.2502.11 gives the tracked bytes.)
+
 #define PT_SHARED_SUN_HELPER
 #include "pt_common.hlsli"
 #include "pt_contact_filter.hlsli"
@@ -48,6 +51,26 @@ static const uint STAT_SUN_LIT = 12u;
 static const uint STAT_STOCK_LUMA = 13u;
 static const uint STAT_FINAL_LUMA = 14u;
 
+// What the rays of a pixel, eight at most, add to the counts above. It stays in two registers while
+// they are traced: four bits for what a ray adds one to, eight for its probes. An array that is
+// indexed while the shader runs would go to memory instead.
+static const uint ONE_HIT          = 1u;
+static const uint ONE_POSITIONS    = 1u << 4u;
+static const uint ONE_NO_POSITIONS = 1u << 8u;
+static const uint ONE_CACHE_LIT    = 1u << 12u;
+static const uint ONE_OUTSIDE      = 1u << 16u;
+static const uint ONE_UNLIT        = 1u << 20u;
+static const uint ONE_ALBEDO       = 1u << 24u;
+static const uint ONE_FIREFLY      = 1u << 28u;
+// The second register.
+static const uint ONE_TESTED       = 1u;
+static const uint ONE_HIDDEN       = 1u << 8u;
+static const uint ONE_SUN_LIT      = 1u << 16u;
+
+void Count(uint at, uint found) {
+    if (found != 0u) stats.InterlockedAdd(4u * at, found);
+}
+
 // Each conversion must be valid independently. Two bad signs can otherwise
 // cancel in the product, and an invalid sample would still replace stock GI.
 float Exposure(uint at) {
@@ -64,7 +87,7 @@ uint LumaSteps(float luma) { return uint(min(max(luma, 0.0), LUMA_MOST) * LUMA_S
 bool NearestOpaque(RaytracingAccelerationStructure scene, RayDesc ray, out Struck struck) {
     RayQuery<STRIKE_RAY> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, DIFFUSE_MASK, ray);
-    while (query.Proceed()) {}
+    query.Proceed(); // Nothing it could stop at: only opaque triangles are left.
     struck = (Struck)0;
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return false;
     struck.t = query.CommittedRayT();
@@ -85,7 +108,7 @@ bool Strikes(float3 origin, float3 dir, float reach, out Struck struck) {
     return hit;
 }
 
-float3 HitAlbedo(float3 at, inout uint counts[STAT_WORDS]) {
+float3 HitAlbedo(float3 at, inout uint2 counts) {
     float3 yz = cross(ray_y, ray_z);
     float inv_volume = 1.0 / dot(ray_x, yz);
     float z = dot(at, cross(ray_x, ray_y)) * inv_volume;
@@ -95,7 +118,7 @@ float3 HitAlbedo(float3 at, inout uint counts[STAT_WORDS]) {
     if (!all(pixel >= 0.0) || !all(pixel < float2(size))) return bounce_albedo;
     float depth = DepthAt(int2(pixel));
     if (IsSky(depth) || !(abs(LinearZ(depth) - z) <= max(0.1, 0.01 * z))) return bounce_albedo;
-    counts[STAT_SCREEN_ALBEDO] += 1u;
+    counts.x += ONE_ALBEDO;
     return saturate(in_albedo.Load(int3(pixel, 0)).rgb);
 }
 
@@ -120,17 +143,17 @@ float3 LiveSunColor() {
     );
 }
 
-float3 SunAt(float3 from, float3 normal, float3 live_sun, inout uint counts[STAT_WORDS]) {
+float3 SunAt(float3 from, float3 normal, float3 live_sun, inout uint2 counts) {
     float facing = dot(normal, to_sun);
     if (!any(live_sun > 0.0) || !(facing > 0.0) || !SeesSun(from)) return 0.0;
     bool air_valid = false;
     float3 air = PtSampleSunAir(sun_air, linear_clamp, air_valid);
     if (!air_valid) return 0.0;
-    counts[STAT_SUN_LIT] += 1u;
+    counts.y += ONE_SUN_LIT;
     return live_sun * air * facing;
 }
 
-bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout uint counts[STAT_WORDS], out float3 light) {
+bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout uint2 counts, out float3 light) {
     light = 0.0;
     float3 at = origin + dir * struck.t;
     float3 normal = -dir;
@@ -140,21 +163,24 @@ bool Bounced(float3 origin, float3 dir, Struck struck, float3 live_sun, inout ui
     } else {
         if (Has(NEAR_POSITIONS)) exact = HitNormal(rt_near, struck, dir, normal);
     }
-    counts[exact ? STAT_POSITIONS : STAT_NO_POSITIONS] += 1u;
+    counts.x += exact ? ONE_POSITIONS : ONE_NO_POSITIONS;
     float3 irradiance;
     float3 lookup = at + normal * max(0.05, 0.0018 * length(at));
-    uint found = IcSample(lookup, normal, counts[STAT_PROBES_TESTED], counts[STAT_PROBES_HIDDEN], irradiance);
-    counts[found == IC_LIT ? STAT_CACHE_LIT : found == IC_OUTSIDE ? STAT_CACHE_OUTSIDE : STAT_CACHE_UNLIT] += 1u;
+    uint tested = 0u;
+    uint hidden = 0u;
+    uint found = IcSample(lookup, normal, tested, hidden, irradiance);
+    counts.y += tested * ONE_TESTED + hidden * ONE_HIDDEN;
+    counts.x += found == IC_LIT ? ONE_CACHE_LIT : found == IC_OUTSIDE ? ONE_OUTSIDE : ONE_UNLIT;
     if (found != IC_LIT) return false;
     float3 shaded = Exposure(SHADED_FROM_CACHE) * irradiance + SunAt(lookup, normal, live_sun, counts);
     light = Exposure(STOCK_FROM_SHADED) * shaded * HitAlbedo(at, counts) * (2.0 / TWO_PI);
     return PtFinite3(light);
 }
 
-float3 ClampFirefly(float3 light, float limit, inout uint counts[STAT_WORDS]) {
+float3 ClampFirefly(float3 light, float limit, inout uint2 counts) {
     float most = Max3(light);
     if (!(most > limit)) return light;
-    counts[STAT_FIREFLY] += 1u;
+    counts.x += ONE_FIREFLY;
     return light * (limit / most);
 }
 
@@ -166,8 +192,25 @@ float3 KeepsLuma(float3 light, float3 stock) {
     return missing > 0.0 && stock_luma > 1e-6 ? safe_light + safe_stock * (missing / stock_luma) : safe_light;
 }
 
+// SobolSecondReversed of pt_common.hlsli without its loop over the bits of the index, which for a
+// steady sequence grows with the frame's. Bit k of the index adds the polynomial (x + 1)^k, so all
+// together are the index with x + 1 put in for x.
+uint SobolSecond(uint index) {
+    index ^= index >> 16u;
+    index ^= (index >> 8u) & 0x00FF00FFu;
+    index ^= (index >> 4u) & 0x0F0F0F0Fu;
+    index ^= (index >> 2u) & 0x33333333u;
+    return index ^ ((index >> 1u) & 0x55555555u);
+}
+
+// BlockSample
+float2 RaySample(BlockSequence s, uint i) {
+    uint index = s.first + i;
+    return float2(ToUnit(OwenScramble(index, s.seeds.x)), ToUnit(OwenScramble(SobolSecond(index), s.seeds.y)));
+}
+
 float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, out float reference,
-                     inout uint counts[STAT_WORDS]) {
+                     inout uint2 counts) {
     surface = 0.0;
     reference = 0.0;
     const float4 unchanged = float4(0.0, 0.0, 0.0, 1.0);
@@ -208,13 +251,13 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     float replaced = 0.0;
     float3 light = 0.0;
     for (uint i = 0u; i < samples; ++i) {
-        float3 dir = CosineHemisphere(Ns, t, bt, BlockSample(sequence, i));
+        float3 dir = CosineHemisphere(Ns, t, bt, RaySample(sequence, i));
         Struck struck;
         if (!(dot(dir, Ng) > 0.0) || !Strikes(origin, dir, reach, struck)) {
             open += 1.0;
             continue;
         }
-        counts[STAT_HIT] += 1u;
+        counts.x += ONE_HIT;
         open += smoothstep(NEAREST_STRIKE, gi_radius, struck.t);
         float share = saturate(bounce * (1.0 - smoothstep(NEAREST_STRIKE, gi_bounce_radius, struck.t)));
         float3 bounced;
@@ -224,8 +267,6 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
     }
     float per_sample = 1.0 / float(samples);
     float contact = max(lerp(1.0, MultiBounce(open * per_sample, bounce_albedo), strength), CONTACT_FLOOR);
-    counts[STAT_MISS] = samples - counts[STAT_HIT];
-    counts[STAT_TOTAL] = samples;
     return float4(light * (per_sample / max(reference, 1e-8)), contact * (1.0 - replaced * per_sample));
 }
 
@@ -233,26 +274,41 @@ float4 ContactBounce(uint2 px, float depth, float3 stock, out float4 surface, ou
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint2 px = id.xy;
-    uint counts[STAT_WORDS] = (uint[STAT_WORDS])0;
-    float4 stock = 0.0;
+    uint2 counts = 0u;
     float4 surface = 0.0;
     float reference = 0.0;
     float4 estimate = 0.0;
     if (all(px < size)) {
-        stock = in_stock.Load(int3(px, 0));
-        estimate = ContactBounce(px, DepthAt(px), stock.rgb, surface, reference, counts);
+        estimate = ContactBounce(px, DepthAt(px), in_stock.Load(int3(px, 0)).rgb, surface, reference, counts);
     }
     estimate = FilterContact(surface, estimate);
     if (any(px >= size)) return;
+    // Read again, so that the rays need not keep it.
+    float4 stock = in_stock.Load(int3(px, 0));
     float3 lit = stock.rgb * estimate.w + estimate.rgb * reference;
     if (surface.w > 0.0) lit = min(KeepsLuma(lit, stock.rgb), 65504.0);
     gi_out[px] = float4(lit, stock.a);
     if (surface.w > 0.0 && Counts(px)) {
+        uint samples = clamp(spp, 1u, 8u);
+        uint hits = counts.x & 15u;
+        Count(STAT_HIT, hits);
+        Count(STAT_MISS, samples - hits);
+        Count(STAT_TOTAL, samples);
+        Count(STAT_POSITIONS, (counts.x >> 4u) & 15u);
+        Count(STAT_NO_POSITIONS, (counts.x >> 8u) & 15u);
+        Count(STAT_CACHE_LIT, (counts.x >> 12u) & 15u);
+        Count(STAT_CACHE_OUTSIDE, (counts.x >> 16u) & 15u);
+        Count(STAT_CACHE_UNLIT, (counts.x >> 20u) & 15u);
+        Count(STAT_PROBES_HIDDEN, (counts.y >> 8u) & 255u);
+        Count(STAT_SCREEN_ALBEDO, (counts.x >> 24u) & 15u);
+        Count(STAT_FIREFLY, counts.x >> 28u);
+        Count(STAT_PROBES_TESTED, counts.y & 255u);
+        Count(STAT_SUN_LIT, counts.y >> 16u);
         float exposure = Has(IC_BOUND) ? Exposure(STOCK_FROM_SHADED) : 0.0;
         if (exposure > 0.0) {
-            counts[STAT_STOCK_LUMA] = LumaSteps(Luma(stock.rgb) / exposure);
-            counts[STAT_FINAL_LUMA] = LumaSteps(Luma(lit) / exposure);
+            Count(STAT_STOCK_LUMA, LumaSteps(Luma(stock.rgb) / exposure));
+            Count(STAT_FINAL_LUMA, LumaSteps(Luma(lit) / exposure));
         }
-        AddCounts(counts);
+        stats.InterlockedMax(4u * STAT_TICK, frame_index);
     }
 }

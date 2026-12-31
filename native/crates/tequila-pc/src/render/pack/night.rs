@@ -7,7 +7,7 @@ pub(super) const DXIL: &[u8] = include_bytes!("../../../shaders/programs/7c649c4
 
 // Match both the packed bindings and the exact program tested. Leave newer packs alone.
 const BINDINGS: &str = "63f8de29dd4aaf18430231d258b31b5c3ebdfe13ca7ee9a85355d8f248b1a782";
-const ORIGINAL: &str = "b45a16099ffc780334013b5ef969408787f6a26beb8b4322473ae7c21425f3aa";
+const ORIGINAL: &str = "55d5bef222dcdbe7be1c0fd7539712485269872b21295849cda88f7cc99daf2b";
 
 pub(super) fn compatible(bindings: &[u8], code: &[u8]) -> bool {
     blake3::hash(bindings).to_hex().as_str() == BINDINGS && blake3::hash(code).to_hex().as_str() == ORIGINAL
@@ -15,11 +15,11 @@ pub(super) fn compatible(bindings: &[u8], code: &[u8]) -> bool {
 
 /// `LARP_RDNA2_NIGHT_SHADOWS=0`: the pack's own runs, to compare.
 pub(super) fn enabled() -> bool {
-    enabled_for(card::radeon(), light::rays(), super::super::dlss_inputs::says("LARP_RDNA2_NIGHT_SHADOWS"))
+    enabled_for(card::shadow_gpu(), light::rays(), super::super::dlss_inputs::says("LARP_RDNA2_NIGHT_SHADOWS"))
 }
 
-fn enabled_for(radeon: Option<card::Radeon>, rays: bool, allowed: bool) -> bool {
-    radeon == Some(card::Radeon::Rdna2) && rays && allowed
+fn enabled_for(eligible: bool, rays: bool, allowed: bool) -> bool {
+    eligible && rays && allowed
 }
 
 pub(super) fn named(base: compiled::Name, enabled: bool) -> compiled::Name {
@@ -44,17 +44,15 @@ mod tests {
     }
 
     #[test]
-    fn night_program_honors_rdna2_rt_and_rollback_switch() {
+    fn night_program_honors_gpu_rt_and_rollback_switch() {
         use super::super::super::dlss_inputs::unless_off;
-        assert!(enabled_for(Some(card::Radeon::Rdna2), true, unless_off(None)));
-        assert!(enabled_for(Some(card::Radeon::Rdna2), true, unless_off(Some("1"))));
+        assert!(enabled_for(true, true, unless_off(None)));
+        assert!(enabled_for(true, true, unless_off(Some("1"))));
         for off in ["0", "off", "false", "no", " OFF "] {
-            assert!(!enabled_for(Some(card::Radeon::Rdna2), true, unless_off(Some(off))), "{off}");
+            assert!(!enabled_for(true, true, unless_off(Some(off))), "{off}");
         }
-        assert!(!enabled_for(Some(card::Radeon::Rdna2), false, true));
-        assert!(!enabled_for(Some(card::Radeon::Rdna3), true, true));
-        assert!(!enabled_for(Some(card::Radeon::Later), true, true));
-        assert!(!enabled_for(None, true, true));
+        assert!(!enabled_for(true, false, true));
+        assert!(!enabled_for(false, true, true));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! their own here, so those lines are not looked at.
 use std::path::Path;
 
-const TEXT: &str = "// GTA VI ultrawide options (LARP_ULTRAWIDE=1). Edit, save, then start the game again.
+const TEXT: &str = "// Ultrawide options (LARP_ULTRAWIDE=1). Edit, save, then start the game again.
 // Anything left empty (or missing) is ignored: its effect is simply not applied.
 
 // true = while res_x and res_y below are empty, use the monitor's own resolution. false or empty = off.

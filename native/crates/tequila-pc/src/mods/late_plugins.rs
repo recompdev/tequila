@@ -271,7 +271,11 @@ pub(crate) fn start(image: &LoadedImage) {
         return;
     }
     let ms = window_ms(std::env::var("TEQUILA_PLUGIN_WINDOW_MS").ok().as_deref());
-    if ms > 0 && mapped > original {
+    if ms > 0 && mapped == original && super::title_size::holds(base) {
+        // The size is the title's already; late plugins still get their time before it starts.
+        tracing::info!(ms, "mods: title available to late plugins after import binding");
+        std::thread::sleep(Duration::from_millis(ms));
+    } else if ms > 0 && mapped > original {
         match patch_pe_size_of_image(base, original) {
             Ok(()) => {
                 let _guard = PeSizeRestore {

@@ -214,6 +214,35 @@ fn fill(gpu: &Gpu, tex: &Tex, format: DXGI_FORMAT, bytes: usize, texel: impl Fn(
     gpu.copy_rows(&tex.resource, &buffer, format, SIZE, PITCH, true);
 }
 
+/// D3D12's device in software: what is only asked of the books needs no card.
+fn software() -> ID3D12Device {
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
+    let mut made: Option<ID3D12Device> = None;
+    // SAFETY: plain creations.
+    unsafe {
+        let all: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        D3D12CreateDevice(&all.EnumWarpAdapter::<IDXGIAdapter1>().unwrap(), D3D_FEATURE_LEVEL_12_0, &mut made).unwrap();
+    }
+    made.unwrap()
+}
+
+/// What the engine let go goes a few frames later, whoever was told of it: no list may be begun with it any more, however lately it was told.
+#[test]
+fn what_the_engine_let_go_is_in_no_picture() {
+    let all = Textures::new(&software()).unwrap();
+    let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| Arc::downgrade(&made(&all, o, SIZE, 28, 5)));
+    let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [colour, facing.clone(), head_on] });
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    assert!(look(&told, &wanted, 101).is_ok());
+
+    // (Another size at the same object: the one before is let go, and is still there for the frames until it goes.)
+    made(&all, 0x200, [64, 64], 28, 5);
+    assert!(facing.upgrade().is_some());
+    assert!(look(&told, &wanted, 101).is_err_and(|missing| missing.why.contains("surfaces are gone")));
+}
+
 fn half(h: u16) -> f32 {
     let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 0x3ff));
     let v = if e == 0 { m * 2f32.powi(-24) } else { (1024.0 + m) * 2f32.powi(e - 25) };

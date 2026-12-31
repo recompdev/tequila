@@ -108,16 +108,11 @@ float packColor(float3 rgb)
     return asfloat(((e << 4) + 0x10000000u) | (bits.b << 18) | (bits.g << 9) | (bits.r & 511));
 }
 
-// Five scalar planes keep each tap at a constant offset from the center.
-// Each warp resolves four alternate rows. A two-row step is 24 words,
-// so its four runs of eight lanes cover all 32 banks, including at the halo.
+// Colour and weight of a texel lie side by side, so the driver can bring all four with one load.
+// The masks stand apart: they say which of the sums below are wanted.
 static const uint pitch = 12;
-groupshared float red[120], green[120], blue[120], mask[120], weights[120];
-
-float4 readTile(uint i)
-{
-    return float4(red[i], green[i], blue[i], mask[i]);
-}
+groupshared float4 texels[120];
+groupshared float mask[120];
 
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
@@ -136,19 +131,16 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         float2 uv = size.zw * (float2(pixel) + 0.5);
         float3 rgb = expPair.x * current.SampleLevel(filter0, uv, 0).rgb;
         uint index = xy.y * pitch + xy.x;
-        red[index] = rgb.r;
-        green[index] = rgb.g;
-        blue[index] = rgb.b;
         mask[index] = blurMask(uv, f);
-        weights[index] = rcp(mad(luma(rgb), gain, 1.0));
+        texels[index] = float4(rgb, rcp(mad(luma(rgb), gain, 1.0)));
     }
     GroupMemoryBarrierWithGroupSync();
 
     uint2 local = uint2(lane & 7, ((lane >> 2) & 6) | (lane >> 5));
     uint2 pixel = origin + local;
     uint center = pitch + 1 + local.y * pitch + local.x;
-    float4 s = readTile(center);
-    float r = weights[center];
+    float4 s = float4(texels[center].rgb, mask[center]);
+    float r = texels[center].w;
     float4 value = float4(scale3(s.rgb, r), r);
     float4 masked = float4(value.rgb * s.w, scale(s.w, r));
     float4 sum = value, squares = value * value;
@@ -157,22 +149,40 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 
     // Console LDS is transposed. Visit columns from left to right, center first.
     static const int offsets[8] = {-13, -1, 11, -12, 12, -11, 1, 13};
-    [unroll] for (uint k = 0; k < 8; ++k)
+    [unroll] for (uint n = 0; n < 8; ++n) count += mask[center + offsets[n]];
+    [branch] if (count > 0)
     {
-        uint j = center + offsets[k];
-        float4 t = readTile(j);
-        float a = weights[j];
-        float4 v = float4(scale3(t.rgb, a), a);
-        float4 m = float4(v.rgb * t.w, scale(t.w, a));
-        count += t.w;
-        sum.rgb = mad(a, t.rgb, sum.rgb);
-        sum.w += a;
-        squares = mad(v, v, squares);
-        selected = mad(v, t.w, selected);
-        selectedSq = mad(m, m, selectedSq);
+        [unroll] for (uint k = 0; k < 8; ++k)
+        {
+            uint j = center + offsets[k];
+            float4 t = texels[j];
+            float4 v = float4(scale3(t.rgb, t.w), t.w);
+            // A mask is 0 or 1, so the product is exact. Where the weight is no finite number and
+            // the mask 0, selected.w is no number either, and none of the selected sums is used.
+            precise float4 m = v * mask[j];
+            sum.rgb = mad(t.w, t.rgb, sum.rgb);
+            sum.w += t.w;
+            squares = mad(v, v, squares);
+            selected += m;
+            selectedSq = mad(m, m, selectedSq);
+        }
+    }
+    else
+    {
+        // All masks are 0: selected.w would be 0 or no number, so the plain sums are taken.
+        [unroll] for (uint k = 0; k < 8; ++k)
+        {
+            float4 t = texels[center + offsets[k]];
+            // Without scale3's zero case: it differs only beside a weight that is no finite number.
+            // The sum of that channel is no number then, and the square of it is not seen.
+            precise float4 v = float4(t.rgb * t.w, t.w);
+            sum.rgb = mad(t.w, t.rgb, sum.rgb);
+            sum.w += t.w;
+            squares = mad(v, v, squares);
+        }
     }
 
-    bool useMask = selected.w > 0;
+    bool useMask = count > 0 && selected.w > 0;
     float4 src = useMask ? masked : value;
     sum = useMask ? selected : sum;
     squares = useMask ? selectedSq : squares;

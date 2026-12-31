@@ -36,6 +36,7 @@ mod band;
 mod feedback;
 mod feel;
 mod haptics;
+mod impulse;
 pub use haptics::DUALSENSE_MOD;
 pub fn defer_dualsense_haptics_to_mod() {
     haptics::defer_to_mod();
@@ -413,6 +414,42 @@ pub fn install_dualsense_triggers() {
     }
 }
 
+/// Has the motors in an Xbox pad's triggers follow the player's vehicle, as in
+/// the native version (`LARP_IMPULSE_TRIGGERS=0`: off). Call once every other
+/// hook and mod is in: a mod may have the script update already.
+///
+/// # Safety
+/// `base` is the mapped title image, and no title thread runs yet.
+pub unsafe fn install_impulse_triggers(blake3_hex: &str, base: usize) {
+    // SAFETY: the caller's promise.
+    unsafe { impulse::install(blake3_hex, base) };
+}
+
+/// The game's window is in front and our menu does not have the pads.
+fn pads_are_the_games() -> bool {
+    host::focused() && !mnk::MENU_OPEN.load(Ordering::Acquire)
+}
+
+/// Whether the only pad is an Xbox one in the first place, and the motors asked
+/// for go to it: then its triggers' motors can be ours.
+fn lone_xbox_pad(pads: &[Option<PadState>; PADS], ps_slots: &[bool; PADS], targets: &[MotorTarget]) -> bool {
+    pads.iter().map(Option::is_some).eq((0..PADS).map(|slot| slot == 0))
+        && !ps_slots[0]
+        && targets.contains(&MotorTarget::Host(0))
+}
+
+#[test]
+fn only_a_lone_xbox_pad_that_gets_the_motors_has_its_triggers_turned() {
+    let pads = |there: &[usize]| std::array::from_fn(|slot| there.contains(&slot).then(PadState::default));
+    let (none, host) = ([false; PADS], [MotorTarget::Host(0)]);
+    assert!(lone_xbox_pad(&pads(&[0]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0, 1]), &none, &host));
+    assert!(!lone_xbox_pad(&pads(&[0]), &std::array::from_fn(|slot| slot == 0), &host), "a PlayStation pad");
+    assert!(!lone_xbox_pad(&pads(&[0]), &none, &[MotorTarget::Hid(7)]), "a DualSense is played with");
+}
+
 /// Stops rumble and releases DualSense adaptive triggers on all open
 /// PlayStation pads (larpcity/larp#875); `true` when a pad was told to.
 pub fn stop_playstation_rumble() -> bool {
@@ -431,6 +468,7 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        impulse::stop();
         sdl::shutdown();
         xbox_led::shutdown();
         haptics::stop();
@@ -720,8 +758,8 @@ fn alert_key_waits_for_the_settings_menu() {
     // F10 open: F11 is the menu's (its key rebinding hears it), never
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
-    // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3]
+    // Tab eight times to Controls, then move to the first binding and press Enter.
+    for vk in [0x09; 8]
         .into_iter()
         .chain([0x28; 10 + PadControl::ALL.len()])
         .chain([0x0d])
@@ -928,13 +966,17 @@ fn solo_view_replays_but_never_crosses_a_disconnect() {
     assert_eq!(sample(4, 950_000, MENU), (false, MENU));
 }
 
+/// F7, or what the player made it.
+fn is_first_person(key: &KeyState) -> bool {
+    mnk::own_key_held(mnk::Own::FirstPerson, &[key.virtual_key])
+}
+
 /// Menu inputs held on the host's pads (joined) and keyboard.
 fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 10] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -958,6 +1000,10 @@ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    // The open menu's keys are those without an F.
+    if keys.iter().any(|k| is_first_person(k) && (!mnk::menu_open() || matches!(k.virtual_key, 0x70..=0x7B))) {
+        held |= menu::FIRST_PERSON;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -1155,7 +1201,7 @@ fn menu_back_sources_remain_distinct() {
 // B is joined across devices. Leave it down if any visible source is a
 // fresh press, including a script sharing slot zero with a physical pad.
 fn filter_menu_input(pad: &mut PadState, keys: &mut Vec<KeyState>, back: u32, closing: u32) {
-    keys.retain(|key| key.virtual_key != 0x76 && !mnk::closing_key(key.virtual_key, closing));
+    keys.retain(|key| !is_first_person(key) && !mnk::closing_key(key.virtual_key, closing));
     if back != 0 && back & !closing == 0 {
         pad.buttons &= !B;
     }
@@ -2494,6 +2540,7 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
+        impulse::start();
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
         let mut chords = pad_chord_enabled(std::env::var("LARP_OVERLAY_PAD_CHORD").ok().as_deref())
@@ -2531,6 +2578,10 @@ impl Hub {
     ) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
         accent.tick(wanted);
+        if let Some(output) = impulse::handover() {
+            lock(&self.rumbler)(0, output);
+            impulse::handed_over();
+        }
         let send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
@@ -2547,6 +2598,7 @@ impl Hub {
             current,
             send.then_some(wanted),
             |target, output| match target {
+                MotorTarget::Host(0) if impulse::grip(output) => {}
                 MotorTarget::Host(slot) => rumbler(slot, output),
                 MotorTarget::Hid(id) => playstation::rumble(id, output),
             },
@@ -2585,7 +2637,7 @@ impl Hub {
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
-        {
+        let lone_xbox = {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {
                 let was_native = matches!(targets.first(), Some(MotorTarget::Hid(_)));
@@ -2595,7 +2647,8 @@ impl Hub {
                 }
             }
             auto.motor_targets(mode, &pads, reports, &mut targets);
-        }
+            lone_xbox_pad(&pads, &ps_slots, &targets)
+        };
         let activity = host_activity(&pads, &ps_slots);
         let physical_zero = pads[0];
         pads[0] = scripted;
@@ -2622,6 +2675,7 @@ impl Hub {
             Default::default()
         };
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
+        impulse::pads(lone_xbox, pad.right_trigger, pad.left_trigger);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -2694,7 +2748,7 @@ impl State {
                 Some(Value::Keys(keys)) => keys.as_slice(),
                 _ => &[],
             };
-            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode, mnk::only_button);
         }
         let typed = self.taps.poll(typed, retain_taps, now);
         // The pads' presses too: none fits between two of the title's reads
@@ -3669,7 +3723,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

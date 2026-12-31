@@ -11,12 +11,15 @@
 //! disk the 6,727 of those that no list names took 2.8 s on eight threads (the test `what_a_fuller_start_costs`).
 //!
 //! In play nothing of this goes on by itself: the driver makes pipelines slower the more threads ask it, and a draw may be one that asks.
+use std::collections::HashSet;
+use std::sync::{PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
-use super::ahead::{Wanted, in_order};
+use super::ahead::{Wanted, in_order, name_of};
+use super::compiled::Name;
 use super::desc::Pipeline;
 use super::frames;
 use super::pipelines::{KEPT, kept_with, memory_here};
@@ -33,6 +36,8 @@ const GAME_COMMIT: u64 = 18 << 30;
 const LEAST: Headroom = Headroom { commit: 6 << 30, ram: 4 << 30 };
 /// Free slots kept below `most` in `Auto` so active play does not trigger immediate eviction sweeps.
 const ROOM: usize = 2048;
+/// So many forms that fade come besides at the most ([`used_first`]). They take places of [`ROOM`], as they do when play asks for them.
+const FADING: usize = ROOM / 4;
 /// So many are in the queue at a time: what is asked for meanwhile does not stand behind thousands, and memory is looked at in between.
 const BATCH: usize = 256;
 /// With a number of the player's own, this goes on in play: one after the other, with a pause between them.
@@ -44,6 +49,24 @@ const STANDS: Duration = Duration::from_secs(30);
 
 /// Still to be asked for, for the bar of the start.
 static COMING: AtomicU64 = AtomicU64::new(0);
+/// What was asked for by name, by the start and since. None: nobody wrote it down, for the start makes only what lists name.
+static ASKED: RwLock<Option<HashSet<Name>>> = RwLock::new(None);
+
+fn asked_for(some: &[Wanted]) {
+    let names: Vec<Name> = some.iter().map(|(of, quad)| name_of(of, *quad)).collect();
+    ASKED.write().unwrap_or_else(PoisonError::into_inner).get_or_insert_default().extend(names);
+}
+
+/// Whether [`is_new`] has an answer: not while the start still has some to ask for.
+pub(super) fn knows() -> bool {
+    COMING.load(Relaxed) == 0 && ASKED.read().unwrap_or_else(PoisonError::into_inner).is_some()
+}
+
+/// Whether nobody has asked for a pipeline yet, neither the start nor play. It counts as asked for from here on.
+pub(super) fn is_new(name: Name) -> bool {
+    let known = ASKED.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_none_or(|all| all.contains(&name));
+    !known && ASKED.write().unwrap_or_else(PoisonError::into_inner).as_mut().is_some_and(|all| all.insert(name))
+}
 
 pub(super) fn paced() -> bool {
     super::dlss_inputs::says("LARP_PC_PRELOAD_PACE")
@@ -170,6 +193,9 @@ impl Preload {
                 next(plays, short, matches!(self.how, How::Most(_)), self.wait, programs.waiting() as usize, pace)
             },
         );
+        if fades() {
+            asked_for(&wanted[..came]);
+        }
         COMING.store(0, Relaxed);
         tracing::info!("PC renderer: {came} of {all} pipelines nothing was drawn with yet are made ahead, after {:.1} s", began.elapsed().as_secs_f64());
     }
@@ -268,13 +294,25 @@ fn feed(n: usize, mut ask: impl FnMut(std::ops::Range<usize>), mut next: impl Fn
 }
 
 /// The first `most` of `all` that are not among `named` (which were asked for), the likeliest first: compute pipelines, which the engine stands still
-/// for one after the other; then what is made of programs something was drawn with, what has one of them, the forms of these with the quad mask, and the rest.
+/// for one after the other; then what is made of programs something was drawn with, what has one of them, the forms of these with the quad mask, and the
+/// rest. Before all of them, and besides, up to [`FADING`] of what play will ask for itself ([`used_first`]).
 pub(super) fn likely(all: Vec<Pipeline>, named: Vec<Wanted>, most: usize) -> Vec<Wanted> {
+    if fades() {
+        asked_for(&named);
+    }
+    likely_by(all, named, most, used_first())
+}
+
+fn likely_by(all: Vec<Pipeline>, named: Vec<Wanted>, most: usize, used_first: bool) -> Vec<Wanted> {
     if most == 0 {
         return Vec::new();
     }
+    let whole: HashSet<Name> = named.iter().filter(|(_, quad)| used_first && !quad).map(|(of, _)| name_of(of, false)).collect();
     let mut order = in_order(all, named);
     order.retain(|(kind, _)| *kind != 0);
+    // (In the order of `named`: first those of what was drawn with last.)
+    let of_named = |(kind, (of, _)): &mut (u8, Wanted)| used_first && *kind == 4 && whole.contains(&name_of(of, false));
+    let mut first: Vec<Wanted> = order.extract_if(.., of_named).take(FADING.min(most)).map(|(_, of)| of).collect();
     order.sort_by_key(|(kind, (of, _))| match kind {
         _ if of.compute.is_some() => 0,
         4 => 3,
@@ -282,7 +320,20 @@ pub(super) fn likely(all: Vec<Pipeline>, named: Vec<Wanted>, most: usize) -> Vec
         kind => *kind,
     });
     order.truncate(most);
-    order.into_iter().map(|(_, of)| of).collect()
+    first.extend(order.into_iter().map(|(_, of)| of));
+    first
+}
+
+/// Whether play asks for the form that fades of all that is drawn whole ([`Programs`]): not on a PC of the smallest kind.
+fn fades() -> bool {
+    kept_with(memory_here()) != KEPT
+}
+
+/// Whether the start makes the forms that fade of what lists name, too. Play asks for them as soon as it draws the whole ones, and they are then made one
+/// after the other behind the game, most in the first seconds of the world: what the start has of them does not go through Windows' file then.
+/// `LARP_PC_PSO_USED_FIRST=0`: they are left to play, as before.
+fn used_first() -> bool {
+    super::dlss_inputs::says("LARP_PC_PSO_USED_FIRST") && fades()
 }
 
 #[cfg(test)]
@@ -376,5 +427,74 @@ mod tests {
         assert_eq!(said(9), [(7, 0), (1, 4), (3, 2), (1, 9), (8, 9)]);
         assert_eq!(said(2), [(7, 0), (1, 4)]);
         assert!(said(0).is_empty());
+    }
+
+    #[test]
+    fn what_the_start_asked_for_is_not_new_and_nothing_is_twice() {
+        // (The other tests write names down here as well: these are of programs of their own.)
+        let of = |hash| (Pipeline::compute(hash, 0), false);
+        let new = |hash| is_new(name_of(&of(hash).0, false));
+        asked_for(&[of(0x7e57_0001), of(0x7e57_0002)]);
+        assert!(knows());
+        assert_eq!([0x7e57_0001, 0x7e57_0002, 0x7e57_0003, 0x7e57_0003].map(new), [false, false, true, false]);
+        asked_for(&[of(0x7e57_0004)]);
+        assert!(!new(0x7e57_0004) && !new(0x7e57_0003));
+    }
+
+    #[test]
+    fn what_play_will_ask_for_comes_first_and_takes_no_place_of_others() {
+        let draws = |vertex, pixel| Pipeline { vertex: Some(vertex), pixel: Some(pixel), compute: None, graphics: Some(super::super::created::plain()), ..Pipeline::compute(0, 0) };
+        let all = vec![draws(8, 9), draws(1, 4), Pipeline::compute(7, 0)];
+        // One faded, so all of its kind may. Of (3, 4) a list has the whole form alone; of (1, 2) nobody drew that.
+        let named = vec![(draws(1, 2), true), (draws(3, 4), false), (Pipeline::compute(6, 0), false)];
+        let said = |most, used| likely_by(all.clone(), named.clone(), most, used).iter().map(|(p, quad)| (p.compute.or(p.vertex).unwrap(), *quad)).collect::<Vec<_>>();
+        let before = [(7, false), (1, false), (3, true), (1, true), (8, true), (8, false)];
+        assert_eq!(said(9, false), before);
+        assert_eq!(said(9, true), [(3, true), (7, false), (1, false), (1, true), (8, true), (8, false)]);
+        for most in 1..3 {
+            assert_eq!(said(most, false), before[..most]);
+            assert_eq!(said(most, true), [&[(3, true)], &before[..most]].concat(), "nothing else goes for it");
+        }
+        assert!(said(0, true).is_empty());
+        // Not without end, and what is too much stands where it stood.
+        let named: Vec<Wanted> = std::iter::once((draws(1, 2), true)).chain((0..FADING as u64 + 5).map(|n| (draws(100 + n, 2), false))).collect();
+        let said = likely_by(Vec::new(), named, 4 * FADING, true);
+        assert_eq!(said.iter().map(|(p, quad)| (p.vertex.unwrap(), *quad)).collect::<Vec<_>>(), (0..FADING as u64 + 5).map(|n| (100 + n, true)).collect::<Vec<_>>());
+        let few = likely_by(Vec::new(), (0..9).map(|n| (draws(n, 2), n == 8)).collect(), 3, true);
+        assert_eq!(few.len(), 6, "no more besides than there is room for");
+    }
+
+    /// What a start has of what play asks for. `TEQUILA_TEST_KEPT`: the folder of a run; of what it met the first `TEQUILA_TEST_MET` are known to the
+    /// start, the others come in play. `TEQUILA_TEST_MOST`: so many states a start makes (14,336 on a PC with 64 GB).
+    #[test]
+    #[ignore = "needs the pack and the lists a run of the game kept"]
+    fn what_play_asks_for_that_a_start_has() {
+        use super::super::{ahead, created, pack, prepare};
+        let kept = std::path::PathBuf::from(std::env::var("TEQUILA_TEST_KEPT").expect("the folder of a run"));
+        let number = |name: &str, or: usize| std::env::var(name).map_or(or, |v| v.parse().expect("a number"));
+        let programs = pack::Pack::open(&pack::tests::real()).unwrap();
+        let mut all = created::pipelines(&pack::tests::real().with_extension("pipelines")).unwrap();
+        all.extend(created::pipelines(&kept.join("created.bin")).unwrap_or_default());
+        all.extend(prepare::met(&programs).cloned());
+        let met = ahead::met_in(&std::fs::read(kept.join("drawn.bin")).expect("the list of a run"));
+        let (before, later) = met.split_at(number("TEQUILA_TEST_MET", met.len()).min(met.len()));
+        let mut named = before.to_vec();
+        named.extend(ahead::often(ahead::OFTEN, &all, &named));
+        named.extend(ahead::rest_of_compute(prepare::alone(&programs), &named));
+        let room = number("TEQUILA_TEST_MOST", 14_336).saturating_sub(named.len());
+        println!("{} of {} are known, {} by name, room for {room} more", before.len(), met.len(), named.len());
+        for used in [false, true] {
+            let began = Instant::now();
+            let more = likely_by(all.clone(), named.clone(), room, used);
+            let took = began.elapsed();
+            let there: HashSet<Name> = named.iter().chain(&more).map(|(of, quad)| name_of(of, *quad)).collect();
+            let fade = |of: &&Wanted| !of.1 && ahead::may_fade(&of.0);
+            let lacks = |some: &[Wanted]| {
+                let fades: Vec<_> = some.iter().filter(fade).collect();
+                (fades.iter().filter(|(of, _)| !there.contains(&name_of(of, true))).count(), fades.len())
+            };
+            println!("used first {used}: {} more in {took:.0?}, {} with the mask; the forms that fade of what was drawn with: {:?} not there; of what comes later: {:?} not there, and {} of {} of itself not",
+                more.len(), more.iter().filter(|(_, quad)| *quad).count(), lacks(before), lacks(later), later.iter().filter(|(of, quad)| !there.contains(&name_of(of, *quad))).count(), later.len());
+        }
     }
 }

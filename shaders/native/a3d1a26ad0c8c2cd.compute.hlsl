@@ -191,6 +191,32 @@ void main(uint3 group : SV_GroupID)
     float v212 = v207.z;
     float v213 = v207.w;
 
+    // The tile rays and camera origin are fixed across the four depth slices.
+    float v226 = v139 * v96;
+    float4 v227 = asfloat(b128[145u]);
+    float v228 = v227.z;
+    float v229 = mad(v116, v127, v132);
+    float v231 = mad(v106, v126, v137);
+    float v232 = mad(v116, v126, v174);
+    float v233 = v118 + v229;
+    float4 v237 = asfloat(b129[12u]);
+    float v238 = v237.x;
+    float v239 = v237.y;
+    float v240 = v237.z;
+    float v241 = mad(v106, v127, v131);
+    float v243 = v108 + v241;
+    float v244 = v108 + v231;
+    float v246 = v118 + v232;
+    float v247 = asfloat(v141);
+    float v254 = mad(v122, -2.0f, 1.0f);
+    float v255 = mad(v119, 2.0f, -1.0f);
+    float v288 = mad(v254, v107, v108);
+    float v289 = mad(v254, v112, v113);
+    float v290 = mad(v254, v117, v118);
+    float v291 = mad(v106, v255, v288);
+    float v292 = mad(v111, v255, v289);
+    float v293 = mad(v116, v255, v290);
+
     // Four successive samples per lane. Reject only samples beyond this column.
     uint v215 = 0u;
     uint v216 = 2139095039u;
@@ -202,14 +228,6 @@ void main(uint3 group : SV_GroupID)
     uint v222 = 2139095039u;
     float v223 = 0.0f;
     uint v224 = 0u;
-    float v228;
-    float v233;
-    float v238;
-    float v239;
-    float v240;
-    float v243;
-    float v244;
-    float v246;
     uint v1894;
     float v1895;
     uint v1896;
@@ -221,35 +239,22 @@ void main(uint3 group : SV_GroupID)
     uint v1902;
     [loop] while (true) {
         float v225 = float(int(v215));
-        float v226 = v139 * v96;
-        float4 v227 = asfloat(b128[145u]);
-        v228 = v227.z;
-        float v229 = mad(v116, v127, v132);
         float v230 = v225 + v180;
-        float v231 = mad(v106, v126, v137);
-        float v232 = mad(v116, v126, v174);
-        v233 = v118 + v229;
         uint v234 = uint(v230);
         float v235 = float(v234);
         float v236 = v226 * v235;
-        float4 v237 = asfloat(b129[12u]);
-        v238 = v237.x;
-        v239 = v237.y;
-        v240 = v237.z;
-        float v241 = mad(v106, v127, v131);
         float v242 = exp2(v236);
-        v243 = v108 + v241;
-        v244 = v108 + v231;
         precise float v245 = -1.0f + v242;
-        v246 = v118 + v232;
-        float v247 = asfloat(v141);
         float v248 = v247 * v245;
         bool v250 = v248 <= farDepth;
         float v1903;
         if (v250) {
+            uint v280 = v26 & 12u;
+            uint v281 = 600u + v280;
+            float2 v282 = t129.Load<float2>(v281);
+            float v283 = v282.x;
+            float v284 = v282.y;
             float v253 = 0.5f + v235;
-            float v254 = mad(v122, -2.0f, 1.0f);
-            float v255 = mad(v119, 2.0f, -1.0f);
             float v256 = 1.0f + v235;
             float v257 = v96 * v253;
             precise float v258 = -0.0f - v240;
@@ -262,30 +267,9 @@ void main(uint3 group : SV_GroupID)
             float v265 = mad(v248, v243, v264);
             float v266 = v139 * v262;
             float v267 = exp2(v263);
-            // The camera rows are uniform and already loaded ahead of the march.
-            float v269 = v105.x;
-            float v270 = v105.y;
-            float v271 = v105.z;
-            float v273 = v110.x;
-            float v274 = v110.y;
-            float v275 = v110.z;
-            float v277 = v115.x;
-            float v278 = v115.y;
-            float v279 = v115.z;
-            uint v280 = v26 & 12u;
-            uint v281 = 600u + v280;
-            float2 v282 = t129.Load<float2>(v281);
-            float v283 = v282.x;
-            float v284 = v282.y;
             float v285 = exp2(v266);
             precise float v286 = -1.0f + v267;
             float v287 = v247 * v286;
-            float v288 = mad(v254, v270, v271);
-            float v289 = mad(v254, v274, v275);
-            float v290 = mad(v254, v278, v279);
-            float v291 = mad(v269, v255, v288);
-            float v292 = mad(v273, v255, v289);
-            float v293 = mad(v277, v255, v290);
             float4 v294 = asfloat(b128[31u]);
             float v295 = v294.x;
             float v296 = v294.y;
@@ -342,6 +326,27 @@ void main(uint3 group : SV_GroupID)
                 v344 = 0.0f;
                 v345 = 0.0f;
             }
+
+            // Issue the four unconditional t4 samples together before the height
+            // tests. Only the t3 samples depend on the individual heights.
+            float4 v382 = asfloat(b128[33u]);
+            float v383 = v382.x;
+            float v384 = v382.y;
+            float v385 = v344 + v265;
+            float v386 = 1.0f - v150;
+            float v387 = v345 + v261;
+            float v401 = mad(v383, v385, v149);
+            precise float v402 = -0.0f - v384;
+            float v403 = mad(v387, v402, v386);
+            float v460 = v344 + v321;
+            float v461 = mad(v383, v460, v149);
+            float v517 = v345 + v320;
+            float v518 = mad(v517, v402, v386);
+            float4 v405 = t4.SampleLevel(s2, float2(v401, v403), 0.0f);
+            float4 v466 = t4.SampleLevel(s2, float2(v461, v403), 0.0f);
+            float4 v519 = t4.SampleLevel(s2, float2(v401, v518), 0.0f);
+            float4 v575 = t4.SampleLevel(s2, float2(v461, v518), 0.0f);
+
             float v346 = v261 - v284;
             float v347 = v228 + v259;
             float4 v348 = asfloat(b128[63u]);
@@ -386,12 +391,6 @@ void main(uint3 group : SV_GroupID)
                 v380 = 0.0f;
                 v381 = 0.0f;
             }
-            float4 v382 = asfloat(b128[33u]);
-            float v383 = v382.x;
-            float v384 = v382.y;
-            float v385 = v344 + v265;
-            float v386 = 1.0f - v150;
-            float v387 = v345 + v261;
             float4 v388 = asfloat(b128[167u]);
             float v389 = v388.w;
             float v390 = v321 - v283;
@@ -405,11 +404,7 @@ void main(uint3 group : SV_GroupID)
             float v398 = v397.x;
             float v399 = v397.y;
             float v400 = v397.z;
-            float v401 = mad(v383, v385, v149);
-            precise float v402 = -0.0f - v384;
-            float v403 = mad(v387, v402, v386);
             float v404 = v391 + v352;
-            float4 v405 = t4.SampleLevel(s2, float2(v401, v403), 0.0f);
             float v406 = v405.x;
             float v407 = v405.z;
             float v408 = asfloat(0x33d6bf95u) + v389;
@@ -472,13 +467,10 @@ void main(uint3 group : SV_GroupID)
                 v458 = v380;
                 v459 = v381;
             }
-            float v460 = v344 + v321;
-            float v461 = mad(v383, v460, v149);
             float v462 = v320 - v284;
             float v463 = mad(v462, v462, v354);
             float v464 = v462 * v462;
             float v465 = v463 + v352;
-            float4 v466 = t4.SampleLevel(s2, float2(v461, v403), 0.0f);
             float v467 = v466.x;
             float v468 = v466.z;
             float v469 = sqrt(v465);
@@ -537,9 +529,6 @@ void main(uint3 group : SV_GroupID)
                 v515 = v458;
                 v516 = v459;
             }
-            float v517 = v345 + v320;
-            float v518 = mad(v517, v402, v386);
-            float4 v519 = t4.SampleLevel(s2, float2(v401, v518), 0.0f);
             float v520 = v519.x;
             float v521 = v519.z;
             float v522 = v392 + v464;
@@ -603,7 +592,6 @@ void main(uint3 group : SV_GroupID)
             float v572 = v228 + v319;
             float v573 = mad(v572, v572, v353);
             float v574 = sqrt(v573);
-            float4 v575 = t4.SampleLevel(s2, float2(v461, v518), 0.0f);
             float v576 = v575.x;
             float v577 = v575.z;
             float v578 = v534 - v394;

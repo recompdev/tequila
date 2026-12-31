@@ -70,6 +70,18 @@ float3 project(float3 p) {
     return product(q.xyz, 1.0f / q.w);
 }
 
+// Where a step looks hangs on its number alone, yet a read in each turn made every
+// turn wait for the card. After EngineHook's `sun_march`, four steps read together
+// and wait once. What the steps behind a hit have read is not looked at.
+//
+// The steps' places are the sums they were: the same additions in the same order,
+// the first of them in the loop too. DXC would make t + inv + inv into t + 2 * inv,
+// which rounds otherwise, and `precise` would spread to all that t is made from. A
+// mad by a one that no compiler can know (n * (n + 1) is even) does neither.
+static const int STEPS_AHEAD = 4;
+// A shorter walk ends before the reads in front pay for themselves.
+static const int STEPS_WORTH = 12;
+
 // A miss still supplies the position used for the distance. Only a confirmed
 // hit needs motion, previous depth, normals and history. The watchdog aborts
 // before any output, including the unresolved-ray counter.
@@ -90,23 +102,46 @@ bool march(float3 pos, float3 dir, float z, uint ray, out float3 sampleAt, out b
     float fraction = 1, behind = 0;
     hit = false;
     if (steps > 1) {
-        float t = product(jitter(ray), inv) + inv;
+        float t = product(jitter(ray), inv);
         float previous = 0;
-        [loop] for (int i = 0; i < steps - 1; ++i) {
-            const float3 p = mad(step, t, start);
-            const float gap = p.z - depth.SampleLevel(nearest, p.xy, 0).x;
-            if (gap < 0 && behind == 0) behind = t;
-            if (abs(tolerance + gap) < tolerance) {
-                const float r = 1.0f / max(0.0001f, previous - gap);
-                const float blend = saturate(-gap * r);
-                fraction = product(blend, -inv) + t;
+        const uint n = trace[2].z;
+        const float one = asfloat(0x3f800000u | ((n * (n + 1u)) & 1u));
+        const int count = min(steps - 1, 4097);
+        const bool wide = steps >= STEPS_WORTH;
+        [loop] for (int i = 0; i < count; i += wide ? STEPS_AHEAD : 1) {
+            // A step that is not read lies far in front of everything.
+            float4 at, gap = 1;
+            at.x = mad(inv, one, t);
+            at.y = mad(inv, one, at.x);
+            at.z = mad(inv, one, at.y);
+            at.w = mad(inv, one, at.z);
+            const float4 z = mad(step.z, at, start.z);
+            [branch] if (wide) {
+                gap.x = depth.SampleLevel(nearest, mad(step.xy, at.x, start.xy), 0).x;
+                gap.y = depth.SampleLevel(nearest, mad(step.xy, at.y, start.xy), 0).x;
+                gap.z = depth.SampleLevel(nearest, mad(step.xy, at.z, start.xy), 0).x;
+                gap.w = depth.SampleLevel(nearest, mad(step.xy, at.w, start.xy), 0).x;
+                gap = z - gap;
+            } else gap.x = z.x - depth.SampleLevel(nearest, mad(step.xy, at.x, start.xy), 0).x;
+            const bool4 inside = i + int4(0, 1, 2, 3) < count;
+            const bool4 near = and(abs(tolerance + gap) < tolerance, inside);
+            const bool4 below = and(gap < 0, inside);
+            // The first step behind a surface, unless one before it hits.
+            if (behind == 0)
+                behind = below.x ? at.x : near.x ? 0 : below.y ? at.y : near.y ? 0 : below.z ? at.z : near.z ? 0 : below.w ? at.w : 0;
+            if (any(near)) {
+                const float2 g = near.x ? float2(previous, gap.x) : near.y ? gap.xy : near.z ? gap.yz : gap.zw;
+                const float r = 1.0f / max(0.0001f, g.x - g.y);
+                const float blend = saturate(-g.y * r);
+                fraction = product(blend, -inv) + (near.x ? at.x : near.y ? at.y : near.z ? at.z : at.w);
                 hit = true;
                 break;
             }
-            if (i == 4096) { sampleAt = 0; return false; }
-            previous = gap;
-            t += inv;
+            previous = wide ? gap.w : gap.x;
+            t = wide ? at.w : at.x;
         }
+        // The watchdog stops a walk that has more steps than it allows.
+        if (!hit && steps > 4097) { sampleAt = 0; return false; }
     }
     sampleAt = mad(step, saturate(fraction), start);
     if (hit) {
@@ -139,8 +174,8 @@ bool validHistory(float2 uv, float3 pos, float z) {
     return min(saturate(sqrt(len2(delta))), saturate(8 * relative)) < 0.5f;
 }
 
-bool backFacing(int2 p, float3 dir) {
-    const uint3 b = uint3(normals[p].xyz * 255);
+bool backFacing(float3 stored, float3 dir) {
+    const uint3 b = uint3(stored * 255);
     const uint word = b.x | (b.y << 8) | (b.z << 16);
     const float2 e = mad(float2(word & 4095, (word >> 12) & 4095) * 0.000244200259f, 2, -1);
     const float z = (1 - abs(e.x)) - abs(e.y);
@@ -178,19 +213,39 @@ uint quotient(uint p, uint d, uint r) {
     return q + uint(rem >= d);
 }
 
+// The 32 rays of a group are of one probe and so of one tile: the counters of a wave differ in the three bits of the bin
+// alone. The first ray of each bin adds for all of them, or every ray would queue for the same few words of a dozen tiles.
+void countRay(uint slot, uint shift) {
+    uint4 same = WaveActiveBallot(true);
+    [unroll] for (uint n = 0; n < 3; ++n) {
+        const bool on = (slot >> n & 1) != 0;
+        const uint4 set = WaveActiveBallot(on);
+        same &= on ? set : ~set;
+    }
+    // The rays of the same bin in the lanes below this one. (A wave may have up to 128.)
+    const uint lane = WaveGetLaneIndex(), word = lane >> 5;
+    const uint4 words = uint4(0, 1, 2, 3);
+    const uint4 below = select(words < word, ~0u, select(words == word, (1u << (lane & 31)) - 1u, 0u));
+    if (!any(same & below)) {
+        const uint4 count = countbits(same);
+        bins.InterlockedAdd(min(slot << 2, RAW_LIMIT - shift) + shift, count.x + count.y + count.z + count.w);
+    }
+}
+
 [numthreads(32, 1, 1)]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
     const uint divisor = trace[4].z;
     precise float estimate = 4294966784.0f * (1.0f / float(divisor));
     const uint shifts = c[1].w, vs = (shifts & 3) << 2;
-    const uint index = ((group.x + c[1].z) << 5) + tid;
-    const uint probe = index >> 7, ray = index & 127, at = min(index, 134217727u);
+    // The probe is index >> 7 and the ray index & 127, written so that the probe is seen to be one for the group.
+    const uint own = (group.x + c[1].z) & 0x07ffffffu, index = (own << 5) + tid;
+    const uint probe = own >> 2, ray = ((own & 3) << 5) + tid, at = min(index, 134217727u);
     const uint2 size = dimensions.Load2(1796 + ((shifts >> 2) & 12));
     if (probe >= size.x * size.y * trace[31].y) return;
+    const uint packed = asuint(rays[at].x);
     const uint3 info = probes.Load3(12 * probe + ((shifts >> 24) & 12));
     const float z = asfloat(info.y);
     if (!(z >= 0)) return;
-    const uint packed = asuint(rays[at].x);
     if ((int)packed < 0) return;
 
     const bool reserved = (info.x & (1u << 26)) != 0 && ray >= 120;
@@ -203,9 +258,9 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
     }
     const uint2 pixel = uint2(info.x, info.x >> 13) & 8191;
     const float4 dims = asfloat(view.Load4(vs + 68));
-    const float3 a = asfloat(view.Load3(vs + 16));
-    const float3 b = asfloat(view.Load3(vs + 28));
-    const float3 d = asfloat(view.Load3(vs + 40));
+    // Bytes 8 to 51: two words of the depth, then three rows of three.
+    const float4 v0 = asfloat(view.Load4(vs + 8)), v1 = asfloat(view.Load4(vs + 24));
+    const float3 a = float3(v0.zw, v1.x), b = v1.yzw, d = asfloat(view.Load3(vs + 40));
     Basis basis;
     basis.x = float3(a.x, b.x, d.x);
     basis.y = float3(a.y, b.y, d.y);
@@ -219,7 +274,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         float3 p;
         bool hit;
         if (!march(pos, dir, z, ray, p, hit)) return;
-        const float2 unpack = asfloat(view.Load2(vs + 8));
+        const float2 unpack = v0.xy;
         const float bias = unpack.y + 1;
         const float sampleZ = product(unpack.x, 1.0f / (bias - p.z));
         if (!hit) {
@@ -228,7 +283,9 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
             const float2 offset = dims.zw * motion.SampleLevel(nearest, p.xy, 0).xy;
             const float2 uv = offset + p.xy;
             const int2 texel = int2(dims.xy * p.xy);
-            if (validHistory(uv, pos, sampleZ) && !backFacing(texel, dir)) {
+            // Read beside the motion and the old depth, not behind them.
+            const float3 facing = normals[texel].xyz;
+            if (and(validHistory(uv, pos, sampleZ), !backFacing(facing, dir))) {
                 resolved = true;
                 const float3 color = history.SampleLevel(linearSample, uv, 0).xyz;
                 if ((info.z >> 24) != kindAt(texel, shifts)) {
@@ -258,7 +315,6 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
         const uint seed = uint(estimate), r = seed + highProduct(seed, (0u - divisor) * seed);
         const uint tx = quotient(pixel.x, divisor, r) >> 4, ty = quotient(pixel.y, divisor, r) >> 4;
         const uint slot = ((ty * trace[9].x + tx) << 3) | ((packed >> 26) & 7);
-        const uint shift = (shifts >> 22) & 12;
-        bins.InterlockedAdd(min(slot << 2, RAW_LIMIT - shift) + shift, 1);
+        countRay(slot, (shifts >> 22) & 12);
     }
 }

@@ -3,6 +3,7 @@
 // Compile with -DQUAD_MASK for the quad variant (binding digest 7d501dd3538fddf5).
 // 488b335d556ef168 uses this whole program. b0e293b1b8fa5a77 shares the
 // table layout, voxel filter and arithmetic below, without the ray march.
+// It unrolls the two inner loops of the filter (VOXEL_FADE_ONLY).
 
 #include "words.hlsli"
 
@@ -154,6 +155,11 @@ bool occupied(uint3 cell, Grid g, uint shift) {
     return (word & (1u << (bit & 31))) != 0;
 }
 
+#ifdef VOXEL_FADE_ONLY
+#define NEAR_LOOP [unroll]
+#else
+#define NEAR_LOOP [loop]
+#endif
 float filteredFade(Grid g, float3 p, float power, uint shift) {
     int3 center = int3(floor(p));
     float3 delta = 0.5 - p;
@@ -162,11 +168,11 @@ float filteredFade(Grid g, float3 p, float power, uint shift) {
     [loop] for (int x = -1; x <= 1; ++x) {
         int ix = center.x + x;
         float dx = delta.x + float(ix);
-        [loop] for (int y = -1; y <= 1; ++y) {
+        NEAR_LOOP for (int y = -1; y <= 1; ++y) {
             int iy = center.y + y;
             float dy = delta.y + float(iy);
             float xy = mad(dy, dy, dx * dx);
-            [loop] for (int z = -1; z <= 1; ++z) {
+            NEAR_LOOP for (int z = -1; z <= 1; ++z) {
                 int iz = center.z + z;
                 float dz = delta.z + float(iz);
                 float radial = saturate(-0.666666687 * (sqrt(mad(dz, dz, xy)) - 1.5));

@@ -238,20 +238,32 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
     const uint shift = (c[4].z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
-    const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
+    const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2), wRows = tables.Load(a0 + 192);
+    // Two chains of reads, one to the thing and its rows and one to the vertex, need nothing of each
+    // other. So they start side by side, and what the end needs starts before the vertex is worked out.
+    const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
+    const uint thing = buf(streams.x).L(20);
     const Piece p = promotedPiece(group.x, tid, shift);
 
+    // Threads without a triangle or a vertex read on within the view and use nothing of it.
+    const uint tri = promoted.Load(shift + p.triAt);
+    const uint vtx = p.vertex(promoted.Load(min(shift + (p.vertexAt & 0x7ffffffc), LIMIT)));
     SetMeshOutputCounts(p.nv, p.np);
-    if (tid < p.np) tris[tid] = p.indicesOf(promoted.Load(shift + p.triAt));
+    if (tid < p.np) tris[tid] = p.indicesOf(tri);
     if (tid >= p.nv) return;
 
-    const uint vtx = p.vertex(promoted.Load(min(shift + (p.vertexAt & 0x7ffffffc), LIMIT)));
     const uint4 h = vertices_.Load4(0), lo = vertices_.Load4(96);
     const float4 scale = vertices_.Load<float4>(112);
     const Palette lut = paletteOf(meta.x, c[3].z + 8);
-    const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
-    const uint2 prop = props.L2(min(buf(streams.x).L(20) * 48, LIMIT - props.base));
+    const uint2 prop = props.L2(min(thing * 48, LIMIT - props.base));
     const float3 k = row3(cbv(wK), 0);
+    float3 u0 = float3(1, 0, 0), u1 = float3(0, 1, 0);
+    [branch] if (!(k.z < 0)) {
+        const Buf rows = buf(wRows);
+        const uint at = (prop.y >> 16) * 96 + (uint)k.z * 12;
+        u0 = uvRow(rows, at);
+        u1 = uvRow(rows, at + 48);
+    }
     const float3 local = localOf(h.x, vtx, lo, scale.xyz);
     const uint nw = vertices_.Load(place(h.z, vtx));
     const float2 uv = uvOf(h.w, vtx, scale.w);
@@ -262,28 +274,26 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 
     Out v;
     v.color = lut.lookup((uint)(float)(int)row, channel);
-    float3 u0 = float3(1, 0, 0), u1 = float3(0, 1, 0);
-    [branch] if (!(k.z < 0)) {
-        const Buf rows = buf(tables.Load(a0 + 192));
-        const uint at = (prop.y >> 16) * 96 + (uint)k.z * 12;
-        u0 = uvRow(rows, at);
-        u1 = uvRow(rows, at + 48);
-    }
+    const float4 m0 = row4(world, 0), m1 = row4(world, 16), m2 = row4(world, 32), m3 = row4(world, 48);
+    const float4 w0 = row4(world, 64), w1 = row4(world, 80), w2 = row4(world, 96), w3 = row4(world, 112);
+    const float4 p0 = row4(cam, 352), p1 = row4(cam, 368), p2 = row4(cam, 384), p3 = row4(cam, 400);
+    const float4 q0 = row4(cam, 416), q1 = row4(cam, 432), q2 = row4(cam, 448), q3 = row4(cam, 464);
+    const float2 jitter = row2(buf(streams.z), 68);
     v.uv = mad(float2(u0.x, u1.x), uv.x, mad(float2(u0.y, u1.y), uv.y, float2(u0.z, u1.z)));
 
     float3 n, t;
     frameOf(nw, n, t);
     n = len2(n) < 0.100000001 ? float3(0, 0, 1) : n;
-    const float4 m0 = row4(world, 0), m1 = row4(world, 16), m2 = row4(world, 32), m3 = row4(world, 48);
     v.scale = sqrt(mad(m0.z, m0.z, mad(m0.y, m0.y, m0.x * m0.x)));
     v.normal = halves(unit(mad(m2.xyz, n.z, mad(m1.xyz, n.y, m0.xyz * n.x))));
     v.tangent = halves(float4(mad(m2.xyz, t.z, mad(m1.xyz, t.y, m0.xyz * t.x)), (nw & 0x40000000) ? -1 : 1));
     const float4 at = m3 + mad(m2, local.z, mad(m1, local.y, m0 * local.x));
     v.at = at.xyz;
-    v.pos = project(cam, 352, at);
-    const float4 was = row4(world, 112) + mad(row4(world, 96), local.z,
-                       mad(row4(world, 80), local.y, row4(world, 64) * local.x));
-    v.prev = motion(project(cam, 416, was), streams.z);
+    v.pos = mad(p3, at.w, mad(p2, at.z, mad(p1, at.y, p0 * at.x)));
+    const float4 was = w3 + mad(w2, local.z, mad(w1, local.y, w0 * local.x));
+    const float4 prev = mad(q3, was.w, mad(q2, was.z, mad(q1, was.y, q0 * was.x)));
+    precise float2 xy = jitter * (float2(0.5, -0.5) * prev.xy);
+    v.prev = float4(xy, prev.zw);
     verts[tid] = v;
 }
 #endif

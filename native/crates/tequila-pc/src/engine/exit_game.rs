@@ -6,6 +6,9 @@
 //! event `EXIT_GAME`, which a console leaves to its system. The function that takes script events is called through a pointer (+0x62F1010): ours
 //! stands there, takes that one event and passes every other on.
 //!
+//! Where the pause menu has our own "Exit Game" row, which asks the same question ([`crate::achievements::pause`]), the answer is turned back to no
+//! ([`show_game_row`]).
+//!
 //! The pointer, the function behind it, the setter and the call are compared before anything is written: the row only shows if choosing it works.
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
@@ -21,6 +24,8 @@ const ARGUMENT: usize = 0x0235_6cc2;
 const ARGUMENT_CODE: [u8; 8] = [0x44, 0x89, 0xf2, 0xe8, 0xb6, 0x66, 0x05, 0x00];
 /// `mov dl, 1; nop`, and the same call.
 const ALWAYS: [u8; 8] = [0xb2, 0x01, 0x90, 0xe8, 0xb6, 0x66, 0x05, 0x00];
+/// Where in [`ALWAYS`] the answer is.
+const ANSWER_AT: usize = 1;
 /// `add rcx, 12; mov r8d, "pause_menu"; jmp` to the setter of any such value, which tells the menu.
 const SETTER: usize = 0x023a_d380;
 const SETTER_CODE: [u8; 15] = [0x48, 0x83, 0xc1, 0x0c, 0x41, 0xb8, 0xd2, 0x6a, 0xc4, 0x01, 0xe9, 0xb1, 0xfe, 0xff, 0xff];
@@ -31,6 +36,8 @@ const EXIT_GAME: u32 = 0xf352_993a;
 type Enter = unsafe extern "system" fn(*mut u8);
 /// The engine's own function for script events.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Where the answer for the row is, once [`ALWAYS`] is in place.
+static ANSWER: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the event was the player's wish to leave, which then ends the game and does not reach the engine.
 fn taken(hash: u32, end: impl FnOnce(&str)) -> bool {
@@ -55,6 +62,23 @@ unsafe extern "system" fn entered(state: *mut u8) {
     if original != 0 {
         // SAFETY: the function that was in the pointer's place, with what the engine called us with.
         unsafe { std::mem::transmute::<usize, Enter>(original)(state) };
+    }
+}
+
+/// Whether a yes to the game's "QUIT GAME?" ends the game: only once [`put`] took the event it raises.
+pub(crate) fn answers() -> bool {
+    ANSWER.load(Acquire) != 0
+}
+
+/// Shows or hides the menu's own "Exit" row from the next time the menu opens. Nothing where [`put`] changed nothing.
+pub(crate) fn show_game_row(shown: bool) {
+    let at = ANSWER.load(Acquire);
+    if at != 0 {
+        // SAFETY: the value of `mov dl, imm8`, one byte, which the game reads whole before or after. (Refused when it is so already.)
+        let res = unsafe { larp_loader::patch(at, &[u8::from(!shown)], &[u8::from(shown)]) };
+        tracing::info!(shown, ok = res.is_ok(), err = ?res.err(), "the engine: Game->Exit row visibility");
+    } else {
+        tracing::warn!(shown, "the engine: Game->Exit row visibility skipped (ANSWER=0)");
     }
 }
 
@@ -94,7 +118,39 @@ unsafe fn put(base: usize) -> Result<(), String> {
             return Err(format!("the menu's question for the platform: {e}"));
         }
     }
+    ANSWER.store(base + ARGUMENT + ANSWER_AT, Release);
     Ok(())
+}
+
+/// Returns true only if the plugin loader has actually loaded NativeQuit.asi.
+pub(crate) fn native_quit_installed() -> bool {
+    // SAFETY: querying a loaded module by its basename does not alter process state.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!("NativeQuit.asi")) }.is_null()
+}
+
+pub(crate) fn exit_wanted_for(value: Option<&str>, has_native_quit: bool) -> bool {
+    if let Some(v) = value {
+        let trimmed = v.trim();
+        if trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case("1")
+            || trimmed.eq_ignore_ascii_case("on")
+            || trimmed.eq_ignore_ascii_case("true")
+        {
+            return true;
+        }
+    }
+    !has_native_quit
+}
+
+/// Whether built-in Exit Game rows are wanted: on by default unless `LARP_EXIT_GAME=0`
+/// or NativeQuit.asi is loaded (set `LARP_EXIT_GAME=1` to force on).
+pub(crate) fn wanted() -> bool {
+    exit_wanted_for(std::env::var("LARP_EXIT_GAME").ok().as_deref(), native_quit_installed())
 }
 
 /// Without it the menu stays as it is.
@@ -102,14 +158,28 @@ unsafe fn put(base: usize) -> Result<(), String> {
 /// # Safety
 /// As [`super::install`].
 pub(super) unsafe fn install(base: usize) {
+    let env = std::env::var("LARP_EXIT_GAME").ok();
+    let has_nq = native_quit_installed();
     // SAFETY: by contract.
-    unsafe { install_if(super::enabled("LARP_EXIT_GAME"), base) };
+    unsafe { install_if_with_reason(exit_wanted_for(env.as_deref(), has_nq), has_nq, base) };
 }
 
 /// # Safety
 /// As [`put`].
 unsafe fn install_if(wanted: bool, base: usize) {
+    // SAFETY: by contract.
+    unsafe { install_if_with_reason(wanted, false, base) };
+}
+
+/// # Safety
+/// As [`put`].
+unsafe fn install_if_with_reason(wanted: bool, skipped_for_native_quit: bool, base: usize) {
     if !wanted {
+        if skipped_for_native_quit {
+            return tracing::info!(
+                "the engine: no Exit Game in the pause menu (NativeQuit.asi loaded; set LARP_EXIT_GAME=1 to force)"
+            );
+        }
         return tracing::info!("the engine: no Exit Game in the pause menu (LARP_EXIT_GAME=0)");
     }
     // SAFETY: by contract.
@@ -188,6 +258,25 @@ mod tests {
     }
 
     #[test]
+    fn the_games_row_is_hidden_and_shown_by_its_one_byte() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let image = program();
+        let base = image.as_ptr() as usize;
+        ANSWER.store(0, Release);
+        assert!(!answers(), "nobody takes the event yet");
+        // SAFETY: the test's own memory, of which nothing runs.
+        unsafe { put(base) }.unwrap();
+        assert!(answers());
+        for (shown, answer) in [(false, 0), (false, 0), (true, 1), (true, 1)] {
+            show_game_row(shown);
+            let mut expected = ALWAYS;
+            expected[ANSWER_AT] = answer;
+            assert_eq!(now(&image).1, expected, "{shown}");
+        }
+        ANSWER.store(0, Release);
+    }
+
+    #[test]
     fn switched_off_nothing_is_written() {
         let image = program();
         let before = now(&image);
@@ -226,6 +315,28 @@ mod tests {
         for other in [0, 1, EXIT_GAME - 1, EXIT_GAME + 1, EXIT_GAME ^ 0x8000_0000, hash("pause_menu"), u32::MAX] {
             assert!(!taken(other, |_| panic!("{other:#x} ended the game")));
         }
+    }
+
+    #[test]
+    fn native_quit_skips_exit_game_unless_forced() {
+        assert!(exit_wanted_for(None, false));
+        assert!(!exit_wanted_for(None, true));
+        assert!(!exit_wanted_for(Some("0"), false));
+        assert!(!exit_wanted_for(Some("off"), false));
+        assert!(!exit_wanted_for(Some("false"), true));
+        assert!(exit_wanted_for(Some("1"), true));
+        assert!(exit_wanted_for(Some("on"), true));
+        assert!(exit_wanted_for(Some("true"), true));
+
+        // A plugin file on disk alone must not hide either built-in exit row.
+        let tmp = std::env::temp_dir().join(format!("tequila_nq_test_{}", std::process::id()));
+        let plugins = tmp.join("plugins");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("NativeQuit.asi"), b"not a loaded module").unwrap();
+        assert!(!native_quit_installed());
+        let _ = std::fs::remove_dir_all(&tmp);
+
     }
 
     #[test]

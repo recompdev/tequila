@@ -679,6 +679,10 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
 ///
+/// A card under [`TINY_CARD`] gets half of that lesser amount instead of a third, as on VODKA
+/// 0.9.2 (GPL-3.0-or-later): on a GTX 1660 Super (6 GB, a budget of 5139 MB) a third is
+/// 1713 MB, and objects and textures of the city came late or not at all.
+///
 /// An 8-10 GB adapter (at least [`TINY_CARD`], under 10 GiB) gets more than a
 /// third: 3/5 of that lesser amount, at most [`EIGHT_GB_AUTO_CEIL`], at least
 /// [`AUTO_FLOOR`] (or half the process budget when that is less), and never
@@ -709,7 +713,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
         return 0;
     }
     if physical < TINY_CARD || process_budget == 0 {
-        return third;
+        return (avail / 2) & !0xFFFF;
     }
     let floor = AUTO_FLOOR.min(process_budget / 2);
     let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL).max(floor);
@@ -720,7 +724,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
 
-/// Below this much dedicated memory a card keeps the plain third.
+/// Below this much dedicated memory a card gets the plain half.
 const TINY_CARD: u64 = 7 << 30;
 
 /// [`auto_category_target`]'s least on an 8-10 GB card (capped at half the
@@ -733,7 +737,7 @@ const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
 /// launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
+/// memory is under 10 GiB, a part of the smaller of that and the
 /// process's card budget is used instead ([`auto_category_target`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
@@ -788,6 +792,10 @@ fn lower_categories() {
     );
 }
 
+/// Category protection of larp-more-better v0.6.3, by way of VODKA 0.9.2 (GPL-3.0-or-later):
+/// categories this small keep all they have, and larger ones at least this much.
+const CATEGORY_FLOOR: u64 = 16 << 20;
+
 /// Lowers category targets without restricting the admission of required loads.
 /// Returns each category's old and new budget, or None for no reduction.
 ///
@@ -801,16 +809,28 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         return None;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected = 0;
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        *c = [native, native];
+        if native <= CATEGORY_FLOOR {
+            protected += native;
         }
+    }
+    // The categories are only a part of the pool. The small ones are taken off both sides of the
+    // ratio, so that the rest still leaves room for other loads.
+    let remaining = u128::from(asked.saturating_sub(protected));
+    let base = u128::from(own.saturating_sub(protected).max(1));
+    for (i, [native, scaled]) in categories.iter_mut().enumerate() {
+        if *native <= CATEGORY_FLOOR {
+            continue;
+        }
+        let share = (u128::from(*native) * remaining / base) as u64;
+        *scaled = (share & !0xFFFF).max(CATEGORY_FLOOR);
+        // SAFETY: as above; the title's init thread is in the pager's init, and nothing reads
+        // them before a hand-out.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
 }
@@ -3092,15 +3112,46 @@ mod tests {
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
-            assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
-            ]);
+            // The 41 MiB of the small categories are set aside first. The ratio of the rest is
+            // 2459/3936, down to whole pages.
+            assert_eq!(categories[..5], [10285, 959, 999, 799, 999].map(|pages| pages * PAGE as u64));
+            assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
             // The recovered session needed about 3799 MiB despite those
             // reduced category targets. Its required loads must still fit.
             assert!(t.allows(3799 * MIB));
+        });
+    }
+
+    /// A GTX 1660 Super's, asked for and on its own.
+    #[test]
+    fn a_six_gb_card_keeps_its_small_categories_and_more_of_the_large_one() {
+        const MIB: u64 = 1 << 20;
+        let auto = auto_category_target(0, 5139 * MIB, 6 << 30, false);
+        assert_eq!(auto, (5139 * MIB / 2) & !0xFFFF);
+        for (target, large) in [(auto, 661), (2600 * MIB, 669)] {
+            with_map_pool(3977 * MIB, 1, |t, _| {
+                let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+                // SAFETY: isolated live counters and category array, no workers.
+                unsafe { scale_categories(&title, target) }.unwrap();
+                assert_eq!(categories[0] / MIB, large, "{target}");
+                assert_eq!(categories[5..], [16, 8, 16, 1, 0].map(|mb| mb * MIB));
+                assert_eq!(t.budget(), 3977 * MIB);
+            });
+        }
+    }
+
+    #[test]
+    fn a_target_below_the_protected_sum_cannot_erase_categories() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(3977 * MIB, 1, |t, _| {
+            let mut categories = [1029, 17, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            unsafe { scale_categories(&title, 20 * MIB) }.unwrap();
+            assert_eq!(categories, [16, 16, 16, 8, 1, 0, 0, 0, 0, 0].map(|mb| mb * MIB));
         });
     }
 
@@ -3266,8 +3317,8 @@ mod tests {
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
         // Under 7 GiB: a third.
-        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 2 << 30);
-        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), ((4 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 3 << 30);
+        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), 2 << 30);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);

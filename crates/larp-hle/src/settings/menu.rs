@@ -12,7 +12,7 @@ mod fov;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{
-    Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS, Page,
+    Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS,
     PresentationTarget, Setting, Target, When,
 };
 use larp_gpu::dlss;
@@ -33,10 +33,8 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// F7 switches the `first_person` option even when the menu is closed.
+/// Its key (F7) switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
-/// F3 switches the `neural_rendering` option while the menu is closed.
-const NEURAL_VK: u8 = 0x72;
 /// Keep each host slot and the selected HID input distinct from Escape
 /// until we compute navigation edges. Only the closing sources get a hold.
 pub(crate) const PAD_BACK: u32 = 0x400;
@@ -68,12 +66,31 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PICTURE_PAGE: usize = 0;
-const HDR_FX_PAGE: usize = 1;
-const UNTESTED_PAGE: usize = 2;
-const CONTROLS_PAGE: usize = 3;
-const PAGE_COUNT: usize = 4;
-const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls"];
+const DISPLAY_PAGE: usize = 0;
+const UPSCALING_PAGE: usize = 1;
+const RAY_TRACING_PAGE: usize = 2;
+const HDR_FX_PAGE: usize = 3;
+const CAMERA_WORLD_PAGE: usize = 4;
+const QUALITY_PAGE: usize = 5;
+const TEXTURES_LOD_PAGE: usize = 6;
+const INTERFACE_PAGE: usize = 7;
+const CONTROLS_PAGE: usize = 8;
+const PAGE_COUNT: usize = 9;
+const PAGE_NAMES: [&str; PAGE_COUNT] = [
+    "Display",
+    "Upscaling",
+    "Ray Tracing",
+    "HDR & FX",
+    "Camera & World",
+    "Quality",
+    "Textures & LOD",
+    "Interface",
+    "Controls",
+];
+
+fn panel_tabs() -> Vec<String> {
+    PAGE_NAMES.into_iter().map(str::to_owned).collect()
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -182,6 +199,7 @@ impl Vignette {
     }
 
     fn apply(choice: Option<f64>) {
+        larp_gpu::reno4::master_vignette(choice != Some(0.0));
         if let Some(control) = picture().vignette {
             (control.write)(choice);
         }
@@ -213,6 +231,7 @@ pub(super) struct Menu {
     rr_preset: Pick,
     /// Original value, including off-grid launch overrides, until Enter.
     preview: Option<(Visual, f64)>,
+    reno4_before_preview: Option<(Target, Option<f64>)>,
     vignette: Vignette,
     /// Present only while the FOV row is visible on HDR & FX.
     slider: Option<fov::Slider>,
@@ -231,7 +250,7 @@ pub(super) struct Menu {
     limiter_seen: u64,
     /// Left and right mouse buttons at the last poll (clicks on rows and tabs).
     mouse_held: [bool; 2],
-    /// F3 was down at the last poll.
+    /// The key for neural rendering (F3) was down at the last poll.
     neural_held: bool,
 }
 
@@ -242,13 +261,14 @@ impl Default for Menu {
         larp_game::settings::set_external_upscaler_query(|| dlss::wanted() && dlss::answers());
         Self {
             open: false,
-            page: PICTURE_PAGE,
+            page: DISPLAY_PAGE,
             cursor: [0; PAGE_COUNT],
             top: [0; PAGE_COUNT],
             edit: None,
             rr_mode: None,
             rr_preset: None,
             preview: None,
+            reno4_before_preview: None,
             vignette: Vignette::initial(),
             slider: None,
             rebind: None,
@@ -264,22 +284,76 @@ impl Default for Menu {
     }
 }
 
-/// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
-fn picture_page(key: &str) -> usize {
-    match key {
+/// Explicit category assignment for Classic F10. Returns `None` for unknown keys.
+fn category_of_key(key: &str) -> Option<usize> {
+    Some(match key {
+        // Display
+        "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" => DISPLAY_PAGE,
+        // Upscaling
+        "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening"
+        | "frame_generation" | "frame_generator" | "reflex" | "frame_warp" | "frame_warp_reach"
+        | "neural_rendering" | "neural_rendering_scale" | "nr_intensity" | "nr_structure"
+        | "nr_tone" | "nr_skin" | "nr_preset" | "nr_style" => UPSCALING_PAGE,
+        // Ray Tracing
+        "ray_reconstruction" | "beer_rr" | "full_reflections" | "rt_directional_shadows"
+        | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" => RAY_TRACING_PAGE,
+        // HDR & FX
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
-        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit"
-        | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
-        _ => PICTURE_PAGE,
-    }
+        | "hdr_ui_nits" | "hdr_tonemap" | "reno4_peak_nits" | "hdr_game_nits" | "hdr_gamut_target"
+        | "hdr_exposure" | "hdr_highlights" | "hdr_shadows" | "hdr_contrast" | "hdr_saturation"
+        | "hdr_blowout" | "hdr_black_floor" | "hdr_grade_strength" | "hdr_scotopic_shift"
+        | "hdr_local_exposure_shadow" | "hdr_local_exposure_highlight" | "hdr_local_exposure_detail"
+        | "hdr_bloom" | "hdr_lens_flares" | "hdr_dynamic_gradient" | "hdr_vignette"
+        | "gamma" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze"
+        | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
+        | "rain_fix" => HDR_FX_PAGE,
+        // Camera & World
+        "first_person" | "first_person_fov" | "third_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
+        | "texture_detail" => CAMERA_WORLD_PAGE,
+        // Quality
+        "desired_fps" | "graphics_quality_preset" | "directional_shadow_quality"
+        | "global_illumination_quality" | "lighting_quality" | "local_shadow_quality"
+        | "mirror_quality" | "particle_quality" | "reflection_quality"
+        | "subsurface_scatter_quality" | "tessellation" | "volumetrics_quality" | "water_quality"
+        | "async_compute_enabled" | "alpha_transmission" | "bvh_quality" | "decal_quality"
+        | "deepsurface_quality" | "directional_screen_space_shadow_quality" | "pom_quality"
+        | "shadow_alpha_shadow_quality" | "shadow_alpha_tinted_shadows" | "shadow_grass_shadows"
+        | "shadow_long_shadows" | "shadow_particle_shadows" | "shadow_soft_shadows"
+        | "sharpen_intensity" | "ssro_sample_count" | "transfer_queues_enabled"
+        | "volumetrics_lighting_quality" | "volumetrics_raymarch_resolution_unclamped"
+        | "water_lighting_quality" | "water_reflection_res_x" | "water_reflection_res_y"
+        | "water_reflection_ssr" | "water_simulation_quality"
+        | "water_surface_wave_sim_quality" | "water_tessellation_quality"
+        | "world_height_shadow_quality" | "map_msaa" | "vrs_enabled" | "timecycle_quality"
+        | "lens_flares_screen_res_div_exponent" => QUALITY_PAGE,
+        // Textures & LOD
+        "texture_quality" | "texture_streaming_quality" | "tex_lod_scale_global"
+        | "tex_lod_scale_mat_high" | "tex_lod_scale_mat_med" | "tex_lod_scale_mat_low"
+        | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_hd"
+        | "tex_lod_scale_orphan_hd" | "tex_lod_scale_lod" | "tex_lod_scale_slod1"
+        | "tex_lod_scale_slod2" | "tex_lod_scale_slod3" | "tex_lod_scale_slod4"
+        | "max_tex_upgrades_per_frame" | "manual_mip_bias" | "ped_max_texture_quality"
+        | "ped_prop_max_texture_quality" | "vehicle_max_texture_quality" | "vehicle_hd_count"
+        | "vehicle_lod_bias" | "weapon_max_texture_quality" | "hair_gpu_memory_budget"
+        | "hair_simulation_quality" | "fur_display_quality" | "tree_quality"
+        | "tree_tessellation_enabled" | "imposter_quality" | "grass_lod" | "lod_scale"
+        | "small_cull_threshold" | "damage_models_enabled" | "decoration_resolution_shift" => TEXTURES_LOD_PAGE,
+        // Interface
+        "f10_style" | "panel_scale" | "panel_opacity" | "perf_alerts" | "hud_placement" => INTERFACE_PAGE,
+        _ => return None,
+    })
+}
+
+/// Split settings across the 9 Classic F10 categories. Unknown future keys default to Display.
+fn category_page(key: &str) -> usize {
+    category_of_key(key).unwrap_or(DISPLAY_PAGE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Saved(usize),
     Visual(Visual),
+    Reno4Reset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,6 +744,9 @@ impl Visual {
 }
 
 fn cancel_preview(menu: &mut Menu) {
+    if let Some((target, old)) = menu.reno4_before_preview.take() {
+        super::ours(target, old);
+    }
     menu.vignette.cancel();
     if let Some((setting, original)) = menu.preview.take() {
         setting.preview(Some(original));
@@ -685,17 +762,17 @@ fn on_page(s: &State, page: usize) -> Vec<Entry> {
         if def.at_launch() || def.ini_only() {
             continue;
         }
-        let target_page = match def.page {
-            Page::Picture => picture_page(def.key),
-            Page::Untested => UNTESTED_PAGE,
-        };
+        let target_page = category_page(def.key);
         if target_page != page {
             continue;
         }
         rows.push(Entry::Saved(i));
+        if def.target == Target::Reno4(14) {
+            rows.push(Entry::Reno4Reset);
+        }
         let extra: &[Visual] = match def.key {
             "ray_reconstruction" => &[Visual::RrMode, Visual::RrPreset],
-            "hdr_paper_white" => &[
+            "hdr_ui_nits" if larp_gpu::hdr::mode() != larp_gpu::hdr::Mode::RenoDx => &[
                 Visual::Peak,
                 Visual::Mapper,
                 Visual::Brightness,
@@ -784,28 +861,26 @@ fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], i
     }
     s.menu.back_ids = ids;
     // A press the menu had (a rebind takes any key) must not count once it closes.
-    let neural = raw_vks.contains(&NEURAL_VK);
+    let neural = mnk::own_key_held(mnk::Own::NeuralRendering, raw_vks);
     let neural_pressed = !std::mem::replace(&mut s.menu.neural_held, neural) && neural;
     let taken = poll(s, held, anything, raw_vks);
-    if neural_pressed && !taken && !s.menu.open && neural_key_free(raw_vks, &mnk::bound_keys()) {
+    // Alt combinations are Windows' own.
+    let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
+    if neural_pressed && !taken && !s.menu.open && !alt {
         toggle_neural_rendering(s);
     }
     taken
 }
 
-/// Alt combinations are Windows' own, and a control the player put on F3 keeps it.
-fn neural_key_free(raw_vks: &[u8], bound: &[(larp_core::pad::PadControl, Vec<u8>)]) -> bool {
-    !raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5)) && !bound.iter().any(|(_, keys)| keys.contains(&NEURAL_VK))
-}
-
-/// F3: neural rendering on or off at once, saved like the menu's row.
+/// Its key: neural rendering on or off at once, saved like the menu's row.
 fn toggle_neural_rendering(s: &mut State) {
     let Some(o) = s.opts.iter().position(|o| o.def.target == Target::NeuralRendering) else { return };
     let on = s.opts[o].written().is_none_or(|v| v == 0.0);
     change(s, o, Some(usize::from(on)));
     if (s.opts[o].written().is_some_and(|v| v != 0.0)) == on {
-        tracing::info!(on, "settings: neural rendering toggled (F3)");
-        let body = if on { dlss::nr::status() } else { "Press F3 to turn it on again.".to_owned() };
+        tracing::info!(on, "settings: neural rendering toggled");
+        let key = || mnk::own_keys(mnk::Own::NeuralRendering).first().map_or_else(|| "the key".to_owned(), |&vk| mnk::vk_name(vk));
+        let body = if on { dlss::nr::status() } else { format!("Press {} to turn it on again.", key()) };
         neural_toast(if on { "ON" } else { "OFF" }, body);
     } else {
         // The menu is closed: its note would come up at a later, unrelated opening.
@@ -835,7 +910,7 @@ fn neural_toast(badge: &'static str, body: String) {
         std::thread::Builder::new()
             .name("neural-toast".to_owned())
             .spawn(shows)
-            .map_err(|error| tracing::warn!(%error, "settings: no notice for F3"))
+            .map_err(|error| tracing::warn!(%error, "settings: no notice for neural rendering"))
             .ok()
             .map(|_| say)
     });
@@ -1220,6 +1295,47 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+// Reset the RenoDX block in one write. Keep the display mode, panel white,
+// independently managed game settings and any launch overrides untouched.
+// Field 1 at default re-enables automatic peak brightness.
+fn reset_reno4(s: &mut State) -> std::io::Result<usize> {
+    let previous = super::read_settings(&s.path)?;
+    let mut next = match &previous {
+        Some(text) => file::File::parse(text),
+        None => file::File::parse(&s.file.text()),
+    };
+    let is_reno = |target| matches!(target, Target::Reno4(_) | Target::HdrUiNits);
+    let mut locked = 0;
+    for opt in &s.opts {
+        if !is_reno(opt.def.target) {
+            continue;
+        }
+        if opt.env.is_some() {
+            locked += 1;
+        } else {
+            // Setting 2 otherwise falls back to the independent overlay white.
+            let value = if opt.def.target == Target::Reno4(2) { "203" } else { "default" };
+            next.set(opt.def.key, value, opt.def.page);
+        }
+    }
+    super::save(&s.path, previous.as_deref(), &next.text())?;
+    s.file = next;
+    for opt in &mut s.opts {
+        if is_reno(opt.def.target) && opt.env.is_none() {
+            let value = if opt.def.target == Target::Reno4(2) {
+                opt.def.choices.iter().position(|c| c.text == "203")
+            } else {
+                None
+            };
+            opt.wanted = value;
+            opt.running = value;
+            opt.queued = None;
+            super::ours(opt.def.target, opt.written());
+        }
+    }
+    Ok(locked)
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
@@ -1228,16 +1344,53 @@ fn act_on(s: &mut State, act: u32) {
     }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&entry) = list.get(at) else { return };
+    let Some(&entry) = list.get(at) else {
+        if s.menu.edit.is_none() {
+            if act & (LEFT | PREV_PAGE) != 0 {
+                s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+            } else if act & (RIGHT | NEXT_PAGE) != 0 {
+                s.menu.page = (page + 1) % PAGE_COUNT;
+            }
+        }
+        return;
+    };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
         let o = match entry {
+            Entry::Reno4Reset => return, // An action never opens a choice editor.
             Entry::Visual(v) => return v.adjust(&mut s.menu, e, act),
             Entry::Saved(o) => o,
         };
         let def = s.opts[o].def;
-        if def.target == Target::FirstPersonFov {
+        if fov::is(def.target) {
             fov::adjust(s, o, e, act);
+            return;
+        }
+        if matches!(def.target, Target::HdrUiNits | Target::Reno4(_)) {
+            if act & BACK != 0 {
+                cancel_preview(&mut s.menu);
+                s.menu.edit = None;
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                s.menu.reno4_before_preview = None;
+                change(s, o, pick(e));
+            } else if act & DIRECTIONS != 0 {
+                s.menu.reno4_before_preview.get_or_insert((def.target, s.opts[o].written()));
+                let current = pick(e).unwrap_or_else(|| {
+                    let usual = if def.target == Target::Reno4(1) { "1000" } else { def.target.layer_default().unwrap_or("") };
+                    def.choices.iter().position(|c| c.text == usual).unwrap_or(0)
+                });
+                let next = if act & DOWN != 0 {
+                    None
+                } else if act & LEFT != 0 {
+                    Some(current.saturating_sub(1))
+                } else {
+                    let step = if act & UP != 0 && def.target == Target::Reno4(1) { 100 } else { 1 };
+                    Some((current + step).min(def.choices.len() - 1))
+                };
+                s.menu.edit = Some(index(next));
+                super::ours(def.target, next.map(|i| def.choices[i].value));
+            }
             return;
         }
         if s.menu.vignette.controls(def.key) {
@@ -1283,6 +1436,19 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         let o = match entry {
+            Entry::Reno4Reset => {
+                cancel_preview(&mut s.menu);
+                let result = reset_reno4(s);
+                s.menu.note = Some(match result {
+                    Ok(0) => "RenoDX settings reset to defaults.".into(),
+                    Ok(n) => format!("RenoDX reset. Kept {n} launch overrides."),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not reset RenoDX settings");
+                        "Could not save settings.ini. No RenoDX settings changed.".into()
+                    }
+                });
+                return;
+            }
             Entry::Visual(v) => {
                 if let Some((key, _)) = v.locked() {
                     s.menu.note = Some(format!("Fixed by {key} in the environment."));
@@ -1384,7 +1550,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // Restore live previews on a failed save so retry stays possible.
         s.menu.vignette.cancel();
-        if def.target == Target::FirstPersonFov {
+        if matches!(def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)) {
             super::ours(def.target, opt.written());
         }
         s.menu.note = Some("Could not save settings.ini. Check file access and try again.".into());
@@ -1473,21 +1639,12 @@ fn when_text(when: When) -> (&'static str, Tone) {
 }
 
 fn title_bar(page: usize) -> Row {
-    let mut title = vec![span(1, "Settings", Tone::Heading)];
-    // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
-    for (i, name) in PAGE_NAMES.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = text.len() as u16 + 1;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    row(Band::Title, title)
+    // Keep the legacy 76-col grid title bar compact; modern renderers use `Panel::tabs`.
+    let name = PAGE_NAMES.get(page).copied().unwrap_or("Settings");
+    let text = format!("[{name}]");
+    let width = text.chars().count() as u16 + 1;
+    let column = COLUMNS.saturating_sub(width);
+    row(Band::Title, vec![span(1, "Settings", Tone::Heading), span(column, text, Tone::Value)])
 }
 
 /// Where the `Limiter:` row's text starts: after its label, the text has
@@ -1665,7 +1822,7 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
     } else {
-        "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
+        "Applies immediately and saves to bindings.ini. Hotkeys: [/] sens., and those at the end of this list.".to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -1705,7 +1862,7 @@ fn show_controls(s: &State) {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel { columns: COLUMNS, rows });
+    overlay::show(Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE });
 }
 
 impl Visual {
@@ -1800,9 +1957,14 @@ fn show(s: &mut State) {
     rows.push(title_bar(page));
     rows.push(limiter_row());
     let about_page = match page {
-        PICTURE_PAGE => "Display, performance, upscaling, and world density.",
-        HDR_FX_PAGE => "HDR, camera, screen effects, and overlay options.",
-        UNTESTED_PAGE => "Read by the title; their effect on this host is not known.",
+        DISPLAY_PAGE => "Window mode, frame rate, and display scaling.",
+        UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
+        RAY_TRACING_PAGE => "Ray reconstruction, full reflections, and ray-traced shadows.",
+        HDR_FX_PAGE => "HDR tone mapping, gamma, and screen effects.",
+        CAMERA_WORLD_PAGE => "Camera views, draw distance, and world density.",
+        QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
+        TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
+        INTERFACE_PAGE => "F10 menu style, panel scale, opacity, and perf alerts.",
         _ => unreachable!("Controls has its own panel"),
     };
     rows.push(row(
@@ -1813,10 +1975,23 @@ fn show(s: &mut State) {
         ],
     ));
     rows.push(rule());
+    // One of the angles is a slider at a time, for there is one mouse: the selected one, or the first that is seen. The other is a row like any.
+    let is_angle = |row: usize| matches!(list.get(row), Some(Entry::Saved(o)) if fov::is(s.opts[*o].def.target));
+    let slider = Some(at).filter(|&row| is_angle(row)).or_else(|| (top..top + VISIBLE).find(|&row| is_angle(row)));
     for slot in 0..VISIBLE {
         let selected = top + slot == at;
         let o = match list.get(top + slot) {
             Some(Entry::Saved(o)) => *o,
+            Some(Entry::Reno4Reset) => {
+                rows.push(row(
+                    if selected { Band::Selected } else { Band::Plain },
+                    vec![
+                        span(LABEL_AT, "Reset RenoDX settings", if selected { Tone::Heading } else { Tone::Text }),
+                        span(VALUE_AT, "Reset", Tone::Value),
+                    ],
+                ));
+                continue;
+            }
             Some(Entry::Visual(v)) => {
                 rows.push(v.row(&s.menu, selected));
                 continue;
@@ -1827,11 +2002,11 @@ fn show(s: &mut State) {
             }
         };
         let opt = &s.opts[o];
-        if opt.def.target == Target::FirstPersonFov {
+        if slider == Some(top + slot) {
             let edit = s.menu.edit.filter(|_| selected);
             rows.push(fov::row(opt, selected, edit));
             if selected || s.menu.edit.is_none() {
-                s.menu.slider = Some(previous.take().unwrap_or_else(|| fov::Slider::new(top + slot, o)));
+                s.menu.slider = Some(previous.take().filter(|slider| slider.is_of(o)).unwrap_or_else(|| fov::Slider::new(top + slot, o)));
             }
             continue;
         }
@@ -1912,6 +2087,7 @@ fn show(s: &mut State) {
         ),
         Some(Entry::Saved(i)) => (Some(&s.opts[*i]), None, s.opts[*i].def.about),
         Some(Entry::Visual(v)) => (None, Some(*v), v.details().1),
+        Some(Entry::Reno4Reset) => (None, None, "Restore PhotopicDRT, automatic peak, 203-nit UI and default grading. Keeps HDR mode, overlay white and launch overrides."),
         None => (None, None, ""),
     };
     let mut about = wrap(description, (COLUMNS - 2) as usize);
@@ -1986,10 +2162,12 @@ fn show(s: &mut State) {
         visual,
         Some(Visual::Exposure | Visual::Peak | Visual::Mapper | Visual::Brightness)
     ) || selected.is_some_and(|o| s.menu.vignette.controls(o.def.key));
-    let hints = if s.menu.edit.is_some() && live_preview {
+    let hints = if list.get(at) == Some(&Entry::Reno4Reset) {
+        "A/Enter reset now   B/Esc close"
+    } else if s.menu.edit.is_some() && live_preview {
         "Left/Right preview   A/Enter keep   B/Esc cancel"
     } else if s.menu.edit.is_some()
-        && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov)
+        && selected.is_some_and(|o| matches!(o.def.target, Target::FirstPersonFov | Target::ThirdPersonFov | Target::HdrUiNits | Target::Reno4(_)))
     {
         "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
     } else if s.menu.edit.is_some() {
@@ -2001,6 +2179,8 @@ fn show(s: &mut State) {
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
+        tabs: panel_tabs(),
+        active_tab: page,
     });
 }
 
@@ -2030,11 +2210,11 @@ mod tests {
     fn absent_renderer_controls_leave_saved_effects_and_title_rows_alone() {
         let s = menu_with_options();
         assert!(matches!(s.menu.vignette, Vignette::LaunchOnly));
-        for page in [PICTURE_PAGE, HDR_FX_PAGE] {
+        for page in [DISPLAY_PAGE, UPSCALING_PAGE, RAY_TRACING_PAGE, HDR_FX_PAGE, CAMERA_WORLD_PAGE, INTERFACE_PAGE] {
             assert!(
                 on_page(&s, page)
                     .iter()
-                    .all(|row| matches!(row, Entry::Saved(_)))
+                    .all(|row| matches!(row, Entry::Saved(_) | Entry::Reno4Reset))
             );
         }
     }
@@ -2047,57 +2227,60 @@ mod tests {
                 .into_iter()
                 .filter_map(|item| match item {
                     Entry::Saved(i) => Some(s.opts[i].def.key),
-                    Entry::Visual(_) => None,
+                    Entry::Visual(_) | Entry::Reno4Reset => None,
                 })
                 .collect::<Vec<_>>()
         };
-        let visible = |page| {
-            larp_game::settings::SETTINGS.iter()
-                .filter(|def| def.page == page && !def.at_launch() && !def.ini_only())
-                .map(|def| def.key)
-                .collect::<Vec<_>>()
-        };
-        let picture = keys(PICTURE_PAGE);
-        let fx = keys(HDR_FX_PAGE);
-        let mut actual = [picture.as_slice(), fx.as_slice()].concat();
-        let mut expected = visible(Page::Picture);
+        let visible_all: Vec<_> = larp_game::settings::SETTINGS
+            .iter()
+            .filter(|def| !def.at_launch() && !def.ini_only())
+            .map(|def| def.key)
+            .collect();
+        let mut actual = Vec::new();
+        for page in 0..CONTROLS_PAGE {
+            actual.extend(keys(page));
+        }
+        let mut expected = visible_all.clone();
         actual.sort_unstable();
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
-        assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
         assert!(keys(CONTROLS_PAGE).is_empty());
 
-        assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
-        assert!(!picture.iter().any(|key| key.starts_with("hdr")));
-        for key in ["ray_reconstruction", "frame_generation", "reflex"] {
-            assert!(picture[..VISIBLE].contains(&key), "{key}");
-        }
-        assert!(fx.starts_with(&[
-            "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white",
+        // No visible setting is unmapped.
+        let unmapped: Vec<_> = visible_all
+            .iter()
+            .copied()
+            .filter(|k| category_of_key(k).is_none())
+            .collect();
+        assert!(unmapped.is_empty(), "unmapped Classic settings: {unmapped:?}");
+
+        assert!(keys(DISPLAY_PAGE).contains(&"display_mode"));
+        assert!(keys(UPSCALING_PAGE).contains(&"upscaler_mode"));
+        assert!(keys(RAY_TRACING_PAGE).contains(&"ray_reconstruction"));
+        assert!(keys(HDR_FX_PAGE).starts_with(&[
+            "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_ui_nits",
         ]));
-        for key in [
-            "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "yellow_filter", "motion_blur", "motion_blur_limit",
-            "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
-            "panel_scale", "perf_alerts",
-        ] {
-            assert!(fx.contains(&key), "{key}");
-        }
-        assert_eq!(picture_page("future_picture_option"), PICTURE_PAGE);
+        let reno4 = larp_game::settings::SETTINGS.iter().filter(|def| matches!(def.target, Target::Reno4(_)));
+        assert!(reno4.clone().count() == 20 && reno4.clone().all(|def| category_page(def.key) == HDR_FX_PAGE));
+        assert!(keys(CAMERA_WORLD_PAGE).contains(&"first_person_fov") && keys(CAMERA_WORLD_PAGE).contains(&"third_person_fov"));
+        assert!(keys(QUALITY_PAGE).contains(&"lighting_quality"));
+        assert!(keys(TEXTURES_LOD_PAGE).contains(&"texture_streaming_quality"));
+        assert!(keys(INTERFACE_PAGE).contains(&"f10_style"));
+        assert_eq!(category_page("future_picture_option"), DISPLAY_PAGE);
     }
 
     fn visual_controls_fit_beside_their_saved_settings() {
         let s = menu_with_options();
         for (page, key, visuals) in [
             (
-                PICTURE_PAGE,
+                RAY_TRACING_PAGE,
                 "ray_reconstruction",
                 &[Visual::RrMode, Visual::RrPreset][..],
             ),
             (
                 HDR_FX_PAGE,
-                "hdr_paper_white",
+                "hdr_ui_nits",
                 &[
                     Visual::Peak,
                     Visual::Mapper,
@@ -2241,13 +2424,13 @@ mod tests {
             .find(|o| o.def.target == Target::UpscalerScale)
             .unwrap()
             .wanted;
-        select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrMode));
+        select(&mut s, RAY_TRACING_PAGE, Entry::Visual(Visual::RrMode));
         act_on(&mut s, LEFT);
         assert_eq!(s.menu.rr_mode, None);
         act_on(&mut s, CONFIRM);
         assert_eq!(Visual::RrMode.text(&s.menu, None), "ultra performance");
         for label in ["auto", "D", "E", "F", "Launch default"] {
-            select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrPreset));
+            select(&mut s, RAY_TRACING_PAGE, Entry::Visual(Visual::RrPreset));
             act_on(&mut s, RIGHT);
             act_on(&mut s, CONFIRM);
             assert_eq!(Visual::RrPreset.text(&s.menu, None), label);
@@ -2328,49 +2511,46 @@ mod tests {
 
     #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
-        for page in 0..names.len() {
+        for page in 0..PAGE_COUNT {
             let title = title_bar(page);
-            assert_eq!(title.spans.len(), names.len() + 1);
+            assert_eq!(title.spans.len(), 2);
             assert_eq!(title.spans[0].text, "Settings");
+            assert_eq!(title.spans[1].text, format!("[{}]", PAGE_NAMES[page]));
+            assert_eq!(title.spans[1].tone, Tone::Value);
             let mut end = 0;
             for span in &title.spans {
                 assert!(span.column > end, "{span:?}");
                 end = span.column + span.text.chars().count() as u16;
                 assert!(end < COLUMNS, "{span:?}");
             }
-            for (i, name) in names.iter().enumerate() {
-                let tab = &title.spans[i + 1];
-                if i == page {
-                    assert_eq!(tab.text, format!("[{name}]"));
-                    assert_eq!(tab.tone, Tone::Value);
-                } else {
-                    assert_eq!(tab.text.trim(), *name);
-                    assert_eq!(tab.tone, Tone::Dim);
-                }
-            }
         }
+        assert_eq!(panel_tabs().len(), PAGE_COUNT);
     }
 
     #[test]
     fn page_keys_and_arrows_wrap_and_preserve_scroll_positions() {
         let mut s = menu_with_options();
         assert_eq!(s.menu.page, 0);
-        for page in 0..4 {
+        for page in 0..PAGE_COUNT {
             assert_eq!(s.menu.page, page);
             assert_eq!((s.menu.cursor[page], s.menu.top[page]), (0, 0));
+            let count = if page == CONTROLS_PAGE { control_rows().len() } else { on_page(&s, page).len() };
             act_on(&mut s, UP);
-            assert!(s.menu.top[page] > 0);
+            if count > VISIBLE {
+                assert!(s.menu.top[page] > 0, "page {page} ({}) should scroll", PAGE_NAMES[page]);
+            }
             act_on(&mut s, NEXT_PAGE);
         }
         assert_eq!(s.menu.page, 0);
         let positions = (s.menu.cursor, s.menu.top);
+        let prev_order: Vec<_> = (0..PAGE_COUNT).rev().collect();
+        let next_order: Vec<_> = (1..PAGE_COUNT).chain([0]).collect();
         for (action, order) in [
-            (PREV_PAGE, [3, 2, 1, 0]),
-            (RIGHT, [1, 2, 3, 0]),
-            (LEFT, [3, 2, 1, 0]),
+            (PREV_PAGE, prev_order.as_slice()),
+            (RIGHT, next_order.as_slice()),
+            (LEFT, prev_order.as_slice()),
         ] {
-            for page in order {
+            for &page in order {
                 act_on(&mut s, action);
                 assert_eq!(s.menu.page, page);
                 assert_eq!((s.menu.cursor, s.menu.top), positions);
@@ -2379,27 +2559,49 @@ mod tests {
     }
 
     #[test]
-    fn fov_slider_activates_only_on_hdr_fx_while_its_row_is_visible() {
+    fn the_selected_angle_is_the_slider_and_the_other_a_row() {
+        let mut s = menu_with_options();
+        s.menu.page = CAMERA_WORLD_PAGE;
+        let list = on_page(&s, CAMERA_WORLD_PAGE);
+        let row = |target| list.iter().position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == target)).unwrap();
+        let (first, third, other) = (row(Target::FirstPersonFov), row(Target::ThirdPersonFov), row(Target::DrawScale));
+        let option = |row: usize| match list[row] {
+            Entry::Saved(o) => o,
+            _ => unreachable!(),
+        };
+        for (cursor, slider) in [(other, first), (first, first), (third, third), (other, first)] {
+            s.menu.cursor[CAMERA_WORLD_PAGE] = cursor;
+            show(&mut s);
+            let shown = s.menu.slider.as_ref().unwrap();
+            assert!(shown.row == slider && shown.is_of(option(slider)), "at {cursor}");
+        }
+        // What is tried out on one leaves the other alone, and goes again.
+        s.menu.cursor[CAMERA_WORLD_PAGE] = third;
+        show(&mut s);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert!(crate::settings::third_person_fov().is_some());
+        act_on(&mut s, BACK);
+        assert_eq!(crate::settings::third_person_fov(), None);
+        overlay::hide();
+    }
+
+    #[test]
+    fn fov_slider_activates_only_on_camera_world_while_its_row_is_visible() {
         let mut s = menu_with_options();
         show(&mut s);
         assert!(s.menu.slider.is_none());
-        act_on(&mut s, NEXT_PAGE);
+        s.menu.page = CAMERA_WORLD_PAGE;
         show(&mut s);
-        assert_eq!(s.menu.page, HDR_FX_PAGE);
+        assert_eq!(s.menu.page, CAMERA_WORLD_PAGE);
         assert!(s.menu.slider.is_some());
-        let row = on_page(&s, HDR_FX_PAGE)
+        let row = on_page(&s, CAMERA_WORLD_PAGE)
             .iter()
             .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == Target::FirstPersonFov))
             .unwrap();
-        // Wrapping to the last row scrolls the slider out of mouse reach.
-        act_on(&mut s, UP);
-        show(&mut s);
-        assert!(s.menu.top[HDR_FX_PAGE] > row);
-        assert!(s.menu.slider.is_none());
-        act_on(&mut s, DOWN);
-        for _ in 0..row {
-            act_on(&mut s, DOWN);
-        }
+        // Navigating away from Camera & World deactivates the slider.
+        s.menu.cursor[CAMERA_WORLD_PAGE] = row;
         act_on(&mut s, CONFIRM);
         show(&mut s);
         assert!(s.menu.slider.is_some() && s.menu.edit.is_some());
@@ -2409,7 +2611,7 @@ mod tests {
         assert!(s.menu.slider.is_none());
         act_on(&mut s, PREV_PAGE);
         show(&mut s);
-        assert_eq!(s.menu.cursor[HDR_FX_PAGE], row);
+        assert_eq!(s.menu.cursor[CAMERA_WORLD_PAGE], row);
         assert!(s.menu.slider.is_some());
         overlay::hide();
     }
@@ -2592,7 +2794,7 @@ mod tests {
         // Redraw an in-memory settings row without loading live bindings.
         s.opts = crate::settings::options(&s.path, &s.file);
         s.opts.retain(|o| o.def.key == "reflection_quality");
-        s.menu.page = UNTESTED_PAGE;
+        s.menu.page = QUALITY_PAGE;
         s.menu.edit = Some(0);
         assert!(poll_back(&mut s, PAD_BACK));
         assert!(s.menu.open && s.menu.edit.is_none());
@@ -2798,7 +3000,6 @@ mod tests {
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, "1")
                 .env("LARP_RT_GI_ULTRA", if ultra == 3 { "1" } else { "0" })
-                .env("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL", "1")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2833,12 +3034,13 @@ mod tests {
                 let mut guard = state();
                 let s = guard.as_mut().unwrap();
                 s.live = true;
-                s.menu.page = UNTESTED_PAGE;
-                let rows = on_page(s, UNTESTED_PAGE);
+                let page = category_page(key);
+                s.menu.page = page;
+                let rows = on_page(s, page);
                 let row = rows.iter()
                     .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.key == key))
                     .unwrap();
-                s.menu.cursor[UNTESTED_PAGE] = row;
+                s.menu.cursor[page] = row;
                 act_on(s, CONFIRM);
                 for &action in actions {
                     act_on(s, action);
@@ -2925,7 +3127,7 @@ mod tests {
         let i = s.opts.iter().position(|o| o.def.target == Target::UpscalerScale).unwrap();
         s.opts[i].env = None;
         let def = s.opts[i].def;
-        assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(i)));
+        assert!(on_page(&s, UPSCALING_PAGE).contains(&Entry::Saved(i)));
         assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
         assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
         for (profile, label) in [
@@ -2951,6 +3153,121 @@ mod tests {
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains("upscaler = off"));
             assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, choice);
+        }
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    static RENO4_MENU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn reno4_reset_single_activation_preserves_display_and_reloads_defaults() {
+        let _lock = RENO4_MENU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-reno4-reset-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr = renodx\nhdr_peak_brightness = 1000\nhdr_paper_white = 150\nhdr_ui_nits = 178\nhdr_game_nits = 420\nhdr_tonemap = psychov\nreno4_peak_nits = 446\nhdr_bloom = 30\nvignette = off\n";
+        s.file = file::File::parse(text);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        for o in &mut s.opts {
+            o.env = None;
+            if matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits) {
+                super::super::ours(o.def.target, o.written());
+            }
+        }
+        let newer = format!("{text}; launcher edit\nframe_rate = 60\n");
+        std::fs::write(&s.path, &newer).unwrap();
+        s.menu.page = HDR_FX_PAGE;
+        let rows = on_page(&s, HDR_FX_PAGE);
+        let reset = rows.iter().position(|row| *row == Entry::Reno4Reset).unwrap();
+        assert!(matches!(rows[reset-1], Entry::Saved(i) if s.opts[i].def.key == "hdr_vignette"));
+        s.menu.cursor[HDR_FX_PAGE] = reset - 1;
+        s.menu.top[HDR_FX_PAGE] = reset - 1;
+        assert_eq!(larp_gpu::hdr::ui_nits(), 178.0);
+        assert!(click::apply(&mut s, overlay::MenuHit::Row(1), click::Press::Left));
+        assert!(s.menu.edit.is_none());
+        assert_eq!(larp_gpu::hdr::ui_nits(), 203.0);
+        let words = larp_gpu::reno4::constants(true, 997.0, 150.0, larp_gpu::hdr::ui_nits()).map(f32::from_bits);
+        assert_eq!([words[0], words[1], words[2], words[13], words[28]], [0.0, 997.0, 203.0, 203.0, 1.0]);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        for line in ["hdr = renodx", "hdr_peak_brightness = 1000", "hdr_paper_white = 150", "vignette = off", "frame_rate = 60", "; launcher edit", "hdr_game_nits = 203"] {
+            assert!(saved.lines().any(|l| l == line), "{line}");
+        }
+        let reload = crate::settings::options(&s.path, &file::File::parse(&saved));
+        let mut count = 0;
+        for o in &reload {
+            if matches!(o.def.target, Target::Reno4(_) | Target::HdrUiNits) {
+                assert_eq!(o.wanted.is_some(), o.def.target == Target::Reno4(2), "{}", o.def.key);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 21);
+        larp_gpu::reno4::set(2, None);
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn reno4_reset_respects_locks_and_invalid_ini() {
+        let _lock = RENO4_MENU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-reno4-reset-locked-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr_tonemap = psychov\nhdr_ui_nits = 178\n";
+        s.file = file::File::parse(text);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        for opt in &mut s.opts {
+            opt.env = (opt.def.target == Target::HdrUiNits).then(|| ("250".to_owned(), 250.0));
+        }
+        std::fs::write(&s.path, b"invalid\0file").unwrap();
+        assert!(reset_reno4(&mut s).is_err());
+        assert_eq!(s.file.text(), text);
+        assert_eq!(std::fs::read(&s.path).unwrap(), b"invalid\0file");
+        std::fs::write(&s.path, text).unwrap();
+        s.menu.page = HDR_FX_PAGE;
+        s.menu.cursor[HDR_FX_PAGE] = on_page(&s, HDR_FX_PAGE).iter().position(|row| *row == Entry::Reno4Reset).unwrap();
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_none());
+        assert!(s.menu.note.as_deref().unwrap().contains("Kept 1"));
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("hdr_ui_nits = 178"));
+        assert_eq!(s.opts.iter().find(|o| o.def.target == Target::HdrUiNits).unwrap().written(), Some(250.0));
+        larp_gpu::reno4::set(2, None);
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn reno4_ui_preview_cancel_save_and_reset() {
+        let _lock = RENO4_MENU_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        use larp_gpu::hdr::{ask_ui_nits, ui_nits};
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-reno4-menu-{}.ini", std::process::id()));
+        let text = "[picture]\nhdr = renodx\nhdr_paper_white = 150\nhdr_ui_nits = 178\n";
+        std::fs::write(&s.path, text).unwrap();
+        s.file = file::File::parse(text);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        let i = s.opts.iter().position(|o| o.def.target == Target::HdrUiNits).unwrap();
+        s.opts[i].env = None;
+        s.menu.page = HDR_FX_PAGE;
+        s.menu.cursor[HDR_FX_PAGE] = on_page(&s, HDR_FX_PAGE).iter().position(|e| *e == Entry::Saved(i)).unwrap();
+        crate::settings::ours(Target::HdrUiNits, s.opts[i].written());
+        assert_eq!(ui_nits(), 178.0);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        assert_eq!(ui_nits(), 177.0);
+        act_on(&mut s, BACK);
+        assert_eq!(ui_nits(), 178.0);
+        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(ui_nits(), 179.0);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.contains("hdr_ui_nits = 179"));
+        assert!(saved.contains("hdr_paper_white = 150"));
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(ui_nits(), 203.0);
+        assert_eq!(s.opts[i].wanted, None);
+        for (input, expected) in [(0.0, 48.0), (5000.0, 500.0), (f32::NAN, 203.0)] {
+            ask_ui_nits(Some(input));
+            assert_eq!(ui_nits(), expected);
         }
         std::fs::remove_file(s.path).unwrap();
     }
@@ -2994,7 +3311,7 @@ mod tests {
         let scale = find(Target::NeuralRenderingScale);
         for index in [on, scale] {
             let opt = &s.opts[index];
-            assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(index)));
+            assert!(on_page(&s, UPSCALING_PAGE).contains(&Entry::Saved(index)));
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
             assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
             assert_eq!(opt.when(false), When::Now);
@@ -3003,7 +3320,11 @@ mod tests {
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 0.75);
         change(&mut s, on, Some(1));
-        change(&mut s, scale, Some(2));
+        let step = |text| s.opts[scale].def.choices.iter().position(|c| c.text == text);
+        let (sixty, half) = (step("60%"), step("50%"));
+        change(&mut s, scale, sixty);
+        assert_eq!(nr::scale(), 0.6);
+        change(&mut s, scale, half);
         assert!(nr::asked());
         assert_eq!(nr::scale(), 0.5);
         assert!(nr::status().chars().count() <= usize::from(COLUMNS - 2));
@@ -3026,30 +3347,37 @@ mod tests {
         toggle_neural_rendering(&mut s);
         assert!(!nr::asked() && !nr::force_asked());
         assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = off"));
+        // The key itself, while the menu is closed and without Alt.
+        let press = |s: &mut State, keys: &[u8]| {
+            for held in [keys, &[]] {
+                poll_with_pad_ids(s, 0, !held.is_empty(), held, [0; BACK_PADS]);
+            }
+        };
+        press(&mut s, &[0x72]);
+        assert!(!nr::asked());
+        close(&mut s);
+        s.menu.swallow = None;
+        press(&mut s, &[0x72, 0xA4]);
+        assert!(!nr::asked());
+        press(&mut s, &[b'W', 0x72]);
+        assert!(nr::asked());
+        press(&mut s, &[0x72]);
+        assert!(!nr::asked());
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
-        assert_eq!(nr::scale(), 1.0);
+        assert_eq!(nr::scale(), 0.7);
         std::fs::remove_file(s.path).unwrap();
-    }
-
-    #[test]
-    fn f3_is_left_to_alt_and_to_a_control_bound_to_it() {
-        use larp_core::pad::PadControl;
-        assert!(neural_key_free(&[NEURAL_VK], &[]));
-        assert!(neural_key_free(&[NEURAL_VK, 0x57], &[(PadControl::LeftTrigger, vec![0x57])]));
-        assert!(!neural_key_free(&[NEURAL_VK, 0x12], &[]));
-        assert!(!neural_key_free(&[NEURAL_VK], &[(PadControl::LeftTrigger, vec![NEURAL_VK])]));
     }
 
     /// Without the option in the state nothing switches: only who sees the press is looked at.
     #[test]
     fn a_press_of_f3_in_the_menu_does_not_count_after_it_closes() {
         let mut s = open_menu();
-        assert!(poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]));
+        assert!(poll_with_pad_ids(&mut s, 0, true, &[0x72], [0; BACK_PADS]));
         assert!(s.menu.neural_held);
         close(&mut s);
-        poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]);
+        poll_with_pad_ids(&mut s, 0, true, &[0x72], [0; BACK_PADS]);
         assert!(s.menu.neural_held);
         poll_with_pad_ids(&mut s, 0, false, &[], [0; BACK_PADS]);
         assert!(!s.menu.neural_held);

@@ -47,6 +47,8 @@ const BATCH_BYTES: usize = 4 << 20;
 const BATCH_ENTRIES: usize = 256;
 /// Others may read the files, not write them.
 const SHARE_READ: u32 = 1;
+/// Others may do with the files what they like: read, write, delete.
+const SHARE_ALL: u32 = 7;
 
 pub(super) type Name = u128;
 
@@ -204,6 +206,8 @@ impl Coming {
 #[derive(Default)]
 struct Counts {
     found: AtomicU64,
+    /// What the driver made anew, written by now or not.
+    new: AtomicU64,
     refused: AtomicU64,
     damaged: AtomicU64,
     written: AtomicU64,
@@ -300,6 +304,41 @@ fn read_all(file: &File, bytes: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Both files begin with `head`.
+fn heads(code: &File, list: &File, head: &[u8; HEAD]) -> bool {
+    [code, list].iter().all(|f| {
+        let mut have = [0; HEAD];
+        read_all(f, &mut have, 0).is_ok() && have == *head
+    })
+}
+
+/// Reads all contiguous, verified entries from `list` that lie within `code`.
+fn scan_entries(code: &File, list: &File) -> std::io::Result<(Map<Name, Place>, u64, u64, bool)> {
+    let code_len = code.metadata()?.len();
+    let list_len = list.metadata()?.len();
+    let (mut list_end, mut end) = (HEAD as u64, HEAD as u64);
+    let count = list_len.saturating_sub(list_end) / ENTRY as u64;
+    // Pre-size for the whole index, but bound speculative allocation for a damaged or sparse list.
+    let capacity = count.min(code_len.saturating_sub(end)).min(1 << 20) as usize;
+    let mut known = Map::with_capacity_and_hasher(capacity, Default::default());
+    let mut entries = vec![0; count.min(READ_ENTRIES as u64) as usize * ENTRY];
+    'scan: while list_len.saturating_sub(list_end) >= ENTRY as u64 {
+        let bytes = (list_len - list_end).min(entries.len() as u64) as usize;
+        let batch = &mut entries[..bytes - bytes % ENTRY];
+        read_all(list, batch, list_end)?;
+        for e in batch.as_chunks::<ENTRY>().0 {
+            let Some((name, p)) = read_entry(e) else { break 'scan };
+            if p.at != end || p.len == 0 || p.len > code_len.saturating_sub(end) {
+                break 'scan;
+            }
+            known.insert(name, p);
+            end += p.len;
+            list_end += ENTRY as u64;
+        }
+    }
+    Ok((known, list_end, end, (list_end, end) != (list_len, code_len)))
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -379,6 +418,75 @@ impl Files<'_> {
     }
 }
 
+/// How many stores of other heads are kept beside the one in use: `LARP_PC_RENDER_SHELVES=<n>`, or one under Wine and none on Windows, where the head
+/// changes with the driver, which seldom goes back. (A store may have 10 GB.)
+fn shelves() -> usize {
+    let asked = std::env::var("LARP_PC_RENDER_SHELVES").ok().and_then(|v| v.trim().parse().ok());
+    asked.unwrap_or_else(|| crate::panels::f1::base::rig::on_wine().into())
+}
+
+/// The store of another head is put aside, not emptied, and one put aside earlier for this head comes back: under Wine the head changes with
+/// every build of vkd3d-proton (Proton's updates, a vkd3d of one's own), and going back to one would otherwise compile all of it again. Before the
+/// files are opened, because an open file cannot be renamed. What goes wrong here only costs what is kept: `open` begins anew as before.
+fn shelve(folder: &Path, head: &[u8; HEAD], most: usize) {
+    if most == 0 {
+        return;
+    }
+    let shelf = |of: &[u8], ending: &str| folder.join(format!("pipelines-{:016x}.{ending}", sum(of)));
+    let (code, list) = (folder.join(CODE), folder.join(LIST));
+    let head_of = |path: &Path| -> Option<[u8; HEAD]> {
+        let mut have = [0; HEAD];
+        let f = File::open(path).ok()?;
+        (f.metadata().ok()?.len() > HEAD as u64 && read_all(&f, &mut have, 0).is_ok()).then_some(have)
+    };
+    let (Some(had), Some(listed)) = (head_of(&code), head_of(&list)) else {
+        return restore(folder, head, &shelf);
+    };
+    if had == *head && listed == *head {
+        return;
+    }
+    if had == listed {
+        let moved = std::fs::rename(&code, shelf(&had, "bin")).and_then(|()| std::fs::rename(&list, shelf(&had, "list")));
+        match moved {
+            Ok(()) => tracing::info!("PC renderer: the kept pipelines of another driver or Direct3D are put aside ({})", shelf(&had, "bin").display()),
+            Err(e) => tracing::warn!("PC renderer: the kept pipelines of another driver or Direct3D could not be put aside, they begin anew: {e}"),
+        }
+    }
+    restore(folder, head, &shelf);
+    let mut shelved: Vec<_> = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("pipelines-") && n.ends_with(".bin")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    shelved.sort();
+    while shelved.len() > most {
+        let (_, bin) = shelved.remove(0);
+        let _ = std::fs::remove_file(bin.with_extension("list"));
+        match std::fs::remove_file(&bin) {
+            Ok(()) => tracing::info!("PC renderer: the oldest kept pipelines put aside are deleted ({})", bin.display()),
+            Err(e) => tracing::warn!("PC renderer: {}: {e}", bin.display()),
+        }
+    }
+}
+
+/// One put aside for this head is taken back, if there is one and nothing is in the way.
+fn restore(folder: &Path, head: &[u8; HEAD], shelf: &dyn Fn(&[u8], &str) -> std::path::PathBuf) {
+    let (bin, list) = (shelf(head, "bin"), shelf(head, "list"));
+    let full = |name: &str| std::fs::metadata(folder.join(name)).is_ok_and(|m| m.len() > HEAD as u64);
+    if !bin.exists() || !list.exists() || full(CODE) || full(LIST) {
+        return;
+    }
+    for name in [CODE, LIST] {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+    match std::fs::rename(&bin, folder.join(CODE)).and_then(|()| std::fs::rename(&list, folder.join(LIST))) {
+        Ok(()) => tracing::info!("PC renderer: the kept pipelines of this driver and Direct3D are taken back from {}", bin.display()),
+        Err(e) => tracing::warn!("PC renderer: the kept pipelines put aside for this driver could not be taken back: {e}"),
+    }
+}
+
 impl Compiled {
     /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
     pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
@@ -387,6 +495,7 @@ impl Compiled {
 
     fn open_with(folder: &Path, head: [u8; HEAD], fast: bool) -> Result<Compiled, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        shelve(folder, &head, shelves());
         let patience = Patience::of(Duration::from_secs(2));
         let file = |name: &str| {
             let path = folder.join(name);
@@ -409,29 +518,8 @@ impl Compiled {
                 f.set_len(0).and_then(|()| write_all(f, &head, 0)).map_err(of)?;
             }
         }
-        let code_len = code.metadata().map_err(of)?.len();
-        let list_len = list.metadata().map_err(of)?.len();
-        let (mut list_end, mut end) = (HEAD as u64, HEAD as u64);
-        let count = (list_len - list_end) / ENTRY as u64;
-        // Pre-size for the whole index, but bound speculative allocation for a damaged or sparse list.
-        let capacity = count.min(code_len - end).min(1 << 20) as usize;
-        let mut known = Map::with_capacity_and_hasher(capacity, Default::default());
-        let mut entries = vec![0; count.min(READ_ENTRIES as u64) as usize * ENTRY];
-        'scan: while list_len.saturating_sub(list_end) >= ENTRY as u64 {
-            let bytes = (list_len - list_end).min(entries.len() as u64) as usize;
-            let batch = &mut entries[..bytes - bytes % ENTRY];
-            read_all(&list, batch, list_end).map_err(of)?;
-            for e in batch.as_chunks::<ENTRY>().0 {
-                let Some((name, p)) = read_entry(e) else { break 'scan };
-                if p.at != end || p.len == 0 || p.len > code_len.saturating_sub(end) {
-                    break 'scan;
-                }
-                known.insert(name, p);
-                end += p.len;
-                list_end += ENTRY as u64;
-            }
-        }
-        if (list_end, end) != (list_len, code_len) {
+        let (known, mut list_end, mut end, incomplete) = scan_entries(&code, &list).map_err(of)?;
+        if incomplete {
             tracing::warn!("PC renderer: incomplete pipeline cache in {}, keeping {} whole entries", folder.display(), (list_end - HEAD as u64) / ENTRY as u64);
         }
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
@@ -485,6 +573,36 @@ impl Compiled {
         Ok(Compiled { prefix, code, known, shared_reads, coming, to_write: Some(to_write), writer: Some(writer), counts })
     }
 
+    /// Opens an existing cache read-only when another program holds it (antivirus, backup, or an earlier start).
+    /// Leaves `prefix` unmapped so an external truncation cannot fault on read; every blob is checksum-verified.
+    pub(crate) fn open_to_read(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+        let file = |name: &str| {
+            let path = folder.join(name);
+            OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let (code, list) = (file(CODE)?, file(LIST)?);
+        if !heads(&code, &list, &head) {
+            return Err(format!("the kept pipelines in {}: of another card, driver or Direct3D", folder.display()));
+        }
+        let (known, ..) = scan_entries(&code, &list).map_err(|e| format!("the kept pipelines in {}: {e}", folder.display()))?;
+        let shared_reads = super::dlss_inputs::says("LARP_PC_PSO_SHARED_READS");
+        Ok(Compiled {
+            prefix: None,
+            code: Arc::new(code),
+            known: Arc::new(RwLock::new(known)),
+            shared_reads,
+            coming: Arc::new(Coming::new(false)),
+            to_write: None,
+            writer: None,
+            counts: Arc::default(),
+        })
+    }
+
+    /// Whether newly compiled pipelines are persisted (`Compiled::open`); false for `Compiled::open_to_read`.
+    pub(crate) fn keeps(&self) -> bool {
+        self.to_write.is_some()
+    }
+
     // Keep the index locked only for the lookup. File reads and checksums can run concurrently in both modes.
     fn lookup<T>(&self, read: impl FnOnce(&Map<Name, Place>) -> T) -> T {
         if self.shared_reads {
@@ -529,6 +647,7 @@ impl Compiled {
 
     /// Keeps what was made. It is written soon.
     pub(super) fn put(&self, name: Name, blob: Vec<u8>) {
+        self.counts.new.fetch_add(1, Relaxed);
         if blob.is_empty() {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
@@ -551,6 +670,11 @@ impl Compiled {
 
     pub(crate) fn len(&self) -> usize {
         self.lookup(Map::len)
+    }
+
+    /// How many the driver made anew since this was opened.
+    pub(super) fn new_ones(&self) -> u64 {
+        self.counts.new.load(Relaxed)
     }
 
     pub(super) fn not_written(&self) -> u64 {
@@ -602,6 +726,34 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    /// The store of another head is put aside and comes back with that head, and no more are kept than asked for. With none, it begins anew as ever.
+    #[test]
+    fn the_store_of_another_head_is_put_aside_and_comes_back() {
+        let at = folder("compiled-shelf");
+        let heads = [[1; HEAD], [2; HEAD], [3; HEAD]];
+        let fill = |head: [u8; HEAD]| {
+            for name in [CODE, LIST] {
+                std::fs::write(at.join(name), [&head[..], &[head[0]; 100]].concat()).unwrap();
+            }
+        };
+        let in_use = || std::fs::read(at.join(CODE)).ok().map(|b| b[0]);
+        let aside = || std::fs::read_dir(&at).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("pipelines-")).count();
+        std::fs::create_dir_all(&at).unwrap();
+        fill(heads[0]);
+        shelve(&at, &heads[1], 0);
+        assert_eq!((in_use(), aside()), (Some(1), 0), "none are kept: nothing moves");
+        shelve(&at, &heads[0], 1);
+        assert_eq!((in_use(), aside()), (Some(1), 0), "it is this head's already");
+        shelve(&at, &heads[1], 1);
+        assert_eq!((in_use(), aside()), (None, 2), "the blobs and the list are put aside");
+        fill(heads[1]);
+        shelve(&at, &heads[0], 1);
+        assert_eq!((in_use(), aside()), (Some(1), 2), "the first is back, the second aside");
+        shelve(&at, &heads[2], 1);
+        assert_eq!((in_use(), aside()), (None, 2), "one is kept");
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]
@@ -826,6 +978,21 @@ pub(super) mod tests {
         assert!(Compiled::open(&at, head(1)).is_err());
         println!("{}", kept.line());
         drop(kept);
+
+        // Another program holds the files read-only (e.g. a scanner or copy tool): read what is there without modifying them.
+        let theirs = [CODE, LIST].map(|name| OpenOptions::new().read(true).share_mode(SHARE_READ).open(at.join(name)).unwrap());
+        let sizes = || [CODE, LIST].map(|name| std::fs::metadata(at.join(name)).unwrap().len());
+        let before = sizes();
+        assert!(Compiled::open(&at, head(1)).is_err());
+        let read = Compiled::open_to_read(&at, head(1)).expect("the files, to read");
+        assert!(!read.keeps() && read.prefix.is_none() && read.len() == 20 && read.get(19) == Some(blob(19, 19_000)) && read.get(3) == Some(blob(99, 77)));
+        read.put(22, blob(22, 100));
+        assert!(!read.has(22) && read.not_written() == 1);
+        assert!(Compiled::open_to_read(&at, head(2)).is_err(), "another driver's");
+        drop((read, theirs));
+        assert_eq!(sizes(), before);
+        assert!(Compiled::open_to_read(&at.join("none"), head(1)).is_err());
+        assert!(open(1).keeps());
 
         let all = |kept: &Compiled, count: usize| {
             assert_eq!(kept.len(), count);

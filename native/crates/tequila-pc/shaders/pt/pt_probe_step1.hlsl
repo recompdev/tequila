@@ -1,3 +1,7 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I . -Fo pt_probe_step1.dxil pt_probe_step1.hlsl
+#ifndef PT_LEAN
+#define PT_LEAN 1
+#endif
 #define PT_NO_BIN_DIAG
 #define PT_NO_STOCK_OUTPUT
 #define PT_REUSE_META
@@ -160,6 +164,18 @@ uint Step1RoughnessBin(float roughness) {
     return dot(uint3(roughness >= float3(0.2, 0.35, 0.5)), 1u);
 }
 
+#if PT_LEAN
+// Four counters to a register, a byte each, and no memory for them.
+void Step1Count(inout uint c[STEP1_STATS], uint stat) {
+    [unroll] for (uint i = 0u; i < 4u; ++i) c[i] += PtByteOf(stat, STEP1_STATS, i);
+}
+
+void Step1Flush(uint c[STEP1_STATS]) {
+    [unroll] for (uint i = 0u; i < 4u; ++i) PtFlushFour(stats, 16u * i, c[i]);
+}
+#else
+void Step1Count(inout uint c[STEP1_STATS], uint stat) { c[stat] = 1u; }
+
 void Step1Flush(uint c[STEP1_STATS]) {
     [unroll] for (uint i = 1u; i < STEP1_STATS; ++i) {
         uint sum = WaveActiveSum(c[i]);
@@ -168,6 +184,7 @@ void Step1Flush(uint c[STEP1_STATS]) {
         }
     }
 }
+#endif
 
 [RootSignature(PT_PROBE_STEP1_ROOT)]
 [numthreads(8, 8, 1)]
@@ -203,11 +220,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                 uint2 half_px = px >> 1u;
                 if (half_px.x < step1_half_width && half_px.y < step1_half_height) {
                     out_half_res[half_px] = 0u;
-                    c[STEP1_STAT_HALF_RES_PIXELS] = 1u;
+                    Step1Count(c, STEP1_STAT_HALF_RES_PIXELS);
                 }
             }
-            c[STEP1_STAT_SIGNED_DEPTH_PIXELS] = 1u;
-            c[STEP1_STAT_REJECTED_OR_SKY] = 1u;
+            Step1Count(c, STEP1_STAT_SIGNED_DEPTH_PIXELS);
+            Step1Count(c, STEP1_STAT_REJECTED_OR_SKY);
         } else {
             float raw_z = ((step1_flags & STEP1_FLAG_USE_CAM_LINEAR_Z) != 0u)
                 ? (step1_cam_num / ((step1_cam_bias + 1.0) - depth))
@@ -219,7 +236,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             bool has_trans = (gi_flags & 8u) != 0u;
 
             out_signed_depth[px] = has_spec ? -linear_z : linear_z;
-            c[STEP1_STAT_SIGNED_DEPTH_PIXELS] = 1u;
+            Step1Count(c, STEP1_STAT_SIGNED_DEPTH_PIXELS);
 
             float4 norm_texel = in_normal.Load(int3(px, 0));
             float3 Ns = DecodeTitleNormal(norm_texel.yzw);
@@ -274,7 +291,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             if ((step1_flags & STEP1_FLAG_HAS_TRANSLUCENT_OUT) != 0u) {
                 float3 trans_out = 0.0;
                 [branch] if (has_trans) {
-                    c[STEP1_STAT_TRANSLUCENT_PIXELS] = 1u;
+                    Step1Count(c, STEP1_STAT_TRANSLUCENT_PIXELS);
                     if (exp_valid && ic_usable) {
                         float3 ic_back;
                         float3 back_lookup = P - Ns * max(0.05, 0.0018 * linear_z);
@@ -289,8 +306,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
 
             [branch] if (has_spec) {
-                c[STEP1_STAT_BIT2_PIXELS] = 1u;
-                c[STEP1_STAT_ROUGHNESS_BINS + Step1RoughnessBin(roughness)] = 1u;
+                Step1Count(c, STEP1_STAT_BIT2_PIXELS);
+                Step1Count(c, STEP1_STAT_ROUGHNESS_BINS + Step1RoughnessBin(roughness));
                 float3 spec_final = exp_valid
                     ? clamp((reused.found ? reused.specular : surf_ic) * exp_scale, 0.0, 65408.0)
                     : 0.0;
@@ -308,7 +325,7 @@ void main(uint3 id : SV_DispatchThreadID) {
                         aux = saturate(surf_ic / (1.0 + surf_ic));
                     }
                     out_half_res[half_px] = Step1PackHalfRes16(aux);
-                    c[STEP1_STAT_HALF_RES_PIXELS] = 1u;
+                    Step1Count(c, STEP1_STAT_HALF_RES_PIXELS);
                 }
             }
         }

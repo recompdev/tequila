@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, Once, PoisonError};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::gameinput_shim::{self, GAMEPAD_KIND, GameInputGamepadState, GameInputKeyState, KEYBOARD_KIND, S_OK};
 use crate::keys::Keys;
@@ -163,8 +163,9 @@ fn external_pad_buttons() -> Option<u32> {
 
 /// Poll once on the frame thread, before the pause menu takes its share.
 /// A mod may supply only one device. The other keeps its host reading.
+/// A mod that wraps the shim's methods in place leaves the slot ours: then the shim's factory is called, and the reads go through the mod.
 pub(crate) fn external_readings() -> Option<(Option<Keys>, Option<pad::PadState>)> {
-    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let factory = game_input_slot_fn().filter(|&f| f != 0 && (gameinput_shim::is_external_hook_fn(f) || gameinput_shim::shim_wrapped()))?;
     let input = external_gameinput(factory)?;
     // SAFETY: the factory returned a live IGameInput interface.
     unsafe {
@@ -349,6 +350,15 @@ unsafe extern "system" fn keep_gamepads(count: u32, entries: *const Entry, out: 
     }
 }
 
+/// One-shot flag set when Fast Startup confirms the account screen without a physical button press,
+/// so the next [`pressed_free_pad`] poll binds our virtual pad to Player 0 and avoids the
+/// "CONTROLLER DISCONNECTED" screen once the first load finishes.
+static AUTO_CLAIM_PAD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn claim_virtual_pad() {
+    AUTO_CLAIM_PAD.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// The first of the free pads that was pressed or let go, for the engine to give to a player; an empty entry without one.
 unsafe extern "system" fn pressed_free_pad(book: Object, out: *mut Entry, count: u32, entries: *const Entry) -> *mut Entry {
     let read = frame::shown();
@@ -367,14 +377,21 @@ unsafe extern "system" fn pressed_free_pad(book: Object, out: *mut Entry, count:
         *mods
     };
     let both = [(read.before, read.pad.buttons), mods];
+    let auto_claim = AUTO_CLAIM_PAD.load(std::sync::atomic::Ordering::Acquire);
     // SAFETY: the engine's book, its list of so many entries, and its room for one.
     unsafe {
         let any = book.add(0x661).read() != 0;
         // (Else one that was let go; the triangle, or Y, may be down still.)
-        let pressed = both.iter().any(|&(before, now)| if any { now != 0 } else { before != now && now & !pad::Y == 0 });
+        let pressed = auto_claim
+            || both.iter().any(|&(before, now)| if any { now != 0 } else { before != now && now & !pad::Y == 0 });
         let found = (0..count as usize).map(|i| entries.add(i)).find(|&entry| pressed && ENTRY_IS_ONE.get()(entry));
         match found {
-            Some(entry) => ENTRY_COPY.get()(out, entry),
+            Some(entry) => {
+                if auto_claim {
+                    AUTO_CLAIM_PAD.store(false, std::sync::atomic::Ordering::Release);
+                }
+                ENTRY_COPY.get()(out, entry);
+            }
             None => ENTRY_NONE.get()(out),
         }
     }

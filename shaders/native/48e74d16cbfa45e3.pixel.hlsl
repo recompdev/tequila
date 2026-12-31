@@ -1537,7 +1537,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
     float v1499 = 0.0f;
     float v1500 = 0.0f;
     float v1501 = 0.0f;
-    bool v1502 = false;
     float v1503 = 0.0f;
     float v1504 = 0.0f;
     float v1505 = 0.0f;
@@ -1546,7 +1545,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
     float v1508 = 0.0f;
     float v1510 = 0.0f;
     float v1511 = 0.0f;
-    bool v1512 = false;
     float v1513 = 0.0f;
     float v1514 = 0.0f;
     float v1515 = 0.0f;
@@ -1561,7 +1559,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
     float v1524 = 0.0f;
     float v1525 = 0.0f;
     float v1526 = 0.0f;
-    bool v1536 = false;
     float v1544 = 0.0f;
     uint v1593 = 0u;
     uint v1598 = 0u;
@@ -1599,17 +1596,7 @@ PSOutput main(noperspective float4 pos : SV_Position)
     uint v1687 = 0u;
     bool v1688 = false;
     uint v1690 = 0u;
-    float v1691 = 0.0f;
-    float v1692 = 0.0f;
-    float v1693 = 0.0f;
-    float v1694 = 0.0f;
     bool v1695 = false;
-    float v1844 = 0.0f;
-    float v1845 = 0.0f;
-    uint v1846 = 0u;
-    uint v1847 = 0u;
-    bool v1848 = false;
-    float v1849 = 0.0f;
     float v1852 = 0.0f;
     float v1854 = 0.0f;
     float v1855 = 0.0f;
@@ -2459,8 +2446,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
     float v3200 = 0.0f;
     uint v3201 = 0u;
     uint v3202 = 0u;
-    uint v3203 = 0u;
-    uint v3204 = 0u;
     uint v3205 = 0u;
     float v3207 = 0.0f;
     float v3208 = 0.0f;
@@ -4305,7 +4290,8 @@ PSOutput main(noperspective float4 pos : SV_Position)
     // what only the last lines need, in one register: material (16 bits), its flags, the surface kind
     uint _late = mad(_mat_sub, 65536u, ((_mat_sub_w4 >> 16u) & 0xff00u) | ((_mat_sub_w4 >> 1u) & 0x1du) | (v147 == 0xffffu ? 2u : 0u) | ((v57 & 7u) << 5u));
     uint _pxy = mad(v8, 65536u, v10);
-    v1512 = (1u == (3u & v57));
+    // Kind 1 rejects bit 26. All other surfaces reject bit 17.
+    uint rejectBit = (v57 & 3u) == 1u ? 0x4000000u : 0x20000u;
     if (v98) v232 = 0xffffffffu;
     v1410 = 0.0f; v1411 = 0.0f; v1412 = 0.0f;
     v1413 = v1369; v1414 = v1370; v1415 = v1371;
@@ -4328,6 +4314,7 @@ PSOutput main(noperspective float4 pos : SV_Position)
                         uint4 _lw0 = t0.Load4(bias0 + _uLBase);
                         uint4 _lw1 = t0.Load4(bias0 + _uLBase + 16u);
                         v1477 = _lw1.z;
+                        if ((v1477 & rejectBit) != 0u) continue;
                         v1471 = asfloat(_lw0.z);
                         v1470 = asfloat(_lw0.y);
                         v1469 = asfloat(_lw0.x);
@@ -4344,33 +4331,27 @@ PSOutput main(noperspective float4 pos : SV_Position)
                         v2004 = -(v2000);
                         v2005 = mad(v2004, v2000, asfloat(0x3f800000u));
                         if (v1871 == 2u || v2005 > 0.0f) {
-                            // which surfaces the light is for: by kind (bits 17, 26), by the mask in v232 (22, 23), by v748 (20, 21), by planes (24, 27)
-                            v1502 = ((0x20000u & v1477) == 0u);
-                            v1536 = ((0x4000000u & v1477) != 0u);
-                            v1647 = 0.0f;
-                            if (v1536 ? (v1502 && !v1512) : (v1502 || v1512)) {
-                                v1647 = asfloat(0x3f800000u);
-                                if (v232 != 0xffffffffu) {
-                                    v1544 = asfloat(v232);
-                                    v1647 = ((0x800000u & v1477) != 0u) ? (asfloat(0x3f800000u) - v1544) : (((0x400000u & v1477) != 0u) ? v1544 : v1647);
+                            v1647 = asfloat(0x3f800000u);
+                            if (v232 != 0xffffffffu) {
+                                v1544 = asfloat(v232);
+                                v1647 = ((0x800000u & v1477) != 0u) ? (asfloat(0x3f800000u) - v1544) : (((0x400000u & v1477) != 0u) ? v1544 : v1647);
+                            }
+                            if ((0x100000u & v1477) != 0u) v1647 = (v1647 * v748);
+                            if ((0x200000u & v1477) != 0u) v1647 = (v1647 * (asfloat(0x3f800000u) - v748));
+                            if ((0x1000000u & v1477) != 0u && v1647 != 0.0f) {
+                                v1593 = min(t0.Load(bias0 + _uLBase + 60u) >> 24u, 128u);
+                                v1631 = asfloat(0x3f800000u);
+                                [loop] for (v1598 = 0u; v1598 < v1593; ++v1598) {
+                                    float4 _pl = asfloat(t0.Load4(bias0 + _uLBase + 160u + (v1598 << 5u)));
+                                    v1614 = (-(v1489) * _pl.y);
+                                    v1616 = mad(-(v1504), _pl.x, v1614);
+                                    v1620 = mad(-(v1510), _pl.z, v1616);
+                                    v1622 = saturate(v1620 + _pl.w);
+                                    v1623 = (v1622 * v1622);
+                                    v1631 = (v1623 * v1631);
                                 }
-                                if ((0x100000u & v1477) != 0u) v1647 = (v1647 * v748);
-                                if ((0x200000u & v1477) != 0u) v1647 = (v1647 * (asfloat(0x3f800000u) - v748));
-                                if ((0x1000000u & v1477) != 0u) {
-                                    v1593 = (t0.Load(bias0 + _uLBase + 60u) >> 24u);
-                                    v1631 = asfloat(0x3f800000u);
-                                    [loop] for (v1598 = 0u; v1598 < v1593 && v1598 < 128u; ++v1598) {
-                                        float4 _pl = asfloat(t0.Load4(bias0 + _uLBase + 160u + (v1598 << 5u)));
-                                        v1614 = (-(v1489) * _pl.y);
-                                        v1616 = mad(-(v1504), _pl.x, v1614);
-                                        v1620 = mad(-(v1510), _pl.z, v1616);
-                                        v1622 = saturate(v1620 + _pl.w);
-                                        v1623 = (v1622 * v1622);
-                                        v1631 = (v1623 * v1631);
-                                    }
-                                    if ((0x8000000u & v1477) != 0u) v1631 = (asfloat(0x3f800000u) - v1631);
-                                    v1647 = (v1631 * v1647);
-                                }
+                                if ((0x8000000u & v1477) != 0u) v1631 = (asfloat(0x3f800000u) - v1631);
+                                v1647 = (v1631 * v1647);
                             }
                             if (0.0f < v1647 || 0.0f > v1647) {
                                 // The grid's first and last word are 16-bit, so a
@@ -4404,10 +4385,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
                                     v1687 = (1u & v1678);
                                     v1688 = (v1687 == 1u);
                                     v1690 = t13_smask.Load(int3(int(v1686), int(v1685), 0)).x;
-                                    v1691 = (v1688 ? asfloat(0x41700000u) : asfloat(0x437f0000u));
-                                    v1692 = (1.0f / v1691);
-                                    v1693 = float(v1690);
-                                    v1694 = (v1693 * v1692);
                                     v1695 = (255u < v1690);
                                     if (v1695) {
                                         uint _idx = v1690 - 256u;
@@ -4415,25 +4392,19 @@ PSOutput main(noperspective float4 pos : SV_Position)
                                         uint _row = (_cnt != 0u) ? (_idx / _cnt) : 0u;
                                         uint _col = (_cnt != 0u) ? (_idx - _row * _cnt) : 0u;
                                         uint _b0 = v1687;
-                                        uint _tx = _col * (_b0 != 0u ? 4u : 8u) + (((_pxy & 0xffffu) >> _b0) & (_b0 != 0u ? 3u : 7u));
+                                        uint _tx = (_col << (3u - _b0)) + ((_pxy & 7u) >> _b0);
                                         uint _ty = (_row << 3u) | ((_pxy >> 16u) & 7u);
                                         uint _pk = t14_satlas.Load(int3(int(_tx), int(_ty), 0)).x;
                                         if (_b0 != 0u) {
-                                            v1845 = float(_pk & 15u) * asfloat(0x3d888889u);
-                                            v1844 = float((_pk >> 4u) & 15u) * asfloat(0x3d888889u);
+                                            // Select the nibble before conversion. Odd X uses the high half.
+                                            uint shift = (_pxy & 1u) << 2u;
+                                            v1852 = float((_pk >> shift) & 15u) * asfloat(0x3d888889u);
                                         } else {
-                                            float _s8 = float(_pk) * asfloat(0x3b808081u);
-                                            v1844 = _s8; v1845 = _s8;
+                                            v1852 = float(_pk) * asfloat(0x3b808081u);
                                         }
                                     } else {
-                                        v1844 = v1694;
-                                        v1845 = v1694;
+                                        v1852 = float(v1690) * (1.0f / (v1688 ? 15.0f : 255.0f));
                                     }
-                                    v1846 = _pxy;
-                                    v1847 = (1u & v1846);
-                                    v1848 = (1u == v1847);
-                                    v1849 = (v1848 ? v1844 : v1845);
-                                    v1852 = v1849;
                                 }
                                 v1854 = (asfloat(0xbf800000u) + v1852);
                                 v1855 = (asfloat(0x3b808081u) * v1854);
@@ -4536,9 +4507,8 @@ PSOutput main(noperspective float4 pos : SV_Position)
                                         v3201 = (v27 >> 26u);
                                         v3202 = (v3201 & 12u);
                                         v3162 = ((_uLBase >> 9u) << 3u);
-                                        v3203 = (0x7fffffc0u - v3202);
-                                        v3204 = min(v3162, v3203);
-                                        v3205 = (v3204 + v3202);
+                                        // The same 21-bit index addresses eight bytes per spot end.
+                                        v3205 = v3162 + v3202;
                                         v3208 = mad(v3172, v3172, v3195);
                                         v1484 = _lw2.w;
                                         v1870 = f16tof32(v1484);
@@ -5463,19 +5433,6 @@ PSOutput main(noperspective float4 pos : SV_Position)
                                         v1915 = mad(v1505, v1504, v1912);
                                         v1925 = mad(v1507, v1510, v1915);
                                         if (-0.0f > v1925) {
-                                            v1476 = _lw1.y;
-                                            v1485 = f16tof32(v1476);
-                                            v1486 = (v1476 >> 16u);
-                                            v1487 = f16tof32(v1486);
-                                            v1491 = (v1485 * v1485);
-                                            v1492 = mad(v1487, v1487, v1491);
-                                            v1488 = f16tof32(v1477);
-                                            v1494 = mad(v1488, v1488, v1492);
-                                            v1499 = max(v1494, asfloat(0x00800000u));
-                                            v1500 = rsqrt(v1499);
-                                            v1505 = (v1485 * v1500);
-                                            v1506 = (v1487 * v1500);
-                                            v1507 = (v1488 * v1500);
                                             v1482 = _lw2.y;
                                             v1481 = _lw2.x;
                                             v1495 = (v1481 >> 16u);

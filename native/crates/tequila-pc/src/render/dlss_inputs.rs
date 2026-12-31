@@ -32,6 +32,11 @@ pub(super) fn says(name: &str) -> bool {
     enabled && !(name == "LARP_PC_NR_PRESSURE" && nr_force_env())
 }
 
+/// An option that is off unless its variable asks for it.
+pub(super) fn asks(name: &str) -> bool {
+    nr_force(std::env::var(name).ok().as_deref())
+}
+
 fn nr_force(value: Option<&str>) -> bool {
     value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
@@ -50,8 +55,7 @@ pub(super) fn vram_trim() -> bool {
 
 /// `LARP_PC_SCREEN_OPT2=0`: each present and each picture of the upscaler's takes memory anew for its lists of what it uses, as before.
 pub(super) fn screen_opt2() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| says("LARP_PC_SCREEN_OPT2"))
+    super::ab::ab_on!("LARP_PC_SCREEN_OPT2")
 }
 
 /// What a frame lists, in the memory the frame before had for it.
@@ -357,7 +361,6 @@ fn sanitize(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2]
 }
 
 fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool, guides: Option<&[ID3D12Resource; 5]>) -> Clean {
-    static PAIR: OnceLock<bool> = OnceLock::new();
     let list = batch.list;
     ahead(device);
     let mut made = held(&MADE);
@@ -371,7 +374,7 @@ fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]);
     // The requested corners can differ even when the allocations match (output-resolution motion).
     let areas = of.map(|(t, a)| [a[0].min(t.title.width as u32), a[1].min(t.title.height)]);
     let pair = match (&copies, &mut made.clean_pair) {
-        ([Some(c), Some(v)], Some(pass)) if areas[0] == areas[1] && *PAIR.get_or_init(|| says("LARP_DLSS_CLEAN_PAIR")) => Some((pass, c, v)),
+        ([Some(c), Some(v)], Some(pass)) if areas[0] == areas[1] && super::ab::ab_on!("LARP_DLSS_CLEAN_PAIR") => Some((pass, c, v)),
         _ => None,
     };
     if pair.is_none() && made.clean.is_none() {

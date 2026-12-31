@@ -1,3 +1,11 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D PT_LIVE_MODE=1 -I . -Fo pt_reuse_initial_r.dxil pt_reuse_initial.hlsl
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D PT_LIVE_MODE=2 -I . -Fo pt_reuse_initial_c.dxil pt_reuse_initial.hlsl
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D PT_LIVE_MODE=3 -I . -Fo pt_reuse_initial_rc.dxil pt_reuse_initial.hlsl
+#ifndef PT_LEAN
+#define PT_LEAN 1
+#endif
+// Everything counted here waits in registers for the rays: keep the tally in bytes too.
+#define PT_TALLY_BYTES
 #define PT_USES_RESERVOIRS ((PT_LIVE_MODE & 1) != 0)
 #define PT_USES_CACHE ((PT_LIVE_MODE & 2) != 0)
 
@@ -40,7 +48,7 @@ PathLight LightOfTheFrame(float exposed, inout uint counts[STAT_WORDS]) {
     PathLight light = (PathLight)0;
     bool sun_refused = false;
     light.sun = ResolveBounceLiveSun(sun_refused);
-    if (sun_refused) counts[STAT_REAL_SUN_REFUSED] += 1u;
+    if (sun_refused) PtCount(counts, STAT_REAL_SUN_REFUSED, true);
     light.has_sun = any(light.sun > 0.0) && dot(to_sun, to_sun) > 0.5;
     light.has_lights = (pt_scene_flags & PT_SCENE_FLAG_LIGHTS_BOUND) != 0u && pt_pc_light_count > 0u;
     if ((pt_scene_flags & PT_SCENE_FLAG_IC_BOUND) != 0u) {
@@ -117,9 +125,9 @@ float3 DirectLight(PathLight light, Surface hit, float3 V, inout uint state, ino
         float visible = 0.0;
         float3 origin = hit.P + hit.Ng * max(0.015, 0.0018 * length(hit.P));
         if (TraceVisibility(origin, to_sun, NEAR_RAY, SUN_MASK, visible) == PT_STATUS_UNKNOWN) {
-            counts[STAT_REAL_VIS_UNKNOWN] += 1u;
+            PtCount(counts, STAT_REAL_VIS_UNKNOWN, true);
         } else if (visible > 0.0) {
-            counts[STAT_REAL_SUN_LIT] += 1u;
+            PtCount(counts, STAT_REAL_SUN_LIT, true);
             sum += EvalBSDF(hit, V, to_sun) * light.sun * (NoL * visible);
         }
     }
@@ -132,9 +140,9 @@ float3 DirectLight(PathLight light, Surface hit, float3 V, inout uint state, ino
         local = EstimateLocalRIS(hit, V, state, unknown);
 #endif
         if (unknown) {
-            counts[STAT_REAL_VIS_UNKNOWN] += 1u;
+            PtCount(counts, STAT_REAL_VIS_UNKNOWN, true);
         } else if (any(local > 0.0)) {
-            counts[STAT_REAL_RIS_LIT] += 1u;
+            PtCount(counts, STAT_REAL_RIS_LIT, true);
             sum += local;
         }
     }
@@ -178,15 +186,15 @@ PathSample TracePath(
     uint seed_x = NextUint(state);
     uint2 seeds = uint2(seed_x, NextUint(state));
     path.dir = CosineHemisphere(r.Ns, T, B, OwenSobol2(0u, seeds));
-    counts[STAT_REAL_TOTAL] += 1u;
+    PtCount(counts, STAT_REAL_TOTAL, true);
     if (dot(path.dir, r.Ng) <= 0.0) {
-        counts[STAT_REAL_BELOW_HORIZON] += 1u;
+        PtCount(counts, STAT_REAL_BELOW_HORIZON, true);
         return path;
     }
     float3 origin = BiasedOrigin(r.P, r.Ng, length(r.P));
     uint status = TraceSurface(origin, path.dir, RAY_START, NEAR_RAY, DIFFUSE_MASK, hit);
     if (status == PT_STATUS_MISS) {
-        counts[STAT_REAL_MISS] += 1u;
+        PtCount(counts, STAT_REAL_MISS, true);
         path.radiance = light.sky;
         path.trainable = light.sky;
         [branch] if (light.has_probes) {
@@ -203,7 +211,7 @@ PathSample TracePath(
     if (status != PT_STATUS_HIT) {
         path.known = false;
         if (status == PT_STATUS_INVALID) {
-            counts[STAT_REAL_INVALID] += 1u;
+            PtCount(counts, STAT_REAL_INVALID, true);
             RecordReason(pt_unknown_reason, reasons, oob_subcases);
         } else {
             CountUnknown(pt_unknown_reason, counts, reasons, oob_subcases);
@@ -212,13 +220,13 @@ PathSample TracePath(
             bool found;
             float3 arriving = ProbeLight(light, hit.P, hit.Ng, hit.Ng, found);
             if (found) {
-                counts[STAT_REAL_IC_FALLBACK] += 1u;
+                PtCount(counts, STAT_REAL_IC_FALLBACK, true);
                 path.radiance = arriving * saturate(bounce_albedo > 0.0 ? bounce_albedo : 0.5);
             }
         }
         return path;
     }
-    counts[STAT_REAL_HIT] += 1u;
+    PtCount(counts, STAT_REAL_HIT, true);
     float3 direct = DirectLight(light, hit, -path.dir, state, counts);
     float3 cached;
     float pdf = max(dot(path.dir, r.Ns), 0.0) * PT_INV_PI;
@@ -323,6 +331,10 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     if (at == 0u) PtTally(TALLY_INITIAL);
     PtFlushTally();
+#if PT_LEAN
+    FlushCounts(counts, reasons, at == 0u);
+#else
     FlushCounts(counts, reasons);
+#endif
     FlushOobSubcases(oob_subcases);
 }

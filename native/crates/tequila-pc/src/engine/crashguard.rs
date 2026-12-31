@@ -54,6 +54,18 @@ const ASK_STUB: [u8; 18] = [
     0x3a, 0xc3,
 ];
 
+/// `test rax, rax` / `je +0x0f`, in a loop over the parts of an object: where a part is gone the title leaves out one test of it and then reads
+/// `[rax+0x58]` all the same (`0xc0000005`, read 0x58, right after the trainer's "clear wanted" and "heal").
+const PART: usize = 0x00f4_e6fd;
+const PART_OLD: [u8; 5] = [0x48, 0x85, 0xc0, 0x74, 0x0f];
+/// Stand-in: with no part the return goes on to the next one (`+0xf4e887`, where the title goes when the part's entity is gone).
+///
+/// ```text
+/// test rax, rax; je skip; ret
+/// skip: add qword [rsp], 0x185; ret
+/// ```
+const PART_STUB: [u8; 15] = [0x48, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0x48, 0x81, 0x04, 0x24, 0x85, 0x01, 0x00, 0x00, 0xc3];
+
 fn guard_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| v.trim() == "0")
 }
@@ -76,6 +88,11 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
     let first = unsafe { larp_loader::call_stub(base + PASS_ON, &PASS_ON_OLD, &PASS_ON_STUB) };
     // SAFETY: as above.
     let second = unsafe { larp_loader::call_stub(base + ASK, &ASK_OLD, &ASK_STUB) };
+    // SAFETY: as above.
+    match unsafe { larp_loader::call_stub(base + PART, &PART_OLD, &PART_STUB) } {
+        Ok(()) => tracing::info!("part guard: a part of an object that is gone is skipped (LARP_CHILD_GUARD=0 turns it off)"),
+        Err(why) => tracing::warn!(?why, "part guard: not installed"),
+    }
     match (first, second) {
         (Ok(()), Ok(())) => tracing::info!(
             "child guard: a child entity with no vtable is skipped (LARP_CHILD_GUARD=0 turns it off)"

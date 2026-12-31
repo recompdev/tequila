@@ -28,8 +28,15 @@ static const uint64_t PT_KEY_MASK = (uint64_t(1u) << 56u) - 1u;
 uint pt_normal_bucket(float3 normal) {
     float3 magnitudes = abs(normal);
     uint axis = magnitudes.y > magnitudes.x ? 1u : 0u;
+#if PT_LEAN // An index into the normal would put it in memory.
+    bool second = axis != 0u;
+    bool third = magnitudes.z > (second ? magnitudes.y : magnitudes.x);
+    float along = third ? normal.z : second ? normal.y : normal.x;
+    return (third ? 4u : axis * 2u) + uint(along < 0.0);
+#else
     axis = magnitudes.z > magnitudes[axis] ? 2u : axis;
     return axis * 2u + uint(normal[axis] < 0.0);
+#endif
 }
 
 uint64_t pt_cache_key(PtCacheVertex vertex, bool query) {

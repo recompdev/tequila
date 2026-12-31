@@ -34,6 +34,8 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             (12, 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
             (12, 2) if ops[2] == super::Bin::And as u64 => read(0) & read(1),
+            (12, 2) if ops[2] == super::Bin::Xor as u64 => read(0) ^ read(1),
+            (12, 2) if ops[2] == super::Bin::AShr as u64 => (read(0) as i32 >> read(1)) as u32,
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
@@ -51,6 +53,57 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
         super::V::Inst(i) => values[constants + i as usize],
         super::V::Const(i) => values[i as usize],
         _ => unreachable!(),
+    }
+}
+
+/// The visibility heap's clean-up goes as many rounds as the lowest set bit of its count says (#465).
+#[test]
+fn no_set_bit_is_nought_and_every_other_place_stays() {
+    // As DXIL's FirstbitLo answers for a count.
+    let first = |count: u32| if count == 0 { u32::MAX } else { count.trailing_zeros() };
+    let of = |count: u32| {
+        scalar_bits(|s, c| {
+            let r = s.m.i32(first(count));
+            super::nought_for_no_bit(s, c, r)
+        })
+    };
+    assert_eq!(of(0), 0);
+    for bit in 0..32 {
+        assert_eq!(of(1 << bit), bit);
+        assert_eq!(of(u32::MAX << bit), bit);
+    }
+    for count in [3, 6, 12, 0x50, 0x8000_0001] {
+        assert_eq!(of(count), count.trailing_zeros(), "{count:#x}");
+    }
+}
+
+#[test]
+fn only_the_programs_named_take_no_set_bit_for_nought() {
+    // s_ff1_i32_b32 s12, s0; v_mov_b32 v0, s12
+    let emit = |on: Option<bool>| {
+        let native = image_program(&[0xBE80_0000 | 12 << 16 | 0x13 << 8, vop1(0x001, 0, 12)]);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        assert!(p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_ff1_i32_b32"));
+        match on {
+            Some(on) => super::with_first_bits_of_nothing(on, || emit_program(&native, &p)),
+            None => emit_program(&native, &p),
+        }
+    };
+    let signs = |dxil: &[u8]| {
+        let mut n = 0;
+        dxil_records(dxil, |block, code, ops| {
+            n += usize::from((block, code) == (12, 2) && ops[2] == super::Bin::AShr as u64);
+        });
+        n
+    };
+    let (usual, off, on) = (emit(None), emit(Some(false)), emit(Some(true)));
+    assert_eq!(usual, off);
+    assert_eq!(signs(&on), signs(&off) + 1);
+    if let Some(path) = Validator::default_path() {
+        let mut validator = Validator::load(Some(&path)).unwrap();
+        for mut dxil in [off, on] {
+            validator.validate(&mut dxil).expect("first bit DXIL");
+        }
     }
 }
 

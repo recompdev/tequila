@@ -236,6 +236,7 @@ extern "system" fn update(screen: usize) {
         }
         let player = std::mem::transmute::<usize, extern "system" fn() -> usize>(base() + PLAYER);
         if player() != 0 && PHASE.compare_exchange(ACCOUNT, PASSED, AcqRel, Acquire).is_ok() {
+            tequila_input::claim_virtual_pad();
             title::put(screen + 0x18, 0x3cca_f19bu32);
         }
     }

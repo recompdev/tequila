@@ -14,7 +14,7 @@ fn only_measured_values_reach_the_grid() {
         line("GPU", "87%  NaN MB/frame"), line("warp gpu", "0.00 ms  1.5 deg"), line("VRAM", "used 5.0 GB"),
         line("named by no pool", "64 MB"), line("the smaller ones", "1 MB"),
         Row { band: Band::Meter { parts: vec![], mark: None, thick: 4 }, spans: vec![] },
-    ] };
+    ], tabs: Vec::new(), active_tab: 0 };
     readings::grid(&mut panel);
     assert_eq!(panel.rows.len(), 3);
     assert_eq!(panel.rows[0].spans[1].text, "87%");

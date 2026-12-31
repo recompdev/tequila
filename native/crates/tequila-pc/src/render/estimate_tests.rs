@@ -102,9 +102,9 @@ impl Room {
             }
             d.rec.first_use(object, [0xffff; 3], i != FAR);
         }
-        // The bytes of two places' light.
+        // The bytes of two places' light, behind one that is not shown: they begin 8 bytes past a multiple of 16.
         let bytes = api::buffer(RESULTS + 0x8000, 4096);
-        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 0, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
+        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 14, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
         // SAFETY: as above.
         unsafe { d.r.views.record(60, d.record(60) as u64) };
 
@@ -299,12 +299,13 @@ fn what_rays_would_find_is_estimated() {
         (1.0 + (v & 1023) as f32 / 1024.0) * ((v >> 10) as f32 - 15.0).exp2()
     };
     room.run(4, 2);
-    let measured = room.d.memory(RESULTS + 0x8000, 14 * 3);
+    let measured = room.d.memory(RESULTS + 0x8000, 14 * 4);
     let want = 2.0 * 0.8 * 3.0 * 3.544_907_7;
-    for at in [0, 14] {
+    for at in [14, 28] {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
-    assert_eq!(measured[28..], [0; 14], "a third nobody measured");
+    assert_eq!((&measured[..14], &measured[42..]), (&[0; 14][..], &[0; 14][..]), "places the view does not show");
+    assert!([14, 28].iter().all(|at| measured[at + 1] >> 16 == 0 && measured[at + 2..at + 14] == [0; 12]), "{measured:x?}");
 
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });

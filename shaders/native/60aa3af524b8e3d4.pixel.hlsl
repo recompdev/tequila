@@ -167,12 +167,11 @@ float4 quadTotals(bool enabled, float3 value, out bool3 neighbors)
 
 // Each shadow tile is either a constant or an index into the 8x8 atlas.
 // Packed tiles store two adjacent 4-bit samples per byte.
-float readShadow(uint id, uint2 pixel, uint shifts, ByteAddressBuffer settings, uint base)
+float readShadow(uint id, uint2 pixel, uint shifts, uint packed, uint columns)
 {
     uint bias = (shifts >> 20) & 12u;
     int2 offset = asint(shadowOffsets.Load2((id << 3) + bias) + pixel);
     uint code = shadowTiles.Load(int3(offset / 8, 0)).x;
-    uint packed = settings.Load(base + 136u) & 1u;
     if (code <= 255u)
     {
         precise float inv = 1.0f / (packed != 0u ? 15.0f : 255.0f);
@@ -181,7 +180,6 @@ float readShadow(uint id, uint2 pixel, uint shifts, ByteAddressBuffer settings, 
 
     // The source implements unsigned division with a reciprocal estimate,
     // two high products and two corrections. The other divisor is 1 or 2.
-    uint columns = settings.Load(base + 80u);
     uint index = code - 256u;
     uint row = index / max(columns, 1u);
     // Degenerate width: the saturated reciprocal is UINT_MAX, giving
@@ -2295,6 +2293,10 @@ Targets main(float4 position : SV_Position)
         uint first = WaveActiveMin(tileRange & 65535u);
         uint last = WaveActiveMax(tileRange >> 16);
         uint lightBias = (shifts >> 28) & 12u;
+        // Surface kind 1 tests bit 26. All other kinds test bit 17.
+        uint rejectBit = (surfaceBits & 3u) == 1u ? 0x4000000u : 0x20000u;
+        uint shadowPacking = settings.Load(settingsBase + 136u) & 1u;
+        uint shadowColumns = settings.Load(settingsBase + 80u);
         [loop] for (uint word = first; word <= last; ++word)
         {
             if (word - first >= 128u)
@@ -2316,8 +2318,47 @@ Targets main(float4 position : SV_Position)
                 // Fetch the active 512-byte light record and compute distance attenuation.
                 // The 16-bit word index bounds every light address below the 2 GiB cap.
                 uint recordOffset = (lightIndex << 9u) + lightBias;
-                uint v4174 = lights.Load<uint>(recordOffset + 76u);
                 precise float4 positionRadius = lights.Load<float4>(recordOffset);
+                precise float lightY = positionRadius.y - worldY;
+                precise float lightX = positionRadius.x - worldX;
+                precise float lightZ = positionRadius.z - worldZ;
+                uint4 lightParams = lights.Load4(recordOffset + 16u);
+                uint lightFlags = lightParams.z;
+                // Keep rejected lanes in the quad reductions with an exact zero.
+                uint v4370 = 0u;
+                if ((lightFlags & rejectBit) == 0u)
+                {
+                    precise float weight = 1.0f;
+                    if (!disableLayer)
+                    {
+                        weight = select((lightFlags & 0x400000u) != 0u, asfloat(layerMask), 1.0f);
+                        weight = select((lightFlags & 0x800000u) != 0u, 1.0f - asfloat(layerMask), weight);
+                    }
+                    weight = select((lightFlags & 0x100000u) != 0u, weight * v2220, weight);
+                    weight = select((lightFlags & 0x200000u) != 0u, weight * (1.0f - v2220), weight);
+                    if ((lightFlags & 0x1000000u) != 0u)
+                    {
+                        uint planeLimit = min(lights.Load(recordOffset + 60u) >> 24u, 128u);
+                        precise float planeWeight = 1.0f;
+                        [loop] for (uint plane = 0u; plane < planeLimit; ++plane)
+                        {
+                            uint address = recordOffset + (plane << 5) + 160u;
+                            float4 eq = lights.Load<float4>(address);
+                            precise float d = mad(-lightZ, eq.z, mad(-lightX, eq.x, -lightY * eq.y));
+                            precise float w = saturate(d + eq.w);
+                            planeWeight = (w * w) * planeWeight;
+                        }
+                        weight = select((lightFlags & 0x8000000u) != 0u, 1.0f - planeWeight, planeWeight) * weight;
+                    }
+                    v4370 = asuint(weight);
+                }
+                uint v4371 = QuadReadAcrossX(v4370);
+                precise float attenuation = asfloat(v4370);
+                precise float v4374 = asfloat(v4371) + attenuation;
+                uint v4376 = QuadReadAcrossY(asuint(v4374));
+                bool quadLit = abs((v4374 + asfloat(v4376))) > 0.0f;
+                uint4 v4660 = lights.Load<uint4>(recordOffset + 64u);
+                uint v4174 = v4660.w;
                 precise float v4185 = 0.003921569f * float((v4174 >> 24u));
                 bool v4186 = 0.0f >= v4185;
                 precise float lightAlpha;
@@ -2343,107 +2384,6 @@ Targets main(float4 position : SV_Position)
                     v4204 = v4189;
                     v4205 = v4194;
                 }
-                precise float lightY = positionRadius.y - worldY;
-                precise float lightX = positionRadius.x - worldX;
-                precise float lightZ = positionRadius.z - worldZ;
-                uint2 packedDirection = lights.Load<uint2>(recordOffset + 20u);
-                uint lightFlags = packedDirection.y;
-                uint2 packedAxis = lights.Load<uint2>(recordOffset + 32u);
-                precise float v4224 = f16tof32(packedDirection.x);
-                precise float v4225 = f16tof32((packedDirection.x >> 16u));
-                precise float v4227 = f16tof32(packedAxis.x);
-                precise float v4228 = f16tof32((packedAxis.x >> 16u));
-                precise float v4229 = f16tof32(lightFlags);
-                precise float v4230 = f16tof32(packedAxis.y);
-                precise float v4238 = mad(lightX, lightX, (lightY * lightY));
-                precise float v4240 = max(mad(v4229, v4229, mad(v4225, v4225, (v4224 * v4224))), 1.1754944e-38f);
-                precise float v4241 = rsqrt(v4240);
-                bool v4242 = 1u == (3u & surfaceBits);
-                precise float v4243 = max(mad(v4230, v4230, mad(v4228, v4228, (v4227 * v4227))), 1.1754944e-38f);
-                precise float v4244 = rsqrt(v4243);
-                precise float axisX = v4224 * v4241;
-                precise float axisY = v4225 * v4241;
-                precise float axisZ = v4229 * v4241;
-                precise float v4248 = v4230 * v4244;
-                precise float v4249 = v4228 * v4244;
-                precise float v4250 = v4227 * v4244;
-                precise float v4257 = (v4248 * axisY) - (v4249 * axisZ);
-                precise float v4258 = (v4250 * axisZ) - (v4248 * axisX);
-                precise float v4259 = (v4249 * axisX) - (v4250 * axisY);
-                bool v4261 = (lightFlags & 0x20000u) == 0u;
-                bool v4262 = v4261 | v4242;
-                uint v4370;
-                if (v4262)
-                {
-                    bool v4266 = ((lightFlags >> 26u) & 1u) == 1u;
-                    bool v4268 = v4266 & select(v4261, v4242, true);
-                    if (v4268)
-                    {
-                        v4370 = 0u;
-                    }
-                    else
-                    {
-                        bool v4272 = select(v4266, (v4261 & select(v4242, false, disableLayer)), disableLayer);
-                        uint v4290;
-                        if (v4272)
-                        {
-                            v4290 = 0x3f800000u;
-                        }
-                        else
-                        {
-                            bool v4281 = select(v4266, (v4261 & (!v4242)), true);
-                            uint v4283 = select(((((lightFlags >> 22u) & 1u) == 1u) & v4281), layerMask, 0x3f800000u);
-                            uint v4287 = select(((((lightFlags >> 23u) & 1u) == 1u) & v4281), asuint((1.0f - asfloat(layerMask))), v4283);
-                            v4290 = v4287;
-                        }
-                        bool v4298 = select(v4266, (v4261 & (!v4242)), true);
-                        uint v4300 = select(((((lightFlags >> 20u) & 1u) == 1u) & v4298), asuint((asfloat(v4290) * v2220)), v4290);
-                        uint v4308 = select(((((lightFlags >> 21u) & 1u) == 1u) & v4298), asuint((asfloat(v4300) * (1.0f - v2220))), v4300);
-                        bool v4310 = (lightFlags & 0x1000000u) == 0u;
-                        if (v4310)
-                        {
-                            v4370 = v4308;
-                        }
-                        else
-                        {
-                            uint v4317 = lights.Load<uint>(recordOffset + 60u);
-                            uint v4318 = v4317;
-                            bool v4319 = v4318 < 0x1000000u;
-                            precise float v4358;
-                            if (v4319)
-                            {
-                                v4358 = 1.0f;
-                            }
-                            else
-                            {
-                                // Per-light clipping planes. The plane count is the high byte.
-                                precise float planeWeight = 1.0f;
-                                uint planeLimit = min(v4318 >> 24, 128u);
-                                [loop] for (uint plane = 0u; plane < planeLimit; ++plane)
-                                {
-                                    uint address = recordOffset + (plane << 5) + 160u;
-                                    float4 eq = lights.Load<float4>(address);
-                                    precise float d = mad(-lightZ, eq.z, mad(-lightX, eq.x, -lightY * eq.y));
-                                    precise float w = saturate(d + eq.w);
-                                    planeWeight = (w * w) * planeWeight;
-                                }
-                                v4358 = planeWeight;
-                            }
-                            precise float v4363 = select(((((lightFlags >> 27u) & 1u) == 1u) & v4298), (1.0f - v4358), v4358);
-                            uint v4366 = asuint((v4363 * asfloat(v4308)));
-                            v4370 = v4366;
-                        }
-                    }
-                }
-                else
-                {
-                    v4370 = 0u;
-                }
-                uint v4371 = QuadReadAcrossX(v4370);
-                precise float attenuation = asfloat(v4370);
-                precise float v4374 = asfloat(v4371) + attenuation;
-                uint v4376 = QuadReadAcrossY(asuint(v4374));
-                bool quadLit = abs((v4374 + asfloat(v4376))) > 0.0f;
                 precise float v6498;
                 precise float v6499;
                 precise float v6500;
@@ -2466,7 +2406,8 @@ Targets main(float4 position : SV_Position)
                 if (quadLit)
                 {
                     // Shadow visibility and per-light material response.
-                    uint v4388 = lights.Load<uint>(recordOffset + 84u);
+                    precise float4 v4652 = lights.Load<float4>(recordOffset + 80u);
+                    uint v4388 = asuint(v4652.y);
                     uint shadowID = v4388 & 511u;
                     bool v4391 = shadowID == 511u;
                     precise float shadow;
@@ -2476,7 +2417,7 @@ Targets main(float4 position : SV_Position)
                     }
                     else
                     {
-                        float atlasValue = readShadow(shadowID, uint2(int2(center)), shifts, settings, settingsBase);
+                        float atlasValue = readShadow(shadowID, uint2(int2(center)), shifts, shadowPacking, shadowColumns);
                         shadow = atlasValue;
                     }
                     uint v4614 = lights.Load<uint>(recordOffset + 96u);
@@ -2489,15 +2430,34 @@ Targets main(float4 position : SV_Position)
                     if (quadVisible)
                     {
                         // Decode the light axes, packed intensities and projected texture indices.
-                        uint2 shape = lights.Load2(recordOffset + 40u);
+                        uint4 lightShape = lights.Load4(recordOffset + 32u);
+                        uint2 packedAxis = lightShape.xy;
+                        uint2 shape = lightShape.zw;
+                        precise float v4224 = f16tof32(lightParams.y);
+                        precise float v4225 = f16tof32((lightParams.y >> 16u));
+                        precise float v4227 = f16tof32(packedAxis.x);
+                        precise float v4228 = f16tof32((packedAxis.x >> 16u));
+                        precise float v4229 = f16tof32(lightFlags);
+                        precise float v4230 = f16tof32(packedAxis.y);
+                        precise float v4238 = mad(lightX, lightX, (lightY * lightY));
+                        precise float v4240 = max(mad(v4229, v4229, mad(v4225, v4225, (v4224 * v4224))), 1.1754944e-38f);
+                        precise float v4241 = rsqrt(v4240);
+                        precise float v4243 = max(mad(v4230, v4230, mad(v4228, v4228, (v4227 * v4227))), 1.1754944e-38f);
+                        precise float v4244 = rsqrt(v4243);
+                        precise float axisX = v4224 * v4241;
+                        precise float axisY = v4225 * v4241;
+                        precise float axisZ = v4229 * v4241;
+                        precise float v4248 = v4230 * v4244;
+                        precise float v4249 = v4228 * v4244;
+                        precise float v4250 = v4227 * v4244;
+                        precise float v4257 = (v4248 * axisY) - (v4249 * axisZ);
+                        precise float v4258 = (v4250 * axisZ) - (v4248 * axisX);
+                        precise float v4259 = (v4249 * axisX) - (v4250 * axisY);
                         uint projection = lightFlags >> 30u;
                         precise float extentU = f16tof32(shape.y);
                         precise float4 v4645 = lights.Load<float4>(recordOffset + 48u);
-                        precise float4 v4652 = lights.Load<float4>(recordOffset + 80u);
-                        uint4 v4660 = lights.Load<uint4>(recordOffset + 64u);
-                        uint v4669 = lights.Load<uint>(recordOffset + 16u);
-                        uint3 v4673 = lights.Load<uint3>(recordOffset + 112u);
-                        uint falloff = lights.Load(recordOffset + 28u);
+                        uint v4669 = lightParams.x;
+                        uint falloff = lightParams.w;
                         bool v4683 = projection != 1u;
                         precise float v4700;
                         if (v4683)
@@ -2526,11 +2486,7 @@ Targets main(float4 position : SV_Position)
                         bool hasCookie = cookieIndex != 0u;
                         precise float v4720 = f16tof32(v4705);
                         bool hasSecondCookie = secondCookieIndex != 0u;
-                        precise float v4722 = f16tof32(v4673.y);
-                        precise float v4723 = f16tof32(v4673.z);
                         precise float v4724 = float(lightType);
-                        precise float v4725 = f16tof32((v4673.y >> 16u));
-                        precise float v4726 = f16tof32((v4673.z >> 16u));
                         bool v4727 = projection == 1u;
                         precise float v4729 = f16tof32(asuint(positionRadius.w));
                         precise float v4730 = f16tof32(asuint(v4645.w));
@@ -2559,6 +2515,7 @@ Targets main(float4 position : SV_Position)
                         if (v4727)
                         {
                             // Project into the light texture.
+                            uint3 v4673 = lights.Load<uint3>(recordOffset + 112u);
                             precise float v5915 = extentU * extentU;
                             uint v5916 = asuint(v4652.w);
                             precise float v5919 = 0.003921569f * float((v4660.x >> 24u));
@@ -2668,6 +2625,10 @@ Targets main(float4 position : SV_Position)
                             v6188 = v6124;
                             if (hasSecondCookie)
                             {
+                                precise float v4722 = f16tof32(v4673.y);
+                                precise float v4723 = f16tof32(v4673.z);
+                                precise float v4725 = f16tof32((v4673.y >> 16u));
+                                precise float v4726 = f16tof32((v4673.z >> 16u));
                                 precise float v6137 = -v5923;
                                 precise float v6144 = 1.0f / (1.0f + v6044);
                                 precise float v6145 = -v5926;
@@ -2782,6 +2743,7 @@ Targets main(float4 position : SV_Position)
                                         precise float v5792 = (v5664 * mad(v5613, -2.0f, 3.0f)) * (v5629 * v5629);
                                         precise float v5799 = 1e-06f + mad(v5784, v5784, mad(v5780, v5780, (v5775 * v5775)));
                                         precise float v5802 = (v4652.z * v5792) * rectangle.x;
+                                        uint3 v4673 = lights.Load<uint3>(recordOffset + 112u);
                                         precise float v5803 = rsqrt(v5799);
                                         precise float v5806 = (0.039788734f * v5802) * mad(4.0f, saturate(noL), rectangle.y);
                                         precise float v5809 = select((v5780 == 0.0f), 0.0f, (v5780 * v5803));
@@ -2822,6 +2784,10 @@ Targets main(float4 position : SV_Position)
                                         v5890 = v5850;
                                         if (hasSecondCookie)
                                         {
+                                            precise float v4722 = f16tof32(v4673.y);
+                                            precise float v4723 = f16tof32(v4673.z);
+                                            precise float v4725 = f16tof32((v4673.y >> 16u));
+                                            precise float v4726 = f16tof32((v4673.z >> 16u));
                                             precise float v5857 = 1.0f / (1.0f - v4717);
                                             uint v5869 = min(secondCookieIndex, 0x9423eu);
                                             Texture2D<float4> v5871 = ResourceDescriptorHeap[v5869];
@@ -3420,17 +3386,9 @@ Targets main(float4 position : SV_Position)
                             v6366 = v6363;
                         }
                         bool v6367 = 0xffffffffu == v6366;
-                        precise float v6381;
-                        if (v6367)
-                        {
-                            precise float v6378 = frame.Load<float>((1632u + frameBase));
-                            v6381 = v6378;
-                        }
-                        else
-                        {
-                            precise float v6372 = frame.Load<float>((1628u + frameBase));
-                            v6381 = v6372;
-                        }
+                        // Both fade thresholds and their shared width are consecutive frame words.
+                        float3 fade = frame.Load<float3>(1628u + frameBase);
+                        precise float v6381 = v6367 ? fade.y : fade.x;
                         bool v6382 = v6381 >= 1.0f;
                         precise float v6405;
                         if (v6382)
@@ -3439,7 +3397,7 @@ Targets main(float4 position : SV_Position)
                         }
                         else
                         {
-                            precise float v6387 = frame.Load<float>((1636u + frameBase));
+                            precise float v6387 = fade.z;
                             precise float v6391 = saturate((v6381 - max(0.0001f, v6387)));
                             precise float v6392 = v6381 - v6391;
                             precise float v6402 = saturate((positiveInfRcp(v6392) * mad(v6177, v4729, (-v6391))));
@@ -3451,8 +3409,8 @@ Targets main(float4 position : SV_Position)
                         {
                             precise float4 v6410 = camera[(5u + zero)];
                             precise float v6414 = rays.Load<float>((72u + (shifts & 12u)));
-                            uint v6416 = shifts & 3u;
-                            precise float2 v6419 = frame.Load<float2>((1640u + (v6416 << 2u)));
+                            float4 bounds = frame.Load<float4>(1640u + frameBase);
+                            precise float2 v6419 = bounds.xy;
                             precise float v6423 = v6419.y + v6419.x;
                             precise float v6426 = select(v2809, 0.0f, (viewDepth * (1.0f / (v6410.y * v6414))));
                             bool v6427 = v6423 > v6426;
@@ -3477,7 +3435,7 @@ Targets main(float4 position : SV_Position)
                             }
                             else
                             {
-                                precise float2 v6446 = frame.Load<float2>((1648u + (v6416 << 2u)));
+                                precise float2 v6446 = bounds.zw;
                                 precise float v6449 = v6446.x - v6446.y;
                                 bool v6450 = v6449 < v6441;
                                 if (v6450)

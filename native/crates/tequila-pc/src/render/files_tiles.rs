@@ -155,13 +155,23 @@ impl Read<'_> {
     }
 
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
+    /// `LARP_PC_DETILE_EH=0` or `off` keeps every piece on Layout::detile.
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.lay_with(pieces, rows, to, *FAST.get_or_init(|| super::dlss_inputs::says("LARP_PC_DETILE_EH")))
+    }
+
+    fn lay_with(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8], fast: bool) -> Vec<bool> {
         let whole = self.whole();
         // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part. (One copy for all pieces:
         // each needs only its own level's place, which is set just before it is laid out.)
         let mut cut: Option<Layout> = None;
         let mut lay = |&(level, slice): &(u32, u32), &(at, r): &(u64, Rows)| -> Result<(), String> {
             let own = level - self.shift;
+            let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
+            if fast && super::detile_eh::lay(self, own, slice, r, to) {
+                return Ok(());
+            }
             let (layout, slice) = if whole {
                 (self.image, slice)
             } else {
@@ -173,7 +183,6 @@ impl Read<'_> {
                 l.mips[own as usize].offset = place(self.image, own, slice).0 - self.offset;
                 (&*l, 0)
             };
-            let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
         };
         pieces.iter().zip(rows).map(|(p, r)| lay(p, r).is_ok()).collect()
@@ -310,17 +319,130 @@ pub(in super::super) mod tests {
         assert!(layout(&[1; 14]).is_none(), "a buffer");
     }
 
-    /// `cargo test -- --ignored --nocapture what_untiling_costs`
+    #[test]
+    fn detile_eh_matches_each_standard_tile_pattern_in_a_streamed_slice() {
+        use super::super::detile_eh;
+
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+            // Rectangles with several tile columns and rows. Include BC blocks and ordinary texels.
+            for (format, width, height) in [(71, 1536, 1024), (98, 1536, 1024), (28, 768, 512), (56, 768, 512)] {
+                let mut k = described(3, width, height, 2, 10, format);
+                k[11] = 0x100 | swizzle.0;
+                let l = layout(&k).unwrap();
+                let (from, end) = place(&l, 0, 1);
+                let mut input = vec![0; l.size as usize + 1];
+                let mut seed = 17u32;
+                for b in &mut input {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *b = (seed >> 24) as u8;
+                }
+                // An unaligned source and a nonzero offset, with just one complete piece available.
+                let bytes = &input[1 + from as usize..1 + end as usize];
+                let read = Read { bytes, offset: from, image: &l, shift: 2 };
+                let r = Rows::of(&l, 0, 256);
+                let mut storage = vec![0xa5; bytes.len() + 1024];
+                let at = 64 + storage.as_ptr().align_offset(64);
+                let out = &mut storage[at..at + bytes.len()];
+                assert!(!detile_eh::lay(&Read { bytes: &bytes[..bytes.len() - 1], ..read }, 0, 1, r, out));
+                assert!(!detile_eh::lay(&Read { offset: from + 1, ..read }, 0, 1, r, out));
+                assert!(!detile_eh::lay(&read, 0, 1, r, &mut out[..bytes.len() - 1]));
+                assert!(out.iter().all(|&b| b == 0xa5));
+                let used = detile_eh::lay(&read, 0, 1, r, out);
+                assert_eq!(used, std::is_x86_feature_detected!("avx2"), "{k:?}");
+                if used {
+                    let mut expected = vec![0; bytes.len()];
+                    l.detile(&input[1..], 0, 1, &mut expected, r.pitch as usize, bytes.len()).unwrap();
+                    assert!(out == expected, "different bytes for {k:?}");
+                }
+                assert!(storage[..at].iter().chain(&storage[at + bytes.len()..]).all(|&b| b == 0xa5));
+            }
+        }
+    }
+
+    #[test]
+    fn detile_eh_declines_edges_other_patterns_and_parallel_mips_without_writing() {
+        for (width, height, format, swizzle) in [
+            (1000, 1024, 98, Swizzle::SW_64KB_S),
+            (1024, 1000, 98, Swizzle::SW_4KB_S),
+            (1024, 512, 61, Swizzle::SW_64KB_S),
+            (1024, 512, 98, Swizzle::SW_64KB_D),
+            (1024, 512, 98, Swizzle::LINEAR),
+            (256, 256, 98, Swizzle::SW_64KB_S),
+            (4096, 2048, 98, Swizzle::SW_64KB_S),
+        ] {
+            let mut k = described(3, width, height, 1, 1, format);
+            k[11] = 0x100 | swizzle.0;
+            let l = layout(&k).unwrap();
+            let input = vec![0; l.size as usize];
+            let read = Read { bytes: &input, offset: 0, image: &l, shift: 0 };
+            let r = Rows::of(&l, 0, 256);
+            let mut storage = vec![0xa5; r.bytes() as usize + 63];
+            let at = storage.as_ptr().align_offset(64);
+            let out = &mut storage[at..][..r.bytes() as usize];
+            assert!(!super::super::detile_eh::lay(&read, 0, 0, r, out), "{k:?}");
+            assert!(out.iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[test]
+    fn detile_eh_preserves_mixed_placements_tail_padding_and_fallbacks() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D] {
+            let mut k = described(3, 1024, 1024, 2, 11, 98);
+            k[11] = 0x100 | swizzle.0;
+            let l = layout(&k).unwrap();
+            let (tiled, _) = painted(&l, 37);
+            let offset = l.slice_size;
+            let read = Read { bytes: &tiled[offset as usize..], offset, image: &l, shift: 2 };
+            let (mut pieces, partly) = read.pieces((2, 13));
+            assert!(!partly && pieces.len() == 11);
+            pieces.reverse();
+            let mut at = 0;
+            let rows: Vec<_> = pieces
+                .iter()
+                .map(|&(level, _)| {
+                    let r = Rows::of(&l, level - read.shift, 256);
+                    let from = at;
+                    at += r.bytes().next_multiple_of(512);
+                    (from, r)
+                })
+                .collect();
+            let mut got = vec![0xcd; at as usize + 1024];
+            let aligned = got.as_ptr().align_offset(512);
+            for start in [aligned, aligned + 1] {
+                got.fill(0xcd);
+                let mut expected = got.clone();
+                let old = read.lay_with(&pieces, &rows, &mut expected[start..], false);
+                assert!(old.iter().all(|&ok| ok));
+                assert_eq!(read.lay_with(&pieces, &rows, &mut got[start..], true), old);
+                assert!(got == expected, "{swizzle:?}, offset {start}");
+                got.fill(0xcd);
+                assert_eq!(read.lay(&pieces, &rows, &mut got[start..]), old);
+                assert!(got == expected, "configured walk {swizzle:?}, offset {start}");
+            }
+        }
+    }
+
+    /// Compare the two walks on the same placements, including small levels left to Layout::detile.
+    /// Run optimized with `what_untiling_costs -- --test-threads=1 --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement"]
     fn what_untiling_costs() {
-        for (what, k) in [
-            ("2048x2048, blocks of 16", described(3, 2048, 2048, 1, 12, 98)),
-            ("1024x1024, blocks of 16", described(3, 1024, 1024, 1, 11, 98)),
-            ("1024x1024, blocks of 8", described(3, 1024, 1024, 1, 11, 71)),
-            ("256x256, blocks of 16", described(3, 256, 256, 1, 9, 98)),
-            ("512x512, texels of 4", described(3, 512, 512, 1, 10, 28)),
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for (side, format, swizzle) in [
+            (2048u32, 98, Swizzle::SW_64KB_S),
+            (1024, 98, Swizzle::SW_64KB_S),
+            (1024, 71, Swizzle::SW_64KB_S),
+            (512, 98, Swizzle::SW_64KB_S),
+            (256, 98, Swizzle::SW_64KB_S),
+            (1024, 98, Swizzle::SW_4KB_S),
+            (1024, 71, Swizzle::SW_4KB_S),
+            (512, 28, Swizzle::SW_64KB_S),
+            (512, 56, Swizzle::SW_4KB_S),
         ] {
+            let mut k = described(3, side, side, 1, side.ilog2() + 1, format);
+            k[11] = 0x100 | swizzle.0;
             let l = layout(&k).expect("a layout");
             let (tiled, _) = painted(&l, 1);
             let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
@@ -334,12 +456,40 @@ pub(in super::super) mod tests {
                     (at - r.bytes().next_multiple_of(512), r)
                 })
                 .collect();
-            let mut to = vec![0u8; at as usize];
-            let times = (256 << 20) / tiled.len();
-            let began = std::time::Instant::now();
-            (0..times).for_each(|_| drop(read.lay(&pieces, &rows, &mut to)));
-            let took = began.elapsed().as_secs_f64();
-            println!("{what}: {:.2} ms each, {:.1} GB/s", took * 1e3 / times as f64, (times * tiled.len()) as f64 / took / 1e9);
+            let bytes: u64 = rows.iter().map(|(_, r)| u64::from(r.row) * u64::from(r.rows)).sum();
+            for (mode, copies) in [("reuse", 1), ("stream", (32usize << 20).div_ceil(tiled.len()))] {
+                let input = tiled.repeat(copies);
+                // Card::lay places each upload on a 512-byte boundary.
+                let mut storage = vec![0u8; copies * at as usize + 511];
+                let start = storage.as_ptr().align_offset(512);
+                let output = &mut storage[start..][..copies * at as usize];
+                let repeats = (32usize << 20).div_ceil(input.len());
+                let mut run = |fast| {
+                    let began = Instant::now();
+                    for _ in 0..repeats {
+                        for (bytes, to) in input.chunks_exact(tiled.len()).zip(output.chunks_exact_mut(at as usize)) {
+                            let read = Read { bytes, ..read };
+                            black_box(read.lay_with(&pieces, &rows, to, fast));
+                            black_box(to);
+                        }
+                    }
+                    began.elapsed().as_secs_f64()
+                };
+                run(false);
+                run(true);
+                let mut times = [[0.0; 9]; 2];
+                for i in 0..9 {
+                    for fast in [i % 2 == 0, i % 2 != 0] {
+                        times[fast as usize][i] = run(fast);
+                    }
+                }
+                let [old, new] = times.map(|mut t| {
+                    t.sort_unstable_by(f64::total_cmp);
+                    t[4] * 1e6 / (copies * repeats) as f64
+                });
+                println!("{mode} {side} DXGI {format} {} KiB: {old:.2} -> {new:.2} us ({:.2}x, {:.1} GB/s)",
+                    l.alignment >> 10, old / new, bytes as f64 / new / 1e3);
+            }
         }
     }
 }

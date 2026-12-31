@@ -25,7 +25,7 @@ The fetched JSON is cached locally at `<launcher-data>/discord-rpc-cache.json` s
 
 ### 1. Create the Discord Application
 1. Go to <https://discord.com/developers/applications> and click **New Application**.
-2. Name it what you want displayed after *"Playing"* on Discord (for example: **Grand Theft Auto VI**).
+2. Name it what you want displayed after *"Playing"* on Discord (for example: **Tequila**).
 3. Copy the numeric **Application ID** from **General Information**.
    - Do **not** copy or publish the Client Secret or Bot Token.
 4. *(Optional)* Under **Rich Presence → Art Assets**, upload a cover image named `gta6` (or pick a different asset key and set `largeImage` in `discord-rpc.json`).
@@ -39,7 +39,7 @@ Edit `discord-rpc.json` at the repository root and commit it to `main`:
 {
   "clientId": "123456789012345678",
   "largeImage": "gta6",
-  "largeText": "Grand Theft Auto VI"
+  "largeText": "Tequila"
 }
 ```
 
@@ -97,5 +97,5 @@ To display specific cities or neighborhoods (e.g. `Exploring Port Gellhorn`, `In
 ## Safety & Privacy Notes
 
 - Game inspection is **strictly read-only** (`PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`); nothing is ever written to game memory.
-- Offsets are guarded by checking that the target process maps `larp-image-b99f876b*.dll`. Other builds gracefully fall back to `Playing GTA 6 — In game`.
+- Offsets are guarded by checking that the target process maps `larp-image-b99f876b*.dll`. Other builds gracefully fall back to `Playing — In game`.
 - No gameplay telemetry is sent to any external server; the only outbound request is the optional `GET` for `discord-rpc.json` when no local or build-time Application ID is set.

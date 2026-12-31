@@ -1,6 +1,5 @@
-//! Against the game's program itself, which is only read: `TEQUILA_TEST_PROGRAM=<its exe>`. It is laid out in memory as Windows would, and every
-//! change of [`super::install`] goes in, in its order: so the bytes at each place are those the change expects, and no two of them want the same.
-//! None of its code runs.
+//! With `TEQUILA_TEST_PROGRAM=<its exe>` and `--include-ignored`, lay out the game's program as Windows would and apply the engine changes
+//! in startup order. Each must find the bytes it expects and leave the others in place. None of the game's code runs.
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 
 /// A program laid out in memory, for good (what is put into it stays reachable).
@@ -101,7 +100,7 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0262_6930, "a vehicle buffer pool, taking"),
     (0x00AD_5100, "a vehicle buffer pool, again"),
     (0x00C3_263B, "the trap of an empty pool"),
-    (0x050E_B750, "the search for an instance"),
+    (0x050E_B9D3, "the search for an instance"),
     (0x003B_10A5, "hair in the sun"),
     (0x0509_8940, "a join of the main thread's"),
     (0x005D_F640, "a wait of the main thread's"),
@@ -122,9 +121,24 @@ const CHANGED: &[(usize, &str)] = &[
     (0x0358_D170, "the reflections' end"),
     (0x000A_8AE7, "how small an object the reflections keep"),
     (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
+    (0x016E_FAB6, "RT scene fill for path traced plant shadows"),
     (0x01DF_5040, "the start of the levels of detail"),
     (0x0235_6CC2, "whether the pause menu has Exit Game"),
 ];
+
+/// Check the full instruction ranges even when the retail image is unavailable.
+#[test]
+fn weather_sites_fit_the_image_without_overlapping() {
+    let w = super::places().unwrap().weather.unwrap();
+    let mut sites = super::weather::expected_sites(&w);
+    sites.sort_unstable_by_key(|&(_, rva, _)| rva);
+    let mut end = 0;
+    for (name, rva, bytes) in sites {
+        assert!(rva >= end, "{name} at +{rva:#x} overlaps the preceding weather change ending at +{end:#x}");
+        end = rva + bytes.len();
+        assert!(end <= super::image::BYTES, "{name} ends outside the program at +{end:#x}");
+    }
+}
 
 #[test]
 #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
@@ -141,6 +155,8 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         // Match startup order. The audio queue must coexist with the decoder hooks.
         tequila_sound::install(laid.base, tequila_sound::Host::default()).unwrap();
         super::install(laid.base).unwrap();
+        super::install_weather(laid.base).unwrap();
+        super::install_exit_game(laid.base);
         super::finish(laid.base, &laid.info);
         // Compared with a second one, which nothing has touched.
         let own = lay_out();
@@ -150,7 +166,10 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         for (option, sites) in [
             ("LARP_AUDIO_RING_8", &[0x5CC_ABB0, 0x3A_80B0, 0x3E_1500, 0x4DC_BC10, 0x43A_6B40, 0x43A_F57B][..]),
             ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
+            ("LARP_STREET_LAMPS", &[0x3D7_5FA4, 0xB0_C9BD]),
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
+            ("LARP_PC_HAND_OVER", &[0x2A_451D]),
+            ("LARP_WATER_STEP", &[0x262_66F3, 0xAA_2A63, 0xAA_2A9A]),
         ] {
             let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
             for &rva in sites {
@@ -158,9 +177,12 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             }
         }
         let w = super::places().unwrap().weather.unwrap();
-        for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
-            assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);
+        for (name, rva, _) in super::weather::expected_sites(&w) {
+            assert_ne!(at(laid.base, rva), at(own.base, rva), "the weather at +{rva:#x} ({name})");
         }
+        let patch = w.overtime_persist_patch;
+        assert_eq!(&at(laid.base, patch.rva)[..patch.new.len()], patch.new);
+        assert!(super::weather::installed(), "the weather hooks were not published");
         // Full-detail reflections, and raw ones over them.
         for _ in 0..2 {
             super::ultra::trace_whole_grid(own.base);

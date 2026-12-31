@@ -194,38 +194,52 @@ void place(uint3 at : SV_DispatchThreadID) {
     // a lamp's light was on the tree, the grass or the sky that had come to its texel
     // as the camera turned, and jumped between them.
     uint cell = at.y * CX + at.x;
-    for (uint i = 0; i < 75; i++) {
-        // Three spots in a row of one of the 5x5 places the keep goes through.
-        uint2 first = uint2(i / 3 % 5 * 3, i / 15 * 3 + i % 3);
-        float3 d;
-        for (uint j = 0; j < 3; j++) {
-            float2 in_cell = (float2(first.x + j, first.y) + 0.5) / 15.0;
+    for (uint i = 0; i < 75; i += 3) {
+        // The nine spots of one of the 5x5 places the keep goes through, read together.
+        uint2 first = uint2(i / 3 % 5, i / 15) * 3;
+        float3 d[3];
+        [unroll] for (uint k = 0; k < 9; k++) {
+            float2 in_cell = (float2(first.x + k % 3, first.y + k / 3) + 0.5) / 15.0;
             int2 q = int2((float2(at.xy) + in_cell) * size / float2(CX, CY));
-            d[j] = depth.Load(int3(clamp(q, int2(0, 0), int2(size) - 1), 0));
+            d[k / 3][k % 3] = depth.Load(int3(clamp(q, int2(0, 0), int2(size) - 1), 0));
         }
         // As 1/z, which is what the keep adds up.
-        cells[DEPTHS + cell * 75 + i] = float4(max(max(d, 1e-7) / near, 0.001), 0.0);
+        [unroll] for (uint j = 0; j < 3; j++) cells[DEPTHS + cell * 75 + i + j] = float4(max(max(d[j], 1e-7) / near, 0.001), 0.0);
     }
 }
 
-// The cells' light at a place, put at `at0`.
+// So many cells are read before any is looked at: few threads walk many cells, and each waited for one cell after the other.
+// (On an RTX 4080, 24 take 11 to 20 in 100 less time than one at a time, 2 to 8 take more.)
+#define TOGETHER 24
+#if CELLS % TOGETHER != 0
+#error The walk would go past the last cell.
+#endif
+// The cells' light at a place, put at `at0`. (The sums keep the cells' order, so they round the same.)
 void light_at(float3 p, uint at0) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint i = 0; i < CELLS; i += TOGETHER) {
+        float4 where[TOGETHER];
+        float3 lights[TOGETHER];
+        [unroll] for (uint k = 0; k < TOGETHER; k++) {
+            where[k] = cells[CELLS + 1 + i + k];
+            lights[k] = cells[i + k].rgb;
+        }
+        [unroll] for (uint j = 0; j < TOGETHER; j++) {
+            float4 c = where[j];
+            float3 L = lights[j];
+            float3 d = c.xyz - p;
+            float dd = dot(d, d);
+            float w = c.w / (dd + r2);
+            float3 dir = d / sqrt(dd + 0.25 * r2);
+            whole += w;
+            toward += w * dir;
+            light += w * L;
+            red += w * L.r * dir;
+            green += w * L.g * dir;
+            blue += w * L.b * dir;
+        }
     }
     whole = max(whole, 1e-6);
     light /= whole;

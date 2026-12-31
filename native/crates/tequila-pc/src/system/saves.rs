@@ -7,7 +7,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -160,6 +160,10 @@ impl Saved {
     fn bytes(&self) -> u64 {
         self.parts.iter().map(|(_, size)| size).sum()
     }
+
+    fn modified(&self) -> Io<SystemTime> {
+        std::fs::metadata(self.folder.join(MANIFEST))?.modified()
+    }
 }
 
 /// A file or folder itself: something that leads elsewhere is not a save's. (A file OneDrive looks after is marked as well, but it is itself.)
@@ -241,6 +245,23 @@ fn latest(slot: &Path) -> Io<Option<Saved>> {
         }
     }
     if versions.is_empty() { Ok(None) } else { Err(Error::new(ErrorKind::InvalidData, "none of its versions is whole")) }
+}
+
+/// The last complete autosave in the running player's title save directory.
+pub(crate) fn last_autosave() -> Option<SystemTime> {
+    let game = super::GAME.get()?;
+    let configuration = format!("00000000-0000-0000-0000-{:012x}", game.id);
+    let root = game.saves.join(format!("{:016X}", user::ID)).join(configuration);
+    autosave_in(&root)
+}
+
+fn autosave_in(root: &Path) -> Option<SystemTime> {
+    const SLOT: &str = "SARC0015";
+    let saved = latest(&slot_folder(root, SLOT)).ok()??;
+    saved.parts.iter()
+        .any(|(part, size)| Of::story(&saved.name, saved.number, part, *size as usize).is_some())
+        .then(|| saved.modified().ok())
+        .flatten()
 }
 
 /// The folders of all slots.
@@ -371,13 +392,16 @@ static AS_IT_BEGAN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 /// Writes a slot's next version beside the one there is, then puts it in its place. What stays is linked.
 fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Result<(), HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
+    let mut broken = false;
     let (before, highest) = match patience.with(|| latest(&slot)) {
         Ok(before) => {
             let highest = before.as_ref().map_or(0, |before| before.highest);
             (before, highest)
         }
-        // (Or the slot could never be saved to again.)
-        Err(e) if e.kind() == ErrorKind::InvalidData => (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            broken = true;
+            (None, versions(&slot).map_err(|e| failed(name, &e))?.first().copied().unwrap_or(0))
+        }
         Err(e) => return Err(failed(name, &e)),
     };
     if before.as_ref().is_some_and(|before| before.name != name) {
@@ -412,6 +436,10 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
         return Err(DISK_FULL);
     }
     let number = highest.checked_add(1).ok_or(NO_ACCESS)?;
+    // (Or the slot could never be saved to again. Not before it is sure that something new comes: without its versions it would pass for empty.)
+    if broken {
+        set_aside(&slot, &patience).map_err(|e| failed(name, &e))?;
+    }
     let shown = shown.or(before.as_ref().map(|before| &*before.shown)).unwrap_or("");
     commit(&slot, number, name, shown, &parts, &patience).map_err(|e| failed(name, &e))?;
     // The versions before it have had their time, but for two: the last one, and the one there was when the game started. If one evening's saves turn out
@@ -432,16 +460,23 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
     Ok(())
 }
 
-/// Puts the versions of a slot out of the way when none of them is whole. Nobody deletes them: somebody may still make something of them. The highest
-/// number among them.
-fn set_aside(slot: &Path, patience: &Patience) -> Io<u64> {
+/// Puts the versions of a slot out of the way when none of them is whole. Nobody deletes them: somebody may still make something of them.
+fn set_aside(slot: &Path, patience: &Patience) -> Io<()> {
     let all = versions(slot)?;
     for number in &all {
         let of = |more: &str| slot.join(format!("v{number}{more}"));
-        patience.with(|| std::fs::rename(of(""), of(".broken")))?;
+        // (One of this number may be there from another time.)
+        let mut to = of(".broken");
+        for n in 2.. {
+            if !patience.with(|| to.try_exists())? {
+                break;
+            }
+            to = of(&format!(".broken-{n}"));
+        }
+        patience.with(|| std::fs::rename(of(""), &to))?;
     }
     tracing::warn!("saves: {}: none of its {} versions is whole: they are set aside, and it begins anew", slot.display(), all.len());
-    Ok(all.first().copied().unwrap_or(0))
+    Ok(())
 }
 
 fn commit(slot: &Path, number: u64, name: &str, shown: &str, parts: &[(&str, Part)], patience: &Patience) -> Io<()> {
@@ -681,7 +716,7 @@ pub(super) extern "system" fn plain_answer(block: *mut Block) -> HRESULT {
 
 fn tell_of(root: &Path, which: Option<&str>, context: *mut c_void, tell: OfSlot) -> HRESULT {
     let about = |saved: Saved| {
-        let changed = std::fs::metadata(saved.folder.join(MANIFEST)).and_then(|meta| meta.modified());
+        let changed = saved.modified();
         let since = changed.ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
         (c_string(&saved.name), c_string(&saved.shown), saved.parts.len(), saved.bytes(), since)
     };
@@ -1006,6 +1041,61 @@ mod tests {
         assert_eq!(listed(root)[0].bytes(), 1, "only the last one counts for the room there is");
     }
 
+    /// A slot whose versions are all broken stays as it is when the update is refused.
+    #[test]
+    fn a_refused_update_leaves_a_broken_slot_alone() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        (1..=3).for_each(|n| write(root, "Player", None, &vec![new("one", &[n])]).unwrap());
+        let before = versions(&slot).unwrap();
+        for number in &before {
+            std::fs::remove_file(slot.join(format!("v{number}/0"))).unwrap();
+        }
+        assert_eq!(write(root, "Player", None, &vec![new("one", &vec![0; AT_ONCE + 1])]), Err(TOO_MUCH_AT_ONCE));
+        assert_eq!(versions(&slot).unwrap(), before);
+        assert_eq!(latest(&slot).err().map(|e| e.kind()), Some(ErrorKind::InvalidData), "it is broken, not empty");
+        // One that is not refused goes on from the highest number.
+        write(root, "Player", None, &vec![new("one", b"x")]).unwrap();
+        assert_eq!(versions(&slot).unwrap(), [before[0] + 1]);
+        assert!(before.iter().all(|number| slot.join(format!("v{number}.broken/manifest")).is_file()));
+    }
+
+    /// Broken ones of the same number are there from another time: the slot can be saved to all the same, and nothing of them is lost.
+    #[test]
+    fn a_slot_that_breaks_twice_can_still_be_saved_to() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"1")]).unwrap();
+        std::fs::remove_file(slot.join("v1/0")).unwrap();
+        for (name, held) in [("v1.broken", "old"), ("v1.broken-2", "older")] {
+            std::fs::create_dir_all(slot.join(name)).unwrap();
+            std::fs::write(slot.join(name).join("0"), held).unwrap();
+        }
+        write(root, "Player", None, &vec![new("one", b"2")]).unwrap();
+        assert_eq!(all(root, "Player"), [("one".into(), b"2".to_vec())]);
+        assert_eq!(std::fs::read(slot.join("v1.broken/0")).unwrap(), b"old");
+        assert_eq!(std::fs::read(slot.join("v1.broken-2/0")).unwrap(), b"older");
+        assert!(slot.join("v1.broken-3/manifest").is_file());
+    }
+
+    /// The two together, with nothing put there by hand: it breaks, a save is refused, the game begins the slot anew, and that breaks too.
+    #[test]
+    fn a_slot_goes_on_after_a_refused_save_and_a_second_break() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        let breaks = || versions(&slot).unwrap().iter().for_each(|number| std::fs::remove_file(slot.join(format!("v{number}/0"))).unwrap());
+        write(root, "Player", None, &vec![new("one", b"1")]).unwrap();
+        breaks();
+        assert_eq!(write(root, "Player", None, &vec![new("one", &vec![0; AT_ONCE + 1])]), Err(TOO_MUCH_AT_ONCE));
+        write(root, "Player", None, &vec![new("one", b"2")]).unwrap();
+        breaks();
+        write(root, "Player", None, &vec![new("one", b"3")]).unwrap();
+        assert_eq!(all(root, "Player"), [("one".into(), b"3".to_vec())]);
+    }
+
     /// Somebody else has a file open: `others` says with what others may do meanwhile.
     fn held_open(path: &Path, others: u32) -> std::fs::File {
         use std::os::windows::fs::OpenOptionsExt as _;
@@ -1101,6 +1191,25 @@ mod tests {
         assert_eq!((list(), list()), ((NO_ACCESS, 0), (S_OK, 0)));
         drop(held);
         assert_eq!(list(), (S_OK, 2));
+    }
+
+    #[test]
+    fn last_autosave_ignores_manual_slots_and_incomplete_versions() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let data = vec![0; 65536];
+        let changes = vec![new("Save Game Data", &data), new("Save Game Header", b"head")];
+        write(root, "SARC0001", None, &changes).unwrap();
+        assert_eq!(autosave_in(root), None);
+
+        write(root, "SARC0015", None, &changes).unwrap();
+        let slot = slot_folder(root, "SARC0015");
+        let saved = std::fs::metadata(slot.join("v1/manifest")).unwrap().modified().unwrap();
+        let unfinished = slot.join("v2");
+        std::fs::create_dir(&unfinished).unwrap();
+        std::fs::copy(slot.join("v1/manifest"), unfinished.join(MANIFEST)).unwrap();
+        write(root, "SARC0001", None, &changes).unwrap();
+        assert_eq!(autosave_in(root), Some(saved));
     }
 
     #[test]

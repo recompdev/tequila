@@ -38,6 +38,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// Static `.bss` flags byte updated each frame at `+0x073D2B0` from `*CPhotoModeMgr == 2` (bit 5).
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -231,6 +234,7 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     };
     AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
+    larp_gpu::overlay::set_photo_mode_query(photo_mode);
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -270,7 +274,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -1102,6 +1106,33 @@ pub fn radial_wheel_active() -> bool {
     }
 }
 
+/// The title is paused, by its own flags or its pause menu, or shows its map, with somebody playing.
+///
+/// # Safety
+/// `base` is the mapped title image of [`BUILD`].
+pub(crate) unsafe fn paused(base: usize) -> bool {
+    // SAFETY: the image's data (the caller).
+    unsafe {
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return false;
+        }
+        map_active()
+            || [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE].iter().any(|&flag| byte(flag) != 0)
+            || hud_table(base).is_some_and(|(entries, count)| hud_comp_visible(base, entries, count, HUD_PAUSE_MENU))
+    }
+}
+
+/// Whether the title's Photo Mode is currently active (`*CPhotoModeMgr == 2`, bit 5 of `+0x0A02CF1C`).
+pub fn photo_mode() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the verified retail image of [`BUILD`].
+    unsafe { (((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile() & PHOTO_MODE_BIT) != 0 }
+}
+
 /// Why the mouse is not the look's now, of the title's screens: frontend,
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
@@ -1345,6 +1376,11 @@ pub fn map_active() -> bool {
             recent,
         )
     }
+}
+
+/// The camera of the title's map while it is open and updating, else 0.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
 }
 
 fn forget_map() {

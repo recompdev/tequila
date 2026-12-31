@@ -3,6 +3,12 @@
 #else
 // BINDS: 6754d4732b960bf2
 #endif
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -WX -I shaders/replace -Fo 19acd330dacc8f32.pixel.dxil shaders/native/19acd330dacc8f32.pixel.hlsl
+// Compile with -D LARP_VEHICLE_PAINT=0 for the original program.
+#ifndef LARP_VEHICLE_PAINT
+#define LARP_VEHICLE_PAINT 1
+#endif
+
 // SM 6.6 vehicle material. Keep the original user-data indirection and all six MRTs.
 // Build the masked variant with build_ada_lighting.py for TEXCOORD22 placement.
 // In the ordinary PS, the 14 raw descriptor tables use the same packed offsets as the translation.
@@ -103,6 +109,22 @@ uint rawAddress(uint offset, uint bias)
 {
     return min(offset, 0x7fffffc0u - bias) + bias;
 }
+
+#if LARP_VEHICLE_PAINT
+// The first clamp already lies in [0, 65000]. The discarded term is
+// nonpositive and this value is added to a positive packing bias.
+float paintChannel(float value)
+{
+    return max(min(65000.0f, value), 0.0f);
+}
+// The old coverage test was any(abs(rgb / 255) > 0). A nonzero byte
+// stays positive after scaling, and zero already gives +0.0.
+float4 paintTint(uint packed)
+{
+    uint3 rgb = (packed >> uint3(0, 8, 16)) & 255u;
+    return float4(asfloat(0x3b808081u) * float3(rgb), (packed & 0xffffffu) != 0u ? 1.0f : 0.0f);
+}
+#endif
 
 // Keep the 24-bit operands and the full 32-bit product before each xor.
 // The upper bits also contribute to the jitter within the cell.
@@ -3307,6 +3329,13 @@ PSOut main(PSIn i) {
         float2 tintThreshold = asfloat(T0.Load2(v796 + 128u + v2362));
         float v2366 = tintPower.x;
         float v2370 = tintThreshold.x;
+#if LARP_VEHICLE_PAINT
+        float4 baseTint = paintTint(v2350);
+        float v2373 = baseTint.y;
+        float v2378 = baseTint.x;
+        float v2383 = baseTint.z;
+        bool v2393 = baseTint.w != 0.0f;
+#else
         uint v2371 = (v2350 >> 8u) & 0xffu;
         float v2372 = float(v2371);
         float v2373 = asfloat(0x3b808081u) * v2372;
@@ -3322,14 +3351,17 @@ PSOut main(PSIn i) {
         float v2383 = asfloat(0x3b808081u) * v2382;
         float v2384 = abs(v2383);
         bool v2385 = v2384 > 0.0f;
+#endif
         bool v2386 = v2366 == 0.0f;
         float v2387 = 1.0f - v2103;
         float v2388 = v2105 * v2387;
         float v2389 = log2(v2388);
         float v2390 = v2366 * v2389;
         float v2391 = v2386 ? 0.0f : v2390;
+#if !LARP_VEHICLE_PAINT
         bool v2392 = v2380 || v2375;
         bool v2393 = v2385 || v2392;
+#endif
         float v2394 = v2393 ? 0.0f : 1.0f;
         float v2395 = mad(v2394, v2105, v2208);
         float v2396 = exp2(v2391);
@@ -3524,6 +3556,22 @@ PSOut main(PSIn i) {
             // block 2562
             uint v2564 = 1024u & v2312;
             bool v2565 = 0u == v2564;
+#if LARP_VEHICLE_PAINT
+            // Bit 10 enables the base tint in both the single and layered cases.
+            float4 tint = 0.0f;
+            if (!v2565)
+                tint = paintTint(T1.Load(rawAddress(v2340 + 32u, v2336)));
+            if (v2445)
+            {
+                float4 second = paintTint(T1.Load(rawAddress((v2339 + 1u) * 76u + 32u, v2336)));
+                float4 third = paintTint(T1.Load(rawAddress((v2339 + 2u) * 76u + 32u, v2336)));
+                tint = mad(third, v2443, mad(second, v2441, tint * v2447));
+            }
+            v2713 = asuint(tint.z);
+            v2714 = tint.y;
+            v2715 = tint.x;
+            v2716 = tint.w;
+#else
             if (v2445)
             {
                 // block 2567
@@ -3714,6 +3762,7 @@ PSOut main(PSIn i) {
                     v2716 = v2705;
                 }
             }
+#endif
             // block 2712
             float v2717 = v2715 * v2563;
             float v2718 = v2714 * v2563;
@@ -3738,6 +3787,28 @@ PSOut main(PSIn i) {
         uint3 finish1 = 0u;
         uint3 finish2 = 0u;
         uint3 finish0 = T1.Load3(rawAddress(v2340 + 60u, v2336));
+#if LARP_VEHICLE_PAINT
+        // Blend all five finish bytes together. Only the first words of the
+        // two additional records need to stay live across the T0 reads.
+        float4 finish = float4((finish0.y >> uint4(0, 8, 16, 24)) & 255u);
+        float detail = float((finish0.z >> 16u) & 255u);
+        if (v2445)
+        {
+            finish1 = T1.Load3(rawAddress((v2339 + 1u) * 76u + 60u, v2336));
+            finish2 = T1.Load3(rawAddress((v2339 + 2u) * 76u + 60u, v2336));
+            float4 second = float4((finish1.y >> uint4(0, 8, 16, 24)) & 255u);
+            float4 third = float4((finish2.y >> uint4(0, 8, 16, 24)) & 255u);
+            finish = mad(third, v2443, mad(second, v2441, finish * v2447));
+            float detail1 = float((finish1.z >> 16u) & 255u);
+            float detail2 = float((finish2.z >> 16u) & 255u);
+            detail = mad(detail2, v2443, mad(detail1, v2441, detail * v2447));
+        }
+        v2776 = finish.x;
+        v2777 = finish.y;
+        v2778 = finish.z;
+        v2838 = finish.w;
+        v2887 = detail;
+#else
         uint v2731 = finish0.y;
         uint v2732 = (v2731 >> 16u) & 0xffu;
         float v2733 = float(v2732);
@@ -3784,6 +3855,7 @@ PSOut main(PSIn i) {
             v2777 = v2735;
             v2778 = v2733;
         }
+#endif
         // block 2775
         uint v2779 = v796 + 108u;
         uint v2780 = v2779 + v2362;
@@ -3821,6 +3893,7 @@ PSOut main(PSIn i) {
             v2807 = 0.0f;
         }
         // block 2806
+#if !LARP_VEHICLE_PAINT
         uint v2811 = finish0.y;
         uint v2812 = v2811 >> 24u;
         float v2813 = float(v2812);
@@ -3843,6 +3916,7 @@ PSOut main(PSIn i) {
             // block 2814
             v2838 = v2813;
         }
+#endif
         // block 2837
         float v2839 = v2783 * v2389;
         bool v2840 = v2783 == 0.0f;
@@ -3868,6 +3942,7 @@ PSOut main(PSIn i) {
             v2855 = 0.0f;
         }
         // block 2854
+#if !LARP_VEHICLE_PAINT
         uint v2860 = finish0.z;
         uint v2861 = (v2860 >> 16u) & 0xffu;
         float v2862 = float(v2861);
@@ -3891,6 +3966,7 @@ PSOut main(PSIn i) {
             v2887 = v2862;
         }
         // block 2886
+#endif
         float v2888 = asfloat(v2098);
         float v2889 = asfloat(0x3b808081u) * v2887;
         float v2890 = mad(v2889, v2855, v2888);
@@ -4051,6 +4127,12 @@ PSOut main(PSIn i) {
         }
         // block 3055
         uint v3062 = tint0.x;
+#if LARP_VEHICLE_PAINT
+        // Both arms select the same records. Start at the byte offset
+        // already used for the base tint and clamp each address as before.
+        uint v3068 = T1.Load(rawAddress(v2340 + 2u * 76u + 12u, v2336));
+        uint v3074 = T1.Load(rawAddress(v2340 + 76u + 12u, v2336));
+#else
         uint v3063 = v3011 * 76u;
         uint v3064 = v3063 + 12u;
         uint v3065 = min(v3064, v2337);
@@ -4063,6 +4145,7 @@ PSOut main(PSIn i) {
         uint v3072 = v3071 + v2336;
         uint4 v3073 = uint4(T1.Load(v3072), 0u, 0u, 0u);
         uint v3074 = v3073.x;
+#endif
         float v3075 = mad(v3057, v2105, v2288);
         bool v3076 = v2784 == 0.0f;
         float v3077 = v2784 * v2389;
@@ -4548,9 +4631,19 @@ PSOut main(PSIn i) {
     uint v3498 = v813 << 1u;
     uint v3499 = v3498 + v813;
     bool v3500 = 0.0f > v3487;
+#if LARP_VEHICLE_PAINT
+    // Both signs and the optional second adjustment use these same two words.
+    uint paintBias = (v9 >> 26u) & 12u;
+    uint adjust2 = T1.Load(rawAddress((v3499 + 2u) * 76u + 28u, paintBias));
+    uint adjust0 = T1.Load(rawAddress(v3499 * 76u + 28u, paintBias));
+#endif
     if (v3500)
     {
         // block 3532
+#if LARP_VEHICLE_PAINT
+        uint v3542 = adjust2;
+        uint v3548 = adjust0;
+#else
         uint v3533 = v9 >> 26u;
         uint v3534 = v3533 & 12u;
         uint v3535 = 2147483584u - v3534;
@@ -4567,6 +4660,7 @@ PSOut main(PSIn i) {
         uint v3546 = v3545 + v3534;
         uint4 v3547 = uint4(T1.Load(v3546), 0u, 0u, 0u);
         uint v3548 = v3547.x;
+#endif
         uint v3549 = (v3542 >> 16u) & 0xffu;
         float v3550 = float(v3549);
         float v3551 = v3550 * v2104;
@@ -4588,6 +4682,10 @@ PSOut main(PSIn i) {
     else
     {
         // block 3501
+#if LARP_VEHICLE_PAINT
+        uint v3511 = adjust2;
+        uint v3517 = adjust0;
+#else
         uint v3502 = v9 >> 26u;
         uint v3503 = v3502 & 12u;
         uint v3504 = 2147483584u - v3503;
@@ -4604,6 +4702,7 @@ PSOut main(PSIn i) {
         uint v3515 = v3514 + v3503;
         uint4 v3516 = uint4(T1.Load(v3515), 0u, 0u, 0u);
         uint v3517 = v3516.x;
+#endif
         uint v3518 = v3511 >> 24u;
         float v3519 = float(v3518);
         float v3520 = v3519 * v2104;
@@ -4631,6 +4730,10 @@ PSOut main(PSIn i) {
         float v3572 = v3482 * v2105;
         float v3573 = v3491 + v3572;
         uint v3574 = v9 >> 26u;
+#if LARP_VEHICLE_PAINT
+        uint v3583 = adjust2;
+        uint v3589 = adjust0;
+#else
         uint v3575 = v3574 & 12u;
         uint v3576 = 2147483584u - v3575;
         uint v3577 = 2u + v3499;
@@ -4646,6 +4749,7 @@ PSOut main(PSIn i) {
         uint v3587 = v3586 + v3575;
         uint4 v3588 = uint4(T1.Load(v3587), 0u, 0u, 0u);
         uint v3589 = v3588.x;
+#endif
         float v3590 = v3493 * v2106;
         float v3591 = v3573 + v3590;
         float v3592 = asfloat(0x3b808081u) * v3445;
@@ -6168,6 +6272,14 @@ PSOut main(PSIn i) {
     uint v6187 = v6184 | v6186;
     uint v6188 = (v6187 >> 8u) & 0xffu;
     float v6189 = float(v6188);
+#if LARP_VEHICLE_PAINT
+    // Reassembling three bytes through float reproduces the low 24
+    // bits of v6187. Decode those bits directly and keep the RT1 bytes.
+    float v6193 = float(v6186 & 255u);
+    float v6197 = float((v6187 >> 16u) & 255u);
+    uint v6195 = v6187; // Only bits 0..11 are used below.
+    uint v6201 = (v6187 >> 12u) & 0xfffu;
+#else
     uint v6190 = uint(v6189);
     uint v6191 = v6190 << 8u;
     uint v6192 = v6186 & 255u;
@@ -6180,6 +6292,7 @@ PSOut main(PSIn i) {
     uint v6199 = v6198 << 16u;
     uint v6200 = v6199 | v6195;
     uint v6201 = (v6200 >> 12u) & 0xfffu;
+#endif
     float v6202 = float(v6201);
     float v6203 = mad(asfloat(0x3a000801u), v6202, -1.0f);
     float v6204 = abs(v6203);
@@ -6954,6 +7067,13 @@ PSOut main(PSIn i) {
                                 float v6806 = v6804 * v6805;
                                 float v6807 = asfloat(v6766);
                                 float v6808 = v6804 * v6807;
+#if LARP_VEHICLE_PAINT
+                                float v6813 = paintChannel(v6808);
+                                float v6814 = asfloat(v6767);
+                                float v6815 = v6804 * v6814;
+                                float v6820 = paintChannel(v6815);
+                                float v6825 = paintChannel(v6806);
+#else
                                 float v6809 = min(65000.0f, v6808);
                                 float v6810 = max(v6809, 0.0f);
                                 float v6811 = min(v6810, 65408.0f);
@@ -6971,6 +7091,7 @@ PSOut main(PSIn i) {
                                 float v6823 = min(v6822, 65408.0f);
                                 float v6824 = min(v6806, 0.0f);
                                 float v6825 = max(v6824, v6823);
+#endif
                                 float v6826 = max(asfloat(0x37800000u), v6820);
                                 float v6827 = max(v6826, v6813);
                                 float v6828 = max(v6827, v6825);
@@ -7034,6 +7155,15 @@ PSOut main(PSIn i) {
                             else
                             {
                                 // block 6876
+                                // Packing is first-match. Here v6239, v6540, v6636 and v6798
+                                // are already false. Each later case can test its own flag
+                                // and quad result, then reuse that decision at the join.
+                                // In order: bits 15+6, 0, 3, 2, 1, 15, 6 of v5751.
+                                // A sign bit gated by the winning case is enabled inside it.
+#if LARP_VEHICLE_PAINT
+                                uint v6881 = 32832u & v5751;
+                                bool v6883 = !(v6881 == 32832u && v6358);
+#else
                                 bool v6877 = v6546 || v6360;
                                 bool v6878 = v6877 ? v6234 : v6239;
                                 bool v6879 = v6358 ? v6878 : true;
@@ -7041,6 +7171,7 @@ PSOut main(PSIn i) {
                                 uint v6881 = 32832u & v5751;
                                 bool v6882 = 32832u == v6881;
                                 bool v6883 = v6882 ? v6880 : true;
+#endif
                                 if (v6883)
                                 {
                                     // block 7023
@@ -7065,12 +7196,18 @@ PSOut main(PSIn i) {
                                     uint v6886 = 4u + v6885;
                                     float4 v6887 = float4(T14.Load<float>(v6886), 0.0f, 0.0f, 0.0f);
                                     float v6888 = v6887.x;
+#if !LARP_VEHICLE_PAINT
                                     bool v6889 = v6798 || v6878;
+#endif
                                     float v6890 = asfloat(v6769);
                                     float v6891 = v6888 * v6890;
                                     float v6892 = v6241;
                                     bool v6893 = v6892 == 0.0f;
+#if LARP_VEHICLE_PAINT
+                                    bool v6894 = true;
+#else
                                     bool v6894 = v6889 != true;
+#endif
                                     float v6897 = hemisphere;
                                     float v6899 = invBasis;
                                     float v6900 = v6899 * v6892;
@@ -7082,6 +7219,13 @@ PSOut main(PSIn i) {
                                     float v6906 = mad(v6901, v6892, v6905);
                                     float v6907 = asfloat(v6871);
                                     float v6908 = v6888 * v6907;
+#if LARP_VEHICLE_PAINT
+                                    float v6913 = paintChannel(v6908);
+                                    float v6914 = asfloat(v6870);
+                                    float v6915 = v6888 * v6914;
+                                    float v6920 = paintChannel(v6915);
+                                    float v6925 = paintChannel(v6891);
+#else
                                     float v6909 = min(65000.0f, v6908);
                                     float v6910 = max(v6909, 0.0f);
                                     float v6911 = min(v6910, 65408.0f);
@@ -7099,6 +7243,7 @@ PSOut main(PSIn i) {
                                     float v6923 = min(v6922, 65408.0f);
                                     float v6924 = min(v6891, 0.0f);
                                     float v6925 = max(v6924, v6923);
+#endif
                                     float v6926 = v5659 * v6906;
                                     float v6927 = v6901 * v6242;
                                     float v6928 = mad(v5660, v6927, v6926);
@@ -7210,10 +7355,14 @@ PSOut main(PSIn i) {
                                     v7038 = v7012;
                                 }
                                 // block 7024
+#if LARP_VEHICLE_PAINT
+                                bool v7042 = !v6883;
+#else
                                 bool v7039 = v6546 ? v6234 : v6239;
                                 bool v7040 = v6358 || v7039;
                                 bool v7041 = v6882 ? v7040 : v6636;
                                 bool v7042 = v6798 || v7041;
+#endif
                                 if (v7042)
                                 {
                                     // block 7755
@@ -7240,6 +7389,9 @@ PSOut main(PSIn i) {
                                     else
                                     {
                                         // block 7044
+#if LARP_VEHICLE_PAINT
+                                        bool v7051 = !(v5997 != 0u && v6234);
+#else
                                         bool v7045 = v6882 || v6360;
                                         bool v7046 = v7045 && v6358;
                                         bool v7047 = v7046 || v6363;
@@ -7247,6 +7399,7 @@ PSOut main(PSIn i) {
                                         bool v7049 = v6798 || v7048;
                                         bool v7050 = 0u != v5997;
                                         bool v7051 = v7050 ? v7049 : true;
+#endif
                                         if (v7051)
                                         {
                                             // block 7114
@@ -7280,13 +7433,19 @@ PSOut main(PSIn i) {
                                             bool v7069 = v7055 == 0.0f;
                                             float v7070 = v7055 * v7062;
                                             float v7071 = v7069 ? 0.0f : v7070;
+#if !LARP_VEHICLE_PAINT
                                             bool v7072 = v6798 || v6546;
                                             bool v7073 = v7072 || v7046;
                                             bool v7074 = v7073 || v6362;
+#endif
                                             float v7075 = saturate(v7068);
                                             uint v7076 = asuint(v7075);
                                             uint v7077 = v7076 ^ 2147483648u;
+#if LARP_VEHICLE_PAINT
+                                            bool v7078 = true;
+#else
                                             bool v7078 = v7074 != true;
+#endif
                                             bool v7079 = 0.0f <= v7064;
                                             bool v7080 = v7079 && v7078;
                                             uint v7081 = v7080 ? v7076 : v7077;
@@ -7331,10 +7490,14 @@ PSOut main(PSIn i) {
                                             v7122 = 1u;
                                         }
                                         // block 7115
+#if LARP_VEHICLE_PAINT
+                                        bool v7126 = !v7051;
+#else
                                         bool v7123 = v6882 && v6358;
                                         bool v7124 = v7123 || v6234;
                                         bool v7125 = v7050 ? v7124 : v7041;
                                         bool v7126 = v6798 || v7125;
+#endif
                                         if (v7126)
                                         {
                                             // block 7740
@@ -7347,6 +7510,9 @@ PSOut main(PSIn i) {
                                         else
                                         {
                                             // block 7127
+#if LARP_VEHICLE_PAINT
+                                            bool v7137 = !v6049;
+#else
                                             bool v7128 = v6049 != true;
                                             bool v7129 = v6234 || v7128;
                                             bool v7130 = v6362 ? v7129 : v7128;
@@ -7357,6 +7523,7 @@ PSOut main(PSIn i) {
                                             bool v7135 = v7123 || v7129;
                                             bool v7136 = v7050 ? v7135 : v7134;
                                             bool v7137 = v6798 || v7136;
+#endif
                                             if (v7137)
                                             {
                                                 // block 7733
@@ -7369,6 +7536,9 @@ PSOut main(PSIn i) {
                                             else
                                             {
                                                 // block 7138
+#if LARP_VEHICLE_PAINT
+                                                bool v7151 = !((v5751 & 4u) != 0u && v6235);
+#else
                                                 bool v7139 = v6235 ? v6234 : true;
                                                 bool v7140 = v6235 != true;
                                                 bool v7141 = v6238 ? v7139 : v7140;
@@ -7382,6 +7552,7 @@ PSOut main(PSIn i) {
                                                 uint v7149 = (v5751 >> 2u) & 0x1u;
                                                 bool v7150 = 1u == v7149;
                                                 bool v7151 = v7150 ? v7148 : true;
+#endif
                                                 if (v7151)
                                                 {
                                                     // block 7225
@@ -7397,6 +7568,9 @@ PSOut main(PSIn i) {
                                                 else
                                                 {
                                                     // block 7152
+#if LARP_VEHICLE_PAINT
+                                                    bool v7166 = true;
+#else
                                                     bool v7153 = v6234 ? false : v6049;
                                                     bool v7154 = v6238 ? v7153 : v6049;
                                                     bool v7155 = v6235 && v7154;
@@ -7411,6 +7585,7 @@ PSOut main(PSIn i) {
                                                     bool v7164 = v6798 ? false : v7156;
                                                     bool v7165 = v6882 ? v7163 : v7164;
                                                     bool v7166 = v7050 ? v7165 : v7162;
+#endif
                                                     float v7167 = v6241;
                                                     bool v7168 = v7167 == 0.0f;
                                                     float v7171 = hemisphere;
@@ -7476,6 +7651,9 @@ PSOut main(PSIn i) {
                                                     v7234 = 0u;
                                                 }
                                                 // block 7226
+#if LARP_VEHICLE_PAINT
+                                                bool v7243 = !v7151;
+#else
                                                 bool v7235 = v6235 || v6234;
                                                 bool v7236 = v6546 ? v7235 : v6235;
                                                 bool v7237 = v6358 || v7236;
@@ -7485,6 +7663,7 @@ PSOut main(PSIn i) {
                                                 bool v7241 = v7050 ? v7240 : v7239;
                                                 bool v7242 = v7150 ? v7241 : v7125;
                                                 bool v7243 = v6798 || v7242;
+#endif
                                                 if (v7243)
                                                 {
                                                     // block 7732
@@ -7497,6 +7676,11 @@ PSOut main(PSIn i) {
                                                 else
                                                 {
                                                     // block 7244
+#if LARP_VEHICLE_PAINT
+                                                    float v7261 = asfloat(v7231);
+                                                    float v7262 = asfloat(0x3eaaaaabu) * v5677;
+                                                    bool v7268 = (v5751 & 2u) != 0u && v6542;
+#else
                                                     bool v7245 = v6358 || v6234;
                                                     bool v7246 = v6358 || v6239;
                                                     bool v7247 = v6544 ? v7245 : v7246;
@@ -7521,10 +7705,14 @@ PSOut main(PSIn i) {
                                                     uint v7266 = (v5751 >> 1u) & 0x1u;
                                                     bool v7267 = 1u == v7266;
                                                     bool v7268 = v7267 && v7265;
+#endif
                                                     float v7269 = v7268 ? v7262 : v7261;
                                                     float v7270 = asfloat(v7230);
                                                     float v7271 = saturate(v3269);
                                                     float v7272 = v7268 ? v7271 : v7270;
+#if LARP_VEHICLE_PAINT
+                                                    bool v7289 = v7268;
+#else
                                                     bool v7273 = v6542 ? v7247 : v7246;
                                                     bool v7274 = v6542 ? v7248 : v6540;
                                                     bool v7275 = v6882 ? v7273 : v7274;
@@ -7542,6 +7730,7 @@ PSOut main(PSIn i) {
                                                     bool v7287 = v6542 || v7286;
                                                     bool v7288 = v7267 ? v7287 : v7281;
                                                     bool v7289 = v6798 || v7288;
+#endif
                                                     uint v7290 = v7268 ? 3u : v7232;
                                                     uint v7291 = asuint(v7272);
                                                     uint v7292 = asuint(v7269);
@@ -7559,6 +7748,9 @@ PSOut main(PSIn i) {
                                                     else
                                                     {
                                                         // block 7294
+#if LARP_VEHICLE_PAINT
+                                                        bool v7314 = !((v5751 & 32768u) != 0u && v6358);
+#else
                                                         bool v7295 = v6360 ? v7235 : v6235;
                                                         bool v7296 = v6358 ? v7295 : true;
                                                         bool v7297 = v6358 ? v7235 : true;
@@ -7579,6 +7771,7 @@ PSOut main(PSIn i) {
                                                         uint v7312 = (v5751 >> 15u) & 0x1u;
                                                         bool v7313 = 1u == v7312;
                                                         bool v7314 = v7313 ? v7311 : true;
+#endif
                                                         if (v7314)
                                                         {
                                                             // block 7425
@@ -7592,6 +7785,9 @@ PSOut main(PSIn i) {
                                                         else
                                                         {
                                                             // block 7315
+#if LARP_VEHICLE_PAINT
+                                                            bool v7324 = false; // Prior cases lost and bit 15 won. Only bit 16 remains.
+#else
                                                             bool v7316 = v7298 ? v7235 : v7295;
                                                             bool v7317 = v7298 ? v6234 : v7300;
                                                             bool v7318 = v7150 ? v7316 : v7317;
@@ -7601,6 +7797,7 @@ PSOut main(PSIn i) {
                                                             bool v7322 = v6542 || v7321;
                                                             bool v7323 = v7267 ? v7322 : v7318;
                                                             bool v7324 = v6798 || v7323;
+#endif
                                                             uint v7325 = 65536u & v5751;
                                                             bool v7326 = 0u == v7325;
                                                             bool v7327 = v7326 ? v7324 : true;
@@ -7621,6 +7818,9 @@ PSOut main(PSIn i) {
                                                             else
                                                             {
                                                                 // block 7331
+#if LARP_VEHICLE_PAINT
+                                                                bool v7351 = true;
+#else
                                                                 bool v7332 = v6234 ? false : v6049;
                                                                 bool v7333 = v6360 ? v7332 : v6049;
                                                                 bool v7334 = v6235 ? false : v7333;
@@ -7641,6 +7841,7 @@ PSOut main(PSIn i) {
                                                                 bool v7349 = v7348 ? false : v7347;
                                                                 bool v7350 = v6798 ? false : v7344;
                                                                 bool v7351 = v7267 ? v7349 : v7350;
+#endif
                                                                 float v7352 = v6241;
                                                                 bool v7353 = v7352 == 0.0f;
                                                                 float v7356 = hemisphere;
@@ -7719,6 +7920,9 @@ PSOut main(PSIn i) {
                                                             v7432 = v7424;
                                                         }
                                                         // block 7426
+#if LARP_VEHICLE_PAINT
+                                                        bool v7442 = !v7314;
+#else
                                                         bool v7433 = v7050 ? v7250 : v7276;
                                                         bool v7434 = v7050 ? v7245 : v7273;
                                                         bool v7435 = v7150 ? v7433 : v7434;
@@ -7729,6 +7933,7 @@ PSOut main(PSIn i) {
                                                         bool v7440 = v7267 ? v7439 : v7435;
                                                         bool v7441 = v7313 ? v7440 : v7288;
                                                         bool v7442 = v6798 || v7441;
+#endif
                                                         if (v7442)
                                                         {
                                                             // block 7723
@@ -7741,12 +7946,16 @@ PSOut main(PSIn i) {
                                                         else
                                                         {
                                                             // block 7443
+#if LARP_VEHICLE_PAINT
+                                                            bool v7449 = !((v5751 & 64u) != 0u && v6794);
+#else
                                                             bool v7444 = v6794 ? v7441 : true;
                                                             bool v7445 = v6797 && v6232;
                                                             bool v7446 = v7445 || v7444;
                                                             uint v7447 = (v5751 >> 6u) & 0x1u;
                                                             bool v7448 = 1u == v7447;
                                                             bool v7449 = v7448 ? v7446 : true;
+#endif
                                                             if (v7449)
                                                             {
                                                                 // block 7514
@@ -7767,6 +7976,13 @@ PSOut main(PSIn i) {
                                                                 float v7456 = v7454 * v7455;
                                                                 float v7457 = asfloat(v7427);
                                                                 float v7458 = v7454 * v7457;
+#if LARP_VEHICLE_PAINT
+                                                                float v7463 = paintChannel(v7458);
+                                                                float v7464 = asfloat(v7428);
+                                                                float v7465 = v7454 * v7464;
+                                                                float v7470 = paintChannel(v7465);
+                                                                float v7475 = paintChannel(v7456);
+#else
                                                                 float v7459 = min(65000.0f, v7458);
                                                                 float v7460 = max(v7459, 0.0f);
                                                                 float v7461 = min(v7460, 65408.0f);
@@ -7784,6 +8000,7 @@ PSOut main(PSIn i) {
                                                                 float v7473 = min(v7472, 65408.0f);
                                                                 float v7474 = min(v7456, 0.0f);
                                                                 float v7475 = max(v7474, v7473);
+#endif
                                                                 float v7476 = max(asfloat(0x37800000u), v7470);
                                                                 float v7477 = max(v7476, v7463);
                                                                 float v7478 = max(v7477, v7475);
@@ -7834,6 +8051,10 @@ PSOut main(PSIn i) {
                                                             uint v7523 = v7522 | 9u;
                                                             uint v7524 = v6229 ? 5u : 0u;
                                                             uint v7525 = v6233 ? v7523 : v7524;
+#if LARP_VEHICLE_PAINT
+                                                            bool v7612 = !v7449;
+                                                            bool v7713 = v7449; // Bit 3 already failed at block 7127.
+#else
                                                             bool v7526 = v6794 || v7245;
                                                             bool v7527 = v7445 ? v7526 : v7245;
                                                             bool v7528 = v6794 || v6234;
@@ -8022,6 +8243,7 @@ PSOut main(PSIn i) {
                                                             bool v7711 = v7267 ? v7710 : v7707;
                                                             bool v7712 = v7313 ? v7711 : v7704;
                                                             bool v7713 = v7448 ? v7712 : v7689;
+#endif
                                                             uint v7714 = 262144u & v5751;
                                                             bool v7715 = 0u == v7714;
                                                             bool v7716 = v7715 && v7713;

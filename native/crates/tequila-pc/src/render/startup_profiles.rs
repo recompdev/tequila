@@ -103,7 +103,7 @@ impl Pool {
     }
 }
 
-fn module(address: usize) -> Option<(usize, PathBuf)> {
+pub(super) fn module(address: usize) -> Option<(usize, PathBuf)> {
     let mut module = std::ptr::null_mut();
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     let mut buf = [0u16; 1024];

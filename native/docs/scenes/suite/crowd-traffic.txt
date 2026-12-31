@@ -1,0 +1,43 @@
+# Crowd & Traffic (CPU): a street flythrough with simulation, people, dynamic BVH refits and 1% lows.
+# People and traffic make runs less repeatable than empty streets, and the world is never stood still here.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark crowd-traffic
+wanted 0
+empty off
+player hide
+
+go crowd-first 1993.03 -18.69 1.02 -
+invincible on
+clock 12:00
+weather am_sunny
+camera 1993.03 -18.69 4.52 -8 135 55
+ready 120
+wait 9
+shot crowd-first-a
+wait 1
+glide 1875.28 -136.55 5.00 -8 135 55
+measure crowd-first-glide 24
+
+go crowd-second 1875.28 -136.55 2.50 -
+invincible on
+clock 12:00
+weather am_sunny
+camera 1875.28 -136.55 5.00 -8 119.7 55
+ready 30
+wait 2
+shot crowd-second-a
+wait 1
+glide 1709.71 -231.05 5.50 -8 119.7 55
+measure crowd-second-glide 24
+
+go crowd-third 1709.71 -231.05 3.50 -
+invincible on
+clock 12:00
+weather am_sunny
+camera 1709.71 -231.05 5.50 -8 258.4 55
+ready 30
+wait 2
+shot crowd-third-a
+wait 1
+glide 1908.93 -271.77 5.50 -8 258.4 55
+measure crowd-third-glide 24

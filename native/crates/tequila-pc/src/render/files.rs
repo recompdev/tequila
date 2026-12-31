@@ -54,6 +54,11 @@ fn files_opt() -> bool {
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FILES_OPT"))
 }
 
+pub(super) fn dma_files_v2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_DMA_FILES_V2"))
+}
+
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
 /// Of the card's memory, what textures nobody shows leave to everybody else.
@@ -68,6 +73,26 @@ const KEPT_CAP_MIDDLE: u64 = 768 << 20;
 const KEPT_CAP_LARGE: u64 = 1536 << 20;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+/// So much of the card's memory stays free beside the textures nobody shows, before more of them are kept than [`KEPT_CAP_TRIM`].
+const KEPT_FREE: u64 = 2560 << 20;
+
+/// `LARP_PC_KEPT_BY_ROOM=0`: as before, a fixed cap by the card's size, and [`KEPT_CAP_TRIM`] at once where less than [`KEPT_FREE`] is free.
+fn kept_by_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_KEPT_BY_ROOM"))
+}
+
+/// What may be kept on a card that gives `room`, of which `used` is in use and `kept` of that by textures nobody shows, so that
+/// [`KEPT_FREE`] stays free: [`KEPT_CAP_TRIM`] at the least, [`KEPT_CAP_LARGE`] at the most.
+///
+/// The fixed caps took a card's size for its room. A card of 16 GB that gives 14.2 GiB kept 768 MiB with 2.9 GiB free and let go of
+/// 152,741 textures in 208 s of one street driven up and down four times, to read 10.8 GiB of them again; with 1,536 MiB kept it
+/// let go of 76,173 and read 6.1 GiB. And it went by what is free with the kept ones counted: where they themselves took the card
+/// under [`KEPT_FREE`], all but [`KEPT_CAP_TRIM`] went at once, were kept anew, and went again. Counted without them the cap moves
+/// with the room and there is nothing to go back and forth between.
+fn kept_fitting(room: u64, used: u64, kept: u64) -> u64 {
+    room.saturating_sub(used.saturating_sub(kept)).saturating_sub(KEPT_FREE).clamp(KEPT_CAP_TRIM, KEPT_CAP_LARGE)
+}
 
 // Nerr / beef-71 ab44cbd (GPL-3.0-or-later). The first sixteenth is typically stranded in live heaps.
 fn reclaimable(all: u64, spare: u64, adaptive: bool) -> u64 {
@@ -119,15 +144,22 @@ impl Recycle {
     /// Allow the tuned 8 GiB tier to exceed the general 320 MiB trim cap only while both
     /// the upload worker and frame thread have room. Explicit caps still replace all tiers.
     fn limit(&self, budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>) -> u64 {
+        self.limit_by(budget, spare, kept, beside, manual_mb, kept_by_room())
+    }
+
+    /// `by_room`: see [`kept_by_room`].
+    fn limit_by(&self, budget: Option<(u64, u64)>, spare: u64, kept: u64, beside: u64, manual_mb: Option<&str>, by_room: bool) -> u64 {
         let automatic = manual_mb.and_then(|s| s.trim().parse::<u64>().ok()).is_none();
         if automatic && !self.short && self.pressure != Pressure::Tight && budget.is_some_and(|(room, _)| limit::tuned(room)) {
             return kept_room(budget, spare, kept, beside).min(KEPT_CAP_SMALL);
         }
         let most = kept_most(budget, spare, kept, beside, manual_mb);
-        if automatic && self.trim && budget.is_some_and(|(room, used)| room <= 12 << 30 || room.saturating_sub(used) < 2560 << 20) {
-            most.min(KEPT_CAP_TRIM)
-        } else {
-            most
+        match budget {
+            Some((room, _)) if automatic && self.trim && room <= 12 << 30 => most.min(KEPT_CAP_TRIM),
+            // By the room there is ([`kept_fitting`]); the reserve of [`kept_room`] holds as before.
+            Some((room, used)) if automatic && self.trim && by_room => kept_room(budget, spare, kept, beside).min(kept_fitting(room, used, kept)),
+            Some((room, used)) if automatic && self.trim && room.saturating_sub(used) < KEPT_FREE => most.min(KEPT_CAP_TRIM),
+            _ => most,
         }
     }
 }
@@ -148,6 +180,10 @@ fn kept_asked() -> Option<&'static str> {
 }
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
 const STAGED: usize = 256 << 20;
+// Only take neighbours already in the queue. Bound the work before the first can be sent,
+// and leave large images and the title's mutable memory to their own turn.
+const LOAD_BATCH: usize = 8;
+const LOAD_BYTES: usize = 128 << 10;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
 const BLOCKS: usize = 96 << 20;
 const LEAST: u32 = 12;
@@ -558,8 +594,21 @@ fn dynamic_picture(key: &Key) -> bool {
         )
 }
 
+/// Handset frames are single-level CPU pictures, never render targets or streamed textures.
+pub(super) fn handset_shape(key: &[u32; 14]) -> bool {
+    key[4..7] == [512, 0, 1024] && dynamic_picture(key)
+}
+
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
 type Ask = (u32, u32, Option<[u32; 10]>);
+
+/// Most completions have at most one slot. Keep it inline while releasing the books
+/// before calling the view writer (which may consult the books again).
+#[derive(Default)]
+struct Asks {
+    one: Option<Ask>,
+    rest: Vec<Ask>,
+}
 
 struct Record {
     key: Key,
@@ -619,8 +668,10 @@ impl Record {
     }
 
     /// The slots that show it.
-    fn asks(&self) -> Vec<Ask> {
-        self.slots.iter().map(|(&slot, &(turn, words))| (slot, turn, words)).collect()
+    fn asks(&self) -> Asks {
+        let mut slots = self.slots.iter().map(|(&slot, &(turn, words))| (slot, turn, words));
+        let one = dma_files_v2().then(|| slots.next()).flatten();
+        Asks { one, rest: slots.collect() }
     }
 
     /// Whether what a view with these words shows of `tex` is about to be replaced.
@@ -787,14 +838,27 @@ fn read_pieces(read: &Read<'_>, new: (u32, u32), fast: bool) -> (Cow<'static, [(
     static FLAT: [(u32, u32); LEVELS] = schedule(1);
     static CUBE: [(u32, u32); LEVELS * 6] = schedule(6);
 
-    if fast && read.offset == 0 && read.bytes.len() as u64 >= read.image.size {
+    if fast {
+        let whole = read.offset == 0 && read.bytes.len() as u64 >= read.image.size;
         let first = new.0.max(read.shift);
         let end = new.1.min(read.image.desc.mips + read.shift);
         if first < end && end as usize <= LEVELS {
             let range = first as usize..end as usize;
-            match tiles::slices(read.image) {
-                1 => return (Cow::Borrowed(&FLAT[range]), false),
-                6 => return (Cow::Borrowed(&CUBE[range.start * 6..range.end * 6]), false),
+            match (tiles::slices(read.image), whole) {
+                (1, true) => return (Cow::Borrowed(&FLAT[range]), false),
+                (6, true) => return (Cow::Borrowed(&CUBE[range.start * 6..range.end * 6]), false),
+                // Smaller mips come first in the file. bytes_from includes the shared tail.
+                // For an interior read check every requested tile before borrowing the schedule.
+                (1, false) if dma_files_v2() && !read.image.thick && !tiles::volume(read.image) => {
+                    let limit = read.offset.saturating_add(read.bytes.len() as u64);
+                    let prefix = read.offset == 0 && limit >= read.image.bytes_from(first - read.shift);
+                    if prefix || (first..end).all(|level| {
+                        let (from, to) = tiles::place(read.image, level - read.shift, 0);
+                        from >= read.offset && to <= limit
+                    }) {
+                        return (Cow::Borrowed(&FLAT[range]), false);
+                    }
+                }
                 _ => {}
             }
         }
@@ -820,6 +884,26 @@ struct Load {
     bytes: Bytes,
 }
 
+impl Load {
+    fn small(&self) -> Option<usize> {
+        match &self.bytes {
+            Bytes::Kept(bytes, _) if bytes.len() <= LOAD_BYTES / 2 && bytes.len() as u64 >= self.layout.size => Some(bytes.len()),
+            _ => None,
+        }
+    }
+}
+
+fn take_neighbours(first: &Load, queue: &mut VecDeque<Load>, more: &mut Vec<Load>) {
+    let Some(bytes) = first.small() else { return };
+    let mut left = LOAD_BYTES - bytes;
+    while more.len() + 1 < LOAD_BATCH {
+        let Some(bytes) = queue.front().and_then(Load::small).filter(|&b| b <= left) else { break };
+        let Some(next) = queue.pop_front() else { break };
+        left -= bytes;
+        more.push(next);
+    }
+}
+
 enum Bytes {
     /// Of a loaded one.
     Kept(Vec<u8>, Arc<Tex>),
@@ -833,12 +917,15 @@ struct Counts {
     whole: AtomicU64,
     in_place: AtomicU64,
     loaded: AtomicU64,
+    grouped: AtomicU64,
     released: AtomicU64,
     grown: AtomicU64,
     shrunk: AtomicU64,
     /// Changes that were answered from the card, and the bytes nobody had to read for them.
     found: AtomicU64,
     saved: AtomicU64,
+    /// The same immutable name finished on another handle while our read was in flight.
+    reused: AtomicU64,
     reads: AtomicU64,
     read: AtomicU64,
     failed: AtomicU64,
@@ -893,23 +980,123 @@ pub(crate) struct Files {
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
 
-/// A sum of bytes, to see whether they changed.
-fn sum(bytes: &[u8]) -> u64 {
+/// Scalar 4-lane sum of bytes, bit-exact with the original implementation.
+fn sum_scalar(bytes: &[u8]) -> u64 {
     const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
-    let mut s = [bytes.len() as u64, 1, 2, 3];
-    let mut rows = bytes.chunks_exact(32);
-    for row in &mut rows {
-        for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {
-            *s = mix(*s, w);
+    let mix = |s: u64, w: [u8; 8]| (s ^ u64::from_le_bytes(w)).wrapping_mul(ODD).rotate_left(29);
+    let mut s0 = bytes.len() as u64;
+    let mut s1 = 1u64;
+    let mut s2 = 2u64;
+    let mut s3 = 3u64;
+    let (rows, rem) = bytes.as_chunks::<32>();
+    for row in rows {
+        s0 = mix(s0, [row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]]);
+        s1 = mix(s1, [row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15]]);
+        s2 = mix(s2, [row[16], row[17], row[18], row[19], row[20], row[21], row[22], row[23]]);
+        s3 = mix(s3, [row[24], row[25], row[26], row[27], row[28], row[29], row[30], row[31]]);
+    }
+    let mut last = [0u8; 32];
+    last[..rem.len()].copy_from_slice(rem);
+    s0 = mix(s0, [last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7]]);
+    s1 = mix(s1, [last[8], last[9], last[10], last[11], last[12], last[13], last[14], last[15]]);
+    s2 = mix(s2, [last[16], last[17], last[18], last[19], last[20], last[21], last[22], last[23]]);
+    s3 = mix(s3, [last[24], last[25], last[26], last[27], last[28], last[29], last[30], last[31]]);
+    let mut all = 0u64;
+    for s in [s0, s1, s2, s3] {
+        all = mix(all, s.to_le_bytes());
+    }
+    all
+}
+
+/// Hardware-accelerated 4-lane AES-NI sum (64 bytes/iter).
+///
+/// Only compared in-memory against itself to detect changes in title-owned textures.
+#[target_feature(enable = "aes")]
+unsafe fn sum_aes(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{__m128i, _mm_aesenc_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x, _mm_srli_si128};
+    const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+    let len = bytes.len() as i64;
+    let mut a = _mm_set_epi64x(0x243f_6a88_85a3_08d3_u64 as i64, len);
+    let mut b = _mm_set_epi64x(0x1319_8a2e_0370_7344_u64 as i64, len ^ 1);
+    let mut c = _mm_set_epi64x(0xa409_3822_299f_31d0_u64 as i64, len ^ 2);
+    let mut d = _mm_set_epi64x(0x082e_fa98_ec4e_6c89_u64 as i64, len ^ 3);
+    let (blocks, rem) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let p = block.as_ptr();
+        // SAFETY: `block` is 64 readable bytes; unaligned loads are allowed.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
         }
     }
-    let mut last = [0; 32];
-    last[..rows.remainder().len()].copy_from_slice(rows.remainder());
-    for (s, w) in s.iter_mut().zip(last.chunks_exact(8)) {
-        *s = mix(*s, w);
+    if !rem.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rem.len()].copy_from_slice(rem);
+        let p = tail.as_ptr();
+        // SAFETY: `tail` is 64 readable bytes on the stack.
+        unsafe {
+            let v0 = _mm_loadu_si128(p.cast::<__m128i>());
+            let v1 = _mm_loadu_si128(p.add(16).cast::<__m128i>());
+            let v2 = _mm_loadu_si128(p.add(32).cast::<__m128i>());
+            let v3 = _mm_loadu_si128(p.add(48).cast::<__m128i>());
+            a = _mm_aesenc_si128(a, v0);
+            b = _mm_aesenc_si128(b, v1);
+            c = _mm_aesenc_si128(c, v2);
+            d = _mm_aesenc_si128(d, v3);
+        }
     }
-    s.iter().fold(0, |all, s| mix(all, &s.to_le_bytes()))
+    let len_mix = _mm_set_epi64x(len.wrapping_mul(ODD as i64), len);
+    let ab = _mm_aesenc_si128(a, b);
+    let cd = _mm_aesenc_si128(c, d);
+    let m0 = _mm_aesenc_si128(ab, cd);
+    let m1 = _mm_aesenc_si128(m0, ab);
+    let m2 = _mm_aesenc_si128(m1, len_mix);
+    let lo = _mm_cvtsi128_si64(m2) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(m2)) as u64;
+    lo ^ hi.rotate_left(29).wrapping_mul(ODD)
+}
+
+fn use_aes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("aes") && super::dlss_inputs::says("LARP_PC_FILES_SUM_AES"))
+}
+
+/// A sum of bytes, to see whether they changed.
+fn sum(bytes: &[u8]) -> u64 {
+    if use_aes() {
+        // SAFETY: `use_aes()` verified CPU support for AES-NI.
+        unsafe { sum_aes(bytes) }
+    } else {
+        sum_scalar(bytes)
+    }
+}
+
+/// Copies `to.len()` bytes of the title's memory from `address` on into uninitialized `to`.
+/// Returns `true` only if `ReadProcessMemory` succeeds and reads the full slice.
+fn copied_uninit(address: u64, to: &mut [std::mem::MaybeUninit<u8>]) -> bool {
+    if to.is_empty() {
+        return true;
+    }
+    let mut read = 0usize;
+    // SAFETY: Windows reads our own process into `to` (which has room for `to.len()` bytes)
+    // and writes the actual byte count into `read`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            to.as_mut_ptr().cast(),
+            to.len(),
+            Some(&mut read),
+        )
+    }
+    .is_ok();
+    ok && read == to.len()
 }
 
 /// Copies the title's memory from `address` on into `to`. `false`: there is not so much of it (any more).
@@ -937,9 +1124,17 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
-        copy.resize(bytes, 0);
-        let done = copied(address, copy);
-        let r = look(done.then(|| (sum(copy), &copy[..])));
+        copy.clear();
+        copy.reserve(bytes);
+        let done = copied_uninit(address, &mut copy.spare_capacity_mut()[..bytes]);
+        let r = if done {
+            // SAFETY: `copied_uninit` returned `true`, confirming `ReadProcessMemory`
+            // initialized all `bytes` bytes in `copy`'s spare capacity.
+            unsafe { copy.set_len(bytes) };
+            look(Some((sum(copy), &copy[..])))
+        } else {
+            look(None)
+        };
         if copy.capacity() > KEEP {
             *copy = Vec::new();
         }
@@ -969,9 +1164,14 @@ impl Files {
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
+        Ok(Self::over(Card::new(device)?))
+    }
+
+    /// The books of what goes to this card.
+    pub(super) fn over(card: Arc<Card>) -> Arc<Files> {
         let first_left = Arc::new(AtomicU64::new(u64::MAX));
-        Ok(Arc::new(Files {
-            card: Card::new(device)?,
+        Arc::new(Files {
+            card,
             books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default(), first_left: first_left.clone() }),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
@@ -986,7 +1186,7 @@ impl Files {
             first_left,
             counts: Counts::default(),
             odd: Mutex::default(),
-        }))
+        })
     }
 
     /// Who writes the slots. (Once.)
@@ -1186,10 +1386,29 @@ impl Files {
         }
         let (layout, shift, tex, new, plain) = {
             let mut books = self.books();
-            let Some(r) = books.get(b.handle) else { return };
+            let Books { all, store, .. } = &mut *books;
+            let Some(r) = record(all, b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
             let (cpu_read, shifted, kind, key, held) = (r.cpu_read, r.shifted, r.kind, r.key, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
+            // Two handles can miss the same Name at open. Reuse only a whole texture
+            // already published by the worker. Keep the usual ordered hit job, including
+            // its store reference, and never skip a CPU image or a partial change.
+            if dma_files_v2() && !failed && !cpu_read && !shifted && b.offset == 0
+                && c.issued && c.open == 1 && !c.found && c.since.is_none()
+                && let Some(name) = c.name
+                && let Some(l) = &r.layout
+                && c.new == (c.first, l.desc.mips) && b.bytes as u64 >= l.bytes_from(c.first)
+                && store.named.get(&name).is_some_and(|s| s.key == key && !lock(&s.tex.by).is_empty())
+                && let Some(tex) = store.find(name, &key)
+            {
+                self.counts.reused.fetch_add(1, Relaxed);
+                c.tex = Some(tex);
+                c.found = true;
+                c.open = 0;
+                c.since = Some(Instant::now());
+                return self.advance(&mut books, b.handle);
+            }
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
                 (Some(l), Some(tex)) if !failed => {
@@ -1254,12 +1473,12 @@ impl Files {
         self.advance(&mut books, b.handle);
     }
 
-    /// Lays a loaded texture out and sends it to the card.
-    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) {
+    /// Lays a loaded texture out. The upload owns its rows until the copy fence.
+    fn prepare(&self, handle: u64, tex: Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) -> Job {
         let began = Instant::now();
         let read = Read { bytes, offset: 0, image: layout, shift: 0 };
         let (pieces, partly) = read_pieces(&read, (0, layout.desc.mips), files_opt());
-        let (mut uploads, done) = match (!pieces.is_empty()).then(|| self.card.lay(tex, &read, &pieces)).flatten() {
+        let (mut uploads, done) = match (!pieces.is_empty()).then(|| self.card.lay(&tex, &read, &pieces)).flatten() {
             Some((upload, done)) => (vec![upload], done),
             None => (Vec::new(), Vec::new()),
         };
@@ -1267,14 +1486,68 @@ impl Files {
         if partly || !missing.is_empty() {
             self.odd("a loaded texture whose bytes are not all there", || format!("{handle:#x}: {} bytes of {:?} ({}), {} pieces missing", bytes.len(), layout.desc, layout.size, missing.len()));
             self.counts.patched.fetch_add(1, Relaxed);
-            uploads.extend(self.card.blank(tex, layout, &missing));
+            uploads.extend(self.card.blank(&tex, layout, &missing));
         }
         self.counts.laid.fetch_add(bytes.len() as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since: began });
+        Job { handle, into: tex, uploads, kept: None, since: began }
+    }
+
+    fn load(&self, handle: u64, tex: &Arc<Tex>, layout: &Arc<Layout>, bytes: &[u8]) {
+        self.card.send(self.prepare(handle, tex.clone(), layout, bytes));
     }
 
     // ---- The title's own memory.
+
+    /// A UI atlas may reuse an allocation whose old pixels were read when
+    /// the device made the object, before the game filled it. The caller
+    /// holds the completed atlas and hasn't published its new sprite yet.
+    pub(super) fn handset_frame(&self, address: u64, desc: &[u32; 14], limit: Duration) -> i32 {
+        let Some(handle) = self.plain(address, desc) else { return 0 };
+        self.refresh_handset(handle, address, limit)
+    }
+
+    /// Untracked sprites have no resource object. Only match an address
+    /// that a placed view has already registered with the exact atlas shape.
+    /// Never create a record from a foreign address or read it directly.
+    pub(super) fn placed_handset_frame(&self, address: u64, limit: Duration) -> i32 {
+        if address == 0 || is_handle(address) {
+            return 0;
+        }
+        let handle = {
+            let books = self.books();
+            let mut matches = books.plain.range((address, [0; 14])..=(address, [u32::MAX; 14]))
+                .filter(|((_, key), _)| handset_shape(key));
+            let Some((_, &handle)) = matches.next() else { return 0 };
+            if matches.next().is_some() {
+                return 0;
+            }
+            handle
+        };
+        self.refresh_handset(handle, address, limit)
+    }
+
+    fn refresh_handset(&self, handle: u64, address: u64, limit: Duration) -> i32 {
+        let _urgent = self.hurry(handle);
+        if !self.memory_written_for(address, Some(handle)) {
+            return 0;
+        }
+        // A second read can be queued behind one which began before the fill.
+        // On a failed read/upload, shown may still be the previous frame.
+        let mut result = -1;
+        self.wait(limit, || {
+            let mut books = self.books();
+            let Some(r) = books.get(handle) else { return true };
+            if r.flying != 0 {
+                return false;
+            }
+            if r.shown.is_some() && r.own.as_ref().is_some_and(|p| !p.left && p.sum.is_some()) {
+                result = 1;
+            }
+            true
+        });
+        result
+    }
 
     /// The handle of the texture of this description in memory of the title's own. (Nobody asked for it before: what lies there is on its way now.)
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
@@ -1340,7 +1613,12 @@ impl Files {
                 p.seen = None;
                 match copy {
                     Some((sum, _)) if p.sum.replace(sum) != Some(sum) => Some(r.key),
-                    _ => None,
+                    Some(_) => None,
+                    None => {
+                        // As for a failed GPU upload, the next read must verify the bytes again.
+                        p.sum = None;
+                        None
+                    }
                 }
             };
             match (copy, new) {
@@ -1419,7 +1697,7 @@ impl Files {
 
     // ---- The card's end.
 
-    fn done(&self, what: Done) {
+    pub(super) fn done(&self, what: Done) {
         match what {
             Done::Filled(job) => self.publish(job, true),
             Done::Failed(job) => self.publish(job, false),
@@ -1431,15 +1709,15 @@ impl Files {
     fn moved(&self, tex: &Arc<Tex>) {
         let handles = lock(&tex.by).clone();
         for handle in handles {
-            let told = self.books().get(handle).filter(|r| r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))).map_or(Vec::new(), |r| r.asks());
+            let told = self.books().get(handle).filter(|r| r.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))).map_or_else(Asks::default, |r| r.asks());
             self.tell(handle, told);
         }
     }
 
     /// Slots that show a handle are to look what there is to show now.
-    fn tell(&self, handle: u64, slots: Vec<Ask>) {
+    fn tell(&self, handle: u64, slots: Asks) {
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
-            for (slot, turn, words) in slots {
+            for (slot, turn, words) in slots.one.into_iter().chain(slots.rest) {
                 who.arrived(slot, turn, &|| self.seen(handle, words.as_ref()));
             }
         }
@@ -1451,7 +1729,13 @@ impl Files {
         // (What the rows lay in is free again at once. But a buffer of its own for a large level takes the driver a while to let go: whoever waits
         // for the texture has it first.)
         let over = files_opt2().then_some((uploads, kept));
-        let there = filled && tex.there().is_some();
+        // After the fence a positive allocation is the worker's existing placement. Avoid
+        // locking it and cloning Made only to drop it again. Lazy hits still need there().
+        let there = filled && if dma_files_v2() {
+            !tex.upload_failed() && tex.allocated().map_or_else(|| tex.there().is_some(), |size| size != 0)
+        } else {
+            tex.there().is_some()
+        };
         let late = late_files();
         if !late.is_zero() {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
@@ -1486,7 +1770,7 @@ impl Files {
                     by.push(handle);
                 }
             }
-            books.get(handle).map_or(Vec::new(), |r| {
+            books.get(handle).map_or_else(Asks::default, |r| {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if let Some(failed) = failed {
@@ -1513,10 +1797,10 @@ impl Files {
                     self.read_again(handle, r, unasked);
                 }
                 if nothing_new {
-                    return Vec::new();
+                    return Asks::default();
                 }
                 // (A slot whose handle never had anything keeps what it showed before.)
-                if r.shown.is_some() || r.own.is_some() { r.asks() } else { Vec::new() }
+                if r.shown.is_some() || r.own.is_some() { r.asks() } else { Asks::default() }
             })
         };
         self.tell(handle, told);
@@ -1586,17 +1870,53 @@ impl Files {
         }
     }
 
+    // Publish the ready group back to back. Card::send coalesces producer wakes and the
+    // existing worker still selects lists, paces creation, honours hurry and owns every fence.
+    fn lay_group(&self, first: Load, more: &mut Vec<Load>, ready: &mut Vec<Job>) {
+        if more.is_empty() {
+            return self.lay(&first);
+        }
+        self.counts.grouped.fetch_add(more.len() as u64, Relaxed);
+        let mut staged = 0;
+        for l in std::iter::once(first).chain(more.drain(..)) {
+            match l.bytes {
+                Bytes::Kept(bytes, tex) => {
+                    staged += bytes.len();
+                    ready.push(self.prepare(l.handle, tex, &l.layout, &bytes));
+                }
+                // take_neighbours stops before mutable memory. Keep its ordinary path
+                // even if another caller supplies a mixed group.
+                Bytes::At(..) => {
+                    ready.drain(..).for_each(|job| self.card.send(job));
+                    self.lay(&l);
+                }
+            }
+        }
+        self.staged.fetch_sub(staged, Relaxed);
+        for job in ready.drain(..) {
+            self.card.send(job);
+        }
+    }
+
     /// Lays loaded textures and those in the title's memory out, and looks after the latter, until the process ends.
     pub(crate) fn work_loads(&self) {
         if loads_go_first(std::env::var("LARP_PC_TEX_THREADS_FIRST").ok().as_deref()) {
             crate::engine::placement::waited_for();
         }
+        let batch = dma_files_v2();
+        let capacity = if batch { LOAD_BATCH } else { 0 };
+        let (mut more, mut ready) = (Vec::with_capacity(capacity), Vec::with_capacity(capacity));
         loop {
             let load = {
                 let mut all = lock(&self.loads.0);
                 loop {
                     match all.pop_front() {
-                        Some(l) => break Some(l),
+                        Some(l) => {
+                            if batch && !all.is_empty() && limit::pressure() != Pressure::Tight {
+                                take_neighbours(&l, &mut all, &mut more);
+                            }
+                            break Some(l);
+                        }
                         // (One at a time is enough for that.)
                         None if self.round.try_lock().is_ok_and(|r| r.0.elapsed() >= ROUND) => break None,
                         None => all = self.loads.1.wait_timeout(all, ROUND).unwrap_or_else(|e| e.into_inner()).0,
@@ -1604,7 +1924,7 @@ impl Files {
                 }
             };
             match load {
-                Some(l) => self.lay(&l),
+                Some(l) => self.lay_group(l, &mut more, &mut ready),
                 None => self.look_over(),
             }
         }
@@ -1614,9 +1934,7 @@ impl Files {
     fn trim(&self) {
         let (budget, pressure) = self.card.budget();
         pressure.publish();
-        if let Some((room, used)) = budget {
-            self.card.fetch_back(super::strayed::bytes(), used, room);
-        }
+        self.card.fetch_back(budget);
         let (all, spare, beside) = self.card.usage();
         let mut retired = Vec::new();
         let mut books = self.books();
@@ -1634,7 +1952,7 @@ impl Files {
         let spare = reclaimable(all, spare, super::card::adaptive_trim());
         let recycle = Recycle { pressure, short: super::card::short(), trim: super::dlss_inputs::vram_trim() };
         let most = recycle.limit(budget, spare, kept, beside, kept_asked());
-        let target = under_pressure(most, budget, pressure, limit::trims().cache);
+        let target = super::pressure::kept_cap(under_pressure(most, budget, pressure, limit::trims().cache), budget);
         let gone = if stream_opt() { books.store.trim_into(target, Some(&mut retired)) } else { books.store.trim(target) };
         if target < most && kept > target {
             self.counts.pressure_trimmed.fetch_add(kept - books.store.kept_bytes, Relaxed);
@@ -1804,7 +2122,7 @@ impl Files {
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
              {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
              {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {} dynamic picture rechecks; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure{}",
+             forgotten; {} dynamic picture rechecks; {}; cache totals in MiB: {} charged after upload, {} trimmed under pressure; {} loaded neighbours grouped, {} reused after read{}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1838,6 +2156,8 @@ impl Files {
             self.card.line(),
             n(&c.charged_late) >> 20,
             n(&c.pressure_trimmed) >> 20,
+            n(&c.grouped),
+            n(&c.reused),
             if odd.is_empty() { String::new() } else { format!("; odd: {}", odd.join(", ")) },
         )
     }
@@ -1854,6 +2174,12 @@ fn plain_rows(read: &Read<'_>, piece: (u32, u32)) -> Option<Vec<u8>> {
 fn joined(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
     let mut all: Vec<Vec<u8>> = slices.into_values().collect();
     if all.len() == 1 { all.remove(0) } else { all.concat() }
+}
+
+/// Texture reads begun and loaded textures taken since the start: it stops going up once a place has streamed in. Two relaxed loads, no lock.
+/// `None` while the streaming is not answered here.
+pub(crate) fn streamed() -> Option<u64> {
+    super::handles::files().map(|f| f.counts.reads.load(Relaxed) + f.counts.loaded.load(Relaxed))
 }
 
 /// A level's rows, slice after slice, as the title's readers get them.
@@ -2067,12 +2393,24 @@ impl Files {
 
     /// The title made one whose memory of its own begins at `address`, or has written all it wanted into the textures there.
     pub(super) fn memory_written(&self, address: u64) {
+        self.memory_written_for(address, None);
+    }
+
+    fn memory_written_for(&self, address: u64, only: Option<u64>) -> bool {
         let mut told = Vec::new();
+        let mut queued = false;
         self.books().for_plain(address, |handle, r| {
+            if only.is_some_and(|wanted| wanted != handle) {
+                return;
+            }
             let Some(p) = r.own.as_mut() else { return };
+            if only.is_some() && p.left {
+                return;
+            }
             self.counts.written.fetch_add(1, Relaxed);
             p.left = false;
             self.read_again(handle, r, false);
+            queued = true;
             told.extend(r.slots.iter().map(|(&slot, &(turn, _))| (handle, slot, turn)));
         });
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
@@ -2080,6 +2418,7 @@ impl Files {
                 who.awaited(slot, turn, &|| self.books().get(handle).is_some_and(|r| r.flying > 0 && r.own.as_ref().is_none_or(Plain::awaited)));
             }
         }
+        queued
     }
 
     /// One whose memory begins there is gone.
@@ -2095,6 +2434,222 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod dma_tests {
+    use super::super::files_card::upload_test_gpu;
+    use super::super::files_tiles::tests::{described, painted};
+    use super::*;
+
+    fn small_image() -> (Key, Layout) {
+        let mut key = described(3, 64, 64, 1, 1, 28);
+        key[11] = 0;
+        (key, tiles::layout(&key).unwrap())
+    }
+
+    fn queue(files: &Files, key: Key, bytes: &[u8]) -> u64 {
+        files.hand_out_loaded(&Loaded { desc: key, memory: bytes.as_ptr() as usize, size: bytes.len() as u64, row_prefix_len: 32 })
+    }
+
+    fn lists(files: &Files) -> usize {
+        let line = files.card.line();
+        line.split_once(" lists copied").unwrap().0.split_whitespace().last().unwrap().parse().unwrap()
+    }
+
+    fn run_loads(files: &Files, batch: bool) -> usize {
+        let (mut more, mut ready) = (Vec::with_capacity(LOAD_BATCH), Vec::with_capacity(LOAD_BATCH));
+        let mut turns = 0;
+        loop {
+            let mut all = lock(&files.loads.0);
+            let Some(l) = all.pop_front() else { break };
+            if batch {
+                take_neighbours(&l, &mut all, &mut more);
+            }
+            drop(all);
+            files.lay_group(l, &mut more, &mut ready);
+            turns += 1;
+        }
+        turns
+    }
+
+    #[test]
+    fn queued_images_share_a_list_and_publish_only_after_the_fence() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let (key, layout) = small_image();
+        let images: Vec<_> = (0..LOAD_BATCH).map(|n| {
+            let (bytes, mut rows) = painted(&layout, n as u32);
+            (queue(&files, key, &bytes), rows.remove(&(0, 0)).unwrap())
+        }).collect();
+        assert_eq!(run_loads(&files, dma_files_v2()), if dma_files_v2() { 1 } else { LOAD_BATCH });
+        assert_eq!(files.staged.load(Relaxed), 0);
+        assert_eq!(lists(&files), 0);
+        for &(handle, _) in &images {
+            assert!(matches!(files.seen(handle, None), Seen::Coming));
+        }
+        files.settle();
+        assert_eq!(lists(&files), 1);
+        for (handle, expected) in images {
+            let tex = files.books().get(handle).unwrap().shown.clone().unwrap();
+            assert_eq!(files.card.read(&tex, &layout, 0).unwrap(), expected);
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
+    #[test]
+    fn batch_stops_before_mutable_memory_short_reads_and_the_byte_limit() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let (key, layout) = small_image();
+        let bytes = vec![0; LOAD_BYTES / 2];
+        let first = queue(&files, key, &bytes);
+        let second = queue(&files, key, &bytes);
+        let third = queue(&files, key, &bytes);
+        let plain = files.plain(bytes.as_ptr() as u64, &key).unwrap();
+        let short = queue(&files, key, &bytes[..layout.size as usize - 1]);
+        let last = queue(&files, key, &bytes);
+        let mut all = lock(&files.loads.0);
+        let mut next = || {
+            let head = all.pop_front().unwrap();
+            let mut more = Vec::new();
+            take_neighbours(&head, &mut all, &mut more);
+            std::iter::once(head).chain(more).map(|l| l.handle).collect::<Vec<_>>()
+        };
+        assert_eq!(next(), [first, second]);
+        for single in [third, plain, short, last] {
+            assert_eq!(next(), [single]);
+        }
+    }
+
+    #[test]
+    fn racing_reads_reuse_only_an_identical_published_name_and_shape() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let (key, layout) = small_image();
+        let (bytes, rows) = painted(&layout, 5);
+        let begin = |desc, index, cpu_read| {
+            let h = files.hand_out(&Range {
+                kind: Kind::Whole, desc, first: 0, cpu_read, shifted: false, content: Some(Content { path: 9, index }),
+            });
+            assert!(files.wants_reads(h));
+            let at = files.read_into(h, 0, bytes.len() as u64);
+            files.issued(h);
+            (h, at)
+        };
+        let finish = |(h, at): (u64, *mut u8)| {
+            let Landing::Texture(b, 0) = files.landing(at as usize, bytes.len()) else { panic!("missing read") };
+            // SAFETY: this is the complete buffer just reserved by begin.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+            files.bytes_landed(&b, 0, bytes.len(), true);
+            files.settle();
+            files.books().get(h).unwrap().shown.clone().unwrap()
+        };
+        let a = begin(key, 1, false);
+        let b = begin(key, 1, false);
+        let cpu = begin(key, 1, true);
+        let other = begin(key, 2, false);
+        let mut different = key;
+        different[8] = 87;
+        let shape = begin(different, 1, false);
+        let original = finish(a);
+        files.release(a.0);
+        let hit = finish(b);
+        assert_eq!(Arc::ptr_eq(&original, &hit), dma_files_v2());
+        assert_eq!(lists(&files), if dma_files_v2() { 1 } else { 2 });
+        assert_eq!(files.counts.laid.load(Relaxed), layout.size * if dma_files_v2() { 1 } else { 2 });
+        for separate in [cpu, other, shape] {
+            assert!(!Arc::ptr_eq(&hit, &finish(separate)));
+        }
+        assert_eq!(files.counts.reused.load(Relaxed), u64::from(dma_files_v2()));
+        assert_eq!(files.card.read(&hit, &layout, 0).unwrap(), rows[&(0, 0)]);
+        assert!(files.cpu_image(cpu.0).is_some());
+        files.release(b.0);
+        assert!(files.books().store.kept_bytes > 0);
+    }
+
+    #[test]
+    fn a_truncated_or_failed_read_does_not_reuse_a_late_hit() {
+        let Some(gpu) = upload_test_gpu() else { return };
+        let files = Files::new(&gpu.device).unwrap();
+        let (key, layout) = small_image();
+        let range = Range {
+            kind: Kind::Whole, desc: key, first: 0, cpu_read: false, shifted: false, content: Some(Content { path: 9, index: 1 }),
+        };
+        let handles = [(); 3].map(|()| files.hand_out(&range));
+        for (h, bytes, ok) in [(handles[0], layout.size, true), (handles[1], 1, true), (handles[2], layout.size, false)] {
+            let at = files.read_into(h, 0, bytes) as usize;
+            files.issued(h);
+            let Landing::Texture(b, 0) = files.landing(at, bytes as usize) else { panic!("missing read") };
+            files.bytes_landed(&b, 0, bytes as usize, ok);
+            files.settle();
+            assert_eq!(files.books().get(h).unwrap().shown.is_some(), h == handles[0]);
+        }
+        assert_eq!(files.counts.reused.load(Relaxed), 0);
+        assert_eq!(lists(&files), 1);
+    }
+
+    #[test]
+    fn borrowed_partial_ranges_match_every_tile_and_cut() {
+        let key = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&key).unwrap();
+        let bytes = vec![0; l.size as usize];
+        for first in 1..l.desc.mips {
+            for end in first + 1..=l.desc.mips {
+                let from = tiles::place(&l, end - 1, 0).0;
+                let to = tiles::place(&l, first, 0).1;
+                for (a, b) in [(from, to), (from + 1, to), (from, to - 1)] {
+                    let read = Read { image: &l, shift: 0, offset: a, bytes: &bytes[a as usize..b as usize] };
+                    let (plan, partly) = read_pieces(&read, (first, end), true);
+                    assert_eq!((plan.to_vec(), partly), read.pieces((first, end)));
+                    if dma_files_v2() && !partly && plan.len() == (end - first) as usize {
+                        assert!(matches!(plan, Cow::Borrowed(_)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "D3D12 WARP microbenchmark of a concurrent load producer and copy worker"]
+    fn bench_dma_files() {
+        let gpu = upload_test_gpu().expect("WARP");
+        let (key, layout) = small_image();
+        const N: usize = 512;
+        let inputs: Vec<_> = (0..16).map(|seed| painted(&layout, seed).0).collect();
+        for batch in [false, true, true, false].into_iter().cycle().take(24) {
+            let files = Files::new(&gpu.device).unwrap();
+            for n in 0..N {
+                queue(&files, key, &inputs[n % inputs.len()]);
+            }
+            let start = std::sync::Barrier::new(2);
+            let (turns, elapsed) = std::thread::scope(|scope| {
+                let copy = scope.spawn(|| {
+                    let mut worker = Worker::default();
+                    start.wait();
+                    let began = Instant::now();
+                    loop {
+                        worker.turn(&files.card, &mut |d| files.done(d));
+                        if *lock(&files.done.0) == N as u64 {
+                            break;
+                        }
+                        assert!(began.elapsed() < Duration::from_secs(10), "upload did not complete");
+                        worker.wait(&files.card);
+                    }
+                });
+                start.wait();
+                let began = Instant::now();
+                let turns = run_loads(&files, batch);
+                copy.join().unwrap();
+                (turns, began.elapsed())
+            });
+            assert_eq!(files.staged.load(Relaxed), 0);
+            assert_eq!(files.counts.shown.load(Relaxed), N as u64);
+            assert_eq!(files.counts.laid.load(Relaxed), N as u64 * layout.size);
+            println!("batch={batch} images={N} turns={turns} lists={} us={}", lists(&files), elapsed.as_micros());
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+}
 
 #[cfg(test)]
 mod scheduling_tests {
@@ -2343,7 +2898,7 @@ mod pressure_tests {
             let room = gib << 30;
             let budget = Some((room, room - free));
             Recycle { pressure: Pressure::sample(room, room - free, false, false).0, short: false, trim }
-                .limit(budget, 0, 2048 * MIB, 0, manual)
+                .limit_by(budget, 0, 2048 * MIB, 0, manual, false)
         };
         assert_eq!(cap(8, 3 << 30, None, true), if limit::trims().tune_8gb { KEPT_CAP_SMALL } else { KEPT_CAP_GUARDED });
         for gib in [10, 11, 12] {
@@ -2356,6 +2911,45 @@ mod pressure_tests {
             assert_eq!(cap(gib, 2560 * MIB, None, true), kept_ceiling(Some(gib << 30), None));
         }
         assert_eq!(Recycle { pressure: Pressure::Normal, short: false, trim: true }.limit(None, 0, 0, 0, None), UNTOLD);
+    }
+
+    #[test]
+    fn what_is_kept_goes_by_the_room_without_itself() {
+        const MIB: u64 = 1 << 20;
+        // `free`: of the card's memory, with `kept` of textures nobody shows on it.
+        let cap = |gib: u64, free: u64, kept: u64, manual, trim, by_room| {
+            let room = gib << 30;
+            let budget = Some((room, room - free));
+            Recycle { pressure: Pressure::sample(room, room - free, false, false).0, short: false, trim }
+                .limit_by(budget, 0, kept, 0, manual, by_room)
+        };
+        for gib in [16, 24] {
+            // With nothing kept yet: as much as leaves 2,560 MiB free, 320 MiB at the least and 1,536 at the most.
+            assert_eq!(cap(gib, 2560 * MIB, 0, None, true, true), KEPT_CAP_TRIM);
+            assert_eq!(cap(gib, 3000 * MIB, 0, None, true, true), 440 * MIB);
+            assert_eq!(cap(gib, 3328 * MIB, 0, None, true, true), KEPT_CAP_MIDDLE);
+            assert_eq!(cap(gib, 3727 * MIB, 0, None, true, true), 1167 * MIB);
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, true), KEPT_CAP_LARGE);
+            // What is kept does not count against itself: the same room gives the same answer whatever is kept of it, where
+            // the fixed rule went from its cap to 320 MiB and back.
+            for kept in [0, 320, 440, 768] {
+                assert_eq!(cap(gib, (3000 - kept) * MIB, kept * MIB, None, true, true), 440 * MIB, "{gib} GiB, {kept} MiB kept");
+            }
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, false), kept_ceiling(Some(gib << 30), None));
+            assert_eq!(cap(gib, (3000 - 768) * MIB, 768 * MIB, None, true, false), KEPT_CAP_TRIM);
+            // A cap of the player's, and a renderer told not to trim, are as they were.
+            assert_eq!(cap(gib, 6 << 30, 0, Some("512"), true, true), 512 * MIB);
+            assert_eq!(cap(gib, 6 << 30, 0, None, false, true), kept_ceiling(Some(gib << 30), None));
+        }
+        // Small cards keep their own rules.
+        for gib in [10, 11, 12] {
+            assert_eq!(cap(gib, 6 << 30, 0, None, true, true), KEPT_CAP_TRIM);
+        }
+        // The reserve for the driver, ray tracing and frame generation still bounds it: 2 GiB of 16.
+        let room = 16u64 << 30;
+        let calm = Recycle { pressure: Pressure::Normal, short: false, trim: true };
+        assert_eq!(calm.limit_by(Some((room, room - 4096 * MIB)), 0, 0, 3000 * MIB, None, true), 0);
+        assert_eq!(kept_fitting(14_210 * MIB, 11_300 * MIB, 742 * MIB), (14_210 - 11_300 + 742 - 2560) * MIB);
     }
 
     #[test]
@@ -2541,5 +3135,202 @@ mod pressure_tests {
         assert_eq!(store.trim(0), 0, "an unallocated texture was already removed on leave");
         store.charge_pending();
         assert!(store.pending.is_empty());
+    }
+
+    fn sum_original(bytes: &[u8]) -> u64 {
+        const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mix = |s: u64, w: &[u8]| (s ^ u64::from_le_bytes(w.try_into().expect("eight"))).wrapping_mul(ODD).rotate_left(29);
+        let mut s = [bytes.len() as u64, 1, 2, 3];
+        let mut rows = bytes.chunks_exact(32);
+        for row in &mut rows {
+            for (s, w) in s.iter_mut().zip(row.chunks_exact(8)) {
+                *s = mix(*s, w);
+            }
+        }
+        let mut last = [0; 32];
+        last[..rows.remainder().len()].copy_from_slice(rows.remainder());
+        for (s, w) in s.iter_mut().zip(last.chunks_exact(8)) {
+            *s = mix(*s, w);
+        }
+        s.iter().fold(0, |all, s| mix(all, &s.to_le_bytes()))
+    }
+
+    #[test]
+    fn sum_detects_single_bit_and_length_changes() {
+        let has_aes = std::arch::is_x86_feature_detected!("aes");
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 127, 128, 131, 4096] {
+            let mut data = vec![0u8; len];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 37) ^ (i >> 3) ^ 0x5a) as u8;
+            }
+            let scalar = sum_scalar(&data);
+            assert_eq!(scalar, sum_original(&data), "sum_scalar parity at len={len}");
+            assert_eq!(scalar, sum_scalar(&data), "sum_scalar repeatable at len={len}");
+            if has_aes {
+                let aes = unsafe { sum_aes(&data) };
+                assert_eq!(aes, unsafe { sum_aes(&data) }, "sum_aes repeatable at len={len}");
+            }
+        }
+        let mut buf = vec![0u8; 131];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i * 53) + 11) as u8;
+        }
+        let base_scalar = sum_scalar(&buf);
+        let base_aes = has_aes.then(|| unsafe { sum_aes(&buf) });
+        for i in 0..buf.len() {
+            for bit in 0..8 {
+                buf[i] ^= 1 << bit;
+                assert_ne!(sum_scalar(&buf), base_scalar, "scalar missed flip at byte={i} bit={bit}");
+                if let Some(base) = base_aes {
+                    assert_ne!(unsafe { sum_aes(&buf) }, base, "aes missed flip at byte={i} bit={bit}");
+                }
+                buf[i] ^= 1 << bit;
+            }
+        }
+        let zero_lens = [0usize, 1, 31, 32, 63, 64, 65];
+        let mut seen_scalar = BTreeSet::new();
+        let mut seen_aes = BTreeSet::new();
+        for len in zero_lens {
+            let zeros = vec![0u8; len];
+            assert!(seen_scalar.insert(sum_scalar(&zeros)), "scalar length collision at len={len}");
+            if has_aes {
+                assert!(seen_aes.insert(unsafe { sum_aes(&zeros) }), "aes length collision at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_copy_reads_without_zeroing_and_handles_alternating_sizes_and_failures() {
+        let make = |n: usize, seed: u8| -> Vec<u8> {
+            (0..n).map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 5)) as u8)).collect()
+        };
+        let buffers = [
+            make(64, 1),
+            make(128 << 10, 2),
+            make(32, 3),
+            make(256 << 10, 4),
+            Vec::new(),
+        ];
+        for src in &buffers {
+            let addr = src.as_ptr() as u64;
+            let got = with_copy(addr, src.len(), |res| {
+                let (h, bytes) = res.expect("valid read");
+                assert_eq!(bytes, &src[..]);
+                h
+            });
+            assert_eq!(got, sum(src));
+        }
+        // Invalid address returns None and leaves thread-local COPY usable.
+        let bad = with_copy(0x1000, 4096, |res| res.is_none());
+        assert!(bad, "invalid ReadProcessMemory should return None");
+        let after = make(1024, 9);
+        let got_after = with_copy(after.as_ptr() as u64, after.len(), |res| {
+            let (h, bytes) = res.expect("valid read after failure");
+            assert_eq!(bytes, &after[..]);
+            h
+        });
+        assert_eq!(got_after, sum(&after));
+        // Buffers larger than KEEP (8 MiB) release the cached Vec afterwards.
+        let big = make(9 << 20, 7);
+        let got_big = with_copy(big.as_ptr() as u64, big.len(), |res| {
+            let (h, bytes) = res.expect("large read");
+            assert_eq!(bytes.len(), big.len());
+            assert_eq!(bytes, &big[..]);
+            h
+        });
+        assert_eq!(got_big, sum(&big));
+        let cap_after = COPY.with_borrow(|c| c.capacity());
+        assert_eq!(cap_after, 0, "COPY capacity above KEEP must be released");
+    }
+
+    #[test]
+    #[ignore = "files::sum and files::with_copy benchmark; run with --release --ignored --nocapture"]
+    fn bench_files_sum_and_with_copy() {
+        let has_aes = std::arch::is_x86_feature_detected!("aes");
+        for &(len, iters) in &[(4096usize, 40_000usize), (65536, 4_000), (1 << 20, 400), (4 << 20, 100)] {
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8).collect();
+            let measure = |f: fn(&[u8]) -> u64| -> f64 {
+                let mut times = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        std::hint::black_box(f(std::hint::black_box(&data)));
+                    }
+                    times.push(t0.elapsed().as_secs_f64());
+                }
+                times.sort_by(f64::total_cmp);
+                times[3]
+            };
+            let t_orig = measure(sum_original);
+            let t_scal = measure(sum_scalar);
+            let bytes = (len * iters) as f64;
+            let gb = |t: f64| bytes / t / 1e9;
+            if has_aes {
+                let aes_fn = |b: &[u8]| unsafe { sum_aes(b) };
+                let t_aes = measure(aes_fn);
+                println!(
+                    "sum {:>7} B: orig {:.2} GB/s ({:.0} ns) | scalar {:.2} GB/s ({:+.1}%) | aes {:.2} GB/s ({:.0} ns, {:.2}x vs orig)",
+                    len,
+                    gb(t_orig),
+                    t_orig * 1e9 / iters as f64,
+                    gb(t_scal),
+                    (t_orig / t_scal - 1.0) * 100.0,
+                    gb(t_aes),
+                    t_aes * 1e9 / iters as f64,
+                    t_orig / t_aes,
+                );
+            } else {
+                println!(
+                    "sum {:>7} B: orig {:.2} GB/s ({:.0} ns) | scalar {:.2} GB/s ({:+.1}%)",
+                    len,
+                    gb(t_orig),
+                    t_orig * 1e9 / iters as f64,
+                    gb(t_scal),
+                    (t_orig / t_scal - 1.0) * 100.0,
+                );
+            }
+        }
+        // Alternating-size with_copy benchmark (old resize(bytes, 0) + copied + old_sum vs new).
+        for &(small, large, pairs) in &[(4096usize, 1 << 20, 200usize), (4096, 4 << 20, 60)] {
+            let s_buf: Vec<u8> = (0..small).map(|i| (i * 17) as u8).collect();
+            let l_buf: Vec<u8> = (0..large).map(|i| (i * 29) as u8).collect();
+            let mut old_vec = Vec::new();
+            let mut old_t = Vec::with_capacity(5);
+            let mut new_t = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                for _ in 0..pairs {
+                    for b in [&s_buf, &l_buf] {
+                        old_vec.resize(b.len(), 0);
+                        assert!(copied(b.as_ptr() as u64, &mut old_vec));
+                        std::hint::black_box(sum_original(&old_vec));
+                    }
+                }
+                old_t.push(t0.elapsed().as_secs_f64());
+
+                let t1 = Instant::now();
+                for _ in 0..pairs {
+                    for b in [&s_buf, &l_buf] {
+                        with_copy(b.as_ptr() as u64, b.len(), |r| {
+                            std::hint::black_box(r.unwrap().0);
+                        });
+                    }
+                }
+                new_t.push(t1.elapsed().as_secs_f64());
+            }
+            old_t.sort_by(f64::total_cmp);
+            new_t.sort_by(f64::total_cmp);
+            let total_bytes = ((small + large) * pairs) as f64;
+            println!(
+                "with_copy {} <-> {} B: old {:.2} GB/s ({:.2} ms) | new {:.2} GB/s ({:.2} ms, {:.2}x)",
+                small,
+                large,
+                total_bytes / old_t[2] / 1e9,
+                old_t[2] * 1e3,
+                total_bytes / new_t[2] / 1e9,
+                new_t[2] * 1e3,
+                old_t[2] / new_t[2],
+            );
+        }
     }
 }

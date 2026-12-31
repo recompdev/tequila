@@ -104,17 +104,30 @@ impl Opt {
 
     fn text(&self, pick: Pick) -> String {
         match pick {
-            None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
-            Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
+            None if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => "Game default".to_owned(),
+            Some(i) if matches!(self.def.target, Target::FirstPersonFov | Target::ThirdPersonFov) => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
             // The words of the launcher; the file has `off`, `on` and `renodx`.
+            Some(i) if self.def.target == Target::Reno4(0) => ["Vanilla", "Vanilla+", "PhotopicDRT", "PsychoV-37", "SDR"][i].into(),
+            Some(i) if self.def.target == Target::Reno4(12) => ["Auto", "DCI-P3", "BT.2020"][i].into(),
+            None if self.def.target == Target::Reno4(0) => "PhotopicDRT".into(),
             Some(i) if self.def.target == Target::Hdr => match self.def.choices[i].text {
                 "on" => "HDR10".to_owned(),
                 "renodx" => "RenoDX HDR".to_owned(),
                 _ => "Off".to_owned(),
             },
+            pick if self.def.target == Target::NeuralRenderingScale => {
+                let text = pick.map_or_else(|| self.def.target.layer_default().unwrap_or_default(), |i| self.def.choices[i].text);
+                let named = larp_game::settings::nr_scale_name(text).map_or_else(|| text.to_owned(), |name| format!("{text} {name}"));
+                if pick.is_some() { named } else { format!("default ({named})") }
+            }
+            // The file has the numbers; NVIDIA's names for them here.
+            Some(i) if self.def.target == Target::NrPreset => {
+                larp_game::settings::NR_PRESET_NAMES.get(i).copied().unwrap_or(self.def.choices[i].text).to_owned()
+            }
+            None if self.def.target == Target::NrPreset => "default (Auto)".to_owned(),
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -226,10 +239,17 @@ fn join_status(xess: Option<String>, fell_back: bool, layer: impl FnOnce() -> St
 // Whole degrees, with zero reserved for the game's own camera. The camera
 // reads this on its hot path, including during an uncommitted F10 preview.
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
+static THIRD_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    (degrees != 0).then_some(f32::from(degrees))
+}
+
+/// The same for the camera behind the player.
+pub fn third_person_fov() -> Option<f32> {
+    let degrees = THIRD_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
 }
 
@@ -278,6 +298,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         return Some(Some(i));
     }
     let n = value.parse::<f64>().ok()?;
+    // Match the closest F10 step for hand-edited values from either engine.
+    if s.target == Target::HdrUiNits && n.is_finite() {
+        return s.choices.iter().enumerate().min_by(|(_, a), (_, b)| {
+            (a.value - n.clamp(48.0, 500.0)).abs().total_cmp(&(b.value - n.clamp(48.0, 500.0)).abs())
+        }).map(|(i, _)| Some(i));
+    }
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -370,8 +396,13 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // Any even custom resolution accepted by the launcher/engine (`3200x1350`).
+        Target::OutputSize { .. } => {
+            larp_game::settings::output_choice(text).map(|(w, h)| larp_game::settings::size(w, h))
+        }
+        Target::HudPlacement => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -406,8 +437,11 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // `perf_alerts` is settings.ini only, like `frame_warp`: no
         // launch variable, nothing in the shader cache's key.
         Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::NeuralRenderingScale
         | Target::NrLevel(_)
+        | Target::NrPreset
+        | Target::NrStyle
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
@@ -415,7 +449,14 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::PanelScale => parse_panel_scale_env(text),
         Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
+        Target::F10Style => match text.trim().to_ascii_lowercase().as_str() {
+            "tequila" => Some(0.0),
+            "game" => Some(1.0),
+            _ => None,
+        },
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
+        Target::Reno4(field) => larp_game::settings::reno4_env(field, text),
+        Target::HdrUiNits => text.trim().parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(48.0, 500.0)),
     }
 }
 
@@ -472,6 +513,8 @@ fn ours(target: Target, value: Option<f64>) {
             };
             nr::ask_level(of, value);
         }
+        Target::NrPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
+        Target::NrStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
         Target::FrameGenerator => {
             RUNNING_XESS.store(value == Some(XESS), Ordering::Relaxed);
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
@@ -480,13 +523,17 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+        Target::ThirdPersonFov => THIRD_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
         // [`screen_effect_kept`].
         Target::ScreenEffect(effect) => {
             let kept = value.is_none_or(|v| v >= 0.5);
             match effect {
                 ScreenEffect::DepthOfField => larp_gpu::shader_cache::ask_depth_of_field(kept),
-                ScreenEffect::Vignette => larp_gpu::shader_cache::ask_vignette(kept),
+                ScreenEffect::Vignette => {
+                    larp_gpu::reno4::master_vignette(kept);
+                    larp_gpu::shader_cache::ask_vignette(kept);
+                }
                 ScreenEffect::DarkEdges => larp_gpu::shader_cache::ask_dark_edges(kept),
                 ScreenEffect::HeatHaze => larp_gpu::shader_cache::ask_heat_haze(kept),
                 ScreenEffect::AimVignette => {}
@@ -500,6 +547,8 @@ fn ours(target: Target, value: Option<f64>) {
             _ => larp_gpu::hdr::Mode::Off,
         }),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::Reno4(field) => larp_gpu::reno4::set(field, value.map(|v| v as f32)),
+        Target::HdrUiNits => larp_gpu::hdr::ask_ui_nits(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => crate::color_filter::set(value.map(|v| v as f32)),
@@ -510,6 +559,9 @@ fn ours(target: Target, value: Option<f64>) {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
         }
+        Target::F10Style => larp_gpu::overlay::ask_menu_style(larp_gpu::overlay::MenuStyle::from_setting(value)),
+        // (Asked for once, before the title runs: [`hud_at_the_edges`].)
+        Target::HudPlacement => {}
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -517,7 +569,7 @@ fn ours(target: Target, value: Option<f64>) {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(def: &Setting) -> String {
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white" | "hdr_ui_nits") {
         if !larp_gpu::hdr::hdr_active() {
             return "No effect while HDR10 is inactive.".into();
         }
@@ -539,21 +591,29 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) | Target::NrPreset | Target::NrStyle => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::HdrUiNits if larp_gpu::hdr::mode() == larp_gpu::hdr::Mode::RenoDx => {
+            format!("RenoDX UI white: {:.0} nits.", larp_gpu::hdr::ui_nits())
+        }
+        Target::Reno4(_) if larp_gpu::hdr::hdr_active() && larp_gpu::hdr::mode() == larp_gpu::hdr::Mode::RenoDx => String::new(),
+        Target::Reno4(_) | Target::HdrUiNits => "Choose RenoDX HDR and restart to use this setting.".into(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::ColorFilter => crate::color_filter::status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
         Target::FirstPerson
         | Target::FirstPersonFov
+        | Target::ThirdPersonFov
         | Target::ScreenEffect(_)
         | Target::FullReflections
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
+        | Target::F10Style
+        | Target::HudPlacement
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -629,12 +689,28 @@ pub fn prepare_screen_effects(path: &Path) {
     }
 }
 
-/// `beer_rr` decides which replacement shaders open, before the rest of the settings file is
-/// used: looked at alone, without creating the file.
+/// Select replacement shaders and the RenoDX UI variant before either shader cache opens.
+/// Do not ask hdr::mode() here. It freezes the setting before load() supplies the INI value.
 pub fn prepare_beer(path: &Path) {
     // An unreadable file is reported by [`load`] and [`prepare_screen_effects`].
     let text = read_settings(path).ok().flatten().unwrap_or_default();
     larp_gpu::rrraw::ask_beer(beer_in(&text));
+    let hdr = std::env::var("LARP_HDR").or_else(|_| std::env::var("DARNER_HDR")).ok();
+    larp_gpu::hdr::prepare_ui_blit(reno4_in(&text, hdr.as_deref()));
+}
+
+fn reno4_in(text: &str, override_value: Option<&str>) -> bool {
+    if let Some(value) = override_value {
+        return larp_gpu::hdr::parse_mode(value) == Some(larp_gpu::hdr::Mode::RenoDx);
+    }
+    let Some(def) = SETTINGS.iter().find(|s| s.target == Target::Hdr) else { return false };
+    let mut active = false;
+    for entry in file::File::parse(text).entries() {
+        if entry.key == def.key && let Some(pick) = parse(def, entry.value) {
+            active = pick.is_some_and(|i| def.choices[i].value == 2.0);
+        }
+    }
+    active
 }
 
 /// The last valid `beer_rr` of a settings file's text.
@@ -842,6 +918,14 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// (`high`; medium on the Series X, low on the Series S).
 const TREES_ABOVE: f64 = 2.0;
 
+/// Whether this run has the HUD and the menus at the edges of a picture wider than 16:9, and not in
+/// its 16:9 middle: for `apps/larp`'s `wide_interface`, before the title runs.
+pub fn hud_at_the_edges() -> bool {
+    let guard = state();
+    let at = |s: &State| s.opts.iter().find(|o| o.def.target == Target::HudPlacement).and_then(Opt::written);
+    guard.as_ref().and_then(at) == Some(1.0)
+}
+
 /// Whether this run's settings ask for better trees than the title's own: for
 /// `apps/larp`'s patch before the title runs, without which they vanish.
 pub fn trees_asked() -> bool {
@@ -1027,24 +1111,31 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrUiNits
+            | Target::Reno4(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
-            | Target::PerfAlerts => None,
+            | Target::PerfAlerts
+            | Target::F10Style => None,
         }
     }
 }
@@ -1076,24 +1167,31 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::NrLevel(_)
+            | Target::NrPreset
+            | Target::NrStyle
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FullReflections
             | Target::FirstPerson
             | Target::FirstPersonFov
+            | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrUiNits
+            | Target::Reno4(_)
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::HudPlacement
             | Target::RainFix
-            | Target::PerfAlerts => {}
+            | Target::PerfAlerts
+            | Target::F10Style => {}
         }
     }
 }
@@ -1168,7 +1266,7 @@ fn soft_shadows_clamped(hold_low: Option<&str>, above_low: Option<&str>) -> bool
 }
 
 /// Safety clamps preventing broken retail Ultra / `[untested]` settings from corrupting visuals
-/// (glowing hair, vanishing trees, magenta face noise, blocky lamp tiles, white GI fog,
+/// (vanishing trees, magenta face noise, white GI fog,
 /// screen-space shadow clipping, VRS 2x2 shadow blockiness, flickering tessellated trees,
 /// misaligned unclamped volumetric raymarch under DLSS), plus opt-in shadow clamps
 /// (`LARP_SOFT_SHADOWS_LOW=1`, `LARP_SUN_SHADOWS_MEDIUM=1`).
@@ -1177,21 +1275,12 @@ fn clamp_ultra_setting(
     key: &str,
     written: Option<f64>,
     title: Option<f64>,
-    sun_free: bool,
     sun_shadows_clamp: bool,
     soft_shadows_clamp: bool,
     trees_free: bool,
     thin_free: bool,
-    local_free: bool,
     gi_ultra_free: bool,
 ) -> Option<f64> {
-    if !sun_free && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            println!("settings       rt_directional_shadows held at Low: above it hair glows in sunlight (LARP_RT_SUN_ABOVE_LOW=1 lets it run)");
-        });
-        return Some(0.0);
-    }
     if sun_shadows_clamp && key == "directional_shadow_quality" && written.or(title).is_some_and(|v| v > 1.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1228,17 +1317,6 @@ fn clamp_ultra_setting(
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             println!("settings       alpha_transmission held at the title's own ({t}): faces fill with coloured noise above it (LARP_THIN_LIGHT_ABOVE_RETAIL=1 lets it run)");
-        });
-        return Some(t);
-    }
-    if !local_free
-        && key == "rt_local_shadows"
-        && let (Some(w), Some(t)) = (written, title)
-        && w > t
-    {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            println!("settings       rt_local_shadows held at the title's own ({t}): local lights cast blocky tiles above it (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1 lets it run)");
         });
         return Some(t);
     }
@@ -1397,18 +1475,15 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         SAID.call_once(|| tracing::info!("settings: reflection_quality held at Ultra: Beer RR raw reflections run only at that level"));
         return Some(3.0);
     }
-    static SUN_FREE: OnceLock<bool> = OnceLock::new();
     static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static SOFT_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static TREES_FREE: OnceLock<bool> = OnceLock::new();
     static THIN_FREE: OnceLock<bool> = OnceLock::new();
-    static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
     static GI_ULTRA_FREE: OnceLock<bool> = OnceLock::new();
     static SSS_FREE: OnceLock<bool> = OnceLock::new();
     static VRS_FREE: OnceLock<bool> = OnceLock::new();
     static TREE_TESS_FREE: OnceLock<bool> = OnceLock::new();
     static VOL_UNCLAMPED_FREE: OnceLock<bool> = OnceLock::new();
-    let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
     let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
         sun_shadows_clamped(
             std::env::var("LARP_SUN_SHADOWS_MEDIUM").ok().as_deref(),
@@ -1424,7 +1499,6 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     let trees_free = TREES_FIXED.load(Ordering::Acquire)
         || *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
-    let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
     let sss_free = *SSS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_SSS_ABOVE_OFF").ok().as_deref()));
     let vrs_free = *VRS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_VRS_ALLOW").ok().as_deref()));
@@ -1443,12 +1517,10 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
         key,
         clamped,
         title,
-        sun_free,
         sun_shadows_clamp,
         soft_shadows_clamp,
         trees_free,
         thin_free,
-        local_free,
         gi_ultra_free,
     )
 }
@@ -1503,9 +1575,11 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Release);
 }
 
-/// `base` by the draw distance `scale`, as [`apply_draw_scale`] has it.
+/// `base` by the draw distance `scale`, as [`apply_draw_scale`] has it. Not under half: with less, the title leaves out
+/// parts of buildings, the sides of roads and cars near the player. (VODKA 0.9.2's floor, GPL-3.0-or-later; `lod_scale`
+/// written by itself still goes lower.)
 fn scaled_lod(base: f64, scale: f64) -> f64 {
-    if base > 0.0 { (base * scale).clamp(0.15, 4.0) } else { base }
+    if base > 0.0 { (base * scale).clamp(base.min(0.5), 4.0) } else { base }
 }
 
 /// The object detail distance our settings ask for: `lod_scale` where it is
@@ -2553,8 +2627,12 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP); // Wrap to the performance alerts row at the bottom of HDR & FX.
+        // Interface is 2 steps back from Display (Display -> Controls -> Interface).
+        // Rows: panel_scale, panel_opacity, perf_alerts, f10_style.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
+        press(UP);
+        press(UP); // perf_alerts sits just above f10_style.
         // F10 offers default, auto, always, off; each applies at once.
         for (label, mode) in [("off", Mode::Off), ("default", Mode::Auto), ("auto", Mode::Auto), ("always", Mode::Always)] {
             press(CONFIRM);
@@ -2609,9 +2687,11 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
-        press(NEXT_PAGE);
-        press(UP);
-        press(UP); // Performance overlay size sits just above alerts on HDR & FX.
+        // Interface is 2 steps back from Display (Display -> Controls -> Interface).
+        // Rows: hud_placement (index 0), panel_scale (index 1), panel_opacity, perf_alerts, f10_style.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
+        press(DOWN);
         if case == "50" {
             // An invalid override leaves the saved choice editable.
             assert_eq!(panel_scale(), 75);
@@ -2636,6 +2716,26 @@ mod tests {
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn env_value_accepts_unlisted_even_output_resolution_and_rejects_invalid() {
+        let def = larp_game::settings::SETTINGS.iter().find(|d| d.key == "resolution").expect("resolution setting");
+        assert_eq!(
+            env_value(def, " 3200x1350 "),
+            Some(larp_game::settings::size(3200, 1350))
+        );
+        assert_eq!(
+            env_value(def, "1920x1080"),
+            Some(larp_game::settings::size(1920, 1080))
+        );
+        assert_eq!(env_value(def, "3201x1350"), None);
+        assert_eq!(env_value(def, "3200x1351"), None);
+        assert_eq!(env_value(def, "0x0"), None);
+        assert_eq!(env_value(def, "1920x0"), None);
+        assert_eq!(env_value(def, "0x1080"), None);
+        assert_eq!(env_value(def, "320x240"), None);
+        assert_eq!(env_value(def, "not-a-size"), None);
     }
 
     #[test]
@@ -2664,22 +2764,31 @@ mod tests {
     }
 
     #[test]
-    fn first_person_fov_has_a_native_default_and_whole_degree_choices() {
-        let def = SETTINGS.iter().find(|s| s.key == "first_person_fov").unwrap();
-        assert_eq!(def.target, Target::FirstPersonFov);
-        assert!(!def.target.in_block());
-        assert_eq!(def.when, When::Now);
-        assert_eq!(parse(def, "default"), Some(None));
-        assert!(file::default_text().contains("first_person_fov = default\n"));
-        assert_eq!(file::values(def), "default, 70 to 120");
-        for (i, value) in (70..=120).enumerate() {
-            assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
-            assert_eq!(def.choices[i].value, f64::from(value));
+    fn both_angles_have_a_native_default_and_whole_degree_choices() {
+        for (key, target) in [("first_person_fov", Target::FirstPersonFov), ("third_person_fov", Target::ThirdPersonFov)] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.target, target);
+            assert!(!def.target.in_block());
+            assert_eq!(def.when, When::Now);
+            assert_eq!(parse(def, "default"), Some(None));
+            assert!(file::default_text().contains(&format!("{key} = default\n")));
+            assert_eq!(file::values(def), "default, 70 to 120");
+            for (i, value) in (70..=120).enumerate() {
+                assert_eq!(parse(def, &value.to_string()), Some(Some(i)));
+                assert_eq!(def.choices[i].value, f64::from(value));
+            }
+            assert_eq!(parse(def, "90.0"), parse(def, "90"));
+            for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
+                assert_eq!(parse(def, invalid), None);
+            }
         }
-        assert_eq!(parse(def, "90.0"), parse(def, "90"));
-        for invalid in ["", "0", "69", "121", "90.5", "NaN", "inf"] {
-            assert_eq!(parse(def, invalid), None);
-        }
+        // Each one has its own.
+        let def = |key| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        ours(def("third_person_fov").target, Some(100.0));
+        assert_eq!(third_person_fov(), Some(100.0));
+        assert_ne!(first_person_fov(), Some(100.0));
+        ours(def("third_person_fov").target, None);
+        assert_eq!(third_person_fov(), None);
     }
 
     fn frame_generator() -> &'static Setting {
@@ -2956,6 +3065,9 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
+        // Ray Tracing is 2 steps forward from Display (Display -> Upscaling -> Ray Tracing).
+        press(NEXT_PAGE);
+        press(NEXT_PAGE);
         press(CONFIRM);
         press(RIGHT);
         press(CONFIRM);
@@ -2992,6 +3104,38 @@ mod tests {
         for (text, value) in [("0", Some(0.0)), ("1", Some(1.0)), ("on", Some(1.0)), ("force", Some(2.0)), (" Force on ", Some(2.0)), ("maybe", None)] {
             assert_eq!(env_value(def, text), value, "{text}");
         }
+    }
+
+    #[test]
+    fn reno4_controls_round_trip_for_all_classic_fields() {
+        let mut file = file::File::parse("[picture]\nhdr = renodx\nhdr_ui_nits = 178\n");
+        let mut seen = 0;
+        for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::Reno4(_))) {
+            seen += 1;
+            let count = def.choices.len();
+            for i in [0, count / 2, count - 1] {
+                let c = &def.choices[i];
+                assert_eq!(parse(def, c.text), Some(Some(i)), "{}", def.key);
+                file.set(def.key, c.text, def.page);
+                let opts = options(Path::new("settings.ini"), &file::File::parse(&file.text()));
+                let active = opts.iter().find(|o| o.def.key == def.key).unwrap();
+                assert_eq!(active.wanted, Some(i), "{}", def.key);
+                let ui = opts.iter().find(|o| o.def.key == "hdr_ui_nits").unwrap();
+                assert_eq!(ui.text(ui.wanted), "178");
+            }
+        }
+        assert_eq!(seen, 20);
+    }
+
+    #[test]
+    fn reno4_ui_shader_follows_hdr_precedence_before_cache_open() {
+        let mode = "[picture]\nhdr = renodx\nhdr = invalid\n";
+        assert!(reno4_in(mode, None));
+        assert!(reno4_in("", Some("2")));
+        assert!(!reno4_in(mode, Some("on")));
+        assert!(!reno4_in(mode, Some("invalid")));
+        assert!(!reno4_in("[picture]\nhdr = 2\nhdr = default\n", None));
+        assert!(!reno4_in("[picture]\nhdr = hdr10\n", None));
     }
 
     #[test]
@@ -3037,17 +3181,21 @@ mod tests {
     }
 
     #[test]
-    fn neural_rendering_resolution_defaults_to_full() {
+    fn neural_rendering_resolution_defaults_to_70_percent() {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
         assert_eq!(def.key, "neural_rendering_scale");
-        assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
+        assert_eq!(def.target.layer_default(), Some("70%"));
+        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("60%", 0.6), ("50%", 0.5), ("25%", 0.25)] {
             let pick = parse(def, text).unwrap().expect("one of the choices");
             assert_eq!(def.choices[pick].value, scale);
         }
-        assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
-        assert_eq!(parse(def, "0.25"), Some(Some(3)));
+        assert_eq!(parse(def, "0.75"), parse(def, "75%"), "a number names its choice too");
+        assert_eq!(parse(def, "0.25"), Some(Some(0)));
+        assert_eq!([parse(def, "20%"), parse(def, "62%")], [None, None]);
+        let opts = options(Path::new("settings.ini"), &file::File::parse(""));
+        let opt = opts.iter().find(|o| o.def.target == Target::NeuralRenderingScale).unwrap();
+        let text = |percent| opt.text(parse(def, percent).unwrap());
+        assert_eq!([opt.text(None), text("70%"), text("65%")], ["default (70% Quality)", "70% Quality", "65%"]);
     }
 
     #[test]
@@ -3070,30 +3218,28 @@ mod tests {
 
     #[test]
     fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
-        // rt_directional_shadows held at Low (0.0) by default
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", None, Some(2.0), false, false, false, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), true, false, false, false, false, false, false), Some(3.0));
+        // Hair is shadowed in the sun (`apps/larp` `hair.rs`): every level goes through
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false), Some(3.0));
         // shadow_soft_shadows and directional_shadow_quality pass through by default
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, false, false, false, false, false), None);
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, false, false, false, false, false, false), None);
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), false, false, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), false, false, false, false, false), Some(3.0));
         // Opt-in clamps hold shadow_soft_shadows at Low (0.0) and directional_shadow_quality at Medium (1.0)
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, true, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(0.0), false, false, true, false, false, false, false), Some(0.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, true, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(1.0), false, true, false, false, false, false, false), Some(1.0));
-        // tree_quality, imposter_quality, alpha_transmission, rt_local_shadows held at retail title value
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, true, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(0.0), false, true, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), true, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(1.0), true, false, false, false, false), Some(1.0));
+        // tree_quality, imposter_quality, alpha_transmission held at retail title value
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, false), Some(2.0));
+        // rt_local_shadows is mended (issue #2806): every level goes through
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false), Some(3.0));
         // Opt-outs release each clamp
-        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, true, false, false), Some(3.0));
-        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, true, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, true, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, true, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, true, false), Some(3.0));
     }
 
     #[test]
@@ -3139,7 +3285,12 @@ mod tests {
         assert_eq!(wanted("draw_scale = 100%\n", Some(1.0)), None);
         // By the draw distance from the title's own value, never without one.
         assert_eq!(wanted("draw_scale = 150%\n", Some(1.0)), Some(1.5));
-        assert_eq!(wanted("draw_scale = 50%\n", Some(0.75)), Some(0.375));
+        assert_eq!(wanted("draw_scale = 80%\n", Some(1.0)), Some(0.8));
+        // Not under half of its own, but where the title's own is less, or it is written so.
+        assert_eq!(wanted("draw_scale = 40%\n", Some(1.0)), Some(0.5));
+        assert_eq!(wanted("draw_scale = 50%\n", Some(0.75)), Some(0.5));
+        assert_eq!(wanted("draw_scale = 40%\n", Some(0.4)), Some(0.4));
+        assert_eq!(wanted("draw_scale = 40%\nlod_scale = 0.25\n", Some(1.0)), Some(0.25));
         assert_eq!(wanted("draw_scale = 150%\n", None), None);
         assert_eq!(wanted("draw_scale = 150%\n", Some(0.0)), None);
         // Written by itself it goes first.
@@ -3169,9 +3320,9 @@ mod tests {
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), false), Some(2.0));
         assert_eq!(clamp_gi_ultra(None, Some(3.0), false), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false), Some(2.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false), Some(2.0));
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true), Some(3.0));
-        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, true), Some(3.0));
     }
 
     #[test]

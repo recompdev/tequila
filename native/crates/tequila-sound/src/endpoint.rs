@@ -153,11 +153,100 @@ fn now_on(output: Option<&IMMDevice>) -> Now {
     }
 }
 
-/// The engine's function with an output as the player wants it seen ([`proxy`]), else as it is.
+// ---- What Windows tells of its outputs ---------------------------------------------------------------------------------------------------------
+//
+// The engine gave up its output and began anew whenever any device went away, and whenever any became the usual one, microphones too: a controller
+// that is unplugged has both. Some receivers and soundbars that get a bitstream (Dolby Atmos) stay silent after that. So it only hears of what
+// concerns the output it plays on. `LARP_AUDIO_RESTART_ANY=1`: of everything, as before.
+
+/// Windows' name for the output the engine plays on; none while it has none.
+static PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
+/// Whether the engine has to hear that the output `id` is gone.
+fn is_lost(playing: Option<&str>, id: Option<&str>) -> bool {
+    playing.zip(id).is_none_or(|(playing, id)| playing.eq_ignore_ascii_case(id))
+}
+
+/// Whether it has to hear that `id` is the usual device now. `sound`: for playing, not for recording. Not if it plays there already, or where the player
+/// wants it.
+fn is_another(playing: Option<&str>, chosen: Option<&str>, sound: bool, id: Option<&str>) -> bool {
+    let plays_on = |id: Option<&str>| playing.zip(id).is_some_and(|(playing, id)| playing.eq_ignore_ascii_case(id));
+    sound && !plays_on(id) && !plays_on(chosen)
+}
+
+fn hears_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_AUDIO_RESTART_ANY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// # Safety
+/// Null, or a text of Windows'.
+unsafe fn text(id: *const u16) -> Option<String> {
+    // SAFETY: by contract.
+    (!id.is_null()).then(|| unsafe { windows::core::PCWSTR(id).to_string() }.ok()).flatten()
+}
+
+/// `IMMNotificationClient::OnDeviceStateChanged` of the engine's object.
+///
+/// # Safety
+/// Windows' arguments.
+pub unsafe extern "system" fn state_changed(this: *mut c_void, id: *const u16, state: u32) -> i32 {
+    // (Disabled, not there, unplugged: the engine looks at no other.)
+    if matches!(state, 2 | 4 | 8) {
+        let hears = guard(true, || {
+            // SAFETY: Windows' text, for as long as this call.
+            let id = unsafe { text(id) };
+            let hears = hears_all() || is_lost(lock(&PLAYING).as_deref(), id.as_deref());
+            if !hears {
+                tracing::info!("sound: another device is gone, and the sound goes on as it is");
+            }
+            hears
+        });
+        if hears {
+            program::heard_a_change(this as usize);
+        }
+    }
+    0
+}
+
+/// `IMMNotificationClient::OnDefaultDeviceChanged` of the engine's object.
+///
+/// # Safety
+/// Windows' arguments.
+pub unsafe extern "system" fn usual_changed(this: *mut c_void, flow: i32, _role: i32, id: *const u16) -> i32 {
+    let hears = guard(true, || {
+        // SAFETY: Windows' text, for as long as this call.
+        let id = unsafe { text(id) };
+        let chosen = choice::output();
+        let hears = hears_all() || is_another(lock(&PLAYING).as_deref(), chosen.as_ref().map(|c| c.id.as_str()), flow == eRender.0, id.as_deref());
+        if !hears {
+            tracing::info!("sound: Windows has another usual device (flow {flow}), and the sound goes on as it is");
+        }
+        hears
+    });
+    if hears {
+        program::heard_a_change(this as usize);
+    }
+    0
+}
+
+/// The engine's function with an output as the player wants it seen ([`proxy`]), else as it is; and what it plays on from then on.
 ///
 /// # Safety
 /// The engine's function and arguments.
 unsafe fn call(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
+    // SAFETY: by contract; the output is somebody's as long as it is in here.
+    let (answer, id) = unsafe {
+        let answer = call_seen(engines, this, output, worn, changed, settings);
+        (answer, guard(None, || IMMDevice::from_raw_borrowed(&output).and_then(id_of)))
+    };
+    *lock(&PLAYING) = id.filter(|_| yes(answer));
+    answer
+}
+
+/// # Safety
+/// The engine's function and arguments.
+unsafe fn call_seen(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
     // SAFETY: the output is somebody's as long as it is in here.
     let around = guard(None, || unsafe { IMMDevice::from_raw_borrowed(&output) }.and_then(proxy::around));
     level::over(around.is_some());
@@ -736,6 +825,19 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn only_what_concerns_the_output_it_plays_on_is_heard() {
+        let (tv, pad) = (Some("{TV}"), Some("{pad}"));
+        assert!(!is_lost(tv, pad), "a controller that is unplugged");
+        assert!(is_lost(tv, Some("{tv}")) && is_lost(None, pad) && is_lost(tv, None));
+        // Another microphone; the same output again; another output, but the player chose this one.
+        assert!(!is_another(tv, None, false, pad) && !is_another(None, None, false, pad));
+        assert!(!is_another(tv, None, true, Some("{tv}")) && !is_another(tv, Some("{tv}"), true, pad));
+        // Another output where nothing was chosen, or where the chosen one is not what plays; none at all.
+        assert!(is_another(tv, None, true, pad) && is_another(tv, pad, true, Some("{headset}")));
+        assert!(is_another(None, tv, true, tv) && is_another(tv, None, true, None));
+    }
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
         Output { id: Some(id.into()), name: None, form, formats, pad: id == "pad" }

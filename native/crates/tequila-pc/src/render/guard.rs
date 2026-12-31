@@ -36,6 +36,9 @@ fn wanted(vendor: u32, wine: bool, asked: Option<&str>) -> bool {
 }
 
 const GLASS: u64 = 0xcad3_ecfd_cdcf_2a7d;
+/// Breaking-glass pass. On NVIDIA RTX 50 cards it hangs the device (`0x887A0006`) when a car crashes or a window shatters
+/// (ka1qux, clancy-larp commit 905af51, GPL-3.0-or-later).
+const BROKEN_GLASS: u64 = 0xaad4_4729_dfb5_ab59;
 /// AMD's card (PCI's number of it; 0: another's).
 static CARD: AtomicU32 = AtomicU32::new(0);
 
@@ -53,11 +56,34 @@ fn left_out(card: u32, asked: Option<&str>) -> bool {
         }
 }
 
+/// What `LARP_BROKEN_GLASS` asks for: `0` leaves [`BROKEN_GLASS`] out on any card, `1` draws it on all; otherwise RTX 50 cards skip it.
+fn glass_whole(asked: Option<&str>, blackwell: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => blackwell,
+    }
+}
+
+/// Whether [`BROKEN_GLASS`] is left out on this card (`LARP_BROKEN_GLASS`).
+pub(super) fn glass_stays_whole() -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| glass_whole(std::env::var("LARP_BROKEN_GLASS").ok().as_deref(), super::card::is_blackwell()))
+}
+
 /// Why a pipeline of these programs is not made on this card.
-pub(super) fn leaves_out(mut programs: impl Iterator<Item = u64>) -> Option<&'static str> {
+pub(super) fn leaves_out(programs: impl Iterator<Item = u64>) -> Option<&'static str> {
     static OUT: OnceLock<bool> = OnceLock::new();
     let card = CARD.load(Relaxed);
-    if card == 0 || programs.all(|hash| hash != GLASS) {
+    let (mut has_glass, mut has_broken_glass) = (false, false);
+    for hash in programs {
+        has_glass |= hash == GLASS;
+        has_broken_glass |= hash == BROKEN_GLASS;
+    }
+    if has_broken_glass && glass_stays_whole() {
+        return Some("RTX 50 cards hang in the breaking-glass pass (LARP_BROKEN_GLASS=1 draws it anyway)");
+    }
+    if card == 0 || !has_glass {
         return None;
     }
     let out = *OUT.get_or_init(|| {
@@ -120,6 +146,14 @@ mod tests {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn rtx_50_cards_skip_broken_glass_unless_overridden() {
+        assert_eq!(
+            [None, Some("0"), Some("1 "), Some("x")].map(|asked| [glass_whole(asked, true), glass_whole(asked, false)]),
+            [[true, false], [true; 2], [false; 2], [true, false]]
+        );
+    }
 
     #[test]
     fn panes_of_glass_are_left_out_where_the_compiler_falls_over_them() {

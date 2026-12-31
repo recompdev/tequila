@@ -1,11 +1,738 @@
-// LARP_PC_C7FECCAE. The class-zero march in the pack is already gather_classified.
+// c7feccae4e01e454 (CS_Gather_Classified_0), one 8 x 4 tile per wave.
 // In this class every broadcast is of a root/constant value, a group-indexed tile,
 // a read-only buffer at a group-uniform address, or a function of those values.
 // In particular detailRow comes from M[31].z, never a per-ray step. Let the
 // driver keep those values uniform without forcing a lane read at each use.
 // Keep this override local to class zero. Other classes also have light lists.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -I shaders/replace -Fo c7feccae4e01e454.compute.dxil shaders/native/c7feccae4e01e454.compute.hlsl
+//
+// Class zero of shaders/replace/gather_classified.hlsli, specialized here so
+// the other tile classes and the Classic renderer keep their own scheduling.
+// EngineHook dfd0ad8, step_reads::together (GPL-3.0-or-later). Group the sky,
+// sun and fog samples after the shadows. The extra loop-counter branch costs
+// more here than it saves. Keep the ambient sample under its original test.
+// LARP_PC_NATIVE_SHADERS=0 restores the pack's shaders.
+// Run test_c7feccae4e01e454.py when the shared march changes.
 #define GATHER_CLASS 0
+#define GATHER_CLOUDS 0
+#define GATHER_SHEET 0
 #define WaveReadLaneFirst(value) (value)
-#include "gather_classified.hlsli"
+#define FLOAT_MAX 3.402823466e+38f
+
+cbuffer UserData : register(b0, space0) { uint4 ud[2]; };           // [1].xy table offsets, .z raw view biases, .w group base
+cbuffer Medium   : register(b128, space1) { float4 M[214]; };       // 0/101
+cbuffer Shadow   : register(b129, space1) { float4 S[36]; };        // 1/19
+cbuffer Atmo     : register(b130, space1) { float4 A[15]; };        // 0/99
+cbuffer Cam      : register(b131, space1) { float4 C[30]; };        // 1/20
+
+ByteAddressBuffer sceneBuf : register(t128, space1);                // 0/9
+ByteAddressBuffer skyBuf   : register(t129, space1);                // 0/8
+ByteAddressBuffer expBuf   : register(t130, space1);                // 0/6
+ByteAddressBuffer camBuf   : register(t131, space1);                // 1/2
+ByteAddressBuffer lightBuf : register(t0, space2);                  // 0/11
+ByteAddressBuffer sunBuf   : register(t1, space2);                  // 1/0
+
+Texture3D<float4>      cellNoise     : register(t3, space2);        // 0/43
+Texture3D<float4>      warpNoise     : register(t4, space2);        // 0/24
+Texture2D<float4>      shadowMap     : register(t5, space2);        // 0/20
+Texture2D<float4>      shadowColour  : register(t8, space2);        // 0/42
+Texture2D<float4>      shadowDepth2  : register(t9, space2);        // 0/50
+Texture2D<float4>      tileDepth     : register(t10, space2);       // 1/5
+Texture2D<float4>      phaseLut      : register(t11, space2);       // 0/34
+Texture2D<float4>      heightMap     : register(t12, space2);       // 0/25
+Texture2DArray<float4> skyLightHigh  : register(t13, space2);       // 0/31
+Texture3D<float4>      stepLimit     : register(t15, space2);       // 0/35
+Texture2DArray<float4> skyLightLow   : register(t16, space2);       // 0/36
+Texture3D<float4>      volumeMie     : register(t17, space2);       // 0/40
+Texture3D<float4>      froxelDepth   : register(t18, space2);       // 0/53
+Texture2D<float4>      cloudShadow   : register(t19, space2);       // 0/64
+Texture2D<float4>      fogColour     : register(t20, space2);       // 0/66
+Texture2D<float4>      shadowRange   : register(t21, space2);       // 0/67
+Texture3D<float4>      ambientVolume : register(t22, space2);       // 0/79
+Texture3D<float4>      volumeExt     : register(t23, space2);       // 0/80
+Texture3D<float4>      volumeMulti   : register(t24, space2);       // 0/83
+Texture3D<float4>      volumeRay     : register(t25, space2);       // 0/87
+Texture1D<float4>      sunTint       : register(t26, space2);       // 0/89
+Texture3D<float4>      volumeScat    : register(t28, space2);       // 0/92
+Texture2D<float4>      waterColour   : register(t30, space2);       // 0/19
+Texture2D<uint4>       tileMask      : register(t32, space2);       // 0/71
+Texture2DArray<float4> blueNoise     : register(t33, space2);       // 0/75
+Buffer<float4>         tileList      : register(t34, space2);       // 1/1
+Texture2D<float4>      fullDepth     : register(t35, space2);       // 1/4
+Texture2D<float4>      nearDepth     : register(t36, space2);       // 1/6
+Texture2D<float4>      halfDepth     : register(t37, space2);       // 1/8
+cbuffer FrameCb  : register(b132, space1) { float4 frameCb[1]; };   // 0/100
+
+RWTexture3D<float4> sliceT      : register(u0, space2);             // 1/11
+RWTexture3D<float4> sliceL      : register(u1, space2);             // 1/12
+RWTexture2D<float4> rwBloom     : register(u2, space2);             // 1/13
+RWTexture2D<float4> rwDensity   : register(u3, space2);             // 1/18
+RWTexture2D<float4> rwHalfT     : register(u4, space2);             // 1/9
+RWTexture2D<float4> rwT         : register(u5, space2);             // 1/10
+RWTexture2D<float4> rwHalfL     : register(u6, space2);             // 1/14
+RWTexture2D<float4> rwMotion    : register(u7, space2);             // 1/15
+RWTexture2D<float4> rwL         : register(u8, space2);             // 1/16
+RWTexture2D<float4> rwZero      : register(u9, space2);             // 1/17
+
+SamplerState           sLinear : register(s0, space0);
+SamplerState           sVolume : register(s1, space0);
+SamplerState           sWarp   : register(s2, space0);
+SamplerState           sMap    : register(s3, space0);
+SamplerState           sNoise  : register(s4, space0);
+SamplerState           sShadow : register(s5, space0);
+SamplerComparisonState sCmp    : register(s6, space0);
+
+// The console's table: four frame offsets (integers), then the detail noise's (floats); everything past 32 is the same.
+static const uint codeWords[33] = {
+    0u, 2u, 1u, 3u, 0u, 0u, 0u, 1056964608u, 0u, 0u, 0u, 1056964608u, 0u, 0u, 0u, 1056964608u, 1056964608u,
+    1056964608u, 0u, 1056964608u, 0u, 1056964608u, 0u, 1056964608u, 1056964608u, 1056964608u, 1056964608u, 1056964608u,
+    0u, 0u, 0u, 3212902400u, 3214868480u
+};
+
+float max3(float3 v) { return max(max(v.x, v.y), v.z); }
+// dxc regroups plain products and sums. These two stay as they are written, at the same cost: what decides the steps'
+// lengths keeps the program's own rounding, or the last bits add up from step to step.
+float mulAsIs(float a, float b) { return mad(a, b, 0.0f); }
+float addAsIs(float a, float b) { return mad(-a, -1.0f, b); }      // (dxc makes a plain sum of a factor of 1)
+
+// Finite, so that a zero times it is zero.
+float rcpFinite(float x) { return clamp(1.0f / x, -FLOAT_MAX, FLOAT_MAX); }
+float dot3(float3 a, float3 b) { return mad(a.z, b.z, mad(a.x, b.x, a.y * b.y)); }
+// A constant's row by a point: x first, as the console adds them.
+float row3(float3 r, float3 p) { return mad(r.z, p.z, mad(r.y, p.y, r.x * p.x)); }
+// The square of a distance of the planet's size, whose last bits move the end of a ray by a thousandth of its length:
+// the programs with lights add up rounded products, the others fuse them, and so does this.
+float farSquare(float3 v)
+{
+    return mad(v.z, v.z, mad(v.y, v.y, v.x * v.x));
+}
+// x^-1.5
+float invPow15(float x) { return 1.0f / exp2(1.5f * log2(x)); }
+
+float3 toShadow(float3 p)
+{
+    return mad(S[2].xyz, p.z, mad(S[1].xyz, p.y, S[0].xyz * p.x));
+}
+
+float cascadeEdge(float3 p, bool zEdge)
+{
+    float e = max(abs(p.x), abs(p.y));
+    return zEdge ? max(5.0000005f * max(0.0f, abs(p.z - 0.5f) - 0.4f), e) : e;
+}
+
+// The first cascade that holds q. Written out: the constants are operands then, and nothing of a cascade stays alive.
+void pickCascade(float3 q, float limit, bool first, bool zEdge, out uint id, out float3 p, out float edge)
+{
+    if (first)
+    {
+        p = mad(S[9].xyz, q, S[13].xyz);
+        edge = cascadeEdge(p, zEdge);
+        if (limit > edge) { id = 0u; return; }
+    }
+    p = mad(S[10].xyz, q, S[14].xyz);
+    edge = cascadeEdge(p, zEdge);
+    if (limit > edge) { id = 1u; return; }
+    p = mad(S[11].xyz, q, S[15].xyz);
+    edge = cascadeEdge(p, zEdge);
+    if (limit > edge) { id = 2u; return; }
+    id = 3u;
+    p = mad(S[12].xyz, q, S[16].xyz);
+    edge = cascadeEdge(p, zEdge);
+}
+
+// Atlas coordinate of a point in cascade id.
+float3 atlas(uint id, float3 p) { return float3(0.5f + p.x, 0.25f * ((0.5f + float(id)) + p.y), p.z); }
+
+float tapShadow(float3 uvz) { return shadowMap.SampleCmpLevelZero(sCmp, uvz.xy, uvz.z); }
+
+[numthreads(8, 4, 1)]
+void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+{
+    uint biases = WaveReadLaneFirst(ud[1].z);
+    uint sceneAt = (biases & 3u) << 2u;
+    uint skyAt = biases & 12u;
+    uint expAt = (biases >> 2u) & 12u;
+    uint camAt = (biases >> 4u) & 12u;
+    uint lightAt = (biases >> 28u) & 12u;
+    uint sunAt = (biases >> 26u) & 12u;
+
+    // ---- what is the same for the whole group, in one burst, and one copy of it for the wave
+    uint tile = asuint(tileList.Load(min(asuint(M[151].x) * asuint(M[151].y) * uint(GATHER_CLASS) + (gid.x + ud[1].w), 0x7ffffffu)).x);
+    float4 cam0 = camBuf.Load<float4>(camAt);
+    float4 cam16 = camBuf.Load<float4>(camAt + 16u);
+    float4 cam32 = camBuf.Load<float4>(camAt + 32u);
+    float4 cam48 = camBuf.Load<float4>(camAt + 48u);
+    float2 cam68 = camBuf.Load<float2>(camAt + 68u);
+    float3 exposure = expBuf.Load<float3>(expAt);
+    uint2 maskSize = sceneBuf.Load2(sceneAt + 900u);
+    float hazeLimit = sceneBuf.Load<float>(sceneAt + 1224u);
+    uint cascadeMode = sceneBuf.Load(sceneAt + 1324u);
+    float regionTop = sceneBuf.Load<float>(sceneAt + 1756u);
+    float sliceRcp = skyBuf.Load<float>(skyAt + 576u);
+    float4 sliceScale = skyBuf.Load<float4>(skyAt + 592u);      // .zw: the planet's centre
+    uint ambientSlices = skyBuf.Load(skyAt + 1012u);
+    float2 ambientDepth = skyBuf.Load<float2>(skyAt + 1024u);
+    float3 skyMap = skyBuf.Load<float3>(skyAt + 1996u);
+    float4 sunLight = lightBuf.Load<float4>(lightAt + 144u);
+    float sunFog = lightBuf.Load<float>(lightAt + 240u);
+    float3 sunDir = sunBuf.Load<float3>(sunAt + 272u);
+    float2 lowRes = frameCb[0].zw;
+
+    // ---- the tile, its pixel and the ray
+    tile = WaveReadLaneFirst(tile);
+    uint2 tileAt = uint2((tile << 3u) & 2040u, ((tile >> 8u) & 255u) << 2u);
+    uint2 px = tileAt + tid.xy;
+    uint2 cell = (px * 43691u) >> 17u;          // px / 3
+    uint2 at = cell * 3u;
+    float2 own = tileDepth.Load(int3(px, 0)).xy;
+    float d0 = tileDepth.Load(int3(at, 0)).y;
+    float d1 = tileDepth.Load(int3(at + uint2(1u, 0u), 0)).y;
+    float d2 = tileDepth.Load(int3(at + uint2(2u, 0u), 0)).y;
+    float d3 = tileDepth.Load(int3(at + uint2(0u, 1u), 0)).y;
+    float d4 = tileDepth.Load(int3(at + uint2(1u, 1u), 0)).y;
+    float d5 = tileDepth.Load(int3(at + uint2(2u, 1u), 0)).y;
+    float d6 = tileDepth.Load(int3(at + uint2(0u, 2u), 0)).y;
+    float d7 = tileDepth.Load(int3(at + uint2(1u, 2u), 0)).y;
+    float d8 = tileDepth.Load(int3(at + uint2(2u, 2u), 0)).y;
+    cam0 = WaveReadLaneFirst(cam0);
+    cam16 = WaveReadLaneFirst(cam16);
+    cam32 = WaveReadLaneFirst(cam32);
+    cam48 = WaveReadLaneFirst(cam48);
+    cam68 = WaveReadLaneFirst(cam68);
+    exposure = WaveReadLaneFirst(exposure);
+    maskSize = WaveReadLaneFirst(maskSize);
+    sliceRcp = rcpFinite(WaveReadLaneFirst(sliceRcp));
+    sliceScale = WaveReadLaneFirst(sliceScale);
+    float2 planet = sliceScale.zw;
+    float depth = own.y;
+    // The farthest pixel of a 3x3 cell writes the cell's slices.
+    bool writesSlices = depth == max(max(max(max(max(max(max(max(max(0.0f, d0), d1), d2), d3), d4), d5), d6), d7), d8);
+
+    uint kind = uint(own.x);
+    uint2 full = px << 1u;
+    full.x |= (kind == 1u || kind == 2u) ? 1u : 0u;
+    full.y |= (kind == 2u || kind == 3u) ? 1u : 0u;
+    float2 uv = M[27].xy * (0.5f + float2(full));
+
+    float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
+    float3 ray = float3(mad(cam16.x, ndc.x, mad(ndc.y, cam16.y, cam16.z)), mad(cam16.w, ndc.x, mad(ndc.y, cam32.x, cam32.y)),
+        mad(cam32.z, ndc.x, mad(ndc.y, cam32.w, cam48.x)));
+    float camWater = cam48.z;           // +56
+
+    uint2 maskPx = uint2(cam68 * uv);
+    uint2 lowPx = uint2(lowRes * uv);
+    uint maskBits = tileMask.Load(int3(min(maskSize.x - 1u, maskPx.x), min(maskSize.y - 1u, maskPx.y >> 4u), 0)).x;
+    float jitter = blueNoise.Load(int4(full & 63u, 0, 0)).x;
+    float nearLimit = nearDepth.Load(int3(lowPx, 0)).x;
+    // The half-resolution pixel's depth; NO_HALF: it has none, HALF_DONE: the ray has passed it.
+    static const uint NO_HALF = 0xbf800000u, HALF_DONE = 0xc0000000u;
+    float halfT = asfloat(NO_HALF);
+    if ((asuint(M[150].w) & 512u) != 0u)
+    {
+        halfT = halfDepth.Load(int3(px, 0)).x;
+        halfT = asuint(halfT) != 0xffffffffu ? halfT : asfloat(NO_HALF);
+    }
+
+    float t = 0.0f;
+    [branch] if ((maskBits & (1u << (maskPx.y & 15u))) != 0u)
+    {
+        float4 around = fullDepth.GatherRed(sLinear, uv);
+        float nearest = min(min(min(around.x, around.y), around.z), around.w);
+        if (0.0f < nearest)
+        {
+            t = max(0.0f, cam0.z * rcpFinite((cam0.w + 1.0f) - nearest));
+        }
+    }
+
+    // ---- where the ray leaves the medium: its top and the ground of the planet (precise: see farSquare)
+    float rr = dot3(ray, ray);
+    bool noRay = 0.0f == rr;
+    float inv2rr = rcpFinite(rr + rr);
+    float3 toCentre = float3(-C[12].x - planet.x, -C[12].y - planet.y, M[145].z - C[12].z);
+    float top = M[62].y + M[145].z;
+    float b1 = mad(toCentre.z, ray.z, mad(toCentre.x, ray.x, toCentre.y * ray.y)) * 2.0f;
+    precise float q1 = mad(b1, b1, -((farSquare(toCentre) - (top * top)) * (4.0f * rr)));
+    bool miss1 = 0.0f > q1 || noRay;
+    float s1 = sqrt(q1);
+    precise float near1 = miss1 ? -1.0f : ((-b1 - s1) * inv2rr);
+    precise float far1 = miss1 ? -1.0f : ((s1 - b1) * inv2rr);
+    float3 kmCentre = float3(-0.001f * C[12].x - A[2].y, -0.001f * C[12].y - A[2].z, A[2].x + (-0.001f * C[12].z - A[2].w));
+    float b2 = mad(kmCentre.z, ray.z, mad(kmCentre.x, ray.x, kmCentre.y * ray.y)) * 2.0f;
+    precise float q2 = mad(b2, b2, -((farSquare(kmCentre) - (A[2].x * A[2].x)) * (4.0f * rr)));
+    bool miss2 = 0.0f > q2 || noRay;
+    float s2 = sqrt(q2);
+    precise float ground = miss2 ? -1000.0f : (1000.0f * ((s2 - b2) * inv2rr));
+    precise float groundNear = miss2 ? -1000.0f : (1000.0f * ((-b2 - s2) * inv2rr));
+    float tEnd = (0.0f < near1 || 0.0f < far1) ? min(depth, max(near1, far1)) : 0.0f;
+    if (0.0f < ground && 0.0f < groundNear && camWater < depth)
+    {
+        tEnd = min(min(depth, groundNear), ground);
+    }
+    tEnd = min(M[128].z, tEnd);
+
+    jitter = frac(0.25f * float(int(codeWords[min(uint(int(M[75].x)) & 0x3fffffffu, 32u)])) + jitter);
+    jitter = jitter >= 1.0f ? 0.99999994f : jitter;
+
+    // ---- the state of the march
+    float dt = 0.1f, budget = M[145].y;
+    float3 L = 0.0f.xxx, T = 1.0f.xxx;
+    float weightSum = 0.0f, weightT = 0.0f, drift = 0.0f, densest = 0.0f;
+    uint steps = tid.x | (tid.y << 3u);                         // bits 0..4 the lane's place in the tile, above them the steps
+    uint slices = (cell.x << 8u) | (cell.y << 20u);             // bits 0..7 the next slice, above them the 3x3 cell
+    bool inWater = false;
+    float sliceMul = 68.0f * sliceScale.x;
+    float rcpClear = WaveReadLaneFirst(rcpFinite(1.0f - M[65].z));
+
+    [branch] if (M[65].z < 1.0f && t <= tEnd)
+    {
+        // ---- what the steps share: one burst of buffer reads, then the phase functions
+        float invLen = rsqrt(max(rr, 1.1754944e-38f));
+        float3 dir = invLen * ray;
+        float cosSun = min(max(mad(M[73].z, dir.z, mad(M[73].x, dir.x, M[73].y * dir.y)), -1.0f), 1.0f);
+        bool towardsSun = 0.0f < cosSun;
+        float absCos = abs(cosSun);
+        float acosRoot = sqrt(1.0f - absCos);
+        float acosPoly = mad(absCos, mad(absCos, mad(absCos, -0.0187293f, 0.074261f), -0.2121144f), 1.5707288f);
+        float acosAbs = acosRoot * acosPoly;
+        float3 lutSun = phaseLut.SampleLevel(sLinear, float2(towardsSun ? 0.4375f : 0.5625f, saturate(2.864789f * acosAbs)), 0.0f).xyz;
+
+        float minus2Cos = -(cosSun + cosSun);
+        float cos2 = mad(cosSun, cosSun, 1.0f);
+        float phaseRay = 0.059683103f * cos2;
+        float g2 = A[6].w * A[6].w;
+        float phaseMie = ((0.119366206f * (1.0f - g2)) * (1.0f / (2.0f + g2))) * cos2 * invPow15(mad(A[6].w, minus2Cos, 1.0f + g2));
+        float f2 = M[160].x * M[160].x;
+        float phaseSky = M[160].y * (0.07957747f * ((1.0f - f2) * invPow15(mad(M[160].x, minus2Cos, 1.0f + f2))));
+        float lutRow = saturate(1.9098593f * (-0.5235988f + (towardsSun ? mad(-acosRoot, acosPoly, 3.1415927f) : acosAbs)));
+        lutSun = (towardsSun ? M[71].x : M[71].y) * lutSun;
+
+        // More shadow taps along a step near the camera and across the light.
+        sunDir = WaveReadLaneFirst(sunDir);
+        float cosTaps = mad(dir.z, -sunDir.z, mad(dir.x, -sunDir.x, dir.y * -sunDir.y));
+        float across = saturate(1.0f - 0.31830987f * mad(mad(cosTaps * cosTaps, -0.698131f, -0.872664f), cosTaps, 1.5707964f));
+
+        float ambientStep = WaveReadLaneFirst(1.0f / float(ambientSlices));
+        ambientDepth = WaveReadLaneFirst(ambientDepth);
+        skyMap = WaveReadLaneFirst(skyMap);
+        sunLight = WaveReadLaneFirst(sunLight);
+        sunFog = WaveReadLaneFirst(sunFog);
+        hazeLimit = WaveReadLaneFirst(hazeLimit);
+        regionTop = WaveReadLaneFirst(regionTop);
+        bool firstCascade = WaveReadLaneFirst(cascadeMode) == 0x3f800000u;
+        bool noShadow = asuint(S[3].w) == 0u;
+        bool zEdge = asuint(S[28].y) != 0u;
+        float cascadeLimit = 0.5f - (S[23].z + S[23].z);
+        float rcpStepEnd = WaveReadLaneFirst(rcpFinite(M[65].w));
+        float rcpFogLod = WaveReadLaneFirst(rcpFinite(M[138].z));
+        float rcpRing = WaveReadLaneFirst(rcpFinite(1.0f - M[141].w));
+        float skyScale = 0.88622755f * exposure.z;
+        float groundLift = min(0.05f, A[5].x - A[2].x);
+        float max51 = max3(M[51].xyz);
+        float rcpRegion = WaveReadLaneFirst(1.0f / (1e-07f + M[167].w));
+        uint detailRow = asuint(M[31].z) * 3u;
+        float3 detailA = WaveReadLaneFirst(asfloat(uint3(codeWords[min((detailRow + 4u) & 0x3fffffffu, 32u)],
+            codeWords[min((detailRow + 5u) & 0x3fffffffu, 32u)], codeWords[min((detailRow + 6u) & 0x3fffffffu, 32u)])));
+        float3 detailB = WaveReadLaneFirst(asfloat(uint3(codeWords[min((detailRow + 7u) & 0x3fffffffu, 32u)],
+            codeWords[min((detailRow + 8u) & 0x3fffffffu, 32u)], codeWords[min((detailRow + 9u) & 0x3fffffffu, 32u)])));
+
+        [loop] for (;;)
+        {
+            // ---- the step's length, the point it looks the medium up at, and that point's height
+            dt = min(dt, max(0.01f, tEnd - t));
+            float tNext = dt + t;
+            float tLook = mad(dt, jitter, t);
+            float tp = min(tLook, tEnd);
+            float3 p = mad(tp, ray, -C[12].xyz);
+            float3 pc = C[12].xyz + p;
+            float3 pr = float3(p.xy - planet, M[145].z + p.z);
+            float radius = sqrt(dot3(pr, pr));
+            float height = radius - M[145].z;
+            float h01 = saturate((height - M[62].x) * M[62].z);
+            float3 froxel = float3(uv, sqrt(M[128].w * tp));
+
+            // ---- the sun's shadow: its taps are issued here, and added up after the arithmetic that does not need them.
+            // sunShare: 1 / taps; -1: no answer, the lit share stands for it; -2: too far away (nothing in the clouds' way).
+            float4 taps4 = 0.0f.xxxx;
+            float3 mid = 0.0f.xxx;
+            float2 range = float2(-FLOAT_MAX, FLOAT_MAX);
+            float tinted = FLOAT_MAX, sunShare = -2.0f;
+            [branch] if (!noShadow && M[160].z > tLook)
+            {
+                float taps = clamp(round(mad(mad(-across, M[178].y - 2.0f, -1.0f), saturate(0.071428575f * (t - 16.0f)), mad(across, M[178].y - 2.0f, 2.0f))), 1.0f, 4096.0f);
+                sunShare = -1.0f;
+                uint id;
+                float edge;
+                pickCascade(toShadow(pc), cascadeLimit, firstCascade, zEdge, id, mid, edge);
+                bool usable = !(1.0f < mid.z) && !(0.0f > mid.z) && edge <= 0.5f;
+                mid = atlas(id, mid);
+                [branch] if (1.0f < taps)
+                {
+                    float rcpTaps = 1.0f / taps;
+                    float3 from = toShadow(C[12].xyz + mad(t, ray, -C[12].xyz));
+                    float3 along = toShadow(C[12].xyz + mad(tNext, ray, -C[12].xyz)) - from;
+                    float3 q = mad(jitter * rcpTaps, along, from);
+                    uint idA;
+                    float3 a;
+                    pickCascade(q, cascadeLimit, firstCascade, zEdge, idA, a, edge);
+                    usable = !(1.0f < a.z) && !(0.0f > a.z) && edge <= 0.5f;
+                    [branch] if (usable)
+                    {
+                        float inner = taps - 1.0f;
+                        float3 b;
+                        pickCascade(mad(((jitter - 1.0f) + taps) * rcpTaps, along, from), cascadeLimit, firstCascade, zEdge, id, b, edge);
+                        a = atlas(idA, a);
+                        b = atlas(id, b);
+                        tinted = shadowDepth2.SampleLevel(sShadow, mid.xy, 0.0f).x;
+                        taps4.x = tapShadow(a);
+                        taps4.y = tapShadow(b);
+                        sunShare = rcpTaps;
+                        [branch] if (1.0f < inner)
+                        {
+                            float rcpInner = 1.0f / inner;
+                            [branch] if (idA == id)
+                            {
+                                b -= a;
+                                taps4.z = tapShadow(mad(rcpInner, b, a));
+                                [branch] if (2.0f < inner)
+                                {
+                                    taps4.w = tapShadow(mad(2.0f * rcpInner, b, a));
+                                    [loop] for (float k = 3.0f; k < inner; k += 2.0f)
+                                    {
+                                        float one = tapShadow(mad(k * rcpInner, b, a));
+                                        float two = tapShadow(mad((k + 1.0f) * rcpInner, b, a));
+                                        taps4.w += one + (k + 1.0f < inner ? two : 0.0f);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                along *= (inner * rcpTaps) * rcpInner;
+                                [loop] for (float k = 1.0f; k < inner; k += 1.0f)
+                                {
+                                    pickCascade(mad(k, along, q), cascadeLimit, firstCascade, zEdge, id, a, edge);
+                                    taps4.z += tapShadow(atlas(id, a));
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (usable)
+                {
+                    range = shadowRange.SampleLevel(sShadow, mid.xy, 0.0f).xy;
+                    tinted = shadowDepth2.SampleLevel(sShadow, mid.xy, 0.0f).x;
+                    taps4.x = tapShadow(mid);
+                    sunShare = 1.0f;
+                }
+            }
+#include "gather_classified_burst.hlsli"
+
+            // ---- the atmosphere at the point: how thick it is, and whether the sun is up there
+            float3 km = float3(0.001f * p.xy, mad(0.001f, p.z, A[2].x));
+            float rk = sqrt(dot3(km, km));
+            if (0.05f + A[2].x >= rk)
+            {
+                km *= (A[2].x + max(rk - A[2].x, groundLift)) * (1.0f / rk);
+            }
+            float mu = dot3(M[73].xyz, km);
+            float3 off = mad(-mu, M[73].xyz, km);
+            float sunUp = max(0.0f < mu ? 1.0f : 0.0f, saturate((1.0f - A[2].x) + sqrt(dot3(off, off))));
+            float far = saturate(A[14].x * tp);
+            float bend = A[11].w * (A[11].z - far);
+            float eased = A[11].z > far ? ((A[11].z * far) * rcpFinite(bend + far)) : mad((1.0f - A[11].z) * (far - 1.0f), 1.0f / ((1.000001f - far) - bend), 1.0f);
+            float density = (0.0001f * mad(A[11].y - 1.0f, saturate(eased), 1.0f)) * mad(A[12].y - A[12].x, saturate(mad(radius, A[14].y, A[14].z)), A[12].x);
+
+            // ---- the shadow, added up
+            float3 sun = (sunShare < -1.0f ? 1.0f : 0.0f).xxx;
+            [branch] if (0.0f < sunShare)
+            {
+                float lit = (((taps4.x + taps4.z) + taps4.w) + taps4.y) * sunShare;
+                lit = mid.z >= range.x ? lit : 1.0f;
+                sun = (mid.z <= range.y ? lit : 0.0f).xxx;
+                [branch] if (tinted < mid.z)
+                {
+                    sun *= shadowColour.SampleLevel(sLinear, mid.xy, 0.0f).xyz;
+                }
+            }
+
+            // ---- what the air scatters out of the ray, and the sun's light it sends along it
+            float3 haze = (M[162].xyz * mad(mad(vMie, phaseMie, vRay * phaseRay), sunUp, vMulti)) * density;
+            float3 extAir = density * vExt;
+            float3 loss = density * vScat;
+            float airMax = max3(extAir);
+
+            // ---- burst 2: what depends on burst 1
+            float3 floorAt = float3(0.0f, -FLOAT_MAX, 0.0f);
+            float lifted = p.z;
+            [branch] if (inRegion)
+            {
+                warpR = (warpR - 0.5f) * warpAmount;
+                lifted = warpR.x + p.z;
+                floorAt = heightMap.SampleLevel(sMap, float2(mad(M[33].x, warpR.x + p.x, M[34].x), mad(warpR.y + p.y, -M[33].y, 1.0f - M[34].y)), 0.0f).xyz;
+            }
+
+            // The sky and tint coordinates are already known. Start all four
+            // reads here so the tints can arrive while the medium is evaluated.
+            // The phase LUT still needs share.y, which depends on the medium.
+            float3 skyAt3 = float3(mad(skyMap.z, pc.xy, skyMap.xy), 0.0f);
+            float ambientAt = ambientDepth.x * log2(mad(ambientDepth.y, tLook, 1.0f));
+            float3 volumeAmbient = 0.0f.xxx;
+            float3 skyHigh = skyLightHigh.SampleLevel(sLinear, skyAt3, 0.0f).xyz;
+            float3 skyLow = skyLightLow.SampleLevel(sLinear, skyAt3, 0.0f).xyz;
+            float3 tint = sunTint.SampleLevel(sLinear, sqrt(sqrt(0.000125f * p.z)), 0.0f).xyz;
+            float3 fogTint = fogColour.SampleLevel(sMap, mad(M[139].zw, p.xy, M[139].xy), max(0.0f, M[148].w + (1.0f + log2(p.z * rcpFogLod)))).xyz;
+            [branch] if (1.0f > ambientAt)
+            {
+                volumeAmbient = ambientVolume.SampleLevel(sLinear, float3(uv, max(0.0f, ambientAt - ambientStep)), 0.0f).xyz;
+            }
+            float farNext = saturate(tNext * rcpStepEnd);
+            float logNext = M[154].w * log2(mad(M[154].z, tNext, 1.0f));
+            float3 grid = float3(asuint(M[155].xyz));
+            float gridZ = min(grid.z - 1.0f, floor(grid.z * logNext));
+            float stepHint = 0.0f, froxelEnd = 0.0f;
+            [branch] if (1.0f > farNext)
+            {
+                stepHint = stepLimit.SampleLevel(sLinear, float3(uv, logNext), 0.0f).x;
+                froxelEnd = froxelDepth.Load(int4(int2(min(grid.xy - 1.0f, floor(grid.xy * uv))), int(gridZ), 0)).x;
+            }
+
+            // ---- the light around the point: the sky's, and near the camera the volume's
+            float3 around = mad(skyScale * (skyHigh - skyLow), saturate(M[134].w * p.z), skyScale * skyLow);
+            float aroundLen = sqrt(dot3(around, around));
+            if (1.0f > ambientAt)
+            {
+                volumeAmbient = max(0.0f.xxx, 0.88622755f * volumeAmbient);
+                around = mad(mad(-exposure.x, volumeAmbient, around), saturate(19.999996f * (ambientAt - 0.95f)), exposure.x * volumeAmbient);
+            }
+
+            // ---- the next step's length as far as it does not depend on what the ray still lets pass:
+            // short near the camera and where the medium is thick, never past the froxel
+            float stepNext = dt, room = FLOAT_MAX;
+            if (1.0f > farNext)
+            {
+                float grown = mad(saturate(M[154].y * (exp2(M[154].x * tNext) - 1.0f)), mad(mad(farNext, M[153].y - 1.0f, 1.0f), M[153].x, -0.1f), 0.1f);
+                float used = saturate(mad(-saturate(1.0f - budget), farNext, stepHint));
+                stepNext = mad(M[153].z - 1.0f, used, 1.0f) * grown;
+                room = froxelEnd - max(0.0f, mad(exp2(M[155].w * mulAsIs(M[156].z, gridZ)) - 1.0f, -M[157].x, tNext));
+                budget = max(0.0f, budget - used);
+            }
+
+            // ---- the kinds of medium at the point, summed: ext (what lights up), loss (what dims), and weights by density
+            float3 ext = 0.0f.xxx;
+            float3 share = 0.0f.xxx;            // of the phase table: amount, row; of the sun-facing table
+            float2 detail = 0.0f.xx;
+            float body = 0.0f;
+            bool dry = true;
+            [branch] if (inRegion)
+            {
+                dry = !(p.z < (floorAt.y - M[179].x));
+                inWater = camWater < t && lifted < floorAt.y && 0.0f < floorAt.y;
+                float fill = max(0.0f, saturate((floorAt.x - lifted) * rcpRegion) * floorAt.z);
+                float m = max51 * fill;
+                ext = M[51].xyz * fill;
+                loss = mad(M[57].xyz, fill, loss);
+                share = mad(M[39].xyz, m, share);
+                detail = M[45].xy * m;
+                body = m;
+            }
+            float forward = mad(M[72].y, body, M[72].x * airMax);
+            float detailScale = M[32].w * body;
+            float total = body + airMax;
+
+            // ---- shares of the whole
+            float rcpTotal = 0.0f < total ? 1.0f / total : 1.0f;
+            static const float litShare = 1.0f;
+            share *= rcpTotal;
+            detail *= rcpTotal;
+            detailScale *= rcpTotal;
+            forward *= rcpTotal;
+
+            // ---- burst 3: the detail noise, and the rest of the light at the point
+            float worn = saturate(mad(M[31].x, t, M[31].y));
+            float noiseA = 0.0f, noiseB = 0.0f;
+            bool detailed = 1.0f > worn && abs(detail.x) > 0.0f && abs(detail.y) > 0.0f;
+            [branch] if (detailed)
+            {
+                float3 at3 = float3(M[30].z * p.xy, M[30].w * p.z);
+                float3 wind = M[32].xyz * detailScale;
+                noiseA = cellNoise.SampleLevel(sNoise, mad(detailA, detailScale, mad(at3, 4.0f, -(M[31].w * wind))), 0.0f).x;
+                noiseB = cellNoise.SampleLevel(sNoise, mad(detailB, detailScale, mad(at3, 4.0f, -((M[31].w - 1.0f) * wind))), 0.0f).x;
+            }
+            float3 cs = float3(S[33].w + row3(S[33].xyz, pc), S[34].w + row3(S[34].xyz, pc), S[35].w + row3(S[35].xyz, pc));
+            float csEdge = max(abs(mad(cs.x, 2.0f, -1.0f)), abs(mad(cs.y, 2.0f, -1.0f)));
+            // Guard the sample as the title's shader does: skips out-of-bounds fetches and avoids
+            // NVIDIA Blackwell miscompiling the unconditional fetch + select into direct = M[68].y.
+            float3 cover = 0.0f.xxx;
+            [branch] if (csEdge <= 1.0f)
+            {
+                cover = cloudShadow.SampleLevel(sLinear, cs.xy, 1.0f).xyz;
+                csEdge = saturate(10.0f * (csEdge - 0.9f));
+            }
+            else
+            {
+                csEdge = 1.0f;
+            }
+            float fromCam = sqrt(dot3(pc, pc));
+            float3 lut = phaseLut.SampleLevel(sLinear, float2(0.3125f * share.y, lutRow), 0.0f).xyz;
+
+            // ---- the detail noise wears the medium down
+            [branch] if (detailed)
+            {
+                float wear = saturate(mad(M[31].w, noiseB - noiseA, noiseA - detail.x) * (1.0f / detail.y));
+                float slope = mad(-2.0f, wear, 3.0f);
+                wear *= wear;
+                wear = mad(mad(-wear, slope, 1.0f), worn, wear * slope);
+                loss *= wear;
+                ext *= wear;
+            }
+
+            // ---- the light at the point
+            float shade = M[68].y + exp2(-1.442695f * min(cover.z, max(0.0f, mad(cover.y, cs.z, -cover.x))));
+            float open = saturate(shade);
+            float direct = mad(M[68].z - open, csEdge, open);
+            float facing = saturate((direct - 0.5f) * 2.0f);
+
+            float fallback = saturate(mad(t, M[185].z, M[185].w)) * litShare;
+            float3 sunHere = mad(M[160].w, (sunShare < 0.0f ? (noShadow ? fallback : litShare).xxx : sun) - fallback, fallback);
+
+            float under = dry ? 1.0f : 0.0f;
+            float3 aroundLit = (around * litShare) * (M[161].z * under);
+
+            float g = saturate(-2.0f * mad(M[148].z, max3(ext), -1.0f)) * forward;
+            float lobe = rsqrt(mad(minus2Cos, g, mad(g, g, 1.0f)));
+            lobe = 0.07957747f * (mad(-g, g, 1.0f) * ((lobe * lobe) * lobe));
+            float3 phase = lut * max(0.0f, share.x);
+            if (0.0f < share.z)
+            {
+                phase = mad(lutSun * share.z, saturate(1.25f * h01), phase);
+            }
+
+            float3 sunColour = M[69].xyz * tint;
+            float3 skySun = sunLight.xyz * (((under * phaseSky) * sunHere) * (aroundLen * litShare));
+
+            // The fog's own colour: by place, height and distance.
+            float fogAmount = exp2(M[137].w * max(log2(saturate(1.0f - mad(M[137].z, p.z, M[137].y))), -FLOAT_MAX * 1e-8f));
+            fogAmount *= mad(M[140].w - M[140].z, saturate(mad(fromCam, M[140].x, M[140].y)), M[140].z);
+            if (M[141].z != -1.0f)
+            {
+                float2 ring = p.xy - M[141].xy;
+                float in01 = saturate(mad(M[141].z, sqrt(mad(ring.x, ring.x, ring.y * ring.y)), -M[141].w) * rcpRing);
+                fogAmount *= mad(in01 * in01, mad(-2.0f, in01, 3.0f), 0.0001f);
+            }
+            float3 fog = mad(M[136].xyz, fogTint, M[180].yzw) * fogAmount;
+            if (noShadow)
+            {
+                fog *= litShare;
+            }
+
+            float3 lightHere = mad(sunFog * ((sunHere * direct) * sunColour), mad(facing, phase, lobe), fog);
+            float3 hazeHere = min(max((haze * sunHere) * saturate(1.3333334f * (direct - 0.25f)), min(hazeLimit, 0.0f)), max(hazeLimit, 0.0f));
+            if (noShadow)
+            {
+                hazeHere *= litShare;
+            }
+            float3 source = mad(mad(lightHere, under, aroundLit + skySun * mad(0.5f, 1.0f - direct, direct)), ext,
+                mad(fog, under, M[162].w * aroundLit) * extAir);
+            source = mad(hazeHere, under, source);
+            float3 extAll = extAir;
+            extAll += ext;
+            densest = tNext > nearLimit ? densest : max(densest, max3(extAll));
+
+            // ---- along the ray: first to the half-resolution pixel's depth when it lies in this step, then to the step's end
+            float3 rcpLoss = 1.0f / max(1e-06f, loss);
+            [branch] if (halfT < tNext && t < halfT)
+            {
+                float3 keep = exp2((-1.442695f * (halfT - t)) * loss);
+                uint2 here = tileAt + uint2(steps & 7u, (steps >> 3u) & 3u);
+                rwHalfL[here] = float4(exposure.y * mad(((1.0f - keep) * source) * rcpLoss, T, L), 0.0f);
+                rwHalfT[here] = float4(max(0.05f, saturate(mad(halfT, M[161].x, M[161].y))) * saturate((keep * T - M[65].z) * rcpClear), 0.0f);
+                halfT = asfloat(HALF_DONE);
+            }
+            float3 keep = exp2((-1.442695f * dt) * loss);
+            source = ((1.0f - keep) * source) * rcpLoss;
+            L = mad(source, T, L);
+            T *= keep;
+            float weight = max(1e-12f, max3(source));
+            weightT = mad(weight, t, weightT);
+            weightSum += weight;
+            steps += 32u;
+
+            [branch] if (writesSlices)
+            {
+                uint slice = min(uint(int(sliceMul * log2(mad(saturate(tNext * sliceRcp), sliceScale.y, 1.0f)))), 255u);
+                [loop] for (uint z = slices & 255u; z < slice; z++)
+                {
+                    sliceL[uint3((slices >> 8u) & 4095u, slices >> 20u, z)] = float4(L, 0.0f);
+                    sliceT[uint3((slices >> 8u) & 4095u, slices >> 20u, z)] = float4(T, 1.0f);
+                }
+                slices = (slices & ~255u) | slice;
+            }
+
+            t = tNext;
+            if (steps >= (10000u << 5u) || inWater || tNext > tEnd || (M[65].z >= T.z && M[65].z >= T.y && M[65].z >= T.x))
+            {
+                break;
+            }
+            if (steps >= (4096u << 5u))
+            {
+                return;
+            }
+            dt = max(0.1f, min(stepNext, mad(0.1f, 1.0f - max3(T), 1.0f) * room));
+        }
+    }
+
+    // ---- after the march: the slices behind the last one, the water's colour, and what the pixel keeps
+    [branch] if (writesSlices)
+    {
+        uint endSlice = uint(int(sliceMul * log2(mad(saturate(tEnd * sliceRcp), sliceScale.y, 1.0f))));
+        [loop] for (uint z = slices & 255u; z < 68u; z++)
+        {
+            sliceL[uint3((slices >> 8u) & 4095u, slices >> 20u, z)] = float4(L, 0.0f);
+            sliceT[uint3((slices >> 8u) & 4095u, slices >> 20u, z)] = float4(T, int(z) > int(endSlice) ? 0.0f : 1.0f);
+        }
+    }
+
+    float3 left = saturate((T - M[65].z) * rcpClear);
+    drift = 0.0f < weightSum ? drift * (1.0f / weightSum) : 0.0f;
+    [branch] if (inWater)
+    {
+        float2 waterScale = sceneBuf.Load<float2>(sceneAt + 1760u);
+        float2 waterBias = sceneBuf.Load<float2>(sceneAt + 1772u);
+        float3 water = exposure.z * waterColour.SampleLevel(sLinear, mad(waterScale, mad(t, ray.xy, -C[12].xy), waterBias), 0.0f).xyz;
+        L = mad(water * left, max(0.05f, saturate(mad(t, M[161].x, M[161].y))), L);
+        left = 0.0f.xxx;
+        float weight = max3(water);
+        weightSum += weight;
+        weightT = mad(weight, t, weightT);
+    }
+
+    px = tileAt + uint2(steps & 7u, (steps >> 3u) & 3u);
+    float3 lightOut = exposure.y * L;
+    [branch] if (asuint(halfT) != HALF_DONE)
+    {
+        // Without a depth of its own the half-resolution pixel is clear; with one the ray never reached, it is this one's.
+        bool useHalf = asuint(halfT) != NO_HALF;
+        rwHalfL[px] = float4(useHalf ? lightOut : 0.0f.xxx, 0.0f);
+        rwHalfT[px] = float4((useHalf ? max(0.05f, saturate(mad(halfT, M[161].x, M[161].y))) : 0.05f)
+            * (useHalf ? left : saturate((1.0f - M[65].z) * rcpClear).xxx), 0.0f);
+    }
+    if ((M[145].w + M[145].w) > depth)
+    {
+        left *= max(0.05f, saturate(mad(depth, M[161].x, M[161].y)));
+    }
+
+    // Where the light comes from on average, moved with the clouds, in the last frame's picture.
+    bool weighed = 0.0f < weightSum;
+    float mean = weighed ? weightT * (1.0f / weightSum) : weightT;
+    float3 world = C[12].xyz + (mad(weighed ? mean : depth, ray, -C[12].xyz) - M[122].xyz * drift);
+    float3 clip = C[29].xyw + mad(C[28].xyw, world.z, mad(C[27].xyw, world.y, C[26].xyw * world.x));
+    clip.xy *= rcpFinite(clip.z);
+    rwL[px] = float4(lightOut, 0.0f);
+    rwT[px] = float4(left, 0.0f);
+    rwMotion[px] = float4(mad(0.5f, clip.x, 0.5f - uv.x), mad(-0.5f, clip.y, 0.5f - uv.y), mean, weightSum * (1.0f / max(1.0f, float(steps >> 5u))));
+    float4 before = rwDensity[px];
+    rwDensity[px] = float4(max(1e-06f, densest), before.yzw);
+    before = rwBloom[px];
+    rwBloom[px] = float4(mad(before.x, max3(left), mad(0.0721f, lightOut.z, mad(0.2125f, lightOut.x, 0.7154f * lightOut.y))), before.yzw);
+    rwZero[px] = 0.0f.xxxx;
+}
 #undef WaveReadLaneFirst

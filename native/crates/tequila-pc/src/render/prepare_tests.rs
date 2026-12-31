@@ -18,12 +18,14 @@ fn as_many_compile_as_there_is_memory_for() {
 
 #[test]
 fn a_preparation_goes_by_our_own_programs_and_lists() {
-    let of = goes_by(b"a card", "0123:7");
+    let of = goes_by(b"a card", "0123:7", false);
     let has = |part: &[u8]| of.windows(part.len()).any(|w| w == part);
     assert!(of.starts_with(b"a card") && has(OFTEN) && has(created::MET) && has(b"0123:7"));
     assert!(has(&super::super::pack::ours().to_le_bytes()), "a version with other programs of its own prepares again");
     assert!(has(&super::super::renewed::named().to_le_bytes()), "and one with newer programs, or another choice of them");
     assert_eq!(has(b"static aniso 16"), super::super::samplers::programs_finer(), "other samplers in programs are other pipelines");
+    let listed = goes_by(b"a card", "0123:7", true);
+    assert!(listed.starts_with(&of) && listed.len() > of.len(), "shadows kept without their depth bias have other names");
 }
 
 #[test]
@@ -83,11 +85,13 @@ fn windows_cache_ratio_keeps_driver_cache_when_truncated() {
     const MIB: u64 = 1 << 20;
     assert!(windows_cache_healthy(0, 0));
     assert!(windows_cache_healthy(10 * MIB, 511 * MIB));
-    assert!(!windows_cache_healthy(298 * MIB, 3715 * MIB));
+    // (A whole one, after a complete preparation of 121,211 pipelines.)
+    assert!(windows_cache_healthy(342 * MIB, 3788 * MIB));
     assert!(windows_cache_healthy(1500 * MIB, 3715 * MIB));
+    assert!(!windows_cache_healthy(60 * MIB, 3715 * MIB));
     let code = 4000 * MIB;
-    assert!(windows_cache_healthy(code / 4, code));
-    assert!(!windows_cache_healthy(code / 4 - 1, code));
+    assert!(windows_cache_healthy(code / WHOLE_CACHE_PART, code));
+    assert!(!windows_cache_healthy(code / WHOLE_CACHE_PART - 1, code));
 }
 
 #[test]
@@ -97,7 +101,7 @@ fn each_choice_of_the_players_has_a_marker_of_its_own() {
     std::fs::create_dir_all(&folder).unwrap();
     let (card, other) = ([7; compiled::HEAD], [8; compiled::HEAD]);
     let list = |card: [u8; compiled::HEAD], entries: usize| std::fs::write(folder.join(compiled::LIST), [&card[..], &vec![1; 48 * entries]].concat()).unwrap();
-    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds), &[]);
+    let plain = |program: &str, card: &[u8], seconds: &str| Ready::new(&folder, Path::new(program), &goes_by(card, seconds, false), &[]);
     let of = |card: [u8; compiled::HEAD], seconds: &str| plain("game.exe", &card, seconds).choices(seconds, card);
     let start = |ready: &Ready| {
         let state = ready.check();
@@ -225,9 +229,10 @@ fn compiler_and_game_share_the_sampler_probe_with_either_cache() {
             assert_eq!(on_compiler[1], "wake", "cache policy must precede the first compiler wake");
             match mode.as_str() {
                 "auto" => {
-                    assert_eq!(events[0].0, "wake");
-                    assert_ne!(events[0].1, compiler);
-                    assert_eq!(events.len(), 3);
+                    let on_probe: Vec<_> = events.iter().take_while(|(_, id)| *id != compiler).map(|&(op, _)| op).collect();
+                    let expected: &[&str] = if finished.is_some() { &["disable", "wake"] } else { &["disable", "wake", "enable"] };
+                    assert_eq!(on_probe, expected, "the driver's own file is off before the probe wakes the driver");
+                    assert_eq!(events.len(), on_probe.len() + 2);
                     assert_eq!(on_compiler[0], if finished.is_some() { "disable" } else { "keep" });
                 }
                 "rollback" | "keep" => assert_eq!(events, [("keep", compiler), ("wake", compiler)]),
@@ -441,17 +446,26 @@ fn mixed_compiler_jobs() {
         (1, 1, 0, Data::of(VERTEX).written(), vertex),
         (2, 3, 0, Data::of(COMPUTE).written(), compute),
     ]));
-    let drawn: Vec<_> = (1..=8).map(|mask| {
+    let mut drawn: Vec<_> = (1..=8).map(|mask| {
         let mut g = created::plain();
         g.depth_format = DXGI_FORMAT_D32_FLOAT;
         g.sample_mask = mask;
         g.topology = if mask % 2 == 0 { TOPOLOGY_RECTANGLES } else { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 };
         (Pipeline { compute: None, vertex: Some(1), mesh: None, pixel: None, form: 0, graphics: Some(g) }, false)
     }).collect();
+    // Each of them as three shadows, which differ in their depth bias alone: one more each to compile where the list sets that, three where it does not.
+    let shadows: Vec<_> = [0.5, 0.25, 0.125].iter().flat_map(|&clamp| drawn[..8].iter().cloned().map(move |(mut of, quad)| {
+        if let Some(g) = &mut of.graphics {
+            g.rasterizer.DepthBiasClamp = clamp;
+        }
+        (of, quad)
+    })).collect();
+    let all_made = 9 + if crate::render::list_bias::on(&gpu.device) { 8 } else { shadows.len() as u32 };
+    drawn.extend(shadows);
     let folder = test_folder("mixed-compile");
     let kept = Compiled::open(&folder, compiled::card(&gpu.device).unwrap()).unwrap();
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap().finishing(None);
-    for expected in [9, 0] {
+    for expected in [all_made, 0] {
         let last = std::cell::Cell::new(Far::default());
         all(&pipelines, &pack, &[], drawn.clone(), 4, When::Before, None, &std::collections::HashMap::new(), &|far| { last.set(far); true }).unwrap();
         let far = last.get();
@@ -1114,6 +1128,38 @@ fn a_driver_that_does_not_come_back_is_noticed() {
     assert_eq!((at(3605, 1), at(3606, 2)), (3, 0));
     // Whoever started that process goes on as after a crash.
     assert!(crashed(ExitStatus::from_raw(STOOD_STILL)));
+}
+
+#[test]
+fn a_driver_that_refuses_everything_is_noticed() {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    let why = |of: windows::core::HRESULT| format!("mesh 1 with pixel 2: the card refuses it: {}", windows::core::Error::from_hresult(of));
+    assert!(for_memory(&why(E_OUTOFMEMORY)) && !for_memory(&why(E_INVALIDARG)));
+    assert!(refuses(REFUSED, false, || true));
+    // A few of them, one that was made, or a PC that has none left.
+    assert!(!refuses(REFUSED - 1, false, || true) && !refuses(5000, true, || true) && !refuses(5000, false, || false));
+}
+
+/// The process that compiles ends because the driver refuses everything: nobody starts another, and the reason is said. (It needs no card.)
+#[test]
+fn nobody_goes_on_where_the_driver_refuses_everything() {
+    const REFUSED_AT: &str = "TEQUILA_TEST_REFUSES";
+    if let Some(starts) = std::env::var_os(REFUSED_AT) {
+        let before = std::fs::read(&starts).unwrap_or_default();
+        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        ByGame::handed().unwrap().goes_on(Far { looked: 200, missing: 150, made: 130, ..Far::default() });
+        gone(REFUSES);
+    }
+    let folder = test_folder("refuses");
+    std::fs::create_dir_all(&folder).unwrap();
+    let starts = folder.join("starts");
+    let mut other = Command::new(std::env::current_exe().unwrap());
+    other.args(["--exact", "render::prepare::tests::nobody_goes_on_where_the_driver_refuses_everything", "--test-threads=1"]);
+    other.env(REFUSED_AT, &starts).stdout(std::process::Stdio::null());
+    let why = by_another(other, &mut |_| true).map(|(whole, _)| whole).unwrap_err();
+    assert!(why.contains("clean installation"), "{why}");
+    assert_eq!(std::fs::read(&starts).unwrap(), b"x");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]

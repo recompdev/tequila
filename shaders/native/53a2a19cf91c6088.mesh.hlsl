@@ -1,14 +1,23 @@
 // 53a2a19cf91c6088 | Meshlet and packed texture coordinates
-// Build standalone DXIL with build_gbuffer.py to retain form-0 arithmetic and packing.
 // Form 0 only, expected_binds = 44d473c9bc610e08
-// v numbers trace rounding and branch joins to the unmasked form-0 program.
+// No built program is kept of this one and the game does not load it. To make one that is form 0 to the bit:
+// dxc -T ms_6_6 -E main -HV 2021 -O3 -nologo -WX -Qstrip_reflect, then place_texcoord9() of build_gbuffer.py,
+// which puts TEXCOORD9 where the pixel programs look for it. build() there adds -Gis, and that is too strict:
+// it holds sums form 0 leaves free, and 1 to 2 vertices in 1,000 get another last bit in normal or tangent.
+//
+// Against form 0: what does not hang on the meshlet is read beside its description, the words of the
+// triangle and of the vertex are read together before any branch, and so are all rows, tables and
+// streams before the arithmetic starts. The groups wait for memory, not for arithmetic.
+//
+// Form 0 leaves some sums and products free and holds others to one rounding. Those held are mad() here:
+// `precise` would reach every sum before it as well, and then normals differ from form 0 in their last bits.
 #include "gbuffer_words.hlsli"
 
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; }
 ByteAddressBuffer descriptors : register(t252, space1);
 ByteAddressBuffer strides : register(t255, space1);
-ByteAddressBuffer stream3 : register(t3, space1);
-ByteAddressBuffer data0 : register(t0, space2);
+ByteAddressBuffer vertices_ : register(t3, space1);
+ByteAddressBuffer meshlets : register(t0, space2);
 
 struct Output {
     float4 pos : SV_Position;
@@ -23,347 +32,204 @@ struct Output {
     float4 t10 : TEXCOORD10;
 };
 
+static const uint LIMIT = 0x7fffffc0u;
+
+float4 plus(float4 x, float4 y) { return mad(-x, -1, y); }
+float4 times(float4 x, float y) { return mad(x, y, -0.0); }
+// Nought times anything is nought, as on the console.
+float timesOrZero(float x, float y) { return x == 0 ? 0 : mad(x, y, -0.0); }
+
+// Two shorts of a word as -1..1. The two products add up to exactly 1 at 32767: only -32768 needs a limit.
+float2 shorts(uint w)
+{
+    const float2 s = float2((int)(w << 16) >> 16, (int)w >> 16);
+    precise float2 r = s * 3.05175781e-05 + s * 9.31350996e-10;
+    return max(r, -1);
+}
+
+// The lower half of an octahedron turned out, by the bits of the sign.
+float2 folds(float2 e, float w)
+{
+    const uint below = asuint(saturate(-w));
+    return asfloat(select(0.0f <= e, below ^ 0x80000000u, below)) + e;
+}
+
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
           out vertices Output verts[128], out indices uint3 tris[128])
 {
-    uint4 v5 = root[4];
-    uint4 v8 = root[2u + v5.y];
-    uint groupIndex = group.x & 0x1ffffffu;
-    uint4 v13 = root[3u + v5.y];
-    uint v20 = (v8.x >> 5u) << 2u;
-    uint4 v24 = descriptors.Load4(v20 + 344u);
-    ByteAddressBuffer v32 = ResourceDescriptorHeap[buf(v24.x).slot];
-    uint v35 = buf(v24.x).base;
-    uint v39 = v32.Load((min((v13.z + 8u), (0x7fffffc0u - v35))) + v35);
-    uint v42 = (v8.y >> 5u) << 2u;
-    uint v44 = descriptors.Load(v42 + 4u);
-    ByteAddressBuffer v52 = ResourceDescriptorHeap[buf(v44).slot];
-    uint v57 = v52.Load(20u + (buf(v44).base));
-    ByteAddressBuffer v67 = ResourceDescriptorHeap[buf(v24.w).slot];
-    uint v70 = buf(v24.w).base;
-    uint2 v74 = v67.Load2((min((v57 * 48u), (0x7fffffc0u - v70))) + v70);
-    uint4 v83 = root[4u + v5.y];
-    uint v109;
-    if ((v13.y & 0x10000000u) == 0u) {
-        uint v103 = data0.Load((v83.z >> 28u) & 12u);
-        v109 = (((v103 & 0x1ffffu) > groupIndex) ? groupIndex : 0u);
+    const uint zero = root[4].y;
+    const uint3 user = root[2 + zero].xyz;
+    const uint2 cmd = root[3 + zero].yz;
+    const uint mesh = (root[4 + zero].z >> 28) & 12;
+    const uint3 table = (user >> 5) << 2;
+    const uint groupIndex = group.x & 0x1ffffffu;
+
+    // The same for every thread of the draw.
+    const uint2 head = meshlets.Load2(mesh);
+    const uint4 sceneWords = descriptors.Load4(table.x + 344);
+    const uint colourWord = descriptors.Load(table.x + 292);
+    const uint3 meshWords = descriptors.Load3(table.y + 12);      // the picture's size, the object, the view
+    const uint objectWord = descriptors.Load(table.y + 4);
+    const uint globalWord = descriptors.Load(table.z);
+
+    uint piece;
+    [branch] if (cmd.x & 0x10000000u) {
+        Buffer<float4> list = ResourceDescriptorHeap[cmd.x & 1023u];
+        piece = WaveReadLaneFirst(asuint(list[((cmd.x >> 6) & 0x1ffff0u) + groupIndex].x)) & 65535u;
     } else {
-        Buffer<float4> v94 = ResourceDescriptorHeap[(v13.y & 1023u)];
-        float4 v95 = v94[(((v13.y >> 6u) & 0x1ffff0u) + groupIndex)];
-        uint v98 = WaveReadLaneFirst(asuint(v95.x));
-        v109 = (v98 & 65535u);
+        piece = (head.x & 0x1ffffu) > groupIndex ? groupIndex : 0u;
     }
-    uint v113 = (v83.z >> 28u) & 12u;
-    uint2 v114 = data0.Load2(v113);
-    uint2 v119 = data0.Load2(((v109 << 4u) | 12u) + v113);
-    uint vertexCount = (v119.x & 127u) + 1u;
-    uint v127 = ((v114.x << 4u) & 0x1ffff0u) | 12u;
-    uint triangleCount = ((v119.x >> 7u) & 127u) + 1u;
+    const uint2 desc = meshlets.Load2(((piece << 4) | 12u) + mesh);
 
-    // Emit indices independently of the vertex path. Both counts include the encoded +1.
-    SetMeshOutputCounts(vertexCount, triangleCount);
-    if (tid < triangleCount) {
-        uint v1095 = (((((v119.x << 1u) & 0x10000u) | (v119.y >> 16u)) + tid) << 2u) + v127;
-        uint v1097 = data0.Load(v1095 + v113);
-        tris[tid] = triangleIndices(v1097, vertexCount);
+    const Buf slots = buf(sceneWords.x), instances = buf(sceneWords.w);
+    ByteAddressBuffer slotData = ResourceDescriptorHeap[slots.slot];
+    const uint lutWord = slotData.Load(min(cmd.y + 8, LIMIT - slots.base) + slots.base);
+    const uint number = buf(objectWord).L(20);
+    ByteAddressBuffer instanceData = ResourceDescriptorHeap[instances.slot];
+    const uint2 instance = instanceData.Load2(min(number * 48, LIMIT - instances.base) + instances.base);
+
+    // Both words at once and before every branch: a thread whose number is past the end reads one in vain.
+    const uint start = ((head.x << 4) & 0x1ffff0u) | 12u;
+    const uint nv = (desc.x & 127u) + 1, np = ((desc.x >> 7) & 127u) + 1;
+    const uint triangleAt = start + ((((desc.x << 1) & 0x10000u) | (desc.y >> 16)) + tid) * 4;
+    const uint vertexAt = start + (head.y << 2) + ((((desc.x << 2) & 0x10000u) | (desc.y & 65535u)) + tid) * 2;
+    const uint corners = meshlets.Load(triangleAt + mesh);
+    const uint pair = meshlets.Load(min((0x7ffffffcu & vertexAt) + mesh, LIMIT));
+
+    // Both counts include the encoded +1.
+    SetMeshOutputCounts(nv, np);
+    if (tid < np) tris[tid] = triangleIndices(corners, nv);
+    if (tid >= nv) return;
+
+    const uint vtx = (vertexAt & 2) ? pair >> 16 : pair & 65535u;
+    const uint4 streams = vertices_.Load4(0);
+    const uint stream4 = vertices_.Load(16), stream14 = vertices_.Load(56);
+    const float4 low = vertices_.Load<float4>(96), scale = vertices_.Load<float4>(112);
+
+    // The object's rows now and a frame ago, and the camera's.
+    const Buf object = buf(meshWords.y), view = cbv(meshWords.z), size = buf(meshWords.x);
+    ByteAddressBuffer objectData = ResourceDescriptorHeap[object.slot];
+    const float4 m0 = objectData.Load<float4>(object.base);
+    const float4 m1 = objectData.Load<float4>(object.base + 16);
+    const float4 m2 = objectData.Load<float4>(object.base + 32);
+    const float4 m3 = objectData.Load<float4>(object.base + 48);
+    const float4 q0 = objectData.Load<float4>(object.base + 64);
+    const float4 q1 = objectData.Load<float4>(object.base + 80);
+    const float4 q2 = objectData.Load<float4>(object.base + 96);
+    const float4 q3 = objectData.Load<float4>(object.base + 112);
+    ByteAddressBuffer viewData = ResourceDescriptorHeap[view.slot];
+    const float4 now0 = viewData.Load<float4>(view.base + 352);
+    const float4 now1 = viewData.Load<float4>(view.base + 368);
+    const float4 now2 = viewData.Load<float4>(view.base + 384);
+    const float4 now3 = viewData.Load<float4>(view.base + 400);
+    const float4 ago0 = viewData.Load<float4>(view.base + 416);
+    const float4 ago1 = viewData.Load<float4>(view.base + 432);
+    const float4 ago2 = viewData.Load<float4>(view.base + 448);
+    const float4 ago3 = viewData.Load<float4>(view.base + 464);
+    ByteAddressBuffer sizeData = ResourceDescriptorHeap[size.slot];
+    const float2 picture = sizeData.Load<float2>(68 + size.base);
+
+    // The vertex. A UV is two floats, or two shorts in one word: the second read stays inside the vertex.
+    const uint2 p = vertices_.Load2(streamAddress(streams.x, vtx));
+    const uint frame = vertices_.Load(streamAddress(streams.z, vtx));
+    const uint colourAt = streamAddress(streams.y, vtx);
+    const uint uvAt = streamAddress(streams.w, vtx);
+    const uint uv4At = streamAddress(stream4, vtx), uv14At = streamAddress(stream14, vtx);
+    const bool3 whole = (uint3(streams.w, stream4, stream14) & 15u) == 2u;
+    const uint c0 = vertices_.Load(colourAt);
+    const uint a0 = vertices_.Load(uvAt), b0 = vertices_.Load(uv4At), d0 = vertices_.Load(uv14At);
+    const uint a1 = vertices_.Load(uvAt + select(whole.x, 4u, 0u));
+    const uint b1 = vertices_.Load(uv4At + select(whole.y, 4u, 0u));
+    const uint d1 = vertices_.Load(uv14At + select(whole.z, 4u, 0u));
+
+    Output v;
+    const float2 uv = select(whole.x, asfloat(uint2(a0, a1)), scale.w * shorts(a0));
+    const float2 uv4 = select(whole.y, asfloat(uint2(b0, b1)), scale.w * shorts(b0));
+    v.t7 = select(whole.z, asfloat(uint2(d0, d1)), scale.w * shorts(d0));
+
+    // 255 gives exactly 1 by itself: the two products add up to it.
+    precise float4 bytes = float4(c0 & 255, (c0 >> 8) & 255, (c0 >> 16) & 255, c0 >> 24);
+    precise float4 colour = bytes * 0.00390625 + bytes * 1.53186284e-05;
+    [branch] if ((streams.y & 15u) != 6u) colour = asfloat(uint4(c0, vertices_.Load3(colourAt + 4)));
+    v.color0 = colour;
+
+    const float3 xyz = mad(float3(uint3(p.x >> 8, (p.x & 255) | ((p.y << 8) & 0xffff00u), p.y >> 16)),
+                           scale.xyz, low.xyz);
+    const uint order = asuint(low.w);
+    const float3 local = select(order == 0, xyz.zyx, select(order == 1, xyz.yzx, xyz));
+
+    // The tint: a row by the instance or the scene, a column by the vertex colour's blue.
+    const Buf globals = cbv(globalWord), colours = buf(colourWord);
+    Texture1D<float4> lut = ResourceDescriptorHeap[textureSlot(lutWord)];
+    const uint width = dimensions(lut).x;
+    ByteAddressBuffer globalData = ResourceDescriptorHeap[globals.slot];
+    const float3 global = globalData.Load<float3>(globals.base);
+    const float secondToo = globalData.Load<float>(globals.base + 96);
+    ByteAddressBuffer colourData = ResourceDescriptorHeap[colours.slot];
+    const float picked = colourData.Load<float>(min(((instance.x & 65535u) << 3) + colours.base, LIMIT));
+    const uint row = uint(float(asint(uint(picked < 0.0f ? global.x : picked))));
+    const uint texels = ((width - 1) & 65535u) + 1, shift = texels & 7u, rows = texels >> (8u - shift);
+    v.color1 = lut.Load(int2((row >= rows ? rows - 1 : row) * (256u >> shift) + uint(mad(255.0f, colour.z, 0.5f)), 0));
+
+    // Both pairs of texture coordinates take the same two rows, or none where the material has none.
+    float3 rowU = float3(1, 0, 0), rowV = float3(0, 1, 0);
+    [branch] if (!(global.z < 0.0f)) {
+        const Buf affine = buf(descriptors.Load(table.x + 192));
+        ByteAddressBuffer affineData = ResourceDescriptorHeap[affine.slot];
+        const uint at = (instance.y >> 16) * 96u + uint(global.z) * 12u;
+        rowU = asfloat(readRow(strides, affineData, affine.slot, affine.base, at));
+        rowV = asfloat(readRow(strides, affineData, affine.slot, affine.base, at + 48u));
     }
 
-    if (tid < vertexCount) {
-        // Fetch and decode only the vertices in this meshlet.
-        uint4 v132 = stream3.Load4(0u);
-        float4 v141 = stream3.Load<float4>(96u);
-        float4 v147 = stream3.Load<float4>(112u);
-        uint v148 = asuint(v141.w);
-        uint v157 = (tid << 1u) + ((((((v119.x << 2u) & 0x10000u) | (v119.y & 65535u)) << 1u) + v127) + (v114.y << 2u));
-        uint v161 = data0.Load(min(((0x7ffffffcu & v157) + v113), 0x7fffffc0u));
-        uint vertexIndex = (1u == ((v157 >> 1u) & 1u)) ? (v161 >> 16u) : (65535u & v161);
-        uint2 v174 = stream3.Load2(streamAddress(v132.x, vertexIndex));
-        float v185 = mad((float(v174.y >> 16u)), v147.z, v141.z);
-        float v187 = mad((float(v174.x >> 8u)), v147.x, v141.x);
-        float v188 = mad((float((v174.x & 255u) | ((v174.y << 8u) & 0xffff00u))), v147.y, v141.y);
-        float v196, v197, v198;
-        if (v148 == 0u) {
-            v196 = v187;
-            v197 = v188;
-            v198 = v185;
-        } else {
-            bool v190 = v148 == 1u;
-            v196 = (v190 ? v187 : v185);
-            v197 = (v190 ? v185 : v188);
-            v198 = (v190 ? v188 : v187);
-        }
-        uint v203 = streamAddress(v132.y, vertexIndex);
-        float v244, v245, v246, v247;
-        if ((v132.y & 15u) != 6u) {
-            float4 v238 = stream3.Load<float4>(v203);
-            v244 = v238.x;
-            v245 = v238.y;
-            v246 = v238.z;
-            v247 = v238.w;
-        } else {
-            uint v207 = stream3.Load(v203);
-            v244 = (unorm8(v207 & 255u));
-            v245 = (unorm8((v207 >> 8u) & 255u));
-            v246 = (unorm8((v207 >> 16u) & 255u));
-            v247 = (unorm8(v207 >> 24u));
-        }
-        uint v252 = streamAddress(v132.w, vertexIndex);
-        float v298, v299;
-        if ((v132.w & 15u) != 2u) {
-            uint v260 = stream3.Load(v252);
-            float v296 = v147.w * (unpackSigned(asuint(asint(v260 & 0xffff0000u) >> 16u)));
-            v298 = (v147.w * (unpackSigned(asuint(asint(v260 << 16u) >> 16))));
-            v299 = v296;
-        } else {
-            float2 v256 = stream3.Load<float2>(v252);
-            v298 = v256.x;
-            v299 = v256.y;
-        }
-        uint v300 = stream3.Load(16u);
-        uint v307 = streamAddress(v300, vertexIndex);
-        uint v354;
-        float v355;
-        if ((v300 & 15u) != 2u) {
-            uint v315 = stream3.Load(v307);
-            uint v351 = asuint(v147.w * (unpackSigned(asuint(asint(v315 << 16u) >> 16))));
-            float v352 = v147.w * (unpackSigned(asuint(asint(v315 & 0xffff0000u) >> 16u)));
-            v354 = v351;
-            v355 = v352;
-        } else {
-            float2 v310 = stream3.Load<float2>(v307);
-            v354 = asuint(v310.x);
-            v355 = v310.y;
-        }
-        uint v356 = stream3.Load(56u);
-        uint v363 = streamAddress(v356, vertexIndex);
-        uint v410;
-        float v411;
-        if ((v356 & 15u) != 2u) {
-            uint v371 = stream3.Load(v363);
-            uint v407 = asuint(v147.w * (unpackSigned(asuint(asint(v371 << 16u) >> 16))));
-            float v408 = v147.w * (unpackSigned(asuint(asint(v371 & 0xffff0000u) >> 16u)));
-            v410 = v407;
-            v411 = v408;
-        } else {
-            float2 v366 = stream3.Load<float2>(v363);
-            v410 = asuint(v366.x);
-            v411 = v366.y;
-        }
-        uint v417 = stream3.Load(streamAddress(v132.z, vertexIndex));
-        float v555, v556, v557, v558, v559, v560;
-        if (0 > asint(v417)) {
-            float v488 = mad(0.0019550342f, (float(1023u & v417)), -1.0f);
-            float v489 = mad(0.0019550342f, (float((v417 >> 10u) & 1023u)), -1.0f);
-            float v490 = mad((float((v417 >> 20u) & 1023u)), 0.0061419215f, -3.1415927f);
-            float v494 = 0.15915494f * v490;
-            float v496 = (1.0f - abs(v488)) - abs(v489);
-            uint v499 = asuint(saturate(-v496));
-            uint v500 = v499 ^ 0x80000000u;
-            float v504 = (asfloat((0.0f <= v489) ? v500 : v499)) + v489;
-            float v508 = (asfloat((0.0f <= v488) ? v500 : v499)) + v488;
-            float v511 = rsqrt(mad(v496, v496, (mad(v508, v508, (v504 * v504)))));
-            precise float v512 = v511 * v496;
-            float v514 = (v496 == 0.0f) ? 0.0f : v512;
-            float v516 = (0.0f <= v514) ? 1.0f : -1.0f;
-            precise float v519 = v504 * v511;
-            float v521 = (v504 == 0.0f) ? 0.0f : v519;
-            precise float v522 = 1.0f / mad(v511, v496, v516);
-            float v524 = mad(v490, 0.15915494f, (-trunc(v494)));
-            precise float v525 = v508 * v511;
-            float v527 = (v508 == 0.0f) ? 0.0f : v525;
-            float v530 = (v524 - round(v524)) * 6.2831855f;
-            float v531 = sin(v530);
-            float v532 = v516 * v527;
-            precise float v533 = v521 * v522;
-            float v535 = (v521 == 0.0f) ? 0.0f : v533;
-            precise float v536 = v522 * v527;
-            float v539 = cos(v530);
-            float v540 = v535 * v527;
-            float v549 = mad((mad(((v527 == 0.0f) ? 0.0f : v536), v532, -1.0f)), v539, (-(v540 * v531)));
-            v555 = (mad(v532, v539, (-(v521 * v531))));
-            v556 = v514;
-            v557 = v549;
-            v558 = (mad((v516 * v540), v539, (-(mad(v535, v521, -v516) * v531))));
-            v559 = v521;
-            v560 = v527;
-        } else {
-            float v428 = mad(0.007843138f, (float(v417 & 255u)), -1.0f);
-            float v430 = mad(0.007843138f, (float((v417 >> 8u) & 255u)), -1.0f);
-            float v431 = mad(0.015748031f, (float((v417 >> 16u) & 127u)), -1.0f);
-            float v434 = mad(0.015748031f, (float((v417 >> 23u) & 127u)), -1.0f);
-            float v439 = (1.0f - abs(v428)) - abs(v430);
-            float v441 = (1.0f - abs(v431)) - abs(v434);
-            uint v444 = asuint(saturate(-v439));
-            uint v447 = asuint(saturate(-v441));
-            uint v448 = v444 ^ 0x80000000u;
-            float v452 = (asfloat((0.0f <= v430) ? v448 : v444)) + v430;
-            uint v453 = v447 ^ 0x80000000u;
-            float v457 = (asfloat((0.0f <= v434) ? v453 : v447)) + v434;
-            float v461 = (asfloat((0.0f <= v428) ? v448 : v444)) + v428;
-            float v465 = (asfloat((0.0f <= v431) ? v453 : v447)) + v431;
-            float v471 = max((mad(v439, v439, (mad(v461, v461, (v452 * v452))))), 1.1754944e-38f);
-            float v472 = rsqrt(v471);
-            float v473 = max((mad(v441, v441, (mad(v465, v465, (v457 * v457))))), 1.1754944e-38f);
-            float v474 = rsqrt(v473);
-            v555 = (v474 * v441);
-            v556 = (v472 * v439);
-            v557 = (v465 * v474);
-            v558 = (v457 * v474);
-            v559 = (v452 * v472);
-            v560 = (v461 * v472);
-        }
-        uint v561 = v74.x & 65535u;
-        uint v562 = v74.y >> 16u;
-        Texture1D<float4> v566 = ResourceDescriptorHeap[textureSlot(v39)];
-        uint4 v567 = dimensions(v566);
-        uint v569 = v567.x - 1u;
-        uint v570 = (v569 >> 2u) & 16383u;
-        uint v572 = (v417 >> 30u) & 1u;
-        float v574 = mad(v556, v556, (mad(v560, v560, (v559 * v559))));
-        uint2 v576 = descriptors.Load2(v42 + 16u);
-        ByteAddressBuffer v584 = ResourceDescriptorHeap[buf(v576.x).slot];
-        uint v587 = buf(v576.x).base;
-        float4 v588 = v584.Load<float4>(v587);
-        float4 v594 = v584.Load<float4>(16u + v587);
-        float4 v600 = v584.Load<float4>(32u + v587);
-        float4 v606 = v584.Load<float4>(48u + v587);
-        float4 v612 = v584.Load<float4>(64u + v587);
-        float4 v618 = v584.Load<float4>(80u + v587);
-        float4 v624 = v584.Load<float4>(96u + v587);
-        float4 v630 = v584.Load<float4>(112u + v587);
-        uint v637 = descriptors.Load((v8.z >> 5u) << 2u);
-        bool v639 = asint(v637) < 0;
-        uint v643 = v639 ? (v637 << 4u) : 0u;
-        ByteAddressBuffer v646 = ResourceDescriptorHeap[buf(v637).slot];
-        float3 v647 = v646.Load<float3>(v643);
-        float v654 = mad(v588.z, v588.z, (mad(v588.y, v588.y, (v588.x * v588.x))));
-        float v655 = mad(v555, v600.z, (mad(v594.z, v558, (v588.z * v557))));
-        uint v658 = descriptors.Load(v20 + 292u);
-        ByteAddressBuffer v666 = ResourceDescriptorHeap[buf(v658).slot];
-        uint v671 = min(((v561 << 3u) + (buf(v658).base)), 0x7fffffc0u);
-        float v672 = v666.Load<float>(v671);
-        bool v675 = 0.1f > v574;
-        float v679 = v675 ? 0.0f : v560;
-        float v680 = v675 ? 0.0f : v559;
-        float v681 = v675 ? 1.0f : v556;
-        float v693 = mad(v600.y, v681, (mad(v594.y, v680, (v588.y * v679))));
-        float v694 = mad(v600.x, v681, (mad(v594.x, v680, (v588.x * v679))));
-        float v695 = mad(v600.z, v681, (mad(v594.z, v680, (v588.z * v679))));
-        uint v696 = ((v569 & 3u) | (v570 << 2u)) + 1u;
-        uint v697 = uint(float(asint(uint((v672 < 0.0f) ? v647.x : v672))));
-        uint v700 = v696 & 7u;
-        float v702 = mad(v555, v600.y, (mad(v594.y, v558, (v588.y * v557))));
-        precise float v703 = v588.x * v198;
-        uint v704 = uint(mad(255.0f, v246, 0.5f));
-        float v707 = max((mad(v695, v695, (mad(v694, v694, (v693 * v693))))), 1.1754944e-38f);
-        float v708 = rsqrt(v707);
-        float v714 = mad(v555, v600.x, (mad(v594.x, v558, (v588.x * v557))));
-        uint v715 = v696 >> (8u - v700);
-        precise float v716 = v588.z * v198;
-        precise float v723 = v606.z + (mad(v600.z, v196, mad(v594.z, v197, v716)));
-        float4 v725 = v566.Load(int2(((((v697 >= v715) ? (0xffffffffu + v715) : v697) * (256u >> v700)) + v704), 0u));
-        precise float v730 = v606.x + (mad(v600.x, v196, mad(v594.x, v197, v703)));
-        precise float v731 = v588.y * v198;
-        precise float v734 = v606.y + (mad(v600.y, v196, mad(v594.y, v197, v731)));
-        precise float v735 = v588.w * v198;
-        precise float v738 = v606.w + (mad(v600.w, v196, mad(v594.w, v197, v735)));
-        bool v740 = asint(v576.y) < 0;
-        uint v744 = v740 ? (v576.y << 4u) : 0u;
-        ByteAddressBuffer v747 = ResourceDescriptorHeap[buf(v576.y).slot];
-        float4 v749 = v747.Load<float4>(v744 + 352u);
-        float4 v755 = v747.Load<float4>(v744 + 368u);
-        float4 v761 = v747.Load<float4>(v744 + 384u);
-        float4 v767 = v747.Load<float4>(v744 + 400u);
-        precise float v772 = v749.x * v730;
-        precise float v773 = v749.y * v730;
-        precise float v774 = v749.z * v730;
-        precise float v775 = v749.w * v730;
-        float v784 = mad(v767.x, v738, (mad(v761.x, v723, mad(v755.x, v734, v772))));
-        float v785 = mad(v767.y, v738, (mad(v761.y, v723, mad(v755.y, v734, v773))));
-        float v786 = mad(v767.z, v738, (mad(v761.z, v723, mad(v755.z, v734, v774))));
-        float v787 = mad(v767.w, v738, (mad(v761.w, v723, mad(v755.w, v734, v775))));
-        float4 v790 = v747.Load<float4>(v744 + 416u);
-        float4 v796 = v747.Load<float4>(v744 + 432u);
-        float4 v802 = v747.Load<float4>(v744 + 448u);
-        float4 v808 = v747.Load<float4>(v744 + 464u);
-        float v815 = v630.x + (mad(v624.x, v196, mad(v618.x, v197, (v612.x * v198))));
-        float v819 = v630.y + (mad(v624.y, v196, (mad(v618.y, v197, (v612.y * v198)))));
-        float v829 = v630.z + (mad(v624.z, v196, (mad(v618.z, v197, (v612.z * v198)))));
-        float v833 = v630.w + (mad(v624.w, v196, (mad(v618.w, v197, (v612.w * v198)))));
-        bool identityUV = v647.z < 0.0f;
-        float v839 = mad(v808.y, v833, (mad(v802.y, v829, (mad(v796.y, v819, (v790.y * v815))))));
-        float v842 = mad(v833, v808.x, (mad(v802.x, v829, (mad(v796.x, v819, (v790.x * v815))))));
-        float v843 = mad(v808.z, v833, (mad(v802.z, v829, (mad(v796.z, v819, (v790.z * v815))))));
-        float v844 = mad(v808.w, v833, (mad(v802.w, v829, (mad(v796.w, v819, (v790.w * v815))))));
-        float v845 = v708 * v694;
-        float v846 = v708 * v693;
-        float v847 = v708 * v695;
-
-        // Both pairs of texture coordinates use the same two affine rows.
-        // Keep the identity rows when no transform was selected.
-        float3 rowU = float3(1, 0, 0);
-        float3 rowV = float3(0, 1, 0);
-        if (!identityUV) {
-            Buf table = buf(descriptors.Load(v20 + 192u));
-            ByteAddressBuffer rows = ResourceDescriptorHeap[table.slot];
-            uint offset = v562 * 96u + uint(v647.z) * 12u;
-            rowU = asfloat(readRow(strides, rows, table.slot, table.base, offset));
-            rowV = asfloat(readRow(strides, rows, table.slot, table.base, offset + 48u));
-        }
-        float2 primary = float2(mad(rowU.x, v298, mad(rowU.y, v299, rowU.z)),
-                                mad(rowV.x, v298, mad(rowV.y, v299, rowV.z)));
-        float2 secondary = float2(asfloat(v354), v355);
-        if (v646.Load<float>(v643 + 96u) != 0.0f) {
-            secondary = float2(mad(rowU.x, secondary.x, mad(rowU.y, secondary.y, rowU.z)),
-                               mad(rowV.x, secondary.x, mad(rowV.y, secondary.y, rowV.z)));
-        }
-
-        uint v1022 = f32tof16(v655);
-        float v1023 = sqrt(v654);
-        uint v1024 = f32tof16(v702);
-        uint v1025 = f32tof16(v714);
-        uint v1026 = (1u == v572) ? 48128u : 15360u;
-        uint v1028 = f32tof16(v845);
-        uint v1029 = f32tof16(v846);
-        uint v1030 = f32tof16(v847);
-        uint v1033 = descriptors.Load(v42 + 12u);
-        ByteAddressBuffer v1041 = ResourceDescriptorHeap[buf(v1033).slot];
-        float2 v1046 = v1041.Load<float2>(68u + (buf(v1033).base));
-        float v1049 = v1046.x * (v842 * 0.5f);
-        float v1050 = v1046.y * (-0.5f * v839);
-
-        // Retain full position precision and the original half-rounded attributes.
-        verts[tid].pos.x = v784;
-        verts[tid].pos.y = v785;
-        verts[tid].pos.z = v786;
-        verts[tid].pos.w = v787;
-        verts[tid].color0.x = v244;
-        verts[tid].color0.y = v245;
-        verts[tid].color0.z = v246;
-        verts[tid].color0.w = v247;
-        verts[tid].color1.x = v725.x;
-        verts[tid].color1.y = v725.y;
-        verts[tid].color1.z = v725.z;
-        verts[tid].color1.w = v725.w;
-        verts[tid].t0 = float4(primary, secondary);
-        verts[tid].t7.x = asfloat(v410);
-        verts[tid].t7.y = v411;
-        verts[tid].t3.x = v730;
-        verts[tid].t3.y = v734;
-        verts[tid].t3.z = v723;
-        verts[tid].t9.x = v1023;
-        verts[tid].t10.x = v1049;
-        verts[tid].t10.y = v1050;
-        verts[tid].t10.z = v843;
-        verts[tid].t10.w = v844;
-        verts[tid].t1.x = f16tof32(v1028);
-        verts[tid].t1.y = f16tof32(v1029);
-        verts[tid].t1.z = f16tof32(v1030);
-        verts[tid].t4.x = f16tof32(v1025);
-        verts[tid].t4.y = f16tof32(v1024);
-        verts[tid].t4.z = f16tof32(v1022);
-        verts[tid].t4.w = f16tof32(v1026);
+    // Normal and tangent: two octahedra, or one with a turn around it.
+    float3 normal, tangent;
+    [branch] if ((int)frame < 0) {
+        const float x = mad(0.0019550342f, (float)(frame & 1023u), -1.0f);
+        const float y = mad(0.0019550342f, (float)((frame >> 10) & 1023u), -1.0f);
+        const float turn = mad((float)((frame >> 20) & 1023u), 0.0061419215f, -3.1415927f);
+        const float w = (1.0f - abs(x)) - abs(y);
+        const float2 f = folds(float2(x, y), w);
+        const float r = rsqrt(mad(w, w, mad(f.x, f.x, f.y * f.y)));
+        normal = float3(timesOrZero(f.x, r), timesOrZero(f.y, r), timesOrZero(w, r));
+        const float side = 0.0f <= normal.z ? 1.0f : -1.0f;
+        const float inverse = 1.0f / mad(r, w, side);
+        const float cycles = mad(turn, 0.15915494f, -trunc(0.15915494f * turn));
+        float s, c;
+        sincos((cycles - round(cycles)) * 6.2831855f, s, c);
+        const float sx = side * normal.x;
+        const float ay = timesOrZero(normal.y, inverse), ax = timesOrZero(normal.x, inverse), xy = ay * normal.x;
+        tangent.x = mad(mad(ax, sx, -1.0f), c, -(xy * s));
+        tangent.y = mad(side * xy, c, -(mad(ay, normal.y, -side) * s));
+        tangent.z = mad(sx, c, -(normal.y * s));
+    } else {
+        const float2 a = mad(0.007843138f, float2(frame & 255u, (frame >> 8) & 255u), -1.0f);
+        const float2 b = mad(0.015748031f, float2((frame >> 16) & 127u, (frame >> 23) & 127u), -1.0f);
+        const float az = (1.0f - abs(a.x)) - abs(a.y), bz = (1.0f - abs(b.x)) - abs(b.y);
+        const float2 af = folds(a, az), bf = folds(b, bz);
+        const float ar = rsqrt(max(mad(az, az, mad(af.x, af.x, af.y * af.y)), TINY));
+        const float br = rsqrt(max(mad(bz, bz, mad(bf.x, bf.x, bf.y * bf.y)), TINY));
+        normal = float3(af.x * ar, af.y * ar, ar * az);
+        tangent = float3(bf.x * br, bf.y * br, br * bz);
     }
+
+    const float4 world = plus(m3, mad(m2, local.z, mad(m1, local.y, times(m0, local.x))));
+    v.pos = mad(now3, world.w, mad(now2, world.z, mad(now1, world.y, times(now0, world.x))));
+    v.t3 = world.xyz;
+    const float4 before = q3 + mad(q2, local.z, mad(q1, local.y, q0 * local.x));
+    const float4 was = mad(ago3, before.w, mad(ago2, before.z, mad(ago1, before.y, ago0 * before.x)));
+    v.t10 = float4(picture.x * (was.x * 0.5f), picture.y * (-0.5f * was.y), was.zw);
+
+    // Values the title has in half precision are rounded to it.
+    const float3 n = 0.1f > mad(normal.z, normal.z, mad(normal.x, normal.x, normal.y * normal.y)) ? float3(0, 0, 1) : normal;
+    const float3 turned = mad(m2.xyz, n.z, mad(m1.xyz, n.y, m0.xyz * n.x));
+    v.t1 = f16tof32(f32tof16(rsqrt(max(mad(turned.z, turned.z, mad(turned.x, turned.x, turned.y * turned.y)), TINY)) * turned));
+    v.t4.xyz = f16tof32(f32tof16(mad(tangent.z, m2.xyz, mad(m1.xyz, tangent.y, m0.xyz * tangent.x))));
+    v.t4.w = ((frame >> 30) & 1u) ? -1.0f : 1.0f;
+    v.t9 = sqrt(mad(m0.z, m0.z, mad(m0.y, m0.y, m0.x * m0.x)));
+
+    v.t0.xy = float2(mad(rowU.x, uv.x, mad(rowU.y, uv.y, rowU.z)), mad(rowV.x, uv.x, mad(rowV.y, uv.y, rowV.z)));
+    v.t0.zw = secondToo != 0.0f ? float2(mad(rowU.x, uv4.x, mad(rowU.y, uv4.y, rowU.z)), mad(rowV.x, uv4.x, mad(rowV.y, uv4.y, rowV.z))) : uv4;
+    verts[tid] = v;
 }

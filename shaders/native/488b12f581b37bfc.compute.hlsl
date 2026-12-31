@@ -3,6 +3,12 @@
 // One 8x8 tile per group. Both waves share the same one-pixel border.
 // The two low bits of user dword 6 hold the bias of t128 in dwords.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 488b12f581b37bfc.compute.dxil shaders/native/488b12f581b37bfc.compute.hlsl
+
+// Rebuild with -D OVERLAP_HISTORY_READS=0 for the original serial loop.
+#ifndef OVERLAP_HISTORY_READS
+#define OVERLAP_HISTORY_READS 1
+#endif
+
 cbuffer UserData : register(b0) { uint4 ud[2]; };
 cbuffer Parameters : register(b128, space1)
 {
@@ -98,6 +104,38 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     float offset = proj.y + 1.0f;
     precise float current = legacyMul(proj.x, rcp(offset - nearest));
 
+#if OVERLAP_HISTORY_READS
+    // Start the four independent mask reads before waiting on any depth.
+    // An exact row, column or texel center still skips zero-weight corners.
+    float4 weights = float4(1 - f.x, f.x, 1 - f.x, f.x) * float4(1 - f.y, 1 - f.y, f.y, f.y);
+    bool4 testDepth;
+    [unroll]
+    for (uint j = 0; j < 4; ++j)
+    {
+        int2 p = start + int2(j & 1, j >> 1);
+        [branch] if (weights[j] != 0)
+            testDepth[j] = (previousMask.Load(int3(p, 0)).x & mask) != 0;
+        else
+            testDepth[j] = false;
+    }
+
+    // A disjoint mask rejects the full weight without reading history depth.
+    float4 contributions = weights;
+    [unroll]
+    for (uint k = 0; k < 4; ++k)
+    {
+        [branch] if (testDepth[k])
+        {
+            int2 p = start + int2(k & 1, k >> 1);
+            float z = previousDepth.Load(int3(p, 0)).x;
+            float difference = saturate(mad(-proj.x, rcp(offset - z), current));
+            contributions[k] = select(rejection.y < difference, weights[k], 0.0f);
+        }
+    }
+    // Preserve row order even when DXC unrolls the four taps.
+    precise float rejected = contributions.x + contributions.y + contributions.z + contributions.w;
+    precise float total = weights.x + weights.y + weights.z + weights.w;
+#else
     // Keep the loop to stop DXC from reassociating the sum of four weights.
     // Row first for bilinear accumulation. A disjoint mask rejects the tap
     // without reading depth. Keep the reciprocal normalization at the end.
@@ -129,6 +167,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         rejected += contribution;
         total += weight;
     }
+#endif
     maskTarget[pixel] = asfloat(mask).xxxx;
     // At least one bilinear weight is >= 1/4, so the reciprocal is finite.
     rejectionTarget[pixel] = (rejected * rcp(total)).xxxx;

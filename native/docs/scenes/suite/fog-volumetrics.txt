@@ -1,0 +1,52 @@
+# Fog & Low Sun: a slow flythrough in volumetric fog: low-angle sun shadows and foliage cutouts.
+# fog is one of the title's base weather types.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark fog-volumetrics
+wanted 0
+empty on
+player hide
+
+go fog-east 1750.96 -273.80 3.01 -
+invincible on
+clock 16:30
+weather fog
+camera 1750.96 -273.80 5.51 -2 46.4 50
+ready 120
+wait 5
+freeze on
+wait 1
+shot fog-east-a
+wait 1
+shot fog-east-b
+wait 1
+shot fog-east-c
+freeze off
+clock 16:30
+ready 30
+wait 1
+glide 1610.61 -140.32 5.20 -2 46.4 50
+measure fog-east-glide 24
+
+go fog-bend 1610.61 -140.32 3.50 -
+invincible on
+clock 16:30
+weather fog
+camera 1610.61 -140.32 5.20 -2 58.8 50
+ready 30
+wait 2
+shot fog-bend-a
+wait 1
+glide 1531.71 -92.63 4.60 -2 58.8 50
+measure fog-bend-glide 24
+
+go fog-north 1531.71 -92.63 2.10 -
+invincible on
+clock 16:30
+weather fog
+camera 1531.71 -92.63 4.60 -2 351.6 50
+ready 30
+wait 2
+shot fog-north-a
+wait 1
+glide 1544.29 -7.22 4.50 -2 351.6 50
+measure fog-north-glide 24

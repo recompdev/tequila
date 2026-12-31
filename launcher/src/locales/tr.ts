@@ -936,6 +936,7 @@ export default {
   "Finish setup on the Play page first": "Önce Oyna sayfasında kurulumu tamamlayın",
   "Fire / Attack": "Ateş et / Saldır",
   "First-person FOV": "Birinci şahıs görüş açısı",
+  "Third-person FOV": "Üçüncü şahıs görüş açısı",
   "Base horizontal field of view at 16:9. Zoom still works.": "16:9 için temel yatay görüş açısı. Yakınlaştırma çalışmaya devam eder.",
   "First-person view": "Birinci şahıs görünümü",
   "First-time setup": "İlk kurulum",

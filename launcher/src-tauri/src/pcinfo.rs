@@ -38,9 +38,9 @@ fn bar1(text: &str) -> Option<u64> {
     line.split_once(':')?.1.split_whitespace().next()?.parse().ok()
 }
 
-/// With it the window is as large as the memory; without it, 256 MiB.
-fn is_rebar(bar1_mib: u64, vram_mib: Option<u64>) -> bool {
-    vram_mib.map_or(bar1_mib > 256, |vram| bar1_mib > 256 && bar1_mib + 1024 >= vram)
+/// Without Resizable BAR the window is 256 MiB; with it, larger (usually full VRAM, or a larger partial BAR such as 8 GiB on a 16 GiB-modded card).
+fn is_rebar(bar1_mib: u64) -> bool {
+    bar1_mib > 256
 }
 
 #[cfg(windows)]
@@ -127,7 +127,7 @@ pub fn look(hardware: &Hardware, cache: &Path) -> Pc {
         driver: facts.nvidia_driver.map(|(major, minor)| format!("{major}.{minor:02}")),
         driver_raw: facts.driver_raw,
         vram_mib,
-        rebar: bar1_mib.map(|bar1| is_rebar(bar1, vram_mib)).or_else(system::upload_heaps),
+        rebar: bar1_mib.map(is_rebar).or_else(system::upload_heaps),
         bar1_mib,
         windows: hardware.os.clone(),
         windows_build: hardware.os.rsplit('.').next().and_then(|build| build.trim().parse().ok()),
@@ -219,8 +219,8 @@ mod tests {
         let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
         assert_eq!(bar1(text), Some(8192));
         assert_eq!(bar1("nothing"), None);
-        assert!(is_rebar(8192, Some(7956)) && is_rebar(16384, Some(15900)));
-        assert!(!is_rebar(256, Some(7956)) && !is_rebar(256, None));
+        assert!(is_rebar(8192) && is_rebar(16384));
+        assert!(!is_rebar(256) && !is_rebar(0));
     }
 
     #[test]

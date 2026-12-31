@@ -224,6 +224,7 @@ fn experimental_asked() -> bool {
 static EXPERIMENTAL: AtomicBool = AtomicBool::new(false);
 static Q3_READY: AtomicBool = AtomicBool::new(false);
 static UPSCALE_OK: AtomicBool = AtomicBool::new(false);
+static ULTRA_ATLAS: AtomicBool = AtomicBool::new(false);
 
 /// Whether experimental ray tracing (Q2+) is active. (For the settings.)
 #[allow(dead_code)]
@@ -435,6 +436,30 @@ unsafe fn write_q2_row(base: usize, atlas_32: bool) {
     }
 }
 
+/// `LARP_RT_GI_ULTRA=1` unlocks GI Ultra; read as the settings clamp reads it.
+fn parse_gi_ultra(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Narrows the Ultra row's probe atlas from retail 32 to 16, which keeps interior mirrors
+/// intact. Only GI Ultra reads this row. Any other value is left alone.
+unsafe fn narrow_q3_atlas(base: usize, atlas_32: bool) {
+    unsafe {
+        if !atlas_32 && read::<i32>(base, Q3 + PROBE_ATLAS) == 32 {
+            write(base, Q3 + PROBE_ATLAS, 16i32);
+        }
+    }
+}
+
+/// Keeps the narrow atlas for GI Ultra without experimental RT. SR reset applies it again.
+/// `q3_check_follows`: experimental RT still has to see retail's 32, so leave the write to later.
+unsafe fn arm_ultra_atlas(base: usize, gi_ultra: bool, q3_check_follows: bool, atlas_32: bool) {
+    ULTRA_ATLAS.store(gi_ultra, Relaxed);
+    if gi_ultra && !q3_check_follows {
+        unsafe { narrow_q3_atlas(base, atlas_32) };
+    }
+}
+
 // The fallback thread can change reflection passes as RR comes and goes.
 // Only the title's Screen Probes reset should commit live probe spacing.
 unsafe fn write_q3_caps(base: usize) {
@@ -470,6 +495,8 @@ unsafe fn before_sr_reset(base: usize) {
         guard_q3(base);
         if Q3_READY.load(Relaxed) {
             write_q3_row(base);
+        } else if ULTRA_ATLAS.load(Relaxed) {
+            narrow_q3_atlas(base, probe_atlas_32_enabled());
         }
         sync_upscale(base);
     }
@@ -595,6 +622,9 @@ pub(super) fn install(base: usize) {
         tracing::warn!("RT Ultra: LARP_RR_DENOISER does nothing in this version");
     }
     let q2plus = experimental_asked();
+    let gi_ultra = parse_gi_ultra(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref());
+    // SAFETY: the title's table, before it runs.
+    unsafe { arm_ultra_atlas(base, gi_ultra, q2plus && reset.is_ok(), probe_atlas_32_enabled()) };
     if m == 0 && !q2plus {
         tracing::info!(guarded, "RT Ultra: always-on Q3 guards active; experimental RT and live denoiser preset off");
         return;
@@ -1019,6 +1049,28 @@ mod tests {
         assert!(spacing_strike(true, &strikes, &said));
         for _ in 0..3 * SPACING_STRIKES {
             assert!(!spacing_strike(true, &strikes, &said));
+        }
+    }
+
+    #[test]
+    fn gi_ultra_gets_the_narrow_atlas_without_experimental_rt() {
+        let mut rows = vec![0u32; (Q3 + 0x100 - Q2) / 4];
+        let base = rows.as_mut_ptr() as usize - Q2;
+        let gi_ultra = parse_gi_ultra(Some("1"));
+        let experimental = experimental_for(Some("0"), None);
+        assert!(gi_ultra && !experimental);
+        unsafe {
+            write(base, Q2 + 0x40, 24i32);
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, Q3_CAPS[0], 16i32);
+            arm_ultra_atlas(base, parse_gi_ultra(None), experimental, false);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            arm_ultra_atlas(base, gi_ultra, experimental, true);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            arm_ultra_atlas(base, gi_ultra, experimental, false);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 16);
+            assert_eq!(read::<i32>(base, Q2 + 0x40), 24);
+            assert_eq!(read::<i32>(base, Q3_CAPS[0]), 16);
         }
     }
 

@@ -6,7 +6,7 @@
 //! programs reads, and the driver keeps room for what this one does not.
 //!
 //! This edits the finished containers: the stores of such outputs go, the outputs behind them get their new numbers, and the tables that describe
-//! the interface follow. Every other instruction stays as it is, and so does a pair with anything in it that is not known here. (The classic
+//! the interface follow. On translated meshes, shader_opt then drops unused arithmetic. Unknown layouts keep the old trim. (The classic
 //! version has the same in `larp-gpu/src/pipeline/meshtrim.rs`, where it is off by itself.)
 
 use std::borrow::Cow;
@@ -17,6 +17,12 @@ use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::fast::Map;
+
+mod shader_opt;
+
+/// (It changes finished programs as this does.)
+#[path = "untraced_rays_opt.rs"]
+pub(super) mod untraced_rays_opt;
 
 /// Pairs that hold fewer groups at a time than this take part. `LARP_MESH_TRIM`: those below [`ENOUGH`] unset or with `1`, none with `0`, every
 /// pair that gets more of them with `all`. NVIDIA only: [`groups`] was measured there.
@@ -160,16 +166,29 @@ fn room_of(mesh: &[u8], pixel: &[u8]) -> Option<u32> {
     Some(holds(&mut read.iter().map(|r| r.1)))
 }
 
-/// Whether a pair has so little room that its packed form is worth a look. `LARP_MESH_PACK` has the values of `LARP_MESH_TRIM` ([`below`]).
+fn wanted_pack(switch: &str) -> u32 {
+    let nvidia = super::card::get().is_none_or(|c| c.vendor == 0x10de);
+    if nvidia { asked_pack(&std::env::var(switch).unwrap_or_default()) } else { 0 }
+}
+
+fn asked_pack(value: &str) -> u32 {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => ENOUGH,
+        "all" => u32::MAX,
+        _ => 0,
+    }
+}
+
+/// Whether a pair has so little room that its packed form is worth a look. `LARP_MESH_PACK` is off by default (`1`/`on`/`true` enables below [`ENOUGH`], `all` enables every pair).
 pub(super) fn packs(mesh: &[u8], pixel: &[u8]) -> bool {
     static BELOW: OnceLock<u32> = OnceLock::new();
-    let below = *BELOW.get_or_init(|| wanted("LARP_MESH_PACK"));
+    let below = *BELOW.get_or_init(|| wanted_pack("LARP_MESH_PACK"));
     below != 0 && !says_vertices() && room(mesh, pixel).is_some_and(|room| room < below)
 }
 
 /// Part of the name of what the driver made of such a pair: another number when something here changes what comes out.
 pub(super) fn version() -> &'static [u8] {
-    if says_vertices() { b"as many primitives as vertices 1" } else { b"without what nothing reads 1" }
+    if says_vertices() { b"as many primitives as vertices 1" } else { shader_opt::version(shader_opt::enabled()) }
 }
 
 /// Whether such a pair takes part, from what the two say of themselves.
@@ -240,7 +259,7 @@ fn vertices_said(mesh: &[u8]) -> Option<Vec<u8>> {
     }
     let counts = functions.iter().find(|(_, name)| name.starts_with("dx.op.setMeshOutputCounts")).map(|(&value, _)| value).filter(|&v| v < values)?;
     // (The one call of three operands whose function lies as far back as this one from a value that can be: its opcode tells it from others.)
-    for &(item, next) in &program.calls {
+    for &Call { item, next, .. } in &program.calls {
         let r = module.record(item);
         if next.checked_sub(r[4]) == Some(counts) {
             let mut call = r.to_vec();
@@ -483,21 +502,48 @@ impl Row<'_> {
 struct Bits<'a> {
     data: &'a [u8],
     at: usize,
+    fast: bool,
 }
 
 impl Bits<'_> {
     /// `width` is 32 at most.
+    #[inline(always)]
     fn fixed(&mut self, width: u32) -> Option<u64> {
         let data = self.data.get(self.at / 8..)?;
-        let mut bytes = [0; 8];
-        let n = data.len().min(8);
-        bytes[..n].copy_from_slice(&data[..n]);
+        let bytes = if self.fast && let Some(full) = data.first_chunk::<8>() {
+            *full
+        } else {
+            let mut tail = [0; 8];
+            let n = data.len().min(8);
+            tail[..n].copy_from_slice(&data[..n]);
+            tail
+        };
         let value = u64::from_le_bytes(bytes) >> (self.at % 8) & ((1 << width) - 1);
         self.at += width as usize;
         (self.at <= self.data.len() * 8).then_some(value)
     }
 
+    #[inline(always)]
     fn vbr(&mut self, width: u32) -> Option<u64> {
+        // Plain LLVM records use groups of five bits and a continuation bit.
+        // Read the common short distances together, leaving long values and
+        // the end of a block to the checked reader below.
+        if self.fast && width == 6 && let Some(bytes) = self.data.get(self.at / 8..)?.first_chunk() {
+            let bits = u32::from_le_bytes(*bytes) >> (self.at % 8);
+            if bits & 32 == 0 {
+                self.at += 6;
+                return Some(u64::from(bits & 31));
+            }
+            let two = bits & 31 | (bits >> 1) & (31 << 5);
+            if bits & (32 << 6) == 0 {
+                self.at += 12;
+                return Some(u64::from(two));
+            }
+            if bits & (32 << 12) == 0 {
+                self.at += 18;
+                return Some(u64::from(two | (bits >> 2) & (31 << 10)));
+            }
+        }
         let more = 1 << width.checked_sub(1)?;
         let (mut value, mut shift) = (0, 0);
         loop {
@@ -615,7 +661,7 @@ impl Out {
     }
 
     fn copy(&mut self, data: &[u8], bits: &Range<usize>) {
-        let mut from = Bits { data, at: bits.start };
+        let mut from = Bits { data, at: bits.start, fast: shader_opt::enabled() };
         while from.at < bits.end {
             let width = (bits.end - from.at).min(32) as u32;
             self.fixed(from.fixed(width).unwrap_or_default(), width);
@@ -679,7 +725,7 @@ impl<'a> Module<'a> {
             end: usize,
             abbreviations: Vec<Vec<Op>>,
         }
-        let mut bits = Bits { data, at: 0 };
+        let mut bits = Bits { data, at: 0, fast: shader_opt::enabled() };
         if bits.fixed(32)? != 0xdec0_4342 {
             return None;
         }
@@ -755,10 +801,20 @@ impl<'a> Module<'a> {
     }
 
     fn with(&self, edits: &Edits) -> Option<Vec<u8>> {
+        self.write(edits, None)
+    }
+
+    fn write(&self, edits: &Edits, body: Option<&shader_opt::Body>) -> Option<Vec<u8>> {
         let mut out = Out { bytes: Vec::with_capacity(self.data.len()), ..Out::default() };
         let mut lengths = Vec::new();
         out.fixed(0xdec0_4342, 32);
         for (i, item) in self.items.iter().enumerate() {
+            if let Some(body) = body && body.range.contains(&i) {
+                if i == body.range.start {
+                    body.write(self, edits, &mut out)?;
+                }
+                continue;
+            }
             match (&item.what, edits.get(&i)) {
                 (What::Enter, _) => {
                     out.copy(self.data, &item.bits);
@@ -793,6 +849,14 @@ struct Use {
     column: u32,
 }
 
+struct Call {
+    item: usize,
+    instruction: u64,
+    next: u64,
+    makes: bool,
+    arithmetic: bool,
+}
+
 /// A program, seen from one of its signatures.
 struct Program<'a> {
     container: &'a Container<'a>,
@@ -814,7 +878,10 @@ struct Program<'a> {
     elements: Vec<(u64, usize)>,
     uses: Vec<Use>,
     /// Every call: its record and the number of the value made next.
-    calls: Vec<(usize, u64)>,
+    calls: Vec<Call>,
+    /// Items inside the function and the first number available to it.
+    body: Range<usize>,
+    first: u64,
     /// The entry's metadata and that of its signatures.
     entry: u64,
     signatures: u64,
@@ -841,6 +908,8 @@ impl<'a> Program<'a> {
             elements: Vec::with_capacity(rows.len()),
             uses: Vec::with_capacity(rows.len()),
             calls: Vec::new(),
+            body: 0..0,
+            first: 0,
             entry: 0,
             signatures: 0,
         };
@@ -860,6 +929,12 @@ impl<'a> Program<'a> {
         for (i, item) in module.items.iter().enumerate() {
             if let (What::Enter | What::Leave, FUNCTION) = (&item.what, item.block) {
                 inside = matches!(item.what, What::Enter);
+                if inside {
+                    self.body.start = i + 1;
+                    self.first = values;
+                } else {
+                    self.body.end = i;
+                }
                 own = values;
                 bodies += usize::from(inside);
             }
@@ -905,9 +980,10 @@ impl<'a> Program<'a> {
                 (FUNCTION, [code, ..]) => {
                     let makes = match (code, r) {
                         (34, [_, _, flags, of, _, ..]) if flags >> 15 & 1 != 0 && flags >> 17 & 1 == 0 => {
-                            calls.push((i, instruction, *next));
                             let &[21, _, returns, ..] = module.record(*self.types.get(*of as usize)?) else { return None };
-                            module.record(*self.types.get(returns as usize)?) != [2]
+                            let makes = module.record(*self.types.get(returns as usize)?) != [2];
+                            calls.push(Call { item: i, instruction, next: *next, makes, arithmetic: false });
+                            makes
                         }
                         (2 | 3 | 16 | 19 | 20 | 26 | 28 | 29 | 38 | 43 | 46, _) => true,
                         (10 | 11 | 12 | 44, _) => false,
@@ -923,17 +999,19 @@ impl<'a> Program<'a> {
             0 => &["loadInput", "evalSnapped", "evalSampleIndex", "evalCentroid", "attributeAtVertex"],
             _ => &["storeVertexOutput"],
         };
-        self.calls = calls.iter().map(|&(item, _, next)| (item, next)).collect();
-        for (item, instruction, next) in calls {
+        for call in &mut calls {
+            let Call { item, instruction, next, .. } = *call;
             let r = module.record(item);
             let function = next.checked_sub(r[4])?;
             let Some(name) = functions.get(&function) else { continue };
+            call.arithmetic = self.side == 1 && shader_opt::arithmetic(name);
             if name.split('.').nth(2).is_some_and(|op| named.contains(&op)) {
                 let operand = |at: usize| self.integer(next.checked_sub(*r.get(at)?)?);
                 let (element, column) = (operand(6)?.try_into().ok()?, operand(8)?.try_into().ok()?);
                 self.uses.push(Use { item, instruction, next, function, element, column });
             }
         }
+        self.calls = calls;
         (bodies == 1).then_some(())
     }
 
@@ -1026,7 +1104,12 @@ impl<'a> Program<'a> {
             return Some(self.container.raw.to_vec());
         }
         let mut dxil = part(self.container, DXIL)?[..24].to_vec();
-        let code = self.module.with(&self.edits(keep)?)?;
+        let edits = self.edits(keep)?;
+        let code = if self.side == 1 && shader_opt::enabled() {
+            shader_opt::eliminate(self, &edits).or_else(|| self.module.with(&edits))?
+        } else {
+            self.module.with(&edits)?
+        };
         put(&mut dxil, 4, ((24 + code.len()) / 4) as u32);
         put(&mut dxil, 20, code.len() as u32);
         dxil.extend(code);
@@ -1554,6 +1637,10 @@ mod tests {
     /// vertices and primitives. Its last instruction has metadata attached. `more` stands behind
     /// the other blocks.
     fn program(side: usize, elements: &[Element], more: Vec<Node>) -> Vec<u8> {
+        program_with(side, elements, more, |_| {})
+    }
+
+    fn program_with(side: usize, elements: &[Element], more: Vec<Node>, edit: impl FnOnce(&mut Vec<Node>)) -> Vec<u8> {
         let packed = elements.iter().map(|e| e.3 * 4 + 8 - e.4.leading_zeros()).max().unwrap();
         let registers = packed.div_ceil(4);
         // Which of the pixel program's four outputs column n goes into: the low bits of n.
@@ -1608,6 +1695,7 @@ mod tests {
         }
         let calls = body.len() as u64 - 1;
         body.extend([Record(vec![10]), Block(ATTACHMENTS, vec![Record(vec![11, calls, 0, 0])])]);
+        edit(&mut body);
         let (op, returns) = if side == 1 { ("dx.op.storeVertexOutput.f32", 0) } else { ("dx.op.loadInput.f32", 3) };
         let types = [
             vec![1, 8], vec![2], vec![7, 32], vec![7, 8], vec![3], vec![21, 0, 0], vec![21, 0, returns, 1, 1, 1, 2],
@@ -1788,6 +1876,120 @@ mod tests {
     }
 
     #[test]
+    fn fast_bit_reader_matches_every_alignment_and_truncated_tail() {
+        let values = [0, 1, 31, 32, 1023, 1024, 32767, 32768, u32::MAX as u64, u64::MAX];
+        for start in 0..8 {
+            let mut out = Out::default();
+            out.fixed(0, start);
+            for v in values {
+                out.vbr(v, 6);
+            }
+            out.align();
+            for end in 0..=out.bytes.len() {
+                let data = &out.bytes[..end];
+                let mut fast = Bits { data, at: start as usize, fast: true };
+                let mut old = Bits { fast: false, ..fast };
+                for v in values {
+                    let read = fast.vbr(6);
+                    assert_eq!(read, old.vbr(6));
+                    assert_eq!(fast.at, old.at);
+                    if let Some(read) = read {
+                        assert_eq!(read, v);
+                    } else {
+                        assert!(end < out.bytes.len());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // A value shared by live and dead outputs, two bitcasts used only
+    // by the middle row, then a live add. The flags must survive exactly.
+    fn arithmetic_mesh(dead: bool, attached: bool) -> Vec<u8> {
+        program_with(1, &OUTPUTS[..3], vec![], |body| {
+            if !attached {
+                body.pop();
+            }
+            let mut ops = vec![Record(vec![2, 2, 2, 2, 31])]; // 51 = mul(49, 49)
+            if dead {
+                ops.extend([Record(vec![3, 1, 1, 11]), Record(vec![3, 1, 3, 11])]);
+            }
+            let add = 51 + ops.len() as u64;
+            ops.push(Record(vec![2, add - 51, add - 49, 0, 31]));
+            for line in body.iter_mut() {
+                if let Record(r) = line && r[0] == 34 {
+                    let middle = r[6] == 51 - 3;
+                    for operand in &mut r[4..] {
+                        *operand += ops.len() as u64;
+                    }
+                    r[9] = if dead && middle { 2 } else if middle { add + 1 - 51 } else { 1 };
+                }
+            }
+            body.splice(1..1, ops);
+        })
+    }
+
+    #[test]
+    fn dead_mesh_math_matches_a_translation_without_the_unused_chain() {
+        let mesh = arithmetic_mesh(true, false);
+        let clean = arithmetic_mesh(false, false);
+        let pixel = program(0, &inputs([15, 0, 15, 0, 0, 0, 0, 0, 0])[..3], vec![]);
+        let [new, ps] = trimmed(&mesh, &pixel, ENOUGH).unwrap();
+        let [expected, expected_ps] = trimmed(&clean, &pixel, ENOUGH).unwrap();
+        assert_eq!(ps, expected_ps);
+        assert_eq!(new[4..20], digest(&new));
+        let code = |data: &[u8], opt: bool| {
+            let container = Container::parse(data).unwrap();
+            let rows = rows(part(&container, OSG1).unwrap()).unwrap();
+            let m = Program::read(&container, 1, &rows).unwrap();
+            let edits = m.edits(&[15, 0, 15]).unwrap();
+            if opt { shader_opt::eliminate(&m, &edits) } else { m.module.with(&edits) }
+        };
+        let before = code(&mesh, false).unwrap();
+        let after = code(&mesh, true).unwrap();
+        assert!(after.len() < before.len());
+        assert_eq!(after, code(&clean, false).unwrap());
+        assert_eq!(new == expected, shader_opt::enabled());
+        let actual = Container::parse(&new).unwrap();
+        assert_eq!(&part(&actual, DXIL).unwrap()[24..], if shader_opt::enabled() { after } else { before });
+        // Instruction attachments require an additional numbering scheme.
+        assert_eq!(code(&arithmetic_mesh(true, true), true), None);
+    }
+
+    #[test]
+    fn dead_mesh_math_renumbers_loop_back_edges_without_touching_blocks() {
+        let apply = |records: Vec<Vec<u64>>| {
+            let mesh = program_with(1, &OUTPUTS[..1], vec![], |body| {
+                *body = records.into_iter().map(Record).collect();
+            });
+            let container = Container::parse(&mesh).unwrap();
+            let rows = rows(part(&container, OSG1).unwrap()).unwrap();
+            let m = Program::read(&container, 1, &rows).unwrap();
+            let bytes = shader_opt::eliminate(&m, &Edits::default())?;
+            let module = Module::parse(&bytes).unwrap();
+            Some(m.body.clone().take_while(|&i| !module.record(i).is_empty()).map(|i| module.record(i).to_vec()).collect::<Vec<_>>())
+        };
+        let original = vec![
+            vec![1, 3], vec![11, 1],
+            vec![16, 1, 98, 0, 5, 1], // 51 = phi(2, 53)
+            vec![2, 1, 49, 0],         // 52, dead
+            vec![2, 2, 50, 0],         // 53 = add(51, 3)
+            vec![28, 1, 12, 36],       // 54 = icmp(53, 42)
+            vec![11, 1, 2, 1], vec![10],
+        ];
+        assert_eq!(apply(original.clone()).unwrap(), vec![
+            vec![1, 3], vec![11, 1], vec![16, 1, 98, 0, 3, 1],
+            vec![2, 1, 49, 0], vec![28, 1, 11, 36], vec![11, 1, 2, 1], vec![10],
+        ]);
+        for bad in [vec![16, 1, 98, 0, 99, 1], vec![28, 99, 1, 36], vec![20, 1, 1, 3, 1], vec![38, 1, 1, 0, 0, 6, 1]] {
+            let mut unknown = original.clone();
+            unknown[2] = bad;
+            assert!(apply(unknown).is_none());
+        }
+    }
+
+    #[test]
     fn a_trimmed_pair_says_what_one_written_so_does() {
         let (mesh, pixel) = (program(1, &OUTPUTS, Vec::new()), program(0, &inputs(READ), Vec::new()));
         let pair = trimmed(&mesh, &pixel, ENOUGH).unwrap();
@@ -1875,6 +2077,10 @@ mod tests {
     #[test]
     fn the_switch_says_which_pairs_take_part() {
         assert_eq!(["", "0", "1", " on ", "all"].map(asked), [ENOUGH, 0, ENOUGH, ENOUGH, u32::MAX]);
+        assert_eq!(
+            ["", "0", "off", "false", "1", " on ", "TRUE", "all"].map(asked_pack),
+            [0, 0, 0, 0, ENOUGH, ENOUGH, ENOUGH, u32::MAX]
+        );
     }
 
     #[test]

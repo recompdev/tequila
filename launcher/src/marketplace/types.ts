@@ -29,6 +29,12 @@ export interface ProbeResult {
   sample: string[]
 }
 
+export interface DefaultSourcesReport {
+  added: Source[]
+  skipped: number
+  errors: string[]
+}
+
 export interface MarketplaceMod {
   /** `<source>-<mod>` */
   key: string
@@ -87,6 +93,8 @@ export interface BrowseResult {
   hasMore: boolean
   categories: Facet[]
   tags: Facet[]
+  /** Some of them come with a count of downloads. */
+  hasDownloads: boolean
   sources: Source[]
 }
 

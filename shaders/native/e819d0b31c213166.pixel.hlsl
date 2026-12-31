@@ -99,21 +99,26 @@ Output main(Input input)
     // same for all pixels in a round, so form 0's WaveReadLaneFirst of it gives
     // the number itself. Time and corners share a line and are read together.
     // `last` ends the buffer, so no address here needs the clamp of form 0.
+    // Two a round: their reads are under way together, and the first of the two
+    // wins as before. (Three or four hold so much that they are slower than one.)
     bool hit = false;
     uint rectAt = 0u;
     float4 corners = 0.0f;
     [loop]
-    for (uint i = 0u; i < count; ++i)
+    for (uint i = 0u; i < count; i += 2u)
     {
         const uint at = (min(first + i, last) << 6) + list.base;
-        const float4 r = rects.Load<float4>(at);
-        const float when = rects.Load<float>(at + 52u);
+        const uint next = (min(first + i + 1u, last) << 6) + list.base;
+        const float4 r = rects.Load<float4>(at), r2 = rects.Load<float4>(next);
+        const float when = rects.Load<float>(at + 52u), when2 = rects.Load<float>(next + 52u);
+        const bool here = and(when == time, !any(or(r.xy > uv, r.zw < uv)));
+        const bool there = and(and(when2 == time, i + 1u < count), !any(or(r2.xy > uv, r2.zw < uv)));
         [branch]
-        if (when == time && !any(or(r.xy > uv, r.zw < uv)))
+        if (or(here, there))
         {
             hit = true;
-            rectAt = at;
-            corners = r;
+            rectAt = here ? at : next;
+            corners = here ? r : r2;
             break;
         }
     }

@@ -70,11 +70,10 @@ Texture2D<float4> tex37 : register(t37, space2);
 
 // Constant tiles contain a byte. Indirect tiles address 8x8 texels, either
 // one byte per texel or two adjacent four-bit values in the same byte.
-float readShadow(uint id, uint2 pixel, uint shifts, ByteAddressBuffer settings, uint base)
+float readShadow(uint id, uint2 pixel, uint shifts, uint packed, uint columns)
 {
     uint bias = (shifts >> 20u) & 12u;
     int2 offset = asint(shadowSlots.Load2((id << 3u) + bias) + pixel);
-    uint packed = settings.Load(base + 136u) & 1u;
     uint code = shadowTiles.Load(int3(offset / 8, 0)).x;
     if (code <= 255u)
     {
@@ -82,7 +81,6 @@ float readShadow(uint id, uint2 pixel, uint shifts, ByteAddressBuffer settings, 
         return float(code) * inv;
     }
 
-    uint columns = settings.Load(base + 80u);
     uint index = code - 256u;
     uint row = index / max(columns, 1u);
     // For zero columns the saturated reciprocal estimate gets two increments.
@@ -1183,6 +1181,11 @@ Output main(noperspective float4 position : SV_Position)
         // Traverse the union of active tile ranges in wave order.
         uint firstGroup = WaveActiveMin(range & 65535u);
         uint lastGroup = WaveActiveMax(range >> 16u);
+        // Only one rejection bit applies to a surface, including when both are set.
+        uint rejectBit = (surfaceFlags & 3u) == 1u ? 0x4000000u : 0x20000u;
+        uint lightBias = (shifts >> 28u) & 12u;
+        uint shadowPacking = settings.Load(settingsBase + 136u) & 1u;
+        uint shadowColumns = settings.Load(settingsBase + 80u);
         [loop] for (uint lightGroup = firstGroup; lightGroup <= lastGroup; ++lightGroup)
         {
             if (lightGroup - firstGroup >= 128u)
@@ -1202,9 +1205,52 @@ Output main(noperspective float4 position : SV_Position)
                 // A 16-bit group and five-bit slot address 512-byte records. Even the last
                 // clip plane plus the 12-byte view bias stays below the raw-buffer limit.
                 uint lightIndex = bitIndex + (lightGroup << 5u);
-                uint lightOffset = lightIndex << 9u;
-                uint lightBias = (shifts >> 28u) & 12u;
-                uint4 lightFlags = lights.Load4(((lightOffset | 64u) + lightBias));
+                uint lightBase = (lightIndex << 9u) + lightBias;
+                uint4 lightParams = lights.Load4(lightBase + 16u);
+                uint flags = lightParams.z;
+                if ((flags & rejectBit) != 0u) continue;
+
+                // Bit 23 takes precedence over bit 22. Apply both room factors in order.
+                float visibility = 1.0f;
+                if (!v108)
+                {
+                    visibility = select((flags & 0x400000u) != 0u, asfloat(v316), 1.0f);
+                    visibility = select((flags & 0x800000u) != 0u, 1.0f - asfloat(v316), visibility);
+                }
+                visibility = select((flags & 0x100000u) != 0u, visibility * v1344, visibility);
+                visibility = select((flags & 0x200000u) != 0u, visibility * (1.0f - v1344), visibility);
+
+                float4 lightPosition = lights.Load<float4>(lightBase);
+                float3 delta = lightPosition.xyz - surface;
+                if ((flags & 0x1000000u) != 0u && visibility != 0.0f)
+                {
+                    float clipWeight = clipFactor(lightBase, delta);
+                    visibility = select((flags & 0x8000000u) != 0u, 1.0f - clipWeight, clipWeight) * visibility;
+                }
+                if (!((0.0f < visibility) || (0.0f > visibility))) continue;
+
+                float4 shadowParams = lights.Load<float4>(lightBase + 80u);
+                uint v2676 = asuint(shadowParams.y);
+                uint shadowID = v2676 & 511u;
+
+                float shadow;
+                if (shadowID == 511u)
+                {
+                    shadow = 1.0f;
+                }
+                else
+                {
+                    float v2866 = readShadow(shadowID, pixel, shifts, shadowPacking, shadowColumns);
+                    shadow = v2866;
+                }
+                float2 lightScale = lights.Load<float2>(lightBase + 96u);
+                float shadowStrength = 0.003921569f * float((asuint(lightScale.x) >> 24u));
+
+                float v2922 = mad(shadowStrength, (-1.0f + shadow), 1.0f) * visibility;
+                if (!(abs(v2922) > 0.0f)) continue;
+
+                // Leave the light frame and material decode until the shadow test passes.
+                uint4 lightFlags = lights.Load4(lightBase + 64u);
                 float roughnessBias = 0.003921569f * float((lightFlags.w >> 24u));
 
                 float roughness2, roughness;
@@ -1219,127 +1265,12 @@ Output main(noperspective float4 position : SV_Position)
                     roughness2 = max(0.001f, (v2477 * v2477));
                     roughness = v2477;
                 }
-                float4 lightPosition = lights.Load<float4>((lightOffset + lightBias));
-                uint4 lightParams = lights.Load4(((lightOffset + 16u) + lightBias));
-                uint4 lightShape = lights.Load4(((lightOffset + 32u) + lightBias));
+                uint4 lightShape = lights.Load4(lightBase + 32u);
                 float3 axis = lightAxis(lightParams.y, lightParams.z);
                 float3 up = lightAxis(lightShape.x, lightShape.y);
                 float3 side = axis.yzx * up.zxy - axis.zxy * up.yzx;
-                float3 delta = lightPosition.xyz - surface;
                 float distance2 = mad(delta.z, delta.z, mad(delta.x, delta.x, delta.y * delta.y));
                 float3 direction = rsqrt(max(distance2, 1.1754944e-38f)) * delta;
-                bool v2524 = (0x20000u & lightParams.z) == 0u;
-                bool v2539 = (surfaceFlags & 3u) == 1u;
-
-                uint v2663;
-                if (v2539 || v2524)
-                {
-                    bool v2565 = 1u == ((lightParams.z >> 26u) & 1u);
-                    if (v2565 && (v2539 || (!v2524)))
-                    {
-                        v2663 = 0u;
-                    }
-                    else
-                    {
-
-                        uint v2588;
-                        if (select(v2565, select(v2539, false, (v2524 && v108)), v108))
-                        {
-                            v2588 = 0x3f800000u;
-                        }
-                        else
-                        {
-                            bool v2580 = select(v2565, select(v2539, false, v2524), true);
-                            uint v2582 = select(((1u == ((lightParams.z >> 22u) & 1u)) && v2580), v316, 0x3f800000u);
-                            v2588 = select(((1u == ((lightParams.z >> 23u) & 1u)) && v2580), asuint((1.0f - asfloat(v316))), v2582);
-                        }
-                        bool v2598 = select(v2565, select(v2539, false, v2524), true);
-                        uint v2600 = select(((1u == ((lightParams.z >> 20u) & 1u)) && v2598), asuint((asfloat(v2588) * v1344)), v2588);
-                        bool v2606 = (1u == ((lightParams.z >> 21u) & 1u)) && v2598;
-                        uint v2607 = select(v2606, asuint((asfloat(v2600) * (1.0f - v1344))), v2600);
-                        if (((0x1000000u & lightParams.z) == 0u) && v2598)
-                        {
-                            v2663 = v2607;
-                        }
-                        else
-                        {
-                            float clipWeight = clipFactor(lightOffset + lightBias, delta);
-                            float v2658 = select(((1u == ((lightParams.z >> 27u) & 1u)) && v2598), (1.0f - clipWeight), clipWeight) * asfloat(v2607);
-                            v2663 = asuint(v2658);
-                        }
-                    }
-                }
-                else
-                {
-                    v2663 = 0u;
-                }
-                float visibility = asfloat(v2663);
-
-                if (!((0.0f < visibility) || (0.0f > visibility))) continue;
-
-                float4 shadowParams = lights.Load<float4>(((lightOffset + 80u) + lightBias));
-                uint v2676 = asuint(shadowParams.y);
-                uint shadowID = v2676 & 511u;
-                uint v2682 = (lightParams.x >> 9u) & 511u;
-
-                float shadow;
-                if (shadowID == 511u)
-                {
-                    shadow = 1.0f;
-                }
-                else
-                {
-                    float v2866 = readShadow(shadowID, pixel, shifts, settings, settingsBase);
-                    shadow = v2866;
-                }
-                float v2870 = sqrt(distance2);
-                float2 lightScale = lights.Load<float2>(((lightOffset + 96u) + lightBias));
-                float shadowStrength = 0.003921569f * float((asuint(lightScale.x) >> 24u));
-
-                uint v2918;
-                float v2919;
-                if (v2682 != 511u)
-                {
-                    uint v2884 = v2682 * 136u;
-                    uint v2885 = (surfaceFlags >> 6u) & 1u;
-                    bool v2886 = 1u == v2885;
-
-                    uint v2896;
-                    if (v2886)
-                    {
-                        uint v2892 = tex1.Load((v2884 + ((shifts >> 26u) & 12u)));
-                        v2896 = (v2892 >> 3u) & 1u;
-                    }
-                    else
-                    {
-                        v2896 = v2885;
-                    }
-                    uint v2899 = (shifts >> 26u) & 12u;
-                    float v2901 = tex1.Load<float>(((v2884 + 108u) + v2899));
-                    float v2903 = v2901 * v2870;
-
-                    float v2912;
-                    if (v2886)
-                    {
-                        float v2908 = tex1.Load<float>(((v2884 + 104u) + v2899));
-                        v2912 = 1.0f - v2908;
-                    }
-                    else
-                    {
-                        v2912 = 0.0f;
-                    }
-                    v2918 = select((0.5f <= shadowStrength), select(v2886, v2896, 1u), 0u);
-                    v2919 = v2912 + v2903;
-                }
-                else
-                {
-                    v2918 = 0u;
-                    v2919 = 1.0f;
-                }
-                float v2922 = mad(shadowStrength, (-1.0f + shadow), 1.0f) * visibility;
-                if (!(abs(v2922) > 0.0f)) continue;
-
-                // Shade the selected light type and its material lobes.
                 uint lightType = lightParams.z >> 30u;
                 float radius = f16tof32(lightShape.w);
                 uint v2930 = asuint(shadowParams.x);
@@ -1348,30 +1279,26 @@ Output main(noperspective float4 position : SV_Position)
                 float v2939 = mad(v879, direction.z, mad(v866, direction.x, (v848 * direction.y)));
                 float v2940 = mad(axis.z, delta.z, mad(axis.x, delta.x, (axis.y * delta.y)));
                 float v2942 = f16tof32(asuint(lightPosition.w));
-                float4 cookieParams = lights.Load<float4>(((lightOffset + 48u) + lightBias));
+                float4 cookieParams = lights.Load<float4>(lightBase + 48u);
                 uint v2950 = asuint(cookieParams.x);
-                float v2955 = (1.0f - shadowStrength) + select(((0x10000000u & lightParams.z) == 0u), v2919, 1.0f);
                 uint cookieID = v2950 & 0xffffffu;
                 bool hasCookie = cookieID != 0u;
                 float v2958 = f16tof32(asuint(cookieParams.w));
                 uint probeID = lightFlags.w & 0xffffffu;
                 bool hasProbe = probeID != 0u;
-                uint3 projectionData = lights.Load3(((lightOffset + 112u) + lightBias));
                 float v2969 = float(((lightParams.x >> 18u) & 15u));
                 float probeLod = v2969 * v893;
-                float v2972 = f16tof32(projectionData.z);
-                float v2973 = f16tof32((projectionData.z >> 16u));
-                float v2974 = f16tof32(projectionData.y);
-                float v2976 = f16tof32((projectionData.y >> 16u));
 
-                float v4401, v4402, v4403, v4404, v4405;
+                // Test each shape's final weight before its texture and probe samples.
+                // The ordered positive test also rejects NaNs, as at accumulation.
+                float v4401, v4402, v4403, v4405;
                 float v4406, v4407, v4408, v4409, v4410;
                 float v4411, v4412, v4413, v4414, v4415;
                 float v4416, v4417, v4418, v4419, v4420;
                 if (1u != lightType)
                 {
 
-                    float v4384, v4385, v4386, v4387, v4388;
+                    float v4384, v4386, v4387, v4388;
                     float v4389, v4390, v4391, v4392, v4393;
                     float v4394, v4395, v4396, v4397, v4398;
                     float v4399;
@@ -1381,7 +1308,7 @@ Output main(noperspective float4 position : SV_Position)
                         if (2u != lightType)
                         {
 
-                            float v4367, v4368, v4369, v4370, v4371;
+                            float v4367, v4369, v4370, v4371;
                             float v4372, v4373, v4374, v4375, v4376;
                             float v4377, v4378, v4379, v4380, v4381;
                             float v4382;
@@ -1434,6 +1361,11 @@ Output main(noperspective float4 position : SV_Position)
                                 float v4028 = v3986 + (v3981 + delta.z);
                                 float v4032 = delta.x - v3984;
                                 float v4037 = delta.z - v3987;
+                                float v4062 = asfloat(select(v3954, (v4014 ^ 0x80000000u), v4014));
+                                float v4064 = saturate(mad(v4062, f16tof32(lightShape.z), f16tof32((lightShape.z >> 16u))));
+                                float v4105 = (saturate(mad((-v3949), v3949, 1.0f)) * v4018) * v4064;
+                                float v4114 = saturate(mad(distance2, v2958, cookieParams.z)) * v2922;
+                                float v4280 = ((v4114 * mad(-2.0f, v4018, 3.0f)) * mad(v4064, -2.0f, 3.0f)) * (v4105 * v4105);
                                 float v4041 = rsqrt(max(mad(v4027, v4027, mad(v3985, v3985, (v4020 * v4020))), 1.1754944e-38f));
                                 float v4049 = rsqrt(max(mad(v4012, v4012, mad(v4011, v4011, (v4021 * v4021))), 1.1754944e-38f));
                                 float v4052 = v4041 * v3985;
@@ -1444,8 +1376,6 @@ Output main(noperspective float4 position : SV_Position)
                                 float v4058 = v4049 * v4011;
                                 float v4060 = rsqrt(max(mad(v4037, v4037, mad(v4032, v4032, (v4023 * v4023))), 1.1754944e-38f));
                                 float v4061 = v4049 * v4021;
-                                float v4062 = asfloat(select(v3954, (v4014 ^ 0x80000000u), v4014));
-                                float v4064 = saturate(mad(v4062, f16tof32(lightShape.z), f16tof32((lightShape.z >> 16u))));
                                 float v4066 = v4054 * v4028;
                                 float v4067 = v4054 * v4015;
                                 float v4069 = v4054 * v4024;
@@ -1455,15 +1385,17 @@ Output main(noperspective float4 position : SV_Position)
                                 float v4079 = v4060 * v4037;
                                 float v4081 = mad(v4067, v4057, (-(v4066 * v4058)));
                                 float v4083 = v4060 * v4023;
+                                float v4267 = saturate(mad(v879, v4057, mad(v866, v4058, (v848 * v4061))));
+                                float v4277 = saturate(mad(v879, v4066, mad(v866, v4067, (v848 * v4069))));
+                                float v4282 = saturate(mad(v879, v4079, mad(v866, v4073, (v848 * v4083))));
+                                float v4295 = ((v4267 + saturate(mad(v879, v4055, mad(v866, v4052, (v848 * v4056))))) + v4277) + v4282;
                                 float v4088 = mad(v4061, v4052, (-(v4058 * v4056)));
                                 float v4091 = mad(v4066, v4061, (-(v4069 * v4057)));
                                 float v4098 = mad(v4069, v4058, (-(v4067 * v4061)));
                                 float v4101 = mad(v4073, v4066, (-(v4079 * v4067)));
                                 float v4104 = rsqrt(max(mad(v4088, v4088, mad(v4077, v4077, (v4071 * v4071))), 1.1754944e-38f));
-                                float v4105 = (saturate(mad((-v3949), v3949, 1.0f)) * v4018) * v4064;
                                 float v4109 = mad(v4079, v4069, (-(v4083 * v4066)));
                                 float v4113 = rsqrt(max(mad(v4098, v4098, mad(v4091, v4091, (v4081 * v4081))), 1.1754944e-38f));
-                                float v4114 = saturate(mad(distance2, v2958, cookieParams.z)) * v2922;
                                 float v4117 = mad(v4083, v4067, (-(v4073 * v4069)));
                                 float v4119 = v4104 * v4077;
                                 float v4120 = v4104 * v4071;
@@ -1480,60 +1412,59 @@ Output main(noperspective float4 position : SV_Position)
                                 float v4148 = v4129 * v4117;
                                 float v4149 = mad(v4121, v4136, mad(v4119, v4135, (v4120 * v4127)));
                                 float v4151 = rsqrt(max(mad(v4138, v4138, mad(v4132, v4132, (v4125 * v4125))), 1.1754944e-38f));
-                                float v4155 = abs(v4149);
+                                float v4163 = v4151 * v4132;
+                                float v4174 = v4151 * v4125;
+                                float v4192 = v4151 * v4138;
+                                float v4196 = mad(v4148, v4192, mad(v4142, v4163, (v4141 * v4174)));
+                                float v4204 = mad(v4192, v4121, mad(v4163, v4119, (v4174 * v4120)));
                                 float v4158 = mad(v4136, v4148, mad(v4135, v4142, (v4127 * v4141)));
+                                float v4155 = abs(v4149);
+                                float v4162 = mad(mad(-0.0043601324f, v4155, 0.019467467f), v4155, -0.045130268f);
+                                float v4177 = sqrt((1.0f - v4155));
+                                float v4178 = mad(mad(mad(v4162, v4155, 0.08797309f), v4155, -0.21453293f), v4155, 1.5707964f);
+                                float v4217 = select((-0.0f > v4149), (v4178 * v4177), mad((-v4178), v4177, 3.1415927f));
+                                float v4164 = abs(v4158);
+                                float v4170 = mad(mad(-0.0043601324f, v4164, 0.019467467f), v4164, -0.045130268f);
+                                float v4182 = sqrt((1.0f - v4164));
+                                float v4191 = mad(mad(mad(v4170, v4164, 0.08797309f), v4164, -0.21453293f), v4164, 1.5707964f);
+                                float v4252 = select((-0.0f > v4158), (v4191 * v4182), mad((-v4191), v4182, 3.1415927f));
+                                float v4207 = abs(v4196);
+                                float v4214 = mad(mad(-0.0043601324f, v4207, 0.019467467f), v4207, -0.045130268f);
+                                float v4229 = sqrt((1.0f - v4207));
+                                float v4230 = mad(mad(mad(v4214, v4207, 0.08797309f), v4207, -0.21453293f), v4207, 1.5707964f);
+                                float v4268 = select((-0.0f > v4196), (v4230 * v4229), mad((-v4230), v4229, 3.1415927f));
+                                float v4210 = abs(v4204);
+                                float v4223 = mad(mad(-0.0043601324f, v4210, 0.019467467f), v4210, -0.045130268f);
+                                float v4240 = sqrt((1.0f - v4210));
+                                float v4251 = mad(mad(mad(v4223, v4210, 0.08797309f), v4210, -0.21453293f), v4210, 1.5707964f);
+                                float v4274 = select((-0.0f > v4204), (v4251 * v4240), mad((-v4251), v4240, 3.1415927f));
+                                float v4296 = (shadowParams.z * v4280) * max(0.0f, ((((-6.2831855f + v4217) + v4252) + v4268) + v4274));
+                                if (!(0.0f < v4296)) continue;
+
                                 float v4159 = -(0.001f + saturate(mad(v773, axis.z, mad(axis.x, v769, (axis.y * v771)))));
                                 float v4160 = mad(axis.y, v4159, v771);
                                 float v4161 = mad(axis.x, v4159, v769);
-                                float v4162 = mad(mad(-0.0043601324f, v4155, 0.019467467f), v4155, -0.045130268f);
-                                float v4163 = v4151 * v4132;
-                                float v4164 = abs(v4158);
                                 float v4169 = mad(axis.z, v4159, v773);
-                                float v4170 = mad(mad(-0.0043601324f, v4164, 0.019467467f), v4164, -0.045130268f);
-                                float v4174 = v4151 * v4125;
-                                float v4177 = sqrt((1.0f - v4155));
-                                float v4178 = mad(mad(mad(v4162, v4155, 0.08797309f), v4155, -0.21453293f), v4155, 1.5707964f);
-                                float v4182 = sqrt((1.0f - v4164));
-                                float v4191 = mad(mad(mad(v4170, v4164, 0.08797309f), v4164, -0.21453293f), v4164, 1.5707964f);
-                                float v4192 = v4151 * v4138;
-                                float v4196 = mad(v4148, v4192, mad(v4142, v4163, (v4141 * v4174)));
                                 float v4199 = select((v2940 == 0.0f), 0.0f, (v2940 * rcp(mad(axis.z, v4169, mad(axis.x, v4161, (axis.y * v4160))))));
-                                float v4204 = mad(v4192, v4121, mad(v4163, v4119, (v4174 * v4120)));
                                 float v4205 = mad(v4169, v4199, (surface.z - lightPosition.z));
                                 float v4206 = mad(v4160, v4199, (surface.y - lightPosition.y));
-                                float v4207 = abs(v4196);
-                                float v4210 = abs(v4204);
-                                float v4214 = mad(mad(-0.0043601324f, v4207, 0.019467467f), v4207, -0.045130268f);
                                 float v4215 = mad(v4161, v4199, (surface.x - lightPosition.x));
-                                float v4217 = select((-0.0f > v4149), (v4178 * v4177), mad((-v4178), v4177, 3.1415927f));
-                                float v4223 = mad(mad(-0.0043601324f, v4210, 0.019467467f), v4210, -0.045130268f);
                                 float v4226 = mad(up.z, v4205, mad(up.x, v4215, (up.y * v4206)));
                                 float v4227 = mad(side.z, v4205, mad(side.x, v4215, (side.y * v4206)));
-                                float v4229 = sqrt((1.0f - v4207));
-                                float v4230 = mad(mad(mad(v4214, v4207, 0.08797309f), v4207, -0.21453293f), v4207, 1.5707964f);
                                 float v4234 = max(min(v4226, v3938), min(max(v4226, v3938), radius));
                                 float v4238 = max(min(v4227, v3939), min(max(v4227, v3939), v3526));
-                                float v4240 = sqrt((1.0f - v4210));
                                 float v4248 = mad(side.y, v4238, mad(up.y, v4234, delta.y));
                                 float v4249 = mad(side.x, v4238, mad(up.x, v4234, delta.x));
                                 float v4250 = mad(side.z, v4238, mad(up.z, v4234, delta.z));
-                                float v4251 = mad(mad(mad(v4223, v4210, 0.08797309f), v4210, -0.21453293f), v4210, 1.5707964f);
-                                float v4252 = select((-0.0f > v4158), (v4191 * v4182), mad((-v4191), v4182, 3.1415927f));
-                                float v4267 = saturate(mad(v879, v4057, mad(v866, v4058, (v848 * v4061))));
-                                float v4268 = select((-0.0f > v4196), (v4230 * v4229), mad((-v4230), v4229, 3.1415927f));
-                                float v4274 = select((-0.0f > v4204), (v4251 * v4240), mad((-v4251), v4240, 3.1415927f));
-                                float v4277 = saturate(mad(v879, v4066, mad(v866, v4067, (v848 * v4069))));
                                 float v4278 = rsqrt((1e-06f + mad(v4250, v4250, mad(v4249, v4249, (v4248 * v4248)))));
-                                float v4280 = ((v4114 * mad(-2.0f, v4018, 3.0f)) * mad(v4064, -2.0f, 3.0f)) * (v4105 * v4105);
-                                float v4282 = saturate(mad(v879, v4079, mad(v866, v4073, (v848 * v4083))));
                                 float v4288 = select((v4248 == 0.0f), 0.0f, (v4248 * v4278));
                                 float v4293 = select((v4249 == 0.0f), 0.0f, (v4249 * v4278));
-                                float v4295 = ((v4267 + saturate(mad(v879, v4055, mad(v866, v4052, (v848 * v4056))))) + v4277) + v4282;
-                                float v4296 = (shadowParams.z * v4280) * max(0.0f, ((((-6.2831855f + v4217) + v4252) + v4268) + v4274));
                                 float v4299 = select((v4250 == 0.0f), 0.0f, (v4250 * v4278));
                                 float v4304 = f16tof32((v2930 >> 16u));
                                 float v4310 = (0.039788734f * v4296) * mad(4.0f, saturate(v2939), v4295);
                                 float v4311 = ((v4278 * v4278) * v4280) * saturate(mad(axis.z, (-v4299), (-mad(axis.x, v4293, (axis.y * v4288)))));
+
+                                uint3 projectionData = lights.Load3(lightBase + 112u);
 
                                 float v4335, v4336, v4337;
                                 if (hasCookie)
@@ -1555,6 +1486,10 @@ Output main(noperspective float4 position : SV_Position)
                                 }
                                 if (hasProbe)
                                 {
+                                    float v2972 = f16tof32(projectionData.z);
+                                    float v2973 = f16tof32((projectionData.z >> 16u));
+                                    float v2974 = f16tof32(projectionData.y);
+                                    float v2976 = f16tof32((projectionData.y >> 16u));
                                     float v4344 = rcp((1.0f - v2940));
                                     float v4347 = (-0.5f * v2940) * (v2934 + v4304);
                                     float v4352 = mad((v2974 * v3947), v4344, v2972);
@@ -1563,7 +1498,6 @@ Output main(noperspective float4 position : SV_Position)
                                     float4 v4358 = v4357.SampleLevel(smp1, float2(v4352, mad(v4353, v4344, v2973)), (v2969 * saturate(v4347)));
                                     float4 v4362 = v4357.SampleLevel(smp1, float2(mad(v4227, v2974, v2972), mad((-v4226), v2976, v2973)), probeLod);
                                     v4367 = v4311;
-                                    v4368 = v4296;
                                     v4369 = v4278;
                                     v4370 = v4299;
                                     v4371 = v4288;
@@ -1582,7 +1516,6 @@ Output main(noperspective float4 position : SV_Position)
                                 else
                                 {
                                     v4367 = v4311;
-                                    v4368 = v4296;
                                     v4369 = v4278;
                                     v4370 = v4299;
                                     v4371 = v4288;
@@ -1601,25 +1534,9 @@ Output main(noperspective float4 position : SV_Position)
                             }
                             else
                             {
-                                v4367 = 0.0f;
-                                v4368 = 0.0f;
-                                v4369 = 1.0f;
-                                v4370 = direction.z;
-                                v4371 = direction.y;
-                                v4372 = direction.x;
-                                v4373 = 0.0f;
-                                v4374 = 1.0f;
-                                v4375 = 1.0f;
-                                v4376 = 1.0f;
-                                v4377 = 1.0f;
-                                v4378 = 1.0f;
-                                v4379 = 1.0f;
-                                v4380 = 1.0f;
-                                v4381 = 1.0f;
-                                v4382 = 1.0f;
+                                continue;
                             }
                             v4384 = v4367;
-                            v4385 = v4368;
                             v4386 = v4369;
                             v4387 = v4370;
                             v4388 = v4371;
@@ -1637,7 +1554,6 @@ Output main(noperspective float4 position : SV_Position)
                             v4401 = distance2;
                             v4402 = v4384;
                             v4403 = direction.z;
-                            v4404 = v4385;
                             v4405 = direction.x;
                             v4406 = v4386;
                             v4407 = direction.y;
@@ -1679,6 +1595,12 @@ Output main(noperspective float4 position : SV_Position)
                             float v3573 = select((v3558 == 0.0f), 0.0f, (v3558 * v3566));
                             float v3576 = select((v3559 == 0.0f), 0.0f, (v3559 * v3566));
                             float v3580 = select((radius2 == 0.0f), 0.0f, (radius2 * rcp(v3565)));
+                            float v3663 = v2942 * v3565;
+                            float v3668 = saturate(mad((-v3663), v3663, 1.0f));
+                            float v3680 = ((v3668 * v3668) * v2922) * saturate(mad(v2958, v3565, cookieParams.z));
+                            float v3684 = (shadowParams.z * v3580) * v3680;
+                            if (!(0.0f < v3684)) continue;
+
                             float v3583 = mad(v879, v3576, mad(v866, v3573, (v848 * v3570)));
                             uint v3586 = asuint(sqrt(abs(v3583)));
                             float v3590 = sqrt(saturate(mad(rsqrt(v3580), 0.01010101f, -0.01010101f)));
@@ -1710,17 +1632,13 @@ Output main(noperspective float4 position : SV_Position)
                             float v3656 = mad(side.z, v3646, mad(side.x, v3649, (side.y * v3647)));
                             float v3658 = mad(axis.z, v3646, mad(axis.x, v3649, (axis.y * v3647)));
                             float v3662 = saturate(select((radius == 0.0f), 0.0f, (rsqrt(v3654) * radius)));
-                            float v3663 = v2942 * v3565;
                             float v3664 = mad(v3662, v3637, v3628);
                             float v3665 = mad(v3662, v3639, v3629);
-                            float v3668 = saturate(mad((-v3663), v3663, 1.0f));
                             float v3669 = mad(v3662, v3641, v3630);
                             float v3670 = v3662 * v3637;
                             float v3672 = v3662 * v3639;
-                            float v3680 = ((v3668 * v3668) * v2922) * saturate(mad(v2958, v3565, cookieParams.z));
                             float v3681 = v3662 * v3641;
                             float v3682 = rsqrt((0.0001f + mad(v3669, v3669, mad(v3665, v3665, (v3664 * v3664)))));
-                            float v3684 = (shadowParams.z * v3580) * v3680;
                             float v3687 = mad((-up.z), v3646, (-mad(up.x, v3649, (up.y * v3647))));
                             float v3691 = select((v3665 == 0.0f), 0.0f, (v3665 * v3682));
                             float v3694 = select((v3664 == 0.0f), 0.0f, (v3664 * v3682));
@@ -1765,7 +1683,6 @@ Output main(noperspective float4 position : SV_Position)
                                 v4401 = v3565;
                                 v4402 = v3698;
                                 v4403 = v3576;
-                                v4404 = v3684;
                                 v4405 = v3573;
                                 v4406 = v3682;
                                 v4407 = v3570;
@@ -1788,7 +1705,6 @@ Output main(noperspective float4 position : SV_Position)
                                 v4401 = v3565;
                                 v4402 = v3698;
                                 v4403 = v3576;
-                                v4404 = v3684;
                                 v4405 = v3573;
                                 v4406 = v3682;
                                 v4407 = v3570;
@@ -1812,6 +1728,12 @@ Output main(noperspective float4 position : SV_Position)
                     {
                         uint v3235 = asuint(sqrt(abs(v2939)));
                         float v3238 = select((radius2 == 0.0f), 0.0f, (radius2 * rcp(distance2)));
+                        float v3268 = v2942 * distance2;
+                        float v3274 = saturate(mad((-v3268), v3268, 1.0f));
+                        float v3285 = ((v3274 * v3274) * v2922) * saturate(mad(distance2, v2958, cookieParams.z));
+                        float v3289 = (shadowParams.z * v3238) * v3285;
+                        if (!(0.0f < v3289)) continue;
+
                         uint v3241 = select((0.0f > v2939), (v3235 ^ 0x80000000u), v3235);
                         float v3247 = sqrt(saturate(mad(rsqrt(v3238), 0.01010101f, -0.01010101f)));
                         float4 v3248 = tex10.SampleLevel(smp0, float2(mad(asfloat(v3241), 0.5f, 0.5f), v3247), 0.0f);
@@ -1825,13 +1747,9 @@ Output main(noperspective float4 position : SV_Position)
                         float v3262 = rsqrt(mad(v3258, v3258, mad(v3256, v3256, (v3254 * v3254))));
                         float v3266 = saturate(select((radius == 0.0f), 0.0f, (v3262 * radius)));
                         float v3267 = mad(v3266, v3254, delta.y);
-                        float v3268 = v2942 * distance2;
                         float v3269 = mad(v3266, v3256, delta.x);
                         float v3270 = mad(v3266, v3258, delta.z);
-                        float v3274 = saturate(mad((-v3268), v3268, 1.0f));
                         float v3283 = rsqrt(mad(v3270, v3270, mad(v3269, v3269, (v3267 * v3267))));
-                        float v3285 = ((v3274 * v3274) * v2922) * saturate(mad(distance2, v2958, cookieParams.z));
-                        float v3289 = (shadowParams.z * v3238) * v3285;
                         float v3290 = mad(axis.z, direction.z, mad(axis.x, direction.x, (axis.y * direction.y)));
                         float v3293 = mad((-up.z), direction.z, (-mad(up.x, direction.x, (up.y * direction.y))));
                         float v3295 = mad(side.z, direction.z, mad(side.x, direction.x, (side.y * direction.y)));
@@ -1873,7 +1791,6 @@ Output main(noperspective float4 position : SV_Position)
                             float4 v3495 = v3473.SampleLevel(smp2, lightCubeDirection(-v3422, v3421, -mad(axis.z, v3406, v3417)), probeLod);
                             float4 v3520 = v3473.SampleLevel(smp2, lightCubeDirection(v3295, v3293, v3290), 40.0f * radius);
                             v4384 = v3305;
-                            v4385 = v3289;
                             v4386 = v3283;
                             v4387 = v3298;
                             v4388 = v3301;
@@ -1892,7 +1809,6 @@ Output main(noperspective float4 position : SV_Position)
                         else
                         {
                             v4384 = v3305;
-                            v4385 = v3289;
                             v4386 = v3283;
                             v4387 = v3298;
                             v4388 = v3301;
@@ -1911,7 +1827,6 @@ Output main(noperspective float4 position : SV_Position)
                         v4401 = distance2;
                         v4402 = v4384;
                         v4403 = direction.z;
-                        v4404 = v4385;
                         v4405 = direction.x;
                         v4406 = v4386;
                         v4407 = direction.y;
@@ -1952,8 +1867,6 @@ Output main(noperspective float4 position : SV_Position)
                     float v3027 = f16tof32((lightFlags.y >> 16u));
                     float v3031 = select((radius2 == 0.0f), 0.0f, (radius2 * rcp((radius2 + v3009))));
                     float v3033 = -v2940;
-                    float v3038 = sqrt(saturate(mad(rsqrt(v3031), 0.01010101f, -0.01010101f)));
-                    float4 v3039 = tex10.SampleLevel(smp0, float2(mad(asfloat(v2990), 0.5f, 0.5f), v3038), 0.0f);
                     float v3046 = -(0.001f + saturate(mad(v773, axis.z, mad(axis.x, v769, (axis.y * v771)))));
                     float v3047 = mad(axis.y, v3046, v771);
                     float v3048 = mad(axis.x, v3046, v769);
@@ -1986,6 +1899,10 @@ Output main(noperspective float4 position : SV_Position)
                     float v3127 = v2998 * v3026;
                     float v3128 = (v3117 * v3116) * mad((-(v3109 * v3109)), mad(v3109, -2.0f, 3.0f), 1.0f);
                     float v3130 = (shadowParams.z * v3031) * v3128;
+                    if (!(0.0f < v3130)) continue;
+
+                    float v3038 = sqrt(saturate(mad(rsqrt(v3031), 0.01010101f, -0.01010101f)));
+                    float4 v3039 = tex10.SampleLevel(smp0, float2(mad(asfloat(v2990), 0.5f, 0.5f), v3038), 0.0f);
                     float v3131 = v3033 - v2986;
                     float v3133 = v3003 * v3026;
                     float v3136 = select((v3103 == 0.0f), 0.0f, (v3103 * v3126));
@@ -1993,6 +1910,8 @@ Output main(noperspective float4 position : SV_Position)
                     float v3142 = select((v3104 == 0.0f), 0.0f, (v3104 * v3126));
                     float v3143 = (v3126 * v3126) * v3128;
                     float v3144 = v3130 * v3039.x;
+
+                    uint3 projectionData = lights.Load3(lightBase + 112u);
 
                     float v3183, v3184, v3185;
                     if (hasCookie)
@@ -2018,6 +1937,10 @@ Output main(noperspective float4 position : SV_Position)
                     }
                     if (hasProbe)
                     {
+                        float v2972 = f16tof32(projectionData.z);
+                        float v2973 = f16tof32((projectionData.z >> 16u));
+                        float v2974 = f16tof32(projectionData.y);
+                        float v2976 = f16tof32((projectionData.y >> 16u));
                         float v3194 = -v3000;
                         float v3200 = rcp((1.0f + v3131));
                         float v3202 = -v3003;
@@ -2031,7 +1954,6 @@ Output main(noperspective float4 position : SV_Position)
                         v4401 = distance2;
                         v4402 = v3143;
                         v4403 = v3133;
-                        v4404 = v3130;
                         v4405 = v3125;
                         v4406 = v3126;
                         v4407 = v3127;
@@ -2054,7 +1976,6 @@ Output main(noperspective float4 position : SV_Position)
                         v4401 = distance2;
                         v4402 = v3143;
                         v4403 = v3133;
-                        v4404 = v3130;
                         v4405 = v3125;
                         v4406 = v3126;
                         v4407 = v3127;
@@ -2073,6 +1994,28 @@ Output main(noperspective float4 position : SV_Position)
                         v4420 = 1.0f;
                     }
                 }
+                float v2870 = sqrt(distance2);
+                uint v2682 = (lightParams.x >> 9u) & 511u;
+                float v4701 = 0.0f;
+                // The transmission lookup is unused for weak shadows and missing entries.
+                if (v2682 != 511u && 0.5f <= shadowStrength)
+                {
+                    uint entry = v2682 * 136u + ((shifts >> 26u) & 12u);
+                    bool masked = (surfaceFlags & 64u) != 0u;
+                    if (!masked || (tex1.Load(entry) & 8u) != 0u)
+                    {
+                        float fade = 1.0f;
+                        if ((lightParams.z & 0x10000000u) == 0u)
+                        {
+                            float2 falloff = tex1.Load<float2>(entry + 104u);
+                            float offset = masked ? 1.0f - falloff.x : 0.0f;
+                            fade = offset + falloff.y * v2870;
+                        }
+                        float v2955 = (1.0f - shadowStrength) + fade;
+                        v4701 = saturate(-111.111115f * (-0.01f + v2955));
+                    }
+                }
+
                 float v4425 = 0.003921569f * float(((v2676 >> 9u) & 255u));
                 float v4427 = mad(v4425, (-1.0f + v4419), 1.0f);
                 float v4428 = mad(v4425, (-1.0f + v4418), 1.0f);
@@ -2121,36 +2064,23 @@ Output main(noperspective float4 position : SV_Position)
                     v4498 = v4450;
                     v4499 = v4451;
                 }
-                uint v4507 = (lightParams.z >> 18u) & 1u;
-
-                float v4520, v4521, v4522;
+                float v4534, v4535, v4536;
                 if ((0x40000u & lightParams.z) == 0u)
                 {
-                    v4520 = 1.0f;
-                    v4521 = 1.0f;
-                    v4522 = 1.0f;
+                    v4534 = 1.0f;
+                    v4535 = 1.0f;
+                    v4536 = 1.0f;
                 }
                 else
                 {
-                    v4520 = exp2(((-1.442695f * v730) * v2870));
-                    v4521 = exp2(((-1.442695f * v749) * v2870));
-                    v4522 = exp2(((-1.442695f * v753) * v2870));
-                }
-
-                float v4534, v4535, v4536;
-                if (1u == v4507)
-                {
+                    float v4520 = exp2(((-1.442695f * v730) * v2870));
+                    float v4521 = exp2(((-1.442695f * v749) * v2870));
+                    float v4522 = exp2(((-1.442695f * v753) * v2870));
                     float v4527 = max((-direction.z), 0.0f);
                     float v4529 = (v4527 * v4527) * v4527;
                     v4534 = v4529 * v4520;
                     v4535 = v4529 * v4521;
                     v4536 = v4529 * v4522;
-                }
-                else
-                {
-                    v4534 = v4520;
-                    v4535 = v4521;
-                    v4536 = v4522;
                 }
                 float v4546 = v4536 * v4499;
                 float v4547 = v4535 * v4498;
@@ -2185,67 +2115,63 @@ Output main(noperspective float4 position : SV_Position)
                 float3 contribution = float3(v4563, v4564, v4565);
                 contribution = mad(luminance - contribution, materialReflection, contribution);
 
-                if (0.0f < v4404)
-                {
-                    float v4602 = 1.0f - roughness;
-                    float v4607 = saturate(mad(v4550, 0.5f, 0.5f));
-                    float v4609 = saturate(mad(v760, 0.5f, 0.5f));
-                    float v4612 = mad(0.75f, (roughness - v4602), v4602);
-                    float v4613 = max(1.1920929e-07f, (mad(v872, v872, (v882 * v882)) * mad(v4551, v4551, (v4549 * v4549))));
-                    float v4615 = 1.0f - v4612;
-                    float v4619 = saturate((v763 * abs(v760)));
-                    float4 v4621 = tex9.SampleLevel(smp0, float3(v4607, v4609, v4612), 0.0f);
-                    float v4627 = saturate(mad(v903, 0.5f, 0.5f));
-                    float v4628 = 0.1f + roughness2;
-                    float v4631 = v858 * v798;
-                    float4 v4634 = tex9.SampleLevel(smp0, float3(v4607, v4609, roughness), 0.0f);
-                    float4 v4639 = tex9.SampleLevel(smp0, float3(v4607, v4609, mad(0.75f, (v4612 - v4615), v4615)), 0.0f);
-                    float v4647 = min(max((mad(v4551, v872, (v4549 * v882)) * rsqrt(v4613)), -1.0f), 1.0f);
-                    float v4650 = 1.001f * (v4628 * v4628);
-                    float v4653 = saturate(mad(v4647, 0.5f, 0.5f));
-                    float4 v4663 = tex11.SampleLevel(smp0, float3(v4619, mad(v4653, 0.48412699f, 0.515873f), v4627), 0.0f);
-                    float4 v4667 = tex11.SampleLevel(smp0, float3(v4619, (0.48412699f * v4653), v4627), 0.0f);
-                    float v4674 = v864 * v798;
-                    float v4675 = v862 * v798;
-                    float v4678 = sqrt(saturate(mad((-v4550), v4550, 1.0f)));
-                    float v4681 = select((v4650 == 0.0f), 0.0f, (v4650 * rcp(mad((0.25f * v4552), mad(3.0f, v4628, v4552), v4650))));
-                    float v4682 = v4675 * v4675;
-                    float v4683 = v4674 * v4674;
-                    float v4684 = v4631 * v4631;
-                    float v4691 = 0.15915494f * v4678;
-                    float v4700 = saturate(mad(v505, v4403, mad(v503, v4405, (v504 * v4407))));
-                    float v4701 = select((0u != v2918), saturate((-111.111115f * (-0.01f + v2955))), 0.0f);
-                    float v4704 = v4701 * v73.w;
-                    float v4713 = mad((mad((-v4701), v73.w, 1.0f) * v4700), saturate((v4647 + 1.0f)), v4704);
-                    float v4715 = 0.15915494f * v4621.w;
-                    float v4716 = 0.15915494f * v4634.w;
-                    float v4717 = (0.15915494f * v826) * v4639.x;
-                    float v4718 = 0.15915494f * v4639.z;
-                    float v4719 = 0.15915494f * v4639.w;
-                    float v4720 = 0.15915494f * v4639.y;
-                    float v4738 = mad(v4720, v862, mad(v4719, v909, mad(v4718, v874, mad(v4682, v4691, v4717))));
-                    float v4739 = mad(v4720, v864, mad(v4719, v908, mad(v4718, v877, mad(v4683, v4691, v4717))));
-                    float v4740 = mad(0.333f, mad(0.31830987f, v4678, (-v4663.x)), v4663.x);
-                    float v4741 = mad(0.25f, (v4678 - v4663.z), v4663.z);
-                    float v4742 = v4621.y * v4663.y;
-                    float v4744 = mad(v4720, v858, mad(v4719, v907, mad(v4718, v876, mad(v4684, v4691, v4717))));
-                    float v4747 = v4621.z * v4741;
-                    float v4748 = mad(0.333f, (v4663.y - v4667.y), v4667.y) * v4634.y;
-                    float v4749 = (v4740 * v826) * v4621.x;
-                    float v4755 = mad(0.25f, (v4741 - v4667.z), v4667.z) * v4634.z;
-                    float v4765 = mad(v4682, v4738, mad(v4755, v874, mad(v4748, v862, (v4716 * v909))));
-                    float v4767 = mad(v4683, v4739, mad(v4755, v877, mad(v4748, v864, (v4716 * v908))));
-                    float v4768 = mad(v4684, v4744, mad(v4755, v876, mad(v4748, v858, (v4716 * v907))));
-                    float v4776 = v4713 * mad(-0.5f, v4704, 1.5f);
-                    float v4782 = (mad(mad(v4742, v862, mad(v4715, v909, mad(v4747, v874, v4749))), v4675, v4765) * v805.x) * v4776;
-                    float v4783 = (mad(mad(v4742, v864, mad(v4715, v908, mad(v4747, v877, v4749))), v4674, v4767) * v803.x) * v4776;
-                    float v4784 = (mad(mad(v4742, v858, mad(v4715, v907, mad(v4747, v876, v4749))), v4631, v4768) * v801.x) * v4776;
-                    float v4785 = ((v4634.x * v826) * mad(0.333f, (v4740 - v4667.x), v4667.x)) * v4776;
-                    direct = mad((contribution * v4402) * v4681, v4785, direct);
-                    float3 response = float3(v4782, v4783, v4784) * rcp(max(1e-06f, albedo.xyz));
-                    specular = mad((float3(v4568, v4567, v4566) * v4402) * v4681, response, specular);
-                    scattered = mad(float3(v904, v905, v906) * v830, v4553, scattered);
-                }
+                float v4602 = 1.0f - roughness;
+                float v4607 = saturate(mad(v4550, 0.5f, 0.5f));
+                float v4609 = saturate(mad(v760, 0.5f, 0.5f));
+                float v4612 = mad(0.75f, (roughness - v4602), v4602);
+                float v4613 = max(1.1920929e-07f, (mad(v872, v872, (v882 * v882)) * mad(v4551, v4551, (v4549 * v4549))));
+                float v4615 = 1.0f - v4612;
+                float v4619 = saturate((v763 * abs(v760)));
+                float4 v4621 = tex9.SampleLevel(smp0, float3(v4607, v4609, v4612), 0.0f);
+                float v4627 = saturate(mad(v903, 0.5f, 0.5f));
+                float v4628 = 0.1f + roughness2;
+                float v4631 = v858 * v798;
+                float4 v4634 = tex9.SampleLevel(smp0, float3(v4607, v4609, roughness), 0.0f);
+                float4 v4639 = tex9.SampleLevel(smp0, float3(v4607, v4609, mad(0.75f, (v4612 - v4615), v4615)), 0.0f);
+                float v4647 = min(max((mad(v4551, v872, (v4549 * v882)) * rsqrt(v4613)), -1.0f), 1.0f);
+                float v4650 = 1.001f * (v4628 * v4628);
+                float v4653 = saturate(mad(v4647, 0.5f, 0.5f));
+                float4 v4663 = tex11.SampleLevel(smp0, float3(v4619, mad(v4653, 0.48412699f, 0.515873f), v4627), 0.0f);
+                float4 v4667 = tex11.SampleLevel(smp0, float3(v4619, (0.48412699f * v4653), v4627), 0.0f);
+                float v4674 = v864 * v798;
+                float v4675 = v862 * v798;
+                float v4678 = sqrt(saturate(mad((-v4550), v4550, 1.0f)));
+                float v4681 = select((v4650 == 0.0f), 0.0f, (v4650 * rcp(mad((0.25f * v4552), mad(3.0f, v4628, v4552), v4650))));
+                float v4682 = v4675 * v4675;
+                float v4683 = v4674 * v4674;
+                float v4684 = v4631 * v4631;
+                float v4691 = 0.15915494f * v4678;
+                float v4700 = saturate(mad(v505, v4403, mad(v503, v4405, (v504 * v4407))));
+                float v4704 = v4701 * v73.w;
+                float v4713 = mad((mad((-v4701), v73.w, 1.0f) * v4700), saturate((v4647 + 1.0f)), v4704);
+                float v4715 = 0.15915494f * v4621.w;
+                float v4716 = 0.15915494f * v4634.w;
+                float v4717 = (0.15915494f * v826) * v4639.x;
+                float v4718 = 0.15915494f * v4639.z;
+                float v4719 = 0.15915494f * v4639.w;
+                float v4720 = 0.15915494f * v4639.y;
+                float v4738 = mad(v4720, v862, mad(v4719, v909, mad(v4718, v874, mad(v4682, v4691, v4717))));
+                float v4739 = mad(v4720, v864, mad(v4719, v908, mad(v4718, v877, mad(v4683, v4691, v4717))));
+                float v4740 = mad(0.333f, mad(0.31830987f, v4678, (-v4663.x)), v4663.x);
+                float v4741 = mad(0.25f, (v4678 - v4663.z), v4663.z);
+                float v4742 = v4621.y * v4663.y;
+                float v4744 = mad(v4720, v858, mad(v4719, v907, mad(v4718, v876, mad(v4684, v4691, v4717))));
+                float v4747 = v4621.z * v4741;
+                float v4748 = mad(0.333f, (v4663.y - v4667.y), v4667.y) * v4634.y;
+                float v4749 = (v4740 * v826) * v4621.x;
+                float v4755 = mad(0.25f, (v4741 - v4667.z), v4667.z) * v4634.z;
+                float v4765 = mad(v4682, v4738, mad(v4755, v874, mad(v4748, v862, (v4716 * v909))));
+                float v4767 = mad(v4683, v4739, mad(v4755, v877, mad(v4748, v864, (v4716 * v908))));
+                float v4768 = mad(v4684, v4744, mad(v4755, v876, mad(v4748, v858, (v4716 * v907))));
+                float v4776 = v4713 * mad(-0.5f, v4704, 1.5f);
+                float v4782 = (mad(mad(v4742, v862, mad(v4715, v909, mad(v4747, v874, v4749))), v4675, v4765) * v805.x) * v4776;
+                float v4783 = (mad(mad(v4742, v864, mad(v4715, v908, mad(v4747, v877, v4749))), v4674, v4767) * v803.x) * v4776;
+                float v4784 = (mad(mad(v4742, v858, mad(v4715, v907, mad(v4747, v876, v4749))), v4631, v4768) * v801.x) * v4776;
+                float v4785 = ((v4634.x * v826) * mad(0.333f, (v4740 - v4667.x), v4667.x)) * v4776;
+                direct = mad((contribution * v4402) * v4681, v4785, direct);
+                float3 response = float3(v4782, v4783, v4784) * rcp(max(1e-06f, albedo.xyz));
+                specular = mad((float3(v4568, v4567, v4566) * v4402) * v4681, response, specular);
+                scattered = mad(float3(v904, v905, v906) * v830, v4553, scattered);
             }
         }
     }

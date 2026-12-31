@@ -3,6 +3,18 @@
 //! the normal transaction, conflict checks and rollback cover both copies.
 use super::*;
 
+const STREAM: &[&str] = &[
+    "zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt", "zvr", "zmap", "ztyp", "zfd", "zmmd", "zmt",
+];
+/// Loose data that can lie in any asset folder. Plugins, programs, logs and
+/// `.ini` or `.txt` control files are on none of these lists.
+const DATA: &[&str] = &["panim", "wav", "ogg", "json", "bin", "xml", "meta"];
+/// Also found in the folders that have no format of their own.
+const MEDIA: &[&str] = &[
+    "dgtex", "mp3", "flac", "opus", "awc", "rel", "dat", "png", "jpg", "jpeg", "webp", "dds",
+    "ttf", "otf", "rpf", "ytd", "ydr", "ymt", "yft",
+];
+
 pub(super) fn recognized(rel: &str) -> bool {
     let Some((base, rest)) = rel.split_once('/') else {
         return false;
@@ -10,53 +22,130 @@ pub(super) fn recognized(rel: &str) -> bool {
     let Some((dir, file)) = rest.split_once('/') else {
         return false;
     };
+    let is = |list: &[&str]| install::has_extension(file, list);
     install::same(base, "mods")
-        && ((install::same(dir, "textures") && install::has_extension(file, &["dgtex"]))
-            || (install::same(dir, "stream")
-                && install::has_extension(
-                    file,
-                    &[
-                        "zdd", "ztd", "zdr", "zbn", "zcd", "zft", "zpt", "zvr", "zmap", "ztyp",
-                        "zfd", "zmmd", "zmt",
-                    ],
-                )))
+        && match dir.to_ascii_lowercase().as_str() {
+            "textures" => is(&["dgtex"]) || is(DATA),
+            "stream" => is(STREAM) || is(DATA),
+            "audio" | "fonts" | "intimacy" | "rpf" | "common" => {
+                is(STREAM) || is(DATA) || is(MEDIA)
+            }
+            _ => false,
+        }
+}
+
+/// A file name that only a mod's content has, wherever an archive puts it.
+pub(super) fn content(file: &str) -> bool {
+    install::has_extension(file, &["asi", "dll", "lua", "luau", "dxbc", "dgtex", "panim", "rpf"])
+        || install::has_extension(file, STREAM)
 }
 
 pub(super) fn active_file(rel: &str) -> bool {
     recognized(rel.strip_prefix("native/").unwrap_or(rel))
 }
 
-/// Players copied the files beside the Native executable themselves while the
-/// launcher did not. One that is the package's own, byte for byte, is taken over.
-pub(super) fn copied_by_hand(rel: &str, wanted: &str, actual: &str) -> bool {
-    wanted == actual && rel.strip_prefix("native/").is_some_and(recognized)
-}
-
-pub(super) fn mirror(root: &Path, lib: &mut Library) -> Result<bool> {
-    if !root.join("native/vise_core.dll").is_file()
-        && !lib
+/// Whether the loader that reads files beside Native is there, or about to be.
+fn runner(root: &Path, lib: &Library) -> bool {
+    root.join("native/vise_core.dll").is_file()
+        || lib
             .packages
             .values()
             .any(|p| p.enabled && p.files.contains_key("native/vise_core.dll"))
-    {
+}
+
+/// What Native reads from its own folder.
+fn mirrored(rel: &str) -> bool {
+    recognized(rel)
+        || ["scripts/", "plugins/", "profiles/", "packages/"]
+            .iter()
+            .any(|a| rel.starts_with(a))
+        || bundle::private(rel).is_some()
+}
+
+/// Gives a package being installed the Native copies of its assets. `admit` and
+/// `apply` then treat them like its other files.
+pub(super) fn mirror_incoming(root: &Path, lib: &Library, p: &mut Package) -> Result<()> {
+    if !runner(root, lib) && !p.files.contains_key("native/vise_core.dll") {
+        return Ok(());
+    }
+    let mut copies = Files::new();
+    for (rel, hash) in p.files.iter().filter(|(rel, _)| recognized(rel)) {
+        let target = format!("native/{rel}");
+        if !p.files.keys().any(|n| install::same(n, &target)) {
+            policy(&target)?;
+            check(root, &target)?;
+            copies.insert(target, hash.clone());
+        }
+    }
+    p.files.extend(copies);
+    Ok(())
+}
+
+/// The content the Native copy of `rel` gets, or `None` when its place is taken.
+fn vacant(root: &Path, rel: &str, target: &str, hash: &str) -> Result<Option<String>> {
+    if policy(target).is_err() {
+        return Ok(None);
+    }
+    let Ok(path) = check(root, target) else {
+        return Ok(None);
+    };
+    if path.ancestors().skip(1).any(|a| a.is_file()) {
+        return Ok(None);
+    }
+    let source = check(root, rel)?;
+    // Native gets the settings as the player has them.
+    let wanted = if config_file(rel) && source.is_file() {
+        remember(root, &source)?
+    } else {
+        hash.to_owned()
+    };
+    Ok(match path.try_exists() {
+        Ok(false) => Some(wanted),
+        Ok(true) if path.is_file() && digest(&path)? == wanted => Some(wanted),
+        _ => None,
+    })
+}
+
+/// Adds the missing Native copies of the library's packages. One whose place is
+/// taken is skipped and noted, so that it never stops a change.
+pub(super) fn mirror(root: &Path, lib: &mut Library, notes: &mut Vec<String>) -> Result<bool> {
+    if !runner(root, lib) {
         return Ok(false);
     }
+    let claimed = claimed(&installer::claims(root));
+    let owned: Set<String> = lib
+        .packages
+        .values()
+        .flat_map(|p| p.files.keys().map(|r| filekey(r)))
+        .collect();
     let mut changed = false;
+    let mut skipped = Vec::new();
     for package in lib.packages.values_mut().filter(|p| !p.manual) {
+        let mine: Set<String> = package.files.keys().map(|r| filekey(r)).collect();
         let mut missing = Files::new();
         for (rel, hash) in &package.files {
-            if !recognized(rel) {
+            let target = format!("native/{rel}");
+            let key = filekey(&target);
+            if !mirrored(rel) || mine.contains(&key) {
                 continue;
             }
-            let target = format!("native/{rel}");
-            if !package.files.contains_key(&target) {
-                policy(&target)?;
-                check(root, &target)?;
-                missing.insert(target, hash.clone());
+            let free = !owned.contains(&key) && !claimed.contains_key(&key);
+            match free.then(|| vacant(root, rel, &target, hash)).transpose()?.flatten() {
+                Some(hash) => {
+                    missing.insert(target, hash);
+                }
+                None => skipped.push(target),
             }
         }
         changed |= !missing.is_empty();
         package.files.extend(missing);
+    }
+    if !skipped.is_empty() {
+        notes.push(format!(
+            "Left {} file(s) in the native folder as they were, because other files are there: {}",
+            skipped.len(),
+            skipped.into_iter().take(3).collect::<Vec<_>>().join(", ")
+        ));
     }
     Ok(changed)
 }
@@ -128,12 +217,14 @@ mod tests {
         put(root, "native/vise_core.dll", b"installed")?;
         let manual = root.join("native").join(TEX);
         put(&root.join("native"), TEX, b"mine")?;
-        assert!(prepare(&mut cmd, root).is_err());
-        assert_eq!(fs::read(root.join(STATE))?, before);
-        assert_eq!(fs::read(&manual)?, b"mine");
-        assert!(!root.join("native").join(MODEL).exists());
-        fs::remove_file(manual)?;
         prepare(&mut cmd, root)?;
+        assert_ne!(fs::read(root.join(STATE))?, before);
+        assert_eq!(fs::read(&manual)?, b"mine");
+        assert_eq!(fs::read(root.join("native").join(MODEL))?, b"one");
+        assert_eq!(fs::read(root.join("native/scripts/places.luau"))?, b"script");
+        fs::remove_file(&manual)?;
+        prepare(&mut cmd, root)?;
+        assert_eq!(fs::read(&manual)?, b"one");
         let migrated = fs::read(root.join(STATE))?;
         assert_eq!(fs::read(root.join("native").join(MODEL))?, b"one");
         prepare(&mut cmd, root)?;
@@ -195,9 +286,45 @@ mod tests {
     }
 
     #[test]
+    fn enabling_the_runner_mirrors_older_mods_and_skips_taken_places() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let src = root.join("older");
+        put(&src, "scripts/a.luau", b"a")?;
+        put(&src, "mods/audio/hit.wav", b"wav")?;
+        put(&src, "mods/common/table.meta", b"meta")?;
+        add(root, &[src], false, None)?;
+        put(root, "native/scripts/a.luau", b"theirs")?;
+        put(root, "native/mods/common/table.meta", b"meta")?;
+        let runner = root.join("runner");
+        put(&runner, "vise_core.dll", &pe::sample::dll(&[]))?;
+        put(&runner, "plugins/vise-luau.asi", &pe::sample::dll(&[]))?;
+        let out = add(root, &[runner], false, None)?;
+        assert!(out.notes.iter().any(|n| n.starts_with("Left 1 file(s)")), "{:?}", out.notes);
+        assert_eq!(fs::read(root.join("native/scripts/a.luau"))?, b"theirs");
+        assert_eq!(fs::read(root.join("native/mods/audio/hit.wav"))?, b"wav");
+        let lib = read(root)?;
+        let older = lib.packages.values().find(|p| p.id != "vise").unwrap();
+        assert!(older.files.contains_key("native/mods/common/table.meta"));
+        assert!(!older.files.contains_key("native/scripts/a.luau"));
+        Ok(())
+    }
+
+    #[test]
     fn only_vise_data_in_the_expected_directories_is_mirrored() {
         assert!(recognized("mods/Stream/A/B.ZMAP"));
         assert!(recognized("mods/Textures/Name.DGTEX"));
+        for rel in [
+            "mods/audio/a.wav",
+            "mods/fonts/a.ttf",
+            "mods/intimacy/x/a.panim",
+            "mods/rpf/a.rpf",
+            "mods/common/a.meta",
+            "mods/stream/a.panim",
+            "mods/textures/a.json",
+        ] {
+            assert!(recognized(rel), "{rel}");
+        }
         for rel in [
             "mods/streaming/a.zdr",
             "mods/stream/a.dll",
@@ -207,6 +334,16 @@ mod tests {
             "mods/textures/a.png",
             "mods/other/a.dgtex",
             "native/mods/stream/a.zdr",
+            "mods/audio/a.asi",
+            "mods/audio/a.dll",
+            "mods/audio/a.exe",
+            "mods/audio/a.log",
+            "mods/common/a.ini",
+            "mods/common/a.txt",
+            "mods/common/a.luau",
+            "mods/compat/a.bin",
+            "mods/removed/a.wav",
+            "mods/disabled/a.wav",
         ] {
             assert!(!recognized(rel), "{rel}");
         }

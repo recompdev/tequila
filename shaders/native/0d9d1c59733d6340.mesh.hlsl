@@ -31,26 +31,42 @@ uint address(uint header, uint vertex) {
     return ((header >> 3) & 60) * vertex + ((header >> 7) & 0x01fffffc);
 }
 
+// The words of a UV (two floats, or one word with two SNORM16) and of a colour
+// (four floats, or one word of bytes) in one read for both forms, so that no
+// branch parts the reads. The streams are behind a plain address without a
+// bound: the read of the short form ends with its word and starts before it,
+// where the vertices before or the streams' head are.
+uint2 uvWords(uint header, uint vertex) {
+    uint at = (header >> 7) & 0x01fffffc, back = (header & 15) != 2 && at >= 4 ? 4 : 0;
+    uint2 word = streams.Load2(((header >> 3) & 60) * vertex + (at - back));
+    return uint2(back != 0 ? word.y : word.x, word.y);
+}
+uint4 colourWords(uint header, uint vertex) {
+    uint at = (header >> 7) & 0x01fffffc, back = (header & 15) == 6 && at >= 12 ? 12 : 0;
+    uint4 word = streams.Load4(((header >> 3) & 60) * vertex + (at - back));
+    return uint4(back != 0 ? word.w : word.x, word.yzw);
+}
+
 // Keep the two rounded products. They sum to exactly one at the positive
 // endpoint, so only the extra negative code of SNORM16 needs a clamp.
-float2 readUV(uint header, uint vertex, float scale) {
-    uint at = address(header, vertex);
-    [branch] if ((header & 15) == 2) return streams.Load<float2>(at);
-    uint word = streams.Load(at);
-    float2 s = float2(int(word << 16) >> 16, int(word) >> 16);
-    return scale * max(-1, s * 3.05175781e-05f + s * 9.31350996e-10f);
+// Here and below the product with a power of two is exact: as a part of a mad
+// it gives the same bits, whether that is fused or not.
+float2 uvFrom(uint header, uint2 word, float scale) {
+    float2 s = float2(int(word.x << 16) >> 16, int(word.x) >> 16);
+    float2 uv = scale * max(-1, mad(s, 3.05175781e-05f, s * 9.31350996e-10f));
+    return (header & 15) == 2 ? asfloat(word) : uv;
 }
 
 float4 rgba(uint word) {
     float4 f = float4((word >> uint4(0, 8, 16, 24)) & 255);
-    return f * 0.00390625f + f * 1.53186284e-05f;
+    return mad(f, 0.00390625f, f * 1.53186284e-05f);
 }
 
 float4 unpackTangent(uint word) {
     float3 f = float3((word >> uint3(0, 10, 20)) & 1023);
-    float s = float(word >> 30);
-    float3 xyz = f * 0.0009765625f + f * 9.54606548e-07f;
-    float sign = s * 0.33203125f + s * 0.00130208337f;
+    float3 xyz = mad(f, 0.0009765625f, f * 9.54606548e-07f);
+    // One product, with the bits of the title's two for all four values.
+    float sign = float(word >> 30) * 0.333333343f;
     return mad(float4(xyz, sign), 2, -1);
 }
 
@@ -71,7 +87,9 @@ void unpackFrame(uint word, out float3 n, out float3 t) {
         float2 a = float2(word & 1023, bits(word, 10, 10));
         float3 v = octNormal(mad(0.00195503421f, a, -1));
         float angle = mad(float(bits(word, 20, 10)), 0.00614192151f, -3.14159274f);
-        float turns = mad(angle, 0.159154937f, -trunc(angle * 0.159154937f));
+        // Never a whole turn to take off. The rounding stays: the greatest
+        // of the 1024 angles is a little more than half a turn.
+        float turns = angle * 0.159154937f;
         float sn, cs;
         sincos((turns - round(turns)) * 6.28318548f, sn, cs);
         // The folded octahedron excludes the origin. Adding the sign of
@@ -92,9 +110,8 @@ struct Transform {
     float3 rotate(float3 v) { return mad(z, v.z, mad(y, v.y, x * v.x)); }
 };
 
-Transform readTransform(Buf view) {
+Transform readTransform(Buf view, uint stride) {
     ByteAddressBuffer src = ResourceDescriptorHeap[view.slot];
-    uint stride = strides.Load(view.slot * 4) & 0x3fffffffu;
     Transform m;
     m.x = src.Load<float3>(view.base);
     m.y = src.Load<float3>(view.base + 16);
@@ -114,6 +131,13 @@ float3 bitangent(float3 t, float3 n, float handedness) {
     return unit(mad(t.yzx, n.zxy, -(t.zxy * n.yzx)) * handedness);
 }
 
+// The same for a sign, which may come at any place among the products.
+float3 bitangentOf(float3 t, float3 n, bool left) {
+    float3 v = mad(t.yzx, n.zxy, -(t.zxy * n.yzx));
+    float r = rsqrt(max(len2(v), TINY));
+    return v * (left ? -r : r);
+}
+
 uint meshletIndex(uint cmd, uint group, uint count) {
     group &= 0x01ffffffu;
     if (cmd & 0x10000000u) {
@@ -131,89 +155,104 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
     uint zero = root[4].y;
     uint2 draw = root[3 + zero].yz;
     uint shift = (root[4 + zero].z >> 28) & 12;
+    // Reads in stages: a read waits for those its place is made of, and the
+    // card's compiler moves none across a branch. So what can start together
+    // stands together, in front of the branches. (After EngineHook's
+    // early_reads, GPL-3.0-or-later.) First the tables and the heads.
     uint2 head = mesh.Load2(shift);
+    uint4 h = streams.Load4(0);
+    uint4 aux = streams.Load4(44);
+    uint4 lo = streams.Load4(96);
+    float4 scale = streams.Load<float4>(112);
+    uint uvHead = streams.Load(16);
+    uint3 table = (root[2 + zero].xyz >> 5) << 2;
+    uint4 meta = tables.Load4(table.x + 344);
+    uint2 views = tables.Load2(table.y + 16);
+    uint instanceWord = tables.Load(table.y + 4), rowWord = tables.Load(table.x + 292);
+    uint fallbackWord = tables.Load(table.z);
+
+    // The meshlet, and what the tables name for the whole draw.
+    Buf ids = buf(meta.x), props = buf(meta.w), world = buf(views.x), camera = cbv(views.y);
+    uint paletteWord = ids.L(min(draw.y + 32, Limit - ids.base));
+    uint instance = buf(instanceWord).L(20);
+    float fallback = asfloat(cbv(fallbackWord).L(0));
+    uint stride = strides.Load(world.slot * 4) & 0x3fffffffu;
     uint count = head.x & 0x1ffffu;
     uint index = meshletIndex(draw.x, group.x, count);
     uint2 desc = mesh.Load2(shift + 12 + (index << 4));
     uint start = (count << 4) + 12;
     uint nv = (desc.x & 127) + 1, np = bits(desc.x, 7, 7) + 1;
+
+    // A triangle and a vertex number, before the threads part.
+    uint prop = props.L(min(instance * 48, Limit - props.base));
+    uint firstTriangle = ((desc.x << 1) & 65536) | (desc.y >> 16);
+    uint word = mesh.Load(shift + start + ((firstTriangle + tid) << 2));
+    uint first = ((desc.x << 2) & 65536) | (desc.y & 65535);
+    uint at = start + (head.y << 2) + ((first + tid) << 1);
+    uint pair = mesh.Load(min(shift + (at & 0x7ffffffcu), Limit));
     SetMeshOutputCounts(nv, np);
 
     // Seven-bit counts and indices already enforce the 128-entry limit.
     // Emit one final triple, including the degenerate out-of-range case.
     if (tid < np) {
-        uint first = ((desc.x << 1) & 65536) | (desc.y >> 16);
-        uint word = mesh.Load(shift + start + ((first + tid) << 2));
         uint3 t = (word >> uint3(0, 7, 14)) & 127;
         tris[tid] = all(t < nv) ? t : uint3(0, 0, 0);
     }
     if (tid >= nv) return;
 
-    uint first = ((desc.x << 2) & 65536) | (desc.y & 65535);
-    uint at = start + (head.y << 2) + ((first + tid) << 1);
-    uint pair = mesh.Load(min(shift + (at & 0x7ffffffcu), Limit));
+    // Everything of the vertex, and the matrices, which would hold registers
+    // if they came earlier.
     uint vertex = (pair >> ((at & 2) << 3)) & 65535;
-    uint4 h = streams.Load4(0);
-    uint4 aux = streams.Load4(44);
-    uint4 lo = streams.Load4(96);
-    float4 scale = streams.Load<float4>(112);
-    uint3 table = (root[2 + zero].xyz >> 5) << 2;
-    uint4 meta = tables.Load4(table.x + 344);
-    uint2 views = tables.Load2(table.y + 16);
-
-    Buf ids = buf(meta.x), props = buf(meta.w);
-    uint paletteWord = ids.L(min(draw.y + 32, Limit - ids.base));
     Texture1D<float4> palette = ResourceDescriptorHeap[min(paletteWord & 0x07ffffffu, 606782u)];
     uint width;
     palette.GetDimensions(width);
-    width = ((width - 1) & 65535) + 1;
-    uint pitch = 256u >> (width & 7), rows = width >> (8 - (width & 7));
-    uint instance = buf(tables.Load(table.y + 4)).L(20);
-    uint prop = props.L(min(instance * 48, Limit - props.base));
-    Buf remap = buf(tables.Load(table.x + 292));
+    uint2 raw = streams.Load2(address(h.x, vertex));
+    uint frame = streams.Load(address(h.z, vertex)), frame1 = streams.Load(address(aux.x, vertex));
+    uint4 colour = colourWords(h.y, vertex);
+    uint maskWord = streams.Load(address(aux.y, vertex));
+    uint2 uv0 = uvWords(h.w, vertex), uv1 = uvWords(uvHead, vertex);
+    uint2 uv2 = uvWords(aux.w, vertex);
+    Buf remap = buf(rowWord);
     ByteAddressBuffer rowData = ResourceDescriptorHeap[remap.slot];
     float row = rowData.Load<float>(min(remap.base + ((prop & 65535) << 3), Limit));
-    float fallback = asfloat(cbv(tables.Load(table.z)).L(0));
+    float4 x = asfloat(camera.L4(352)), y = asfloat(camera.L4(368));
+    float4 z = asfloat(camera.L4(384)), w = asfloat(camera.L4(400));
+    Transform m = readTransform(world, stride);
+
+    width = ((width - 1) & 65535) + 1;
+    uint pitch = 256u >> (width & 7), rows = width >> (8 - (width & 7));
     row = float(uint(row < 0 ? fallback : row));
     uint2 r = uint2(row, 1 + row);
     r = select(r >= rows, rows - 1, r);
 
-    float4 base;
-    uint colorAt = address(h.y, vertex);
-    [branch] if ((h.y & 15) == 6) base = rgba(streams.Load(colorAt));
-    else base = streams.Load<float4>(colorAt);
-    float4 mask = rgba(streams.Load(address(aux.y, vertex)));
-    uint2 columns = uint2(mad(255, float2(base.b, mask.a), 0.5f));
+    float4 base = (h.y & 15) == 6 ? rgba(colour.x) : asfloat(colour);
+    float4 mask = rgba(maskWord);
+    // The column of a byte's UNORM value is the byte.
+    uint2 columns = uint2(uint(mad(255, base.b, 0.5f)), maskWord >> 24);
     uint2 texels = r * pitch + columns;
 
     Vertex v;
     v.color = float4(palette.Load(int2(texels.x, 0)).rgb, base.a);
     v.tint = float4(palette.Load(int2(texels.y, 0)).rgb, base.a);
     v.mask = float4(mask.rg, base.rg);
-    v.uv = float4(readUV(h.w, vertex, scale.w), readUV(streams.Load(16), vertex, scale.w));
-    v.detail = float3(readUV(aux.w, vertex, scale.w), mask.b);
+    v.uv = float4(uvFrom(h.w, uv0, scale.w), uvFrom(uvHead, uv1, scale.w));
+    v.detail = float3(uvFrom(aux.w, uv2, scale.w), mask.b);
 
-    uint2 raw = streams.Load2(address(h.x, vertex));
     uint3 xyz = uint3(raw.x >> 8, (raw.x & 255) | ((raw.y << 8) & 0xffff00), raw.y >> 16);
     float3 p = mad(float3(xyz), scale.xyz, asfloat(lo.xyz));
     p = lo.w == 0 ? p.zyx : lo.w == 1 ? p.yzx : p;
-    Transform m = readTransform(buf(views.x));
     v.world = m.origin + m.rotate(p);
     v.scale = sqrt(mad(m.x.z, m.x.z, mad(m.x.y, m.x.y, m.x.x * m.x.x)));
     float radius = sqrt(mad(v.world.z, v.world.z, mad(v.world.y, v.world.y, v.world.x * v.world.x)));
     v.fade = saturate((radius - 3) * 0.0666666701f);
-    Buf camera = cbv(views.y);
-    float4 x = asfloat(camera.L4(352)), y = asfloat(camera.L4(368));
-    float4 z = asfloat(camera.L4(384)), w = asfloat(camera.L4(400));
     v.position = w + mad(z, v.world.z, mad(y, v.world.y, x * v.world.x));
 
-    uint frame = streams.Load(address(h.z, vertex));
     float3 n, t;
     unpackFrame(frame, n, t);
     v.normal = unit(m.rotate(n));
     v.tangent = unit(m.rotate(t));
-    v.bitangent = bitangent(v.tangent, v.normal, (frame & 0x40000000) ? -1 : 1);
-    float4 second = unpackTangent(streams.Load(address(aux.x, vertex)));
+    v.bitangent = bitangentOf(v.tangent, v.normal, (frame & 0x40000000) != 0);
+    float4 second = unpackTangent(frame1);
     v.tangent1 = unit(m.rotate(second.xyz));
     v.bitangent1 = bitangent(v.tangent1, v.normal, second.w);
     verts[tid] = v;

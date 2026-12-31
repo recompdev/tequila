@@ -10,7 +10,10 @@
 // Differences from form 0, none of which changes the image:
 // - The falloff needs the depth and the light record alone, so pixels outside the
 //   light leave before the G-buffer reads. Form 0 decoded every normal first and
-//   left by quad (nothing after the falloff takes derivatives here).
+//   left by quad (nothing after the falloff takes derivatives here). Those out of
+//   its range leave with the first row of the record alone.
+// - A surface turned away from the light, where the table of the wrapped cosine
+//   is zero too, has no term left. It returns zero before the lobes and occlusion.
 // - The material flags of form 0 are tests on a table of 32 constants. Each test
 //   is one 32-bit mask over the material number.
 // - The light record is read as rows. Its base is far below the 2 GB limit of a
@@ -104,6 +107,14 @@ float ggx(float alpha, float nov, float nol, float noh)
     return (a2 * nol) * (0.5f * INV_PI) / (mask * q * q);
 }
 
+// The wrapped cosine of a sphere light, forward and through.
+float2 wrapped(float nl, float softened)
+{
+    const float bent = sqrt(abs(nl));
+    return wrapTable.SampleLevel(tableSampler, float2(mad(nl < 0.0f ? -bent : bent, 0.5f, 0.5f),
+        sqrt(saturate(mad(sqrt(softened), 1010.10104f, -0.0101010101f)))), 0.0f).xy;
+}
+
 float4 main(Input input) : SV_Target0
 {
     const uint2 pixel = uint2(input.position.xy);
@@ -128,12 +139,6 @@ float4 main(Input input) : SV_Target0
     // (cosine, profile scale, slope, intensity), clip plane, color and texture.
     const uint light = (draw[base].x + input.instance) * 92u + ((offsets >> 28u) & 12u);
     const float4 row0 = lights.Load<float4>(light);
-    const uint4 row1 = lights.Load4(light + 16u);
-    const float4 cone = lights.Load<float4>(light + 44u);
-    const float4 clip = lights.Load<float4>(light + 64u);
-    const uint3 row5 = lights.Load3(light + 80u);
-    const float3 axis = asfloat(row1.xyz);
-    const uint words = row1.w;
 
     const float2 planes = view.Load<float2>(52u + viewOffset);
     const float depth = abs(depthTexture.Load(at).x);
@@ -149,6 +154,17 @@ float4 main(Input input) : SV_Target0
 
     const float reach = d2 * (1.0f / (row0.w * row0.w));
     const float window = saturate(mad(-reach, reach, 1.0f));
+    // Most of a light's volume stands before surfaces out of its range.
+    [branch] if (window == 0.0f)
+    {
+        discard;
+        return 0.0f;
+    }
+    const uint4 row1 = lights.Load4(light + 16u);
+    const float4 cone = lights.Load<float4>(light + 44u);
+    const float4 clip = lights.Load<float4>(light + 64u);
+    const float3 axis = asfloat(row1.xyz);
+    const uint words = row1.w;
     const float spot = saturate((saturate(-dot3(axis, l)) - cone.x) * cone.z);
     const float spot2 = spot * spot;
     const float curve = mad(spot2 * spot2, mad(-2.0f, spot2, 3.0f), mad(-spot, spot, spot));
@@ -162,6 +178,7 @@ float4 main(Input input) : SV_Target0
         return 0.0f;
     }
 
+    const uint3 row5 = lights.Load3(light + 80u);
     float3 color = float3(row5.x & 255u, (row5.x >> 8u) & 255u, (row5.x >> 16u) & 255u) * (0.00392156886f * cone.w);
     const uint profile = words & 255u;
     [branch] if (profile != 255u)
@@ -298,6 +315,19 @@ float4 main(Input input) : SV_Target0
         }
     }
 
+    const float nl = dot3(n, l);
+
+    // Turned away from the light, both lobes are exactly zero. Where the table has
+    // nothing either, no term is left.
+    [branch] if (nl < 0.0f && dot3(ns, l) <= 0.0f && (coatWeight <= 0.0f || dot3(nc, l) <= 0.0f))
+    {
+        const float2 share = wrapped(nl, softened);
+        [branch] if (share.x == 0.0f && (thin <= 0.0f || share.y == 0.0f))
+        {
+            return 0.0f;
+        }
+    }
+
     const float3 e = unit(ray);
     const float coat = saturate(coatWeight / (0.503921568f - f16tof32(frame.Load(504u + frameOffset) >> 16u)));
     const float3 range = scene.Load<float3>(1588u + sceneOffset);
@@ -315,7 +345,6 @@ float4 main(Input input) : SV_Target0
     }
 
     const float3 h = unit(l - e);
-    const float nl = dot3(n, l);
     const float loh = saturate(dot3(l, h));
     const float nov = max(9.99999975e-05f, abs(dot3(ns, e)));
     const float thin2 = saturate(thin + thin);
@@ -396,9 +425,7 @@ float4 main(Input input) : SV_Target0
     }
 
     // The table has the wrapped cosine of a sphere light, forward and through.
-    const float bent = sqrt(abs(nl));
-    const float2 table = wrapTable.SampleLevel(tableSampler, float2(mad(nl < 0.0f ? -bent : bent, 0.5f, 0.5f),
-        sqrt(saturate(mad(sqrt(softened), 1010.10104f, -0.0101010101f)))), 0.0f).xy * falloff;
+    const float2 table = wrapped(nl, softened) * falloff;
     color *= exposure.Load<float>(4u + ((offsets >> 4u) & 12u));
     const float3 lit = mad(diffuse3 * table.x, shade, through * table.y * shadeThrough) * color;
     const float3 shine = specular * color * (strength / d2 * shade);

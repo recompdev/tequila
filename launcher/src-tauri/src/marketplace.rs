@@ -8,7 +8,7 @@
 mod adapters;
 mod cache;
 mod fetch;
-mod installer;
+pub(crate) mod installer;
 mod layout;
 mod robots;
 mod sources;
@@ -21,7 +21,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -61,6 +61,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
     };
     let (mut categories, mut tags) = (Facets::default(), Facets::default());
     let mut found: Vec<MarketplaceMod> = Vec::new();
+    let mut has_downloads = false;
     let wanted = views.iter().filter(|view| view.config.enabled).filter(|view| {
         let id = Some(&view.config.id);
         query.source.is_none() || query.source.as_ref() == id
@@ -71,6 +72,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
             let item = &own.item;
             categories.add(&item.categories);
             tags.add(&item.tags);
+            has_downloads |= item.downloads.is_some_and(|count| count > 0);
             if !has(&item.categories, &query.category) || !has(&item.tags, &query.tag) {
                 continue;
             }
@@ -92,6 +94,10 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
     // (Stable: without a date, a source's own order stays.)
     found.sort_by(|a, b| match query.sort {
         Sort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+        Sort::Downloads => b
+            .downloads
+            .cmp(&a.downloads)
+            .then_with(|| b.updated_at.cmp(&a.updated_at)),
         Sort::Newest | Sort::First => first(b)
             .cmp(&first(a))
             .then_with(|| b.updated_at.cmp(&a.updated_at)),
@@ -105,6 +111,7 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
         total,
         categories: categories.list(),
         tags: tags.list(),
+        has_downloads,
         sources: views,
     })
 }
@@ -544,6 +551,8 @@ impl Launcher {
         Sources {
             path: self.base.join("marketplace-sources.json"),
             cache: Cache::new(self.base.join("marketplace-cache")),
+            regional: sources::regional_source_url(),
+            in_region: self.market_in_chinese.load(Relaxed),
         }
     }
 
@@ -582,6 +591,27 @@ fn open_in_browser(url: &str) -> Result<()> {
     open_in_explorer(source_url(url)?.as_str())
 }
 
+/// The regional source is for a launcher in Chinese.
+fn in_chinese(language: &str) -> bool {
+    matches!(language, "zh-CN" | "zh-TW")
+}
+
+/// The page says which language the launcher is shown in, before it asks for
+/// anything else and at each change. Until then it counts as another one. Whether
+/// the sources may be others now.
+#[tauri::command]
+pub async fn marketplace_use_language(state: State<'_, Launcher>, language: String) -> Reply<bool> {
+    let chinese = in_chinese(&language);
+    let changed = state.market_in_chinese.swap(chinese, Relaxed) != chinese;
+    let sources = state.market_sources();
+    off_thread(move || {
+        let renamed = sources.rename_regional()?;
+        sources.offer_regional()?;
+        Ok(changed || renamed)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn marketplace_list_sources(state: State<'_, Launcher>) -> Reply<Vec<SourceView>> {
     let sources = state.market_sources();
@@ -609,6 +639,18 @@ pub async fn marketplace_add_source(
     off_thread(move || {
         let http = Http::for_url(&source_url(&url)?)?;
         sources.add(&http, &Wanted { url, name, format })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn marketplace_add_default_sources(
+    state: State<'_, Launcher>,
+) -> Reply<DefaultSourcesReport> {
+    let sources = state.market_sources();
+    off_thread(move || {
+        let urls = sources::default_source_urls();
+        sources.add_presets(&urls, |url| Ok(Http::for_url(&source_url(url)?)?))
     })
     .await
 }
@@ -822,8 +864,7 @@ pub async fn marketplace_open_folder(state: State<'_, Launcher>, config: Config,
     let places = state.market_places(&config);
     off_thread(move || {
         let file = installer::first_file(&places?, &key)?;
-        // (Explorer takes the comma and the path as one argument, and selects the file.)
-        open_in_explorer(format!("/select,{}", file.display()))
+        process::show_in_folder(&file)
     })
     .await
 }

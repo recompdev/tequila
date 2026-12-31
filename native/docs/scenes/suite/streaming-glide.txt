@@ -1,0 +1,43 @@
+# Streaming Glide (VRAM): texture streaming, reclaim, pipeline hitches and 1% lows.
+# A moving loop: out over two legs, then straight back to the start.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark streaming-glide
+wanted 0
+empty off
+player hide
+
+go stream-out 1934.51 299.92 1.50 -
+invincible on
+clock 14:00
+weather am_sunny
+camera 1934.51 299.92 16.00 -12 238.2 60
+ready 120
+wait 9
+shot stream-out-a
+wait 1
+glide 2043.00 232.64 16.00 -12 238.2 60
+measure stream-out-glide 24
+
+go stream-far 2043.00 232.64 2.50 -
+invincible on
+clock 14:00
+weather am_sunny
+camera 2043.00 232.64 16.00 -12 260.5 60
+ready 30
+wait 2
+shot stream-far-a
+wait 1
+glide 2140.19 216.37 16.00 -12 260.5 60
+measure stream-far-glide 24
+
+go stream-back 2140.19 216.37 1.26 -
+invincible on
+clock 14:00
+weather am_sunny
+camera 2140.19 216.37 16.00 -12 67.9 60
+ready 30
+wait 2
+shot stream-back-a
+wait 1
+glide 1934.51 299.92 16.00 -12 67.9 60
+measure stream-back-glide 24

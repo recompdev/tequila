@@ -25,7 +25,7 @@ cbuffer C : register(b0) {
     float lift;
     // On an ordinary screen: how many nits of a picture made for one in HDR are its white.
     float ordinary;
-    // On a screen in HDR, for an interface laid over the picture as light (`IN_LIGHT`): how bright its white is (nits).
+    // On a screen in HDR, for an interface in RENODX mode or laid over the picture as light: how bright its white is (nits).
     float shines;
     // Darner b71ed85 (GPL-3.0-or-later). Scene only, in the output's colour space.
     float3 tint;
@@ -36,7 +36,7 @@ cbuffer C : register(b0) {
 };
 SamplerState stretch : register(s0);
 
-static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32, RENODX = 64;
+static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32, RENODX = 64, LUT_GRADED = 128;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -130,20 +130,8 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
     return bright ? pq(sum) : pow(sum, 1.0 / 2.2);
 }
 
-// The picture's light in the manner of RenoDX: a little toe below middle grey, the highlights rolled off toward the screen's peak in luminance, so
-// that their hue stays, and only the very brightest going some way to white. Paper white stays where it is; the interface is laid over it afterwards.
-float3 renodx(float3 nits) {
-    float pw = max(white, 80.0);
-    float3 norm = max(nits, 0.0) / pw;
-    float yn = dot(norm, float3(0.2627, 0.6780, 0.0593));
-    float peak_ratio = max(peak_nits, pw * 2.0) / pw;
-    float y_toe = yn < 0.18 ? 0.18 * pow(max(yn / 0.18, 0.0), 1.04) : yn;
-    float y_out = y_toe <= 1.0 ? y_toe : 1.0 + (peak_ratio - 1.0) * (1.0 - exp(-(y_toe - 1.0) / max(peak_ratio - 1.0, 0.25)));
-    float3 rgb_lum = norm * (y_out / max(yn, 1e-6));
-    float blowout = smoothstep(peak_ratio * 0.7, peak_ratio * 1.15, yn) * 0.15;
-    float3 graded = lerp(rgb_lum, y_out.xxx, blowout);
-    return pq(clamp(graded, 0.0, peak_ratio) * pw);
-}
+// Apply the shared PhotopicDRT adapter before the game interface is composited.
+#include "../../../../shaders/reno4/shared.hlsli"
 
 // The dark parts of a picture for a screen in HDR, lighter: its light is multiplied, by up to four times below half a nit and by less and less up to
 // `LIT` nits, from where on it stays to the bit. So black stays black, colours keep their hue, and neither white nor the highlights move.
@@ -174,8 +162,8 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;
     }
-    if ((what & RENODX) != 0 && white > 0.0)
-        c.rgb = renodx(nits_of(c.rgb));
+    if ((what & (RENODX | LUT_GRADED)) == RENODX && white > 0.0)
+        c.rgb = pq(tq_reno4(nits_of(c.rgb), float3(0.2627, 0.6780, 0.0593), white, peak_nits));
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)
@@ -189,7 +177,7 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
             return float4(c.rgb, 1.0);
         }
         if (what & OVER_IS_PLAIN)
-            i = brought(i, white);
+            i = brought(i, (what & RENODX) ? shines : white);
         if (what & OVER_IS_BRIGHT)
             i = back(i);
         c.rgb = c.rgb * (1.0 - i.a) + i.rgb;

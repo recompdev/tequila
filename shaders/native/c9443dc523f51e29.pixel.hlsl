@@ -94,7 +94,7 @@ float facing(float3 n, float3 eye) { return mad(-n.z, eye.z, mad(n.x, -eye.x, -(
 
 float phaseFraction(float x) {
     float f = frac(x);
-    return f >= 1 ? 0.99999994f : f;
+    return select(f >= 1, 0.99999994f, f);
 }
 
 float interleavedNoise(float2 pixel) {
@@ -332,7 +332,14 @@ Surface layers(Input i, uint zero, Maps maps, Frame a, Frame b, float3 eye,
         firstDetail = d.z;
     }
 
-    [branch] if (alphaB != 0) {
+    // Where the first layer stands and the blend is exactly zero, as it is where
+    // nothing is painted, every term of the second one is multiplied by zero. Only
+    // the first layer's detail tint and the normalization are left.
+    bool replace = s.alpha < 0.025f;
+    [branch] if (alphaB != 0 && !replace && mix == 0) {
+        s.color = mad(mad(saturate(firstDetail), 2, -1), material[zero + 24].x, 1) * s.color;
+        s.normal = s.normal * rsqrt(max(len2(s.normal), TINY));
+    } else if (alphaB != 0) {
         Texture2D<float4> heights = ResourceDescriptorHeap[slot(maps.b.height)];
         Texture2D<float4> surface = ResourceDescriptorHeap[slot(maps.b.surface)];
         Texture2D<float4> normals = ResourceDescriptorHeap[slot(maps.b.normal)];
@@ -347,7 +354,6 @@ Surface layers(Input i, uint zero, Maps maps, Frame a, Frame b, float3 eye,
         // them, retaining their different normalization and blend ordering.
         float3 d = detailLayer(maps.detail, db, dgb, h.xy, tileB, detailB, zero + 31, true);
         float3 n = mappedNormal(encoded, d.xy, c4.y, b, i.normal, true);
-        bool replace = s.alpha < 0.025f;
         float invLen = rsqrt(replace ? max(len2(n), TINY) : len2(n));
         float3 unitNormal = replace ? n * invLen : mul0(n, invLen);
         float2 response = surfaceResponse(unitNormal, eye, h.b, d.z, params.y,
@@ -409,7 +415,7 @@ void applyOverlay(inout Surface s, Input i, uint zero, uint map, uint mask, floa
 // and suppresses 0 * infinity before clamping the result.
 float ramp(float numerator, float denominator) {
     float r = 1 / denominator;
-    return saturate(mul0(numerator, isinf(r) ? abs(r) : r));
+    return saturate(mul0(numerator, select(isinf(r), abs(r), r)));
 }
 
 float2 unpackPair(uint packed) {

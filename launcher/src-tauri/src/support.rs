@@ -832,14 +832,14 @@ mod tests {
     fn folders_outside_the_profile_are_hidden_too() {
         let mut a = Anonymizer::new(Some(r"C:\Users\Jane Doe"), Some("jdoe"));
         a.short_paths = true;
-        a.add_folder(r"D:\Janes Games\GTA VI", "<GAME>");
+        a.add_folder(r"D:\Janes Games\The Game", "<GAME>");
         a.add_folder(r"C:\Users\Jane Doe\Secret\Tequila", "<TEQUILA>");
         a.add_folder("", "<DATA>");
         a.add_folder(r"E:\", "<DATA>");
         for (text, clean) in [
-            (r"D:\Janes Games\GTA VI\default.xex", r"<GAME>\default.xex"),
-            (r#""d:\\janes games\\gta vi\\x""#, r#""<GAME>\\x""#),
-            ("game D:/Janes Games/GTA VI, ok", "game <GAME>, ok"),
+            (r"D:\Janes Games\The Game\default.xex", r"<GAME>\default.xex"),
+            (r#""d:\\janes games\\the game\\x""#, r#""<GAME>\\x""#),
+            ("game D:/Janes Games/The Game, ok", "game <GAME>, ok"),
             // Under the profile, and in a text that was cleaned before.
             (r"C:\Users\Jane Doe\Secret\Tequila\logs", r"<TEQUILA>\logs"),
             (r"<USER>\Secret\Tequila\logs", r"<TEQUILA>\logs"),

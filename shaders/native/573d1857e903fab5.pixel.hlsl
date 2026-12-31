@@ -24,6 +24,11 @@
 // - x == 0 tests before a saturate are gone: 0 * inf is NaN, which saturates
 //   to the same zero.
 
+// Rebuild with -D LARP_PC_573D_DETAIL=0 for the previous native program.
+#ifndef LARP_PC_573D_DETAIL
+#define LARP_PC_573D_DETAIL 1
+#endif
+
 cbuffer Roots    : register(b0, space0)   { uint4 root[5]; }
 cbuffer Material : register(b128, space1) { float4 material[4096]; }
 cbuffer View     : register(b129, space1) { float4 view[4096]; }
@@ -101,10 +106,18 @@ float projectedMask(float3 at, uint shift, uint mode, uint packed)
 float3 detailAt(float2 uv, float scale, float2 mask, uint slot, uint zero)
 {
     const float4 tiling = material[16u + zero];
+#if LARP_PC_573D_DETAIL
+    const float4 params = material[17u + zero];
+    // Literal zero scales all three detail channels to zero. A negative
+    // value selects the per-pixel mask, so keep all lanes for the gradients.
+    [branch] if (params.x == 0.0f || (tiling.z == 24.0f && tiling.w == 24.0f))
+        return 0.0f;
+#else
     [branch] if (tiling.z == 24.0f && tiling.w == 24.0f)
         return 0.0f;
 
     const float4 params = material[17u + zero];
+#endif
     [branch] if (asuint(params.w) != 0u) {
         float s, c;
         sincos(angle(params.w, 0.00277777761f), s, c);
@@ -216,6 +229,10 @@ Output main(Input i)
     Texture2D<float4> paletteTexture = ResourceDescriptorHeap[textureSlot(more.x)];
     const float2 uv = i.uv.xy;
     const float2 paletteUV = float2(mad(p2.x, i.uv.z, p2.z), p2.w + mad(-p2.y, 1.0f - i.uv.w, 1.0f));
+#if LARP_PC_573D_DETAIL
+    // Fetch the draw index alongside the independent surface reads.
+    const uint id = draw.Load(20u + drawShift);
+#endif
     const float4 mask = maskTexture.Sample(surfaceSampler, uv);
     const float2 spec = specTexture.Sample(surfaceSampler, uv).xy;
     const float3 albedo = colorTexture.Sample(colorSampler, uv).xyz;
@@ -265,15 +282,23 @@ Output main(Input i)
     }
     const float3 base = (mad(raised - sunk, p18.x, 1.0f) * albedo) * tint;
 
-    // The palette layer.
+    // The palette layer. Keep the coverage parameters out of the ramp calculation.
+#if !LARP_PC_573D_DETAIL
     const uint id = draw.Load(20u + drawShift);
+#endif
     const uint2 instance = instances.Load2(id * 48u + 12u + ((shifts >> 22u) & 12u));
+#if !LARP_PC_573D_DETAIL
     const float4 p1 = material[1u + zero];
+#endif
     const float4 p3 = material[3u + zero];
     const float2 p4 = material[4u + zero].xy;
     float3 layer = palette.xyz;
-    [branch] if (p4.y != 0.0f)
+    // Zero palette weight cancels the ramp. Cover still affects the other targets.
+    [branch] if ((!LARP_PC_573D_DETAIL || p4.x != 0.0f) && p4.y != 0.0f)
         layer = rampAt(layer, instance.y, shifts, zero);
+#if LARP_PC_573D_DETAIL
+    const float4 p1 = material[1u + zero];
+#endif
     const float fade = instanceFade(instance.x, root[2u + zero].x, zero);
     const float opacity = palette.w * i.color0.w;
     const float cover = p1.w == 0.0f ? opacity * fade : saturate(p1.z * ((opacity - 1.0f) + fade));

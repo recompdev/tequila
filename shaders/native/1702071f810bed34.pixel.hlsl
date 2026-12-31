@@ -7,6 +7,13 @@
 #else
 // BINDS: b042e4a383356aa8
 #endif
+
+// Build with -D LARP_CLUSTER_LIGHTS=0 for the original schedule.
+// LARP_PC_NATIVE_SHADERS=0 selects the pack at run time.
+#ifndef LARP_CLUSTER_LIGHTS
+#define LARP_CLUSTER_LIGHTS 1
+#endif
+
 // A light's record is at its number times 512, below 2^30 for any word of a
 // cluster, so the clamps of form 0 against the end of a raw view never act.
 
@@ -415,7 +422,7 @@ struct Sums { float3 tinted, diffuse, specular; };
 // One light of a cluster. Form 0 reads parts of its record up to four times and
 // samples its textures even where no light arrives.
 void addLight(inout Sums sums, Surface p, Skin skin, uint id, uint2 pixel, uint shifts, uint2 pages,
-              bool person, bool splits, float share, float exposed)
+              bool person, bool splits, float share, float exposed, uint spotRange)
 {
     const uint at = (id << 9) + ((shifts >> 28) & 12u);
     const uint4 r0 = lights.Load4(at);
@@ -449,18 +456,39 @@ void addLight(inout Sums sums, Surface p, Skin skin, uint id, uint2 pixel, uint 
     [branch]
     if (!(abs(fade) > 0.0f)) return;
 
+#if LARP_CLUSTER_LIGHTS
+    // Only tubes measure range from the closest point on the axis.
+    // Every other shape scales its power by the squared falloff.
+    const uint shape = flags >> 30;
+    const float d2 = len2(d);
+    const float invRange2 = lo16(r0.w);
+    const float reach = invRange2 * d2;
+    const float falloff = saturate(mad(-reach, reach, 1.0f));
+    [branch]
+    if (shape != 2u && falloff == 0.0f) return;
+#endif
+
     const uint2 r6 = lights.Load2(at + 96u);
+#if LARP_CLUSTER_LIGHTS
+    // Overlap the remaining light record with the shadow lookup.
+    const uint4 r2 = lights.Load4(at + 32u);
+    const uint4 r4 = lights.Load4(at + 64u);
+    const uint4 r7 = uint4(lights.Load3(at + 112u), 0u);
+#endif
     const uint page = r5.y & 511u;
     float shadow = 1.0f;
     [branch]
-    if (page != 511u) shadow = lightShadow(page, pixel, shifts, pages.x, pages.y);
+    if (page != 511u && (!LARP_CLUSTER_LIGHTS || (r6.x >> 24) != 0u))
+        shadow = lightShadow(page, pixel, shifts, pages.x, pages.y);
     fade = mad(BYTE * (-1.0f + shadow), float(r6.x >> 24), 1.0f) * fade;
     [branch]
     if (!(abs(fade) > 0.0f)) return;
 
+#if !LARP_CLUSTER_LIGHTS
     const uint4 r2 = lights.Load4(at + 32u);
     const uint4 r4 = lights.Load4(at + 64u);
     const uint4 r7 = uint4(lights.Load3(at + 112u), 0u);
+#endif
     Shape s;
     s.pos = asfloat(r0.xyz);
     s.n = unit(float3(lo16(r1.y), hi16(r1.y), lo16(r1.z)));
@@ -480,20 +508,26 @@ void addLight(inout Sums sums, Surface p, Skin skin, uint id, uint2 pixel, uint 
     p.gloss = saturate(1.08695652f * (-0.0799999982f + p.roughness));
     const float a2 = p.alpha * p.alpha;
 
+#if !LARP_CLUSTER_LIGHTS
     const uint shape = flags >> 30;
+#endif
     [branch]
     if (shape == 1u)
     {
-        const uint range = config.Load(2044u + ((shifts & 3u) << 2));
+        const uint range = LARP_CLUSTER_LIGHTS ? spotRange : config.Load(2044u + ((shifts & 3u) << 2));
         const float r = sqrt(p.gloss);
         p.gloss = mad(saturate(mad(s.radius, hi16(range), lo16(range))), p.gloss - r, r);
     }
+#if !LARP_CLUSTER_LIGHTS
     const float d2 = len2(d);
+#endif
     const float3 l = rsqrt(max(d2, TINY)) * d;
     const float nd = dot3(s.n, d);
+#if !LARP_CLUSTER_LIGHTS
     const float invRange2 = lo16(r0.w);
     const float reach = invRange2 * d2;
     const float falloff = saturate(mad(-reach, reach, 1.0f));
+#endif
     const float ramped = saturate(mad(lo16(r3.w), d2, asfloat(r3.z))) * fade;
     const float mips = float((r1.x >> 18) & 15u) * p.gloss;
     const uint cookie = r3.x & 0xffffffu, map = r4.w & 0xffffffu;
@@ -657,6 +691,75 @@ float2 rainOn(uint2 pixel, float2 invSize, float4 lens, float distance, float3 r
     return (world[117u + zero].w * (waves * 0.5f)) * wet;
 }
 
+// Only local lights use extinction and the two slices of the scattering table.
+// All six texture reads here have explicit LODs.
+Skin lightSurface(float3 rel, float4 albedoWord, float objectMask, float specularMask,
+                  uint bits, uint zero, out float3 extinction)
+{
+    const float translucency = saturate(((bits & 31u) == 27u
+        ? 0.0666666701f * float((uint(255.0f * specularMask) >> 4) & 15u) : specularMask) * (1.0f - objectMask));
+
+    // Two maps of the world around the camera, or two colours, by the flags.
+    const uint4 tint0 = asuint(world[115u + zero]);
+    const float4 tint1 = world[116u + zero];
+    const uint tintMode = tint0.w;
+    float3 near0 = asfloat(tint0.xyz), near1 = tint1.xyz;
+    [branch]
+    if ((tintMode & 8u) != 0u)
+    {
+        const float4 outer = maps[zero], inner = maps[1u + zero];
+        const float2 fromInner = rel.xy - inner.xy, fromOuter = rel.xy - outer.xy;
+        const float2 uvInner = float2(mul0(fromInner.x, rcp(inner.z)), mad(-fromInner.y, rcp(inner.w), 1.0f));
+        const float2 uvOuter = float2(mul0(fromOuter.x, rcp(outer.z)), mad(-fromOuter.y, rcp(outer.w), 1.0f));
+        const float4 i0 = mapInner0.SampleLevel(clampLinear, uvInner, 0.0f);
+        const float4 i1 = mapInner1.SampleLevel(clampLinear, uvInner, 0.0f);
+        const float4 o0 = mapOuter0.SampleLevel(clampLinear, uvOuter, 0.0f);
+        const float4 o1 = mapOuter1.SampleLevel(clampLinear, uvOuter, 0.0f);
+        const float2 halfSize = inner.zw * 0.5f;
+        const float2 border = saturate(mul0(abs((rel.xy - halfSize) - inner.xy), rcp(halfSize)));
+        const float edge = saturate(5.00000048f * (-0.800000012f + max(border.x, border.y)));
+        const float blend = (edge * edge) * mad(-2.0f, edge, 3.0f);
+        const float4 m0 = mad(blend, o0 - i0, i0), m1 = mad(blend, o1 - i1, i1);
+        near0 = m0.xyz * m0.w;
+        near1 = m1.xyz * m1.w;
+    }
+    if ((tintMode & 40u) == 40u)
+    {
+        near0 = asfloat(tint0.xyz) * near0;
+        near1 = tint1.xyz * near1;
+    }
+    [branch]
+    if ((tintMode & 16u) != 0u)
+    {
+        const float4 over0 = world[112u + zero];
+        const float3 over1 = world[113u + zero].xyz;
+        near0 = mad(over0.w, over0.xyz - near0, near0);
+        near1 = mad(over0.w, over1 - near1, near1);
+    }
+    extinction = -1.44269502f * max(near1, near0);
+
+    // Light through the surface.
+    const float scaledBlue = max(0.0f, 15.0f * albedoWord.z);
+    const float layer = floor(scaledBlue);
+    const float2 inLayer = mad(albedoWord.xy, float2(0.05859375f, 0.9375f), float2(0.001953125f, 0.03125f));
+    const float3 scatter0 = scatterMap.SampleLevel(clampMips, float2(mad(0.0625f, layer, inLayer.x), inLayer.y), 0.0f).xyz;
+    const float3 scatter1 = scatterMap.SampleLevel(clampMips, float2(mad(0.0625f, 1.0f + layer, inLayer.x), inLayer.y), 0.0f).xyz;
+    Skin skin;
+    const float through = 0.200000003f * translucency;
+    const float through2 = saturate(translucency + translucency);
+    const float ramp = exp2(rcp(max(0.0001f, through)) * mad(through2 * through2, 0.0913706869f, -0.0961796716f));
+    const float amount = 0.0f < through ? (0.25f * ramp) * mad(ramp, ramp, 3.0f) : 0.0f;
+    const float dense = saturate((translucency - 0.5f) * 2.0f);
+    skin.passes = 0.0f < amount;
+    skin.surface = mad(-0.600000024f, through2, 1.0f);
+    skin.tint = skin.surface * (INV_PI * mad(scatter1 - scatter0, fract1(scaledBlue), scatter0));
+    skin.amount = (INV_PI * amount) * mad(-0.828380287f, dense, 1.0f);
+    skin.lobe = 0.899999976f * dense;
+    skin.lobe2 = 1.79999995f * dense;
+    skin.bend = 0.0f == amount ? 1.0f : 0.0f;
+    return skin;
+}
+
 #ifndef QUAD_MASK
 [earlydepthstencil]
 #endif
@@ -697,6 +800,10 @@ Output main(float4 position : SV_Position)
 
     // Position and normal.
     const float2 center = 0.5f + float2(pixel);
+#if LARP_CLUSTER_LIGHTS
+    const uint2 cluster = uint2(0.125f * center);
+    const uint span = clusters.Load(int4(cluster, 0, 0)).x;
+#endif
     const float2 ndc = mad(float2(center.x + center.x, -(center.y + center.y)), invSize, float2(-1.0f, 1.0f));
     const float3 ray = float3(mad(f16.x, ndc.x, mad(ndc.y, f16.y, f16.z)),
                               mad(f16.w, ndc.x, mad(f32.x, ndc.y, f32.y)),
@@ -734,67 +841,9 @@ Output main(float4 position : SV_Position)
     const float quiet = tuning.Load<float>(tuningBase + 492u);
     p.dull = (material & 4u) != 0u ? quiet : 0.0f;
     const float exposed = max((stencil & 8u) != 0u ? 1.0f : 0.0f, mask);
-    const float translucency = saturate(((bits & 31u) == 27u
-        ? 0.0666666701f * float((uint(255.0f * specular.w) >> 4) & 15u) : specular.w) * (1.0f - objectWord.x));
-
-    // Two maps of the world around the camera, or two colours, by the flags.
-    const uint4 tint0 = asuint(world[115u + zero]);
-    const float4 tint1 = world[116u + zero];
-    const uint tintMode = tint0.w;
-    float3 near0 = asfloat(tint0.xyz), near1 = tint1.xyz;
-    [branch]
-    if ((tintMode & 8u) != 0u)
-    {
-        const float4 outer = maps[zero], inner = maps[1u + zero];
-        const float2 fromInner = rel.xy - inner.xy, fromOuter = rel.xy - outer.xy;
-        const float2 uvInner = float2(mul0(fromInner.x, rcp(inner.z)), mad(-fromInner.y, rcp(inner.w), 1.0f));
-        const float2 uvOuter = float2(mul0(fromOuter.x, rcp(outer.z)), mad(-fromOuter.y, rcp(outer.w), 1.0f));
-        const float4 i0 = mapInner0.SampleLevel(clampLinear, uvInner, 0.0f);
-        const float4 i1 = mapInner1.SampleLevel(clampLinear, uvInner, 0.0f);
-        const float4 o0 = mapOuter0.SampleLevel(clampLinear, uvOuter, 0.0f);
-        const float4 o1 = mapOuter1.SampleLevel(clampLinear, uvOuter, 0.0f);
-        const float2 halfSize = inner.zw * 0.5f;
-        const float2 border = saturate(mul0(abs((rel.xy - halfSize) - inner.xy), rcp(halfSize)));
-        const float edge = saturate(5.00000048f * (-0.800000012f + max(border.x, border.y)));
-        const float blend = (edge * edge) * mad(-2.0f, edge, 3.0f);
-        const float4 m0 = mad(blend, o0 - i0, i0), m1 = mad(blend, o1 - i1, i1);
-        near0 = m0.xyz * m0.w;
-        near1 = m1.xyz * m1.w;
-    }
-    if ((tintMode & 40u) == 40u)
-    {
-        near0 = asfloat(tint0.xyz) * near0;
-        near1 = tint1.xyz * near1;
-    }
-    [branch]
-    if ((tintMode & 16u) != 0u)
-    {
-        const float4 over0 = world[112u + zero];
-        const float3 over1 = world[113u + zero].xyz;
-        near0 = mad(over0.w, over0.xyz - near0, near0);
-        near1 = mad(over0.w, over1 - near1, near1);
-    }
-    p.extinction = -1.44269502f * max(near1, near0);
-
-    // Light through the surface.
-    const float scaledBlue = max(0.0f, 15.0f * albedoWord.z);
-    const float layer = floor(scaledBlue);
-    const float2 inLayer = mad(albedoWord.xy, float2(0.05859375f, 0.9375f), float2(0.001953125f, 0.03125f));
-    const float3 scatter0 = scatterMap.SampleLevel(clampMips, float2(mad(0.0625f, layer, inLayer.x), inLayer.y), 0.0f).xyz;
-    const float3 scatter1 = scatterMap.SampleLevel(clampMips, float2(mad(0.0625f, 1.0f + layer, inLayer.x), inLayer.y), 0.0f).xyz;
-    Skin skin;
-    const float through = 0.200000003f * translucency;
-    const float through2 = saturate(translucency + translucency);
-    const float ramp = exp2(rcp(max(0.0001f, through)) * mad(through2 * through2, 0.0913706869f, -0.0961796716f));
-    const float amount = 0.0f < through ? (0.25f * ramp) * mad(ramp, ramp, 3.0f) : 0.0f;
-    const float dense = saturate((translucency - 0.5f) * 2.0f);
-    skin.passes = 0.0f < amount;
-    skin.surface = mad(-0.600000024f, through2, 1.0f);
-    skin.tint = skin.surface * (INV_PI * mad(scatter1 - scatter0, fract1(scaledBlue), scatter0));
-    skin.amount = (INV_PI * amount) * mad(-0.828380287f, dense, 1.0f);
-    skin.lobe = 0.899999976f * dense;
-    skin.lobe2 = 1.79999995f * dense;
-    skin.bend = 0.0f == amount ? 1.0f : 0.0f;
+#if !LARP_CLUSTER_LIGHTS
+    Skin skin = lightSurface(rel, albedoWord, objectWord.x, specular.w, bits, zero, p.extinction);
+#endif
 
     const float3 rough = config.Load<float3>(1588u + sceneShift);
     const float roughness = saturate((1.0f - normalWord.x) + rough.x);
@@ -843,14 +892,20 @@ Output main(float4 position : SV_Position)
 
     // The lights of the 8x8 cluster. Words and lights are the wave's, so that
     // every read of a record is uniform; each pixel takes the ones of its own.
+#if !LARP_CLUSTER_LIGHTS
     const uint2 cluster = uint2(0.125f * center);
     const uint span = clusters.Load(int4(cluster, 0, 0)).x;
+#endif
     [branch]
     if (span != 0xffffffffu)
     {
+#if LARP_CLUSTER_LIGHTS
+        Skin skin = lightSurface(rel, albedoWord, objectWord.x, specular.w, bits, zero, p.extinction);
+#endif
         const uint first = WaveActiveMin(span & 0xffffu);
         const uint last = WaveActiveMax(span >> 16);
         const uint2 pages = uint2(tuning.Load(tuningBase + 136u) & 1u, tuning.Load(tuningBase + 80u));
+        const uint spotRange = LARP_CLUSTER_LIGHTS ? config.Load(2044u + sceneShift) : 0u;
         uint turns = 0u;
         [loop]
         for (uint at = first; at <= last; ++at)
@@ -864,7 +919,7 @@ Output main(float4 position : SV_Position)
                 pending &= pending - 1u;
                 [branch]
                 if ((own >> bit) & 1u)
-                    addLight(sums, p, skin, bit + (at << 5), pixel, shifts, pages, person, splits, share, exposed);
+                    addLight(sums, p, skin, bit + (at << 5), pixel, shifts, pages, person, splits, share, exposed, spotRange);
             }
             // Form 0's watchdog. The two maps are only named here, for the bindings.
             if (++turns == 128u && at != last)

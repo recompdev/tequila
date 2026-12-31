@@ -1,8 +1,7 @@
 // da22b2adfd4f76d3, mesh. Two tangent frames, a clip plane and distance fades.
 // BINDS: 61c30b48f019d267
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo da22b2adfd4f76d3.mesh.dxil shaders/native/da22b2adfd4f76d3.mesh.hlsl
-#define RIGID_HELPERS_ONLY
-#include "b7a81f5b96f4ca93.mesh.hlsl"
+#include "ea2eadde55090b27.hlsli"
 
 struct Out {
     precise float4 pos : SV_Position;
@@ -32,44 +31,53 @@ float along(float3 v, float3 at) { return mad(v.z, at.z, mad(v.x, at.x, v.y * at
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
     const uint a1 = (c[2].y >> 5) << 2, shift = (c[4].z >> 28) & 12;
-    // Reuse the same mesh descriptor and header for direct and indirect groups.
-    const Buf mesh = buf(tables.Load(a1 + 12));
-    const uint4 streams = tables.Load4(a1 + 20);
-    const uint wPlane = tables.Load(a1 + 36);
-    const Buf cam = cbv(streams.w);
-    const Piece p = tablePiece(mesh, group.x, tid);
-
-    SetMeshOutputCounts(p.nv, p.np);
-    if (tid < p.np) tris[tid] = p.indicesOf(mesh.L(min(p.triAt, LIMIT - mesh.base)));
-    if (tid >= p.nv) return;
-
-    const uint vtx = vertexOf(mesh, p);
+    const uint3 words = tables.Load3(a1 + 12);   // The mesh and, behind a word of no use here, the jitter.
+    const uint2 views = tables.Load2(a1 + 32);   // The camera and the plane.
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
     const uint h16 = vertices_.Load(16);
     const float4 scale = vertices_.Load<float4>(112);
-    const float3 local = localOf(h.x, vtx, lo, scale.xyz);
+
+    const Buf mesh = buf(words.x), cam = cbv(views.x);
+    const float4 plane = row4(cbv(views.y), 0);
+    const Piece p = tablePiece(mesh, group.x, tid);
+
+    const uint corners = mesh.L(min(p.triAt, LIMIT - mesh.base));
+    ByteAddressBuffer meshData = ResourceDescriptorHeap[mesh.slot];
+    const uint number = meshData.Load(min(mesh.base + (p.vertexAt & 0x7ffffffc), LIMIT));
+    SetMeshOutputCounts(p.nv, p.np);
+    if (tid < p.np) tris[tid] = p.indicesOf(corners);
+    if (tid >= p.nv) return;
+
+    const uint vtx = p.vertex(number);
+    const uint2 xyz = vertices_.Load2(place(h.x, vtx));
     const uint nw = vertices_.Load(place(h.z, vtx)), sw = vertices_.Load(place(h44.x, vtx));
+    const uint4 first = colourWords(h.y, vtx);
     const uint col1 = vertices_.Load(place(h44.y, vtx)), col2 = vertices_.Load(place(h44.z, vtx));
+    const uint2 u0 = uvWords(h.w, vtx), u1 = uvWords(h16, vtx), u2 = uvWords(h44.w, vtx);
+    const Rigid m = rigidAt(shift), was = rigidAt(shift + 64);
+    const View now = viewAt(cam, 352), then = viewAt(cam, 416);
+    const float2 jitter = row2(buf(words.z), 68);
 
     Out v;
-    v.uv = float4(uvOf(h.w, vtx, scale.w), uvOf(h16, vtx, scale.w));
-    v.uv2 = uvOf(h44.w, vtx, scale.w);
-    v.c0 = colorOf(h.y, vtx);
-    v.c1 = rgba(col1);
-    v.c2 = rgba(col2);
+    v.uv = float4(uvFrom(h.w, u0, scale.w), uvFrom(h16, u1, scale.w));
+    v.uv2 = uvFrom(h44.w, u2, scale.w);
+    v.c0 = colourFrom(h.y, first);
+    v.c1 = unorms(col1);
+    v.c2 = unorms(col2);
     // Round(255 * unorm8(byte)) is the byte for every input, including 255.
     v.c2.z = (float)bits(col2, 16, 4) * 0.0666666701;
     v.c3 = (float)bits(col2, 20, 4) * 0.0666666701;
 
-    const Rigid m = rigidAt(shift);
+    const float3 local = localFrom(xyz, lo, scale.xyz);
     v.at = m.origin + m.rotate(local);
-    v.pos = project(cam, 352, v.at);
-    v.plane = float4(planeDistance(row4(cbv(wPlane), 0), v.pos), 0, 0, 0);
-    v.prev = motion(project(cam, 416, previousAt(shift, local)), streams.x);
+    v.pos = now.project(v.at);
+    v.plane = float4(planeDistance(plane, v.pos), 0, 0, 0);
+    // (Its origin comes first in the multiply chain, the current one's last.)
+    v.prev = moved(then.project(mad(was.z, local.z, mad(was.y, local.y, mad(was.x, local.x, was.origin)))), jitter);
 
     float3 n, t;
-    frameOf(nw, n, t);
-    const float4 second = secondFrame(sw);
+    framesFrom(nw, n, t);
+    const float4 second = frameFrom(sw);
     v.normal = m.rotate(n);
     v.tangent = m.rotate(t);
     v.tangent2 = m.rotate(second.xyz);

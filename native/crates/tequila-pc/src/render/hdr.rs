@@ -8,6 +8,8 @@
 //! Windows or the screen may refuse those buffers all the same. Then the window is an ordinary one, what the engine makes for a bright screen is brought
 //! to it by the same shader, and [`status`] says why, as in Tequila (`crates/larp-gpu/src/hdr.rs`, from which the refusal and the title's own white are;
 //! the interface laid as light is from its `planes.rs`).
+pub(crate) mod dolby;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 
@@ -75,7 +77,11 @@ pub(crate) fn asked() -> Option<[f32; 3]> {
             tracing::info!("HDR: off (the setting `hdr`)");
             return None;
         }
-        match its_screen().and_then(|screen| range(&screen)) {
+        match its_screen().and_then(|screen| {
+            let range = range(&screen)?;
+            let _ = GAMUT.set(crate::reno4::matrix(screen.RedPrimary, screen.GreenPrimary, screen.BluePrimary));
+            Ok(range)
+        }) {
             Ok(all) => {
                 let [least, most, whole] = all;
                 tracing::info!("HDR: on; the screen goes from {least} to {most} nits, {whole} all over");
@@ -145,15 +151,54 @@ pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
             return false;
         }
         WINDOW.store(SHOWS, Relaxed);
-        let of = metadata(range);
-        let bytes = std::slice::from_raw_parts((&raw const of).cast::<u8>(), size_of_val(&of));
-        // (Without it the screen goes by what it is itself.)
-        if let Err(e) = swap.cast::<IDXGISwapChain4>().and_then(|swap| swap.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))) {
+        send_metadata(swap, range, true);
+    }
+    if let Some(ui) = renodx_ui() {
+        let words = layer_constants();
+        tracing::info!("RenoDX.4 mapper {}: PQ BT.2020, scene white {} nits, peak {} nits, HUD {} nits", crate::reno4::mapper(), f32::from_bits(words[2]), f32::from_bits(words[1]), ui);
+    } else {
+        tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
+    }
+    true
+}
+
+// Refresh the HDR10 declaration when F10 changes the display gamut or peak.
+fn send_metadata(swap: &IDXGISwapChain3, mut range: [f32; 3], force: bool) {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let reno = is_renodx();
+    if reno {
+        range[1] = f32::from_bits(layer_constants()[1]);
+        range[2] = range[2].min(range[1]);
+    }
+    let key = (range[1].round() as u32) << 2 | crate::reno4::gamut_target();
+    if !force && LAST.load(Relaxed) == key {
+        return;
+    }
+    LAST.store(key, Relaxed);
+    let (kind, mut of) = told_of(dolby::engaged(|| its_screen().ok().map(|screen| screen.DeviceName)), range);
+    if reno && let Some(of) = &mut of {
+        [of.RedPrimary, of.GreenPrimary, of.BluePrimary] =
+            crate::reno4::primaries().map(|xy| xy.map(|v| (v.clamp(0.0, 1.0) * 50000.0).round() as u16));
+    }
+    // SAFETY: DXGI consumes the metadata synchronously while the value lives.
+    unsafe {
+        let bytes = of.as_ref().map(|of| std::slice::from_raw_parts((&raw const *of).cast::<u8>(), size_of_val(of)));
+        // (Without it the screen goes by what it is itself. None is said aloud, so that nothing told before stays.)
+        if let Err(e) = swap.cast::<IDXGISwapChain4>().and_then(|swap| swap.SetHDRMetaData(kind, bytes)) {
             tracing::warn!("HDR: Windows is not told how bright the picture gets: {e}");
         }
     }
-    tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
-    true
+}
+
+pub(super) fn refresh_metadata(swap: &IDXGISwapChain3) {
+    if is_renodx() && WINDOW.load(Relaxed) == SHOWS && let Some(range) = told() {
+        send_metadata(swap, range, false);
+    }
+}
+
+/// What the buffers are told of the picture's light: nothing while Dolby Vision compatibility is engaged ([`dolby`]).
+fn told_of(dolby: bool, range: [f32; 3]) -> (DXGI_HDR_METADATA_TYPE, Option<DXGI_HDR_METADATA_HDR10>) {
+    if dolby { (DXGI_HDR_METADATA_TYPE_NONE, None) } else { (DXGI_HDR_METADATA_TYPE_HDR10, Some(metadata(range))) }
 }
 
 fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
@@ -188,6 +233,90 @@ fn white_asked() -> Option<f32> {
 
 pub(super) fn white() -> f32 {
     white_asked().unwrap_or(150.0)
+}
+
+/// Only the game interface uses this white. Keep scene and panel calibration independent.
+static UI_NITS: AtomicU32 = AtomicU32::new(203f32.to_bits());
+
+pub(crate) fn set_ui_nits(nits: f32) {
+    let nits = if nits.is_finite() { nits.clamp(48.0, 500.0) } else { 203.0 };
+    UI_NITS.store(nits.to_bits(), Relaxed);
+}
+
+pub(super) fn renodx_ui() -> Option<f32> {
+    is_renodx().then(|| f32::from_bits(UI_NITS.load(Relaxed)))
+}
+
+// The title's display probe selected the same screen as the output range.
+static GAMUT: OnceLock<Option<[f32; 9]>> = OnceLock::new();
+
+pub(crate) fn gamut() -> Option<[f32; 9]> {
+    GAMUT.get().copied().flatten()
+}
+
+fn layer_words(active: bool, peak: f32, paper: f32, ui: f32) -> [u32; 36] {
+    let mut words = crate::reno4::constants(active, peak, paper, ui);
+    if active {
+        words[3] = super::views::ARENA;
+    }
+    words
+}
+
+pub(super) fn layer_constants() -> [u32; 36] {
+    layer_words(is_renodx() && on(), peak(), white(), f32::from_bits(UI_NITS.load(Relaxed)))
+}
+
+// The full pack owns the transform from frame one, including when the player
+// selects Vanilla. Only an old pack may use the legacy Photopic presentation pass.
+static LUT_PACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn use_pack(pack: &super::pack::Pack) {
+    let marked = super::hdr_hooks::LUT_BAKERS.iter().any(|&hash| {
+        pack.find(hash, super::desc::Stage::Compute).is_some_and(|p| p.bindings.reno4)
+    });
+    LUT_PACK.store(marked, Relaxed);
+    if marked {
+        tracing::info!("RenoDX.4 HDR LUT pack loaded. Presentation tone mapping bypassed.");
+    }
+}
+
+pub(super) fn layer_bound(hash: u64, words: &[u32; 36]) {
+    use super::hdr_hooks::*;
+    if words[15] == 0 {
+        return;
+    }
+    if LUT_BAKERS.contains(&hash) {
+        // Log changed calibrations at the actual bake, without a per-draw lock.
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        let key = words.iter().fold(0u32, |key, &word| key.rotate_left(7) ^ word);
+        if LAST.swap(key, Relaxed) != key {
+            tracing::info!("RenoDX LUT {hash:016x} bound b13 space50, mapper {}, peak {} nits, scene white {} nits",
+                f32::from_bits(words[0]), f32::from_bits(words[1]), f32::from_bits(words[2]));
+        }
+    } else {
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        let group = [PROGRAMS, BLITS, UI_BLITS, CALIBRATION, SCREENSHOTS, UI_BLURS, LATE_COMPOSITES, BILATERAL_GRIDS]
+            .iter().position(|group| group.contains(&hash)).unwrap_or(8);
+        let bit = 1u32 << group;
+        if SEEN.load(Relaxed) & bit == 0 && SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+            let role = ["composite", "output", "HUD", "calibration", "screenshot", "UI blur", "late composite", "bilateral grid", "footage"][group];
+            tracing::info!("RenoDX {role} {hash:016x} bound b13 space50");
+        }
+    }
+}
+
+pub(super) fn lut_active() -> bool {
+    LUT_PACK.load(Relaxed) || crate::reno4::mapper() != 2
+}
+
+#[test]
+fn reno4_lut_constants_match_reference() {
+    assert_eq!(layer_words(false, 1000.0, 150.0, 203.0), [0; 36]);
+    let words = layer_words(true, 446.0, 150.0, 178.0);
+    assert_eq!(words[3], super::views::ARENA);
+    assert_eq!(words[15], 1.0f32.to_bits());
+    assert_eq!(words[13], 178.0f32.to_bits());
+    assert_eq!(words[24], 0);
 }
 
 /// The one of the first frame. Neural rendering keeps it: what it sees must not change with the interface's.
@@ -225,14 +354,17 @@ fn title_white() -> Option<f32> {
     (70..=1200).contains(&nits).then_some(nits as f32)
 }
 
-/// `LARP_HDR_UI_LIGHT` (by itself for a picture of 3840x2160; 1: for all; 0: for none): the interface is laid over the picture as light, which is how the
+/// `LARP_HDR_UI_LIGHT` (on by itself; 0: off): the interface is laid over the picture as light, which is how the
 /// engine does it where the interface has no picture of its own. How bright its white is then: as asked for, else as the engine has it, else 150 nits.
-/// None: its colours are mixed as the numbers the screen gets, as they are at the other sizes.
-pub(super) fn laid_as_light(shows: bool, size: [u32; 2]) -> Option<f32> {
+/// None: its colours are mixed as the numbers the screen gets.
+pub(super) fn laid_as_light(shows: bool) -> Option<f32> {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| yes_or_no(&std::env::var("LARP_HDR_UI_LIGHT").ok()?));
-    if !shows || !asked.unwrap_or(size == [3840, 2160]) {
+    if !shows || !asked.unwrap_or(true) {
         return None;
+    }
+    if let Some(ui) = renodx_ui() {
+        return Some(ui);
     }
     let (wish, title) = (white_asked(), title_white());
     let white = wish.or(title).unwrap_or(150.0);
@@ -363,6 +495,17 @@ mod tests {
     }
 
     #[test]
+    fn dolby_vision_compatibility_says_no_metadata_and_hdr10_stays_as_it_was() {
+        let range = [0.005, 1000.0, 400.0];
+        let (kind, of) = told_of(true, range);
+        assert!(kind == DXGI_HDR_METADATA_TYPE_NONE && of.is_none());
+        let (kind, of) = told_of(false, range);
+        let of = of.expect("HDR10 metadata");
+        assert_eq!(kind, DXGI_HDR_METADATA_TYPE_HDR10);
+        assert_eq!((of.MaxMasteringLuminance, of.MinMasteringLuminance, of.MaxContentLightLevel, of.MaxFrameAverageLightLevel), (1000, 50, 1000, 400));
+    }
+
+    #[test]
     fn a_refused_colour_space_withdraws_hdr_from_the_title_too() {
         let screen = Some([0.001, 1000.0, 400.0]);
         assert_eq!([NOT_YET, SHOWS, REFUSED, REFUSED, SHOWS].map(|state| title_range(screen, state)), [screen, screen, None, None, screen]);
@@ -393,6 +536,13 @@ mod tests {
     fn a_number_of_nits_is_kept_in_its_range() {
         let of = |text| nits(text, 80.0, 500.0);
         assert_eq!([None, Some("x"), Some(" 250 "), Some("20"), Some("9000")].map(of), [None, None, Some(250.0), Some(80.0), Some(500.0)]);
+    }
+
+    /// (Nothing in the tests turns it off.)
+    #[test]
+    fn the_interface_is_laid_as_light_only_on_a_screen_in_hdr() {
+        assert!(laid_as_light(true).is_some_and(|white| white >= 48.0));
+        assert_eq!(laid_as_light(false), None);
     }
 
     /// (Nothing in the tests turns it on.)

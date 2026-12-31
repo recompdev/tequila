@@ -47,13 +47,6 @@ static const uint codeWords[165] = {
 
 // Each vector stays in the same aligned 16-byte record, including
 // uint wrap. At the byte ceiling repeat the final address per component.
-uint2 instancePair(uint offset, uint bias)
-{
-    uint p = min(offset, 0x7fffffc0u - bias) + bias;
-    uint2 words = instances.Load2(p);
-    return p == 0x7fffffc0u ? words.xx : words;
-}
-
 uint3 instanceTriple(uint offset, uint bias)
 {
     uint p = min(offset, 0x7fffffc0u - bias) + bias;
@@ -116,6 +109,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         float v48 = exactRcp((root[1u].y));
         uint v50 = 4013882129u + (item * 1664525u);
+        // The three words at 84..92 share one instance row and the same bias.
+        uint3 v102 = instanceTriple(instanceBase + 84u, instanceBias);
         uint viewSlot = min(((instances.Load(((min((instanceBase + 288u), v18)) + instanceBias))) & 134217727u), 606782u);
         uint v53 = viewSlot << 2u;
         uint viewKind = viewKinds.Load(v53) & 0x3fffffffu;
@@ -140,11 +135,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         uint v97 = v96 >> 16u;
         float v99 = float(v97);
-        uint2 v102 = instancePair(instanceBase + 88u, instanceBias);
         float v104 = exactRcp(v99);
-        uint v105 = v102.x * 176u;
+        uint v105 = v102.y * 176u;
         uint v107 = v105 + 16u;
-        uint v111 = v102.y;
+        uint v111 = v102.z;
         v113 = 0u;
         v114 = 0u;
         [loop] while (true)
@@ -260,7 +254,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
             }
         }
-        uint v251 = instances.Load(((min((instanceBase + 84u), v18)) + instanceBias));
+        uint v251 = v102.x;
         uint v257 = (v251 >> 16u) & 0xffu;
         uint v260 = ((item * v257) << 4u) + (instances.Load(((min((instanceBase + 272u), v18)) + instanceBias)));
         bool v261 = 0xffffffffu == v246;
@@ -389,7 +383,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 uint v414 = v412.y;
                 uint v416 = 16777215u & v409;
                 uint v418 = 12616645u * v416 + v405;
-                uint v422 = instances.Load(((min((instanceBase + 224u), v18)) + instanceBias));
+                uint3 skin = instanceTriple(instanceBase + 224u, instanceBias);
                 uint4 v431 = uint4(rawView(viewSlot).Load2(((min((v317 + v364), limit)) + offset)), 0u, 0u);
                 uint v432 = v431.x;
                 uint v433 = v431.y;
@@ -402,9 +396,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float v452 = mad(f16tof32(v386), v445, (mad(f16tof32(v377), v439, (f16tof32(v369) * v438))));
                 float v455 = mad((f16tof32((v386 >> 16u))), v445, v448);
                 uint v457 = min(((instances.Load(((min((instanceBase + 296u), v18)) + instanceBias))) & 134217727u), 606782u);
-                uint2 v466 = instancePair(instanceBase + 228u, instanceBias);
-                uint v467 = v466.y;
-                uint v471 = v466.x;
+                uint v467 = skin.z;
+                uint v471 = skin.y;
                 uint v472 = v251 & 255u;
                 uint v473 = v472 * v362;
                 float v475 = float(((v413 >> 8u) & 0xffu));
@@ -468,7 +461,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     uint v548 = v535 + 1u;
                     bool v551 = v548 == 2u;
                     bool v554 = v548 == 3u;
-                    v556 = min((v422 & 134217727u), 606782u);
+                    v556 = min((skin.x & 134217727u), 606782u);
                     uint v567 = v548 << 3u;
                     uint v568 = v535 + 2u;
                     bool v570 = v568 == 3u;
@@ -1294,7 +1287,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float v2235 = v2194 * v2212;
                 bool v2236 = v2194 == 0.0f;
                 bool v2239 = 0.0f <= (v2227 ? 0.0f : v2226);
-                bool v2240 = v2224 == 0u;
                 uint v2242 = v2234 ^ 2147483648u;
                 bool v2244 = 0.0f <= (v2236 ? 0.0f : v2235);
                 uint v2249 = (f32tof16(v455) << 16u) | (f32tof16(v452) & 65535u);
@@ -1314,7 +1306,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 uint v2285 = 0x7fffffc0u - v2284;
                 uint v2287 = (min((v22 + ((item << 3u) + (item << 2u))), v2285)) + v2284;
                 result.Store3(v2287, uint3(v2276, v2271, v2249));
-                if (v2240)
+                // Keep the packed words for every segment with v2225. They straddle
+                // a 16-byte row, so clamp and wrap each address independently.
+                uint v2294 = 0u, v2298 = 0u;
+                if (!v2225)
                 {
                     v2416 = 0.0f;
                     v2417 = 0.0f;
@@ -1322,8 +1317,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
                 else
                 {
-                    uint v2294 = instances.Load(((min((instanceBase + 208u), v18)) + instanceBias));
-                    uint v2298 = instances.Load(((min((instanceBase + 204u), v18)) + instanceBias));
+                    v2294 = instances.Load(((min((instanceBase + 208u), v18)) + instanceBias));
+                    v2298 = instances.Load(((min((instanceBase + 204u), v18)) + instanceBias));
                     float v2300 = f16tof32(v2298);
                     float v2302 = mad((-v2300), v1814, v2300);
                     bool v2304 = (abs(f16tof32(v2294))) > 0.0f;
@@ -1741,8 +1736,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     uint v2819 = 4294967280u + v273;
                     float v2820 = exactRcp(v1423);
                     uint v2821 = v1565 >> 16u;
-                    uint v2822 = instanceBase + 204u;
-                    uint v2823 = instanceBase + 208u;
                     v2825 = 0u;
                     v2826 = 2u;
                     v2827 = v1833;
@@ -1800,6 +1793,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     [loop] while (true)
                     {
                         float v2881 = mad((v1561 * float(v2826)), v1609, 0.5f);
+                        // These three lookups are independent of the optional normal update.
+                        uint v3001 = uint(v2881);
+                        uint v3002 = v3001 + v473;
+                        uint v3003 = v3001 + v502;
+                        uint v3004 = v3001 + v506;
+                        uint4 v3013 = uint4(rawView(viewSlot).Load2(((min(((v3002 << 3u) + v334), limit)) + offset)), 0u, 0u);
+                        uint4 v3018 = uint4(rawView(viewSlot).Load2(((min(((v3003 << 3u) + v334), limit)) + offset)), 0u, 0u);
+                        uint4 v3036 = uint4(rawView(viewSlot).Load2(((min(((v3004 << 3u) + v334), limit)) + offset)), 0u, 0u);
                         if (v2737)
                         {
                             float v2884 = v2834 * v2820;
@@ -1867,17 +1868,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             v2999 = v2843;
                             v3000 = v2868;
                         }
-                        uint v3001 = uint(v2881);
-                        uint v3002 = v3001 + v473;
-                        uint v3003 = v3001 + v502;
-                        uint v3004 = v3001 + v506;
-                        uint4 v3013 = uint4(rawView(viewSlot).Load2(((min(((v3002 << 3u) + v334), limit)) + offset)), 0u, 0u);
                         uint v3014 = v3013.x;
-                        uint4 v3018 = uint4(rawView(viewSlot).Load2(((min(((v3003 << 3u) + v334), limit)) + offset)), 0u, 0u);
                         uint v3019 = v3018.x;
                         uint v3023 = (v1559 + v3002) * 36u;
                         uint v3033 = stream.Load(((min((v3023 + 32u), v1616)) + v1615));
-                        uint4 v3036 = uint4(rawView(viewSlot).Load2(((min(((v3004 << 3u) + v334), limit)) + offset)), 0u, 0u);
                         uint v3037 = v3036.x;
                         float v3051 = mad(v2870, (f16tof32((v3019 >> 16u))), ((f16tof32((v3014 >> 16u))) * v2871));
                         float v3057 = mad(v2869, f16tof32(v3037), (mad(v2870, f16tof32(v3019), (f16tof32(v3014) * v2871))));
@@ -2073,8 +2067,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v3460 = v3456 + v2847;
                         if (v2225)
                         {
-                            uint v3466 = instances.Load((min(v2823, v18) + instanceBias));
-                            uint v3470 = instances.Load((min(v2822, v18) + instanceBias));
+                            uint v3466 = v2294;
+                            uint v3470 = v2298;
                             float v3472 = f16tof32(v3470);
                             float v3474 = mad((-v3472), v2830, v3472);
                             bool v3476 = (abs(f16tof32(v3466))) > 0.0f;

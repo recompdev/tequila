@@ -57,9 +57,36 @@ fn give(variable: &'static str, value: &str, why: &str) {
     super::super::set_by_menu(variable);
 }
 
+/// `fg_backend = ngx` in the menu's file becomes `auto`, there and in `kept`. Older builds wrote `ngx` for the row's default while the automatic
+/// pick ran (as for an imported file, `share`); whoever chooses the CPU-paced way now has `tequila`. A variable set outside is not touched.
+fn migrate_fg_backend(settings: &Path, kept: &mut std::collections::BTreeMap<String, String>) {
+    let legacy = |v: &str| v.trim().eq_ignore_ascii_case("ngx");
+    if !kept.get("fg_backend").is_some_and(|v| legacy(v)) {
+        return;
+    }
+    kept.insert("fg_backend".to_owned(), "auto".to_owned());
+    tracing::info!("menu: fg_backend=ngx was the default of older builds, not a choice: it is auto now (the CPU-paced way is fg_backend=tequila)");
+    let path = super::super::menu_path(settings);
+    let written = super::super::read_text(&path).and_then(|text| {
+        // (Every other line stays as it is.)
+        let new: String = text
+            .split_inclusive('\n')
+            .map(|line| match line.split_once('=') {
+                Some((key, value)) if key.trim() == "fg_backend" && legacy(value) => format!("{key}={}", value.replacen(value.trim(), "auto", 1)),
+                _ => line.to_owned(),
+            })
+            .collect();
+        super::super::save(&path, &new)
+    });
+    if let Err(e) = written {
+        tracing::warn!("menu: fg_backend=auto could not be written to {}: {e}", path.display());
+    }
+}
+
 /// Before those parts begin: the rows as the menu's file has them.
 pub(crate) fn rows(settings: &Path) {
-    let kept = super::super::menu_values(settings);
+    let mut kept = super::super::menu_values(settings);
+    migrate_fg_backend(settings, &mut kept);
     for (i, &(row, variable, _)) in ROWS.iter().enumerate() {
         if let Some(value) = kept.get(row) {
             give(variable, &said(i, value), &format!("{row} is kept"));
@@ -80,6 +107,25 @@ pub(crate) fn rows(settings: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_legacy_ngx_backend_becomes_auto() {
+        let dir = std::env::temp_dir().join(format!("tequila-fg-backend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let menu = super::super::super::menu_path(&settings);
+        for (stored, becomes) in [("ngx", "auto"), (" NGX", " auto"), ("tequila", "tequila"), ("streamline", "streamline"), ("auto", "auto")] {
+            std::fs::write(&menu, format!("aniso=16\r\nfg_backend={stored}\r\nhdr_max_nits=ngx\r\n")).unwrap();
+            // (A second start finds nothing left to do.)
+            for _ in 0..2 {
+                let mut kept = super::super::super::menu_values(&settings);
+                migrate_fg_backend(&settings, &mut kept);
+                assert_eq!(kept["fg_backend"], becomes.trim(), "{stored}");
+                assert_eq!(std::fs::read_to_string(&menu).unwrap(), format!("aniso=16\r\nfg_backend={becomes}\r\nhdr_max_nits=ngx\r\n"), "{stored}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn rows_are_there_and_say_what_the_parts_read() {

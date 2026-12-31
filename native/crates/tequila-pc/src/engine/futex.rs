@@ -95,6 +95,14 @@ fn futex_opt_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()))
 }
 
+/// `LARP_PC_FUTEX_WARM` (default on; `0`: lowest-slot-index wake order):
+/// wakes unparked user-space spinners (`parked == 0`) before kernel sleepers, and
+/// orders sleepers LIFO by timestamp so the warmest L2/L3 worker wakes first.
+fn futex_warm_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_WARM").ok().as_deref()))
+}
+
 /// On lines of its own (two: the processor fetches them in pairs).
 #[repr(align(128))]
 struct Alone<T>(T);
@@ -102,11 +110,34 @@ struct Alone<T>(T);
 /// How often a worker looks at its word again before it goes to the system: half a microsecond to one. (It has looked for work already, `jobs.rs`.)
 const GLANCES: u32 = 32;
 
+fn futex_glances() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("LARP_JOB_FUTEX_GLANCES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v <= 4096)
+            .unwrap_or(GLANCES)
+    })
+}
+
 /// How many workers are at the system's, or about to be, by the address of their word. (Two at one place: a call too many, never one too few.)
 static PARKED: [Alone<AtomicU32>; 128] = [const { Alone(AtomicU32::new(0)) }; 128];
+/// Per-slot invariant-TSC stamp (`_rdtsc() >> 1`) written on each isolated cache-line pair when entering glances and before parking.
+static PARK_SEQ: [Alone<AtomicU64>; 128] = [const { Alone(AtomicU64::new(0)) }; 128];
 
 fn parked_at(awake: &AtomicU32) -> &'static AtomicU32 {
     &PARKED[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % PARKED.len()].0
+}
+
+fn park_seq_at(awake: &AtomicU32) -> &'static AtomicU64 {
+    &PARK_SEQ[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % PARK_SEQ.len()].0
+}
+
+#[inline(always)]
+fn stamp_seq() -> u64 {
+    // SAFETY: every x86_64 processor running this title supports RDTSC.
+    (unsafe { std::arch::x86_64::_rdtsc() }) >> 1
 }
 
 fn note_linked_recheck_hit() -> u64 {
@@ -156,6 +187,62 @@ fn wake_mask<'a>(
             woken += 1;
         }
         // A concurrent claim also covers one worker of the request.
+        need -= 1;
+    }
+    woken
+}
+
+/// Two-tier warm wake: claims unparked user-space spinners (`parked == 0`, zero syscall,
+/// ~50 ns handoff) ahead of kernel-parked sleepers, and orders sleepers LIFO by `seq`
+/// so the most recently parked worker wakes first. Every successful claim still flows
+/// through `wake_one` to preserve the `SeqCst` Dekker guarantee if a spinner crosses
+/// into `parked` concurrently.
+fn wake_mask_warm<'a>(
+    n: usize,
+    ask: i32,
+    slot: impl Fn(usize) -> &'a AtomicU32,
+    unparked: impl Fn(usize) -> bool,
+    seq: impl Fn(usize) -> u64,
+    mut wake: impl FnMut(usize),
+) -> u32 {
+    debug_assert!(n <= u64::BITS as usize);
+    let mut need = ask.min(n as i32);
+    if need <= 0 {
+        return 0;
+    }
+    fence(Ordering::SeqCst);
+    let mut sleepers = 0u64;
+    for i in 0..n {
+        if slot(i).load(Ordering::SeqCst) == 0 {
+            sleepers |= 1u64 << i;
+        } else {
+            need -= 1;
+            if need == 0 {
+                return 0;
+            }
+        }
+    }
+    let mut woken = 0;
+    while need > 0 && sleepers != 0 {
+        let mut scan = sleepers;
+        let mut best_i = scan.trailing_zeros() as usize;
+        let mut best_score = 0u64;
+        let mut first = true;
+        while scan != 0 {
+            let i = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let score = (u64::from(unparked(i)) << 63) | (seq(i) & ((1u64 << 63) - 1));
+            if first || score > best_score {
+                best_i = i;
+                best_score = score;
+                first = false;
+            }
+        }
+        sleepers &= !(1u64 << best_i);
+        if slot(best_i).compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+            wake(best_i);
+            woken += 1;
+        }
         need -= 1;
     }
     woken
@@ -335,6 +422,17 @@ unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
         }
         if exact_wake_enabled() {
             let optimized = opt && n <= MAX_EXACT_SLOTS && super::jobs::job_opt_enabled();
+            if optimized && futex_warm_enabled() {
+                wake_mask_warm(
+                    n,
+                    count,
+                    |i| sysdep_awake(slots, i),
+                    |i| parked_at(sysdep_awake(slots, i)).load(Ordering::Acquire) == 0,
+                    |i| park_seq_at(sysdep_awake(slots, i)).load(Ordering::Relaxed),
+                    |i| wake_one(sysdep_awake(slots, i), opt),
+                );
+                return;
+            }
             if (!opt || optimized) && count == 1 {
                 // Same publication fence and first-sleeper order as wake_exact.
                 // One awake worker satisfies the request. If none is awake,
@@ -443,11 +541,18 @@ unsafe fn worker_wait(slot: usize, opt: bool, recheck: bool, timeout_ms: u32) ->
         }
     }
     if opt {
-        for _ in 0..GLANCES {
+        let warm = futex_warm_enabled();
+        if warm {
+            park_seq_at(awake).store(stamp_seq(), Ordering::Relaxed);
+        }
+        for _ in 0..futex_glances() {
             std::hint::spin_loop();
             if awake.load(Ordering::Acquire) != 0 {
                 return Up::Claimed;
             }
+        }
+        if warm {
+            park_seq_at(awake).store(stamp_seq(), Ordering::Relaxed);
         }
         let parked = parked_at(awake);
         parked.fetch_add(1, Ordering::SeqCst);
@@ -516,6 +621,8 @@ pub(super) fn install(blake3_hex: &str, base: usize) -> bool {
         exact_wake = exact_wake_enabled(),
         linked_recheck = linked_recheck_enabled(),
         opt = futex_opt_enabled(),
+        warm = futex_warm_enabled(),
+        glances = futex_glances(),
         "SysDependency futex: installed (LARP_JOB_FUTEX=1)"
     );
     true
@@ -1351,5 +1458,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warm_wake_prefers_unparked_spinners_then_lifo_warmest_sleepers() {
+        let s = slots(&[0, 0, 0, 0, 0]);
+        let unparked = [false, true, false, true, false];
+        let seqs = [50u64, 100, 400, 250, 300];
+        let mut woken_order = Vec::new();
+        let count = wake_mask_warm(
+            s.len(),
+            4,
+            |i| &s[i],
+            |i| unparked[i],
+            |i| seqs[i],
+            |i| woken_order.push(i),
+        );
+        assert_eq!(count, 4);
+        assert_eq!(woken_order, vec![3, 1, 2, 4]);
+        assert_eq!(s[0].load(Ordering::SeqCst), 0);
+
+        let s2 = slots(&[0, 1, 0, 1, 0]);
+        let mut hit2 = Vec::new();
+        assert_eq!(wake_mask_warm(s2.len(), 2, |i| &s2[i], |_| true, |_| 1, |i| hit2.push(i)), 0);
+        assert!(hit2.is_empty());
     }
 }

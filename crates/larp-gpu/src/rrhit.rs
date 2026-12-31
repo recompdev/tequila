@@ -418,7 +418,7 @@ pub fn full_res_reflections() -> bool {
     FULL_RES_REFL.load(Relaxed)
 }
 
-/// A camera view converted from GTA VI's right-handed camera basis (`-Z`
+/// A camera view converted from the game's right-handed camera basis (`-Z`
 /// forward) into left-handed row-vector view space (`+Z` forward, matching
 /// `dlssfg::View`). Used by the raw reflection guides (`crate::rrraw`).
 /// Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).

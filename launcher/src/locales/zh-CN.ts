@@ -974,6 +974,7 @@ export default {
   "Finish setup on the Play page first": "请先在「开始游戏」页面完成设置",
   "Fire / Attack": "开火 / 攻击",
   "First-person FOV": "第一人称视野",
+  "Third-person FOV": "第三人称视野",
   "Base horizontal field of view at 16:9. Zoom still works.": "16:9 下的基础水平视野角度。仍可正常变焦。",
   "First-person view": "第一人称视角",
   "First-time setup": "首次设置",

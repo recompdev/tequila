@@ -11,16 +11,20 @@
 //! * what the frames before leave of the light from other surfaces: on shelves, caps and all else that is small, and wherever the view moves, it was
 //!   forgotten after a frame or two, and soft spots of shadow or light came and went there, most of all with DLSS and Ray Reconstruction. From Beer 0.15.6
 //!   (Beer-XOF, GPL-3.0-or-later), with rules against light that stays behind vehicles from Fidelity (808squigg, GPL-3.0-or-later) and of our own;
-//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=1`, a switch in the launcher (off by default), enables it instead of the pack's own.
+//!   the source says what was changed. `steady_indirect_light` in F10 and the launcher, or `LARP_STEADY_INDIRECT_LIGHT=1` (off by default), enables it instead of the pack's own.
+//!   It keeps one round of the probes' rays (32 frames), and a thin edge keeps its light though the upscaler shifts the picture.
+//!   With Steady Indirect Light on, `LARP_STEADY_LEAVES=1` (off by default) runs the build in which leaves and whatever else sways keep a few frames too.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
 //!
 //! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`,
-//! the second with `-Gis` too, as Beer makes it.
+//! the second with `-Gis` too, as Beer makes it. Its two other builds have `-D SHORT_HISTORY=1` (`_short`) and `-D STEADY_LEAVES=1` (`_leaves`).
 use std::sync::OnceLock;
 
 use super::desc::Stage;
+
+pub(super) mod leaves;
 
 /// What the frames before leave of the light from other surfaces.
 const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
@@ -33,37 +37,92 @@ static SIGNED_CONES: &[u8] = include_bytes!("../../shaders/programs/117143a278e9
 
 /// `LARP_RDNA2_BENT_CONES=0`: the pack's own runs, to compare.
 fn use_signed_cones() -> bool {
-    super::card::radeon() == Some(super::card::Radeon::Rdna2) && super::light::rays() && super::dlss_inputs::says("LARP_RDNA2_BENT_CONES")
+    super::card::shadow_gpu() && super::light::rays() && super::dlss_inputs::says("LARP_RDNA2_BENT_CONES")
 }
+
+static LIGHT_STEADY: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil");
+/// Short-history build of [`LIGHT`] carrying `probe_weights` (Darner #1161 / Fidelity `cb003eb0`),
+/// used when Max Ray Tracing is on and `LARP_STEADY_INDIRECT_LIGHT` is off.
+static LIGHT_SHORT: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_short.dxil");
+/// [`LIGHT_STEADY`] built with `STEADY_LEAVES`: what sways keeps at least the floor's frames, is looked for around and averaged, and is still not held.
+static LIGHT_LEAVES: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_leaves.dxil");
 
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 2] = [
     (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
-    (LIGHT, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
+    (LIGHT, &[LIGHT_STEADY]),
 ];
+
+const STEADY: &str = "LARP_STEADY_INDIRECT_LIGHT";
+const LEAVES: &str = "LARP_STEADY_LEAVES";
 
 fn on(said: &str) -> bool {
     matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Whether the pack's own [`LIGHT`] runs (default: off unless `LARP_STEADY_INDIRECT_LIGHT=1`).
+/// What `LARP_STEADY_LEAVES` says (`None`: it is not set). Off unless asked for.
+fn leaves_asked(said: Option<&str>) -> bool {
+    said.is_some_and(on)
+}
+
+/// Whether [`LIGHT_LEAVES`] stands for [`LIGHT_STEADY`], where that runs at all.
+fn steady_leaves() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| leaves_asked(std::env::var(LEAVES).ok().as_deref()))
+}
+
+/// Whether the pack's own [`LIGHT`] runs: unless `steady_indirect_light` is on in settings.ini, or, where that says nothing,
+/// `LARP_STEADY_INDIRECT_LIGHT`.
 fn light_stays() -> bool {
     static STAYS: OnceLock<bool> = OnceLock::new();
     *STAYS.get_or_init(|| {
-        let enabled = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| on(&v));
+        let chosen = crate::settings::wanted(larp_game::settings::Target::Ours(larp_game::settings::Ours::SteadyLight));
+        let enabled = chosen.map_or_else(|| std::env::var(STEADY).is_ok_and(|v| on(&v)), |v| v != 0.0);
         if enabled {
-            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is on: using steady indirect light program");
+            tracing::info!("PC renderer: steady indirect light is on");
+            if steady_leaves() {
+                tracing::info!("PC renderer: leaves and whatever sways keep a few frames of it too ({LEAVES})");
+            }
         } else {
-            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is off: light from other surfaces keeps as few frames as the title does");
+            tracing::info!("PC renderer: steady indirect light is off: light from other surfaces keeps as few frames as the title does");
         }
         !enabled
     })
 }
 
+/// Which built-in [`LIGHT`] build runs: steady when requested (with `leaves`, the one that steadies what sways too), short-history with
+/// `probe_weights` when Max Ray Tracing keeps the material mask IGN dither, otherwise `None` (the pack's own).
+fn light_choice(stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
+    if !stays {
+        Some(if leaves { LIGHT_LEAVES } else { LIGHT_STEADY })
+    } else if raw {
+        Some(LIGHT_SHORT)
+    } else {
+        None
+    }
+}
+
+/// The choice for a process that reads no settings.ini.
+pub(super) fn told() -> (&'static str, &'static str) {
+    (STEADY, if light_stays() { "0" } else { "1" })
+}
+
 /// Another name when others of these run, as [`super::pack::ours`]: after an update, or after the player's switch, the programs are compiled before
 /// play and not in it.
 pub(super) fn named() -> super::compiled::Name {
-    with_cones(named_without(light_stays().then_some(LIGHT)), use_signed_cones())
+    let stays = light_stays();
+    let choice = light_choice(stays, steady_leaves(), super::raw::wanted());
+    let base = named_for(choice);
+    leaves::named(with_cones(base, use_signed_cones()))
+}
+
+fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {
+    use super::compiled::name;
+    let base = named_without(Some(LIGHT));
+    match light {
+        Some(code) => name(name(base, &LIGHT.to_le_bytes()), blake3::hash(code).as_bytes()),
+        None => base,
+    }
 }
 
 fn with_cones(base: super::compiled::Name, enabled: bool) -> super::compiled::Name {
@@ -128,7 +187,19 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     if hash == BENT_CONES {
         return signed_cones(stage, code, use_signed_cones());
     }
-    of_with(hash, stage, code, light_stays())
+    if hash == LIGHT {
+        return light_of(stage, code, light_stays(), steady_leaves(), super::raw::wanted());
+    }
+    of_with(hash, stage, code, true)
+}
+
+fn light_of(stage: Stage, code: &[u8], stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
+    if stage != Stage::Compute {
+        return None;
+    }
+    let chosen = light_choice(stays, leaves, raw)?;
+    let there = declared(code)?;
+    (declared(chosen).as_ref() == Some(&there) && (traces(code) || !traces(chosen))).then_some(chosen)
 }
 
 fn signed_cones(stage: Stage, code: &[u8], enabled: bool) -> Option<&'static [u8]> {
@@ -218,6 +289,47 @@ mod tests {
         let names = [None, Some(LIGHT), Some(RENEWED[0].0)].map(named_without);
         assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
         assert_eq!(names[0], named_without(Some(0)), "one that is not here changes nothing");
+        let steady = named_for(light_choice(false, false, false));
+        let leaves = named_for(light_choice(false, true, false));
+        let short = named_for(light_choice(true, false, true));
+        let pack = named_for(light_choice(true, false, false));
+        assert!(steady != short && steady != pack && short != pack);
+        assert!(leaves != steady && leaves != short && leaves != pack);
+        assert_eq!(steady, named_for(light_choice(false, false, true)));
+        // Without the steady light there are no steadier leaves.
+        assert_eq!([short, pack], [named_for(light_choice(true, true, true)), named_for(light_choice(true, true, false))]);
+    }
+
+    #[test]
+    fn steadier_leaves_are_off_unless_asked_for() {
+        assert!(!leaves_asked(None));
+        assert!(!["", "0", "off", "false", "no", "2"].iter().any(|said| leaves_asked(Some(said))));
+        assert!(["1", " On ", "true", "yes"].iter().all(|said| leaves_asked(Some(said))));
+    }
+
+    #[test]
+    fn steadier_leaves_bind_the_same_and_only_run_with_the_steady_light() {
+        assert!(LIGHT_LEAVES.starts_with(b"DXBC") && u32::from_le_bytes(LIGHT_LEAVES[24..28].try_into().unwrap()) as usize == LIGHT_LEAVES.len());
+        assert_ne!(LIGHT_LEAVES, LIGHT_STEADY);
+        assert_eq!(declared(LIGHT_LEAVES), declared(LIGHT_STEADY));
+        assert_eq!(traces(LIGHT_LEAVES), traces(LIGHT_STEADY));
+        for raw in [false, true] {
+            assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, true, raw).unwrap().as_ptr(), LIGHT_LEAVES.as_ptr());
+        }
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, false, true, false), None);
+    }
+
+    #[test]
+    fn light_short_matches_light_bindings_and_only_runs_for_max_rt_when_steady_is_off() {
+        assert!(LIGHT_SHORT.starts_with(b"DXBC") && u32::from_le_bytes(LIGHT_SHORT[24..28].try_into().unwrap()) as usize == LIGHT_SHORT.len());
+        assert_eq!(declared(LIGHT_SHORT), declared(LIGHT_STEADY));
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, false).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, true).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, true, false, true), None);
     }
 
     #[test]

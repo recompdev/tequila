@@ -245,8 +245,8 @@ pub fn status() -> String {
     }
 }
 
-/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) is E from Balanced up and F
-/// for Performance and Ultra Performance (`crate::dlss`); a letter or number
+/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) is preset D in every
+/// mode (`crate::dlss`); a letter or number
 /// asks for that preset in every mode.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();

@@ -126,11 +126,28 @@ pub(crate) fn on_pad_activity() {
 
 /// A newly pressed key takes navigation back from the mouse. Check the UI
 /// only on a keyboard edge, never for a held key or a bound mouse button.
-pub(super) fn on_keys(keys: &[KeyState], previous: &[KeyState], mode: impl FnOnce() -> UiMode) {
-    let pressed = keys.iter().any(|key| {
-        !matches!(key.virtual_key, 1..=6) && !previous.iter().any(|old| old.virtual_key == key.virtual_key)
-    });
-    if pressed && mode() != UiMode::None {
+/// On the map a key that is only a `button` leaves the cursor to the mouse:
+/// the title would centre it first, and set or remove a saved point there.
+pub(super) fn on_keys(
+    keys: &[KeyState],
+    previous: &[KeyState],
+    mode: impl FnOnce() -> UiMode,
+    button: impl Fn(u8) -> bool,
+) {
+    let mut pressed = keys
+        .iter()
+        .map(|key| key.virtual_key)
+        .filter(|vk| !matches!(vk, 1..=6) && !previous.iter().any(|old| old.virtual_key == *vk))
+        .peekable();
+    if pressed.peek().is_none() {
+        return;
+    }
+    let yields = match mode() {
+        UiMode::None => false,
+        UiMode::Menu => true,
+        UiMode::Map => pressed.any(|vk| !button(vk)),
+    };
+    if yields {
         on_pad_activity();
     }
 }
@@ -535,14 +552,14 @@ mod tests {
         move_mouse();
         ZOOM_WHEEL.store(120, Ordering::Relaxed);
         let down = key(0x28);
-        on_keys(&[down], &[], || UiMode::Map);
+        on_keys(&[down], &[], || UiMode::Map, |_| false);
         assert!(!map_cursor_active());
         assert_eq!(take_zoom_wheel(), 0);
 
         move_mouse();
-        on_keys(&[down], &[down], || UiMode::Map);
+        on_keys(&[down], &[down], || UiMode::Map, |_| false);
         assert!(map_cursor_active());
-        on_keys(&[down, key(b'W')], &[down], || UiMode::Map);
+        on_keys(&[down, key(b'W')], &[down], || UiMode::Map, |_| false);
         assert!(!map_cursor_active());
         cancel();
     }
@@ -552,12 +569,33 @@ mod tests {
         let _guard = lock(&CURSOR_TEST);
         let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
         set_map_cursor_active(true);
-        on_keys(&[1, 2, 4, 5, 6].map(key), &[], || UiMode::Map);
+        on_keys(&[1, 2, 4, 5, 6].map(key), &[], || UiMode::Map, |_| false);
         assert!(map_cursor_active());
         // The world and the F10 overlay both report UiMode::None.
-        on_keys(&[key(0x28)], &[], || UiMode::None);
+        on_keys(&[key(0x28)], &[], || UiMode::None, |_| false);
         assert!(map_cursor_active());
-        on_keys(&[key(1), key(0x28)], &[], || UiMode::Menu);
+        on_keys(&[key(1), key(0x28)], &[], || UiMode::Menu, |_| false);
+        assert!(!map_cursor_active());
+    }
+
+    #[test]
+    fn a_button_key_acts_where_the_mouse_points_on_the_map() {
+        let _guard = lock(&CURSOR_TEST);
+        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+        let (space, w) = (key(0x20), key(b'W'));
+        let button = |vk| vk == 0x20;
+        set_map_cursor_active(true);
+        on_keys(&[space], &[], || UiMode::Map, button);
+        assert!(map_cursor_active());
+        // A key that moves the cursor takes it, alone or with a button's.
+        on_keys(&[space, w], &[space], || UiMode::Map, button);
+        assert!(!map_cursor_active());
+        set_map_cursor_active(true);
+        on_keys(&[space, w], &[], || UiMode::Map, button);
+        assert!(!map_cursor_active());
+        // A menu has no cursor to keep.
+        set_map_cursor_active(true);
+        on_keys(&[space], &[], || UiMode::Menu, button);
         assert!(!map_cursor_active());
     }
 

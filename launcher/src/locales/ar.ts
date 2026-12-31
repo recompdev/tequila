@@ -936,6 +936,7 @@ export default {
   "Finish setup on the Play page first": "أكمل الإعداد أولًا في صفحة «اللعب»",
   "Fire / Attack": "إطلاق النار / هجوم",
   "First-person FOV": "مجال الرؤية بمنظور الشخص الأول",
+  "Third-person FOV": "مجال الرؤية بمنظور الشخص الثالث",
   "Base horizontal field of view at 16:9. Zoom still works.": "مجال الرؤية الأفقي الأساسي بنسبة 16:9. يظل التقريب متاحًا.",
   "First-person view": "منظور الشخص الأول",
   "First-time setup": "الإعداد الأولي",

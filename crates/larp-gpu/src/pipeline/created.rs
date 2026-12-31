@@ -1998,6 +1998,17 @@ mod stream_tests {
     }
 }
 
+/// Key, group and shaders of all creations a file holds ([`super::kin`]).
+#[cfg(test)]
+pub(super) fn families(file: &[u8]) -> Vec<(String, u64, u64)> {
+    let of = |l: &Listed| {
+        let state = super::make::state_of(&l.graphics().map(|g| g.describe()).unwrap_or_default());
+        let (group, programs) = super::make::family(l.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), state);
+        (l.key(), group, programs)
+    };
+    parse(file).0.iter().map(of).collect()
+}
+
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {

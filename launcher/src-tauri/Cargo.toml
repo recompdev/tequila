@@ -1,6 +1,6 @@
 [package]
 name = "tequila-launcher"
-version = "0.8.2"
+version = "1.1.0"
 edition = "2024"
 
 [workspace]
@@ -17,6 +17,9 @@ larp-modman = { path = "../../crates/larp-modman" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 ego-tree = "0.11"
+flate2 = "1"
+# RPF9 reading for mods' raw archive entries (MIT). No "bundled-keys": keys come from the player's own game executable. ("gta5": this revision does not build without it.)
+or-io = { git = "https://github.com/ragetools/openrage", rev = "5f5c0d5dd4e38c6938434a289377b9694ededafc", default-features = false, features = ["gta5", "gta6", "crypto"] }
 feed-rs = { version = "3.1", default-features = false }
 same-file = "1"
 scraper = { version = "0.29", default-features = false, features = ["errors", "atomic"] }
@@ -34,4 +37,4 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Win32_Media_Audio", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

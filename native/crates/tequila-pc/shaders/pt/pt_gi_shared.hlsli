@@ -285,23 +285,53 @@ void CapturePacked53Failure(HitKey k, uint predicate) {
     stats.Store4(PT_PACKED53_SAMPLE_AT + 52u, uint4(header.y, meta.x, descriptor_bytes, k.instanceID));
 }
 
+// PT_LEAN keeps four counters to a register, a byte each, and never picks one by an index
+// that is only known at run time, which would put them all in memory.
+uint PtByteOf(uint counter, uint counters, uint four) {
+    return counter < counters && counter >> 2u == four ? 1u << (8u * (counter & 3u)) : 0u;
+}
+
+void PtCount(inout uint counts[STAT_WORDS], uint stat, bool on) {
+#if PT_LEAN
+    counts[stat >> 2u] += on ? 1u << (8u * (stat & 3u)) : 0u;
+#else
+    counts[stat] += on ? 1u : 0u;
+#endif
+}
+
 void RecordReason(
     uint reason,
     inout uint reasons[PT_UNKNOWN_REASONS],
     inout uint oob_subcases[PT_OOB_SUBCASES]
 ) {
+#if PT_LEAN
+    [unroll] for (uint i = 0u; i < 4u; ++i) reasons[i] += PtByteOf(reason, PT_UNKNOWN_REASONS, i);
+#else
     if (reason < PT_UNKNOWN_REASONS) reasons[reason] += 1u;
+#endif
     if (reason == PT_UNKNOWN_INDEX_RANGE && pt_oob_subcase < PT_OOB_SUBCASES) {
+#if PT_LEAN
+        [unroll] for (uint k = 0u; k < 3u; ++k) oob_subcases[k] += PtByteOf(pt_oob_subcase, PT_OOB_SUBCASES, k);
+#else
         oob_subcases[pt_oob_subcase] += 1u;
+#endif
         if (pt_oob_subcase >= PT_OOB_P53_F_GT_LEN) {
+#if PT_LEAN
+            oob_subcases[0] += 1u << (8u * PT_OOB_PACKED53_TRI);
+#else
             oob_subcases[PT_OOB_PACKED53_TRI] += 1u;
+#endif
             [branch] if ((pt_scene_flags & PT_SCENE_FLAG_PACKED53_SAMPLE) != 0u) {
                 CapturePacked53Failure(pt_failed_key, pt_oob_subcase);
             }
         }
     }
     bool slot = reason == PT_UNKNOWN_GEOMETRY_SLOT || reason == PT_UNKNOWN_TEXTURE_SLOT;
+#if PT_LEAN
+    [unroll] for (uint j = 0u; j < 4u; ++j) reasons[j] += slot ? PtByteOf(pt_unknown_slot, PT_UNKNOWN_REASONS, j) : 0u;
+#else
     if (slot && pt_unknown_slot < PT_UNKNOWN_REASONS) reasons[pt_unknown_slot] += 1u;
+#endif
 }
 
 void CountUnknown(
@@ -310,10 +340,35 @@ void CountUnknown(
     inout uint reasons[PT_UNKNOWN_REASONS],
     inout uint oob_subcases[PT_OOB_SUBCASES]
 ) {
-    counts[STAT_REAL_UNKNOWN] += 1u;
+    PtCount(counts, STAT_REAL_UNKNOWN, true);
     RecordReason(reason, reasons, oob_subcases);
 }
 
+#if PT_LEAN
+// Adds four counters of a lane, a byte each, to four words of a buffer. Lanes that counted
+// nothing stay out, and dxc drops the words no path of a kernel counts in. A pair's sums
+// stay within 16 bits: 128 lanes of at most 255.
+void PtFlushFour(RWByteAddressBuffer words, uint at, uint four) {
+    if (four == 0u) return;
+    uint2 pairs = WaveActiveSum(uint2(four, four >> 8u) & 0x00FF00FFu);
+    if (!WaveIsFirstLane()) return;
+    uint4 found = uint4(pairs & 0xFFFFu, pairs >> 16u);
+    [unroll] for (uint k = 0u; k < 4u; ++k) {
+        if (found[k] != 0u) words.InterlockedAdd(at + 4u * k, found[k]);
+    }
+}
+
+void FlushOobSubcases(uint fours[PT_OOB_SUBCASES]) {
+    [unroll] for (uint i = 0u; i < 3u; ++i) PtFlushFour(stats, 4u * STAT_REAL_OOB_SUBCASES + 16u * i, fours[i]);
+}
+
+// `first` is set for one lane of the dispatch, which leaves the frame's number.
+void FlushCounts(uint counts[STAT_WORDS], uint reasons[PT_UNKNOWN_REASONS], bool first) {
+    [unroll] for (uint i = 0u; i < 4u; ++i) PtFlushFour(stats, 16u * i, counts[i]);
+    [unroll] for (uint r = 0u; r < 4u; ++r) PtFlushFour(stats, 4u * STAT_REAL_REASONS + 16u * r, reasons[r]);
+    if (first) stats.InterlockedMax(4u * STAT_TICK, frame_index);
+}
+#else
 void FlushOobSubcases(uint oob_subcases[PT_OOB_SUBCASES]) {
     [unroll] for (uint s = 0u; s < PT_OOB_SUBCASES; ++s) {
         uint found = WaveActiveSum(oob_subcases[s]);
@@ -331,5 +386,6 @@ void FlushCounts(uint counts[STAT_WORDS], uint reasons[PT_UNKNOWN_REASONS]) {
     }
     if (WaveIsFirstLane()) AddCounts(counts);
 }
+#endif
 
 #endif

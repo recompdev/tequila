@@ -572,7 +572,7 @@ mod tests {
             assert_eq!(shape, [128, 128, 1]);
             assert_eq!((shared.whole + shared.small, u64::from(all) * PAGE), (11, c.texture.size));
             assert_eq!((pages[0].width, pages[0].height, pages[0].depth), (8, 8, 1));
-            assert_eq!(count, shared.whole.into());
+            assert_eq!(count, u32::from(shared.whole));
             // Page by page, all but those of the small ones.
             let whole: u32 = pages[..count as usize].iter().map(|p| p.width * u32::from(p.height)).sum();
             assert_eq!(whole + shared.pages.max(1), all);

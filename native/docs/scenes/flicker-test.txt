@@ -1,0 +1,54 @@
+# The flicker and lighting benchmark (docs/FLICKER_BENCHMARK.md). Run it with LARP_SCENE; the steps' grammar is at the
+# top of test-spot.txt, and `benchmark`, `wanted`, `invincible` and `glide` are described in that document.
+#
+# Each stop: noon, clear sky, three pictures of a world standing still from the same camera, then a measured turn of the
+# camera with the world running. A stop says its conditions itself, so one that fails leaves the next as it was meant.
+#
+# The place is the test spot of test-spot.txt. The camera poses (2.5 m above the feet) have NOT been looked at in the
+# game yet: check the first run's pictures, and put your own place in from a `view:` line (see the document).
+benchmark flicker-test
+wanted 0
+empty on
+player hide
+
+go north -652.87 -182.82 2.39 -
+invincible on
+clock 12:00
+weather am_sunny
+camera -652.87 -182.82 4.89 -5 0 50
+ready 120
+wait 8
+freeze on
+wait 2
+shot north-a
+wait 1
+shot north-b
+wait 1
+shot north-c
+freeze off
+clock 12:00
+ready 30
+wait 3
+glide -652.87 -182.82 4.89 -5 90 50
+measure north-turn 20
+
+go south -652.87 -182.82 2.39 -
+invincible on
+clock 12:00
+weather am_sunny
+camera -652.87 -182.82 4.89 -5 180 50
+ready 120
+wait 8
+freeze on
+wait 2
+shot south-a
+wait 1
+shot south-b
+wait 1
+shot south-c
+freeze off
+clock 12:00
+ready 30
+wait 3
+glide -652.87 -182.82 4.89 -5 270 50
+measure south-turn 20

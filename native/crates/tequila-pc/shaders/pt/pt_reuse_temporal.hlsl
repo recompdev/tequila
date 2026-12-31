@@ -1,3 +1,7 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -I . -Fo pt_reuse_temporal.dxil pt_reuse_temporal.hlsl
+#ifndef PT_LEAN
+#define PT_LEAN 1
+#endif
 #include "pt_reuse_live.hlsli"
 
 RWStructuredBuffer<GiReservoir> gi_current : register(u0, space2);

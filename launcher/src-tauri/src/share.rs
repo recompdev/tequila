@@ -23,13 +23,18 @@ const MAX_SETTINGS: usize = 1000;
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
     "resolution",
+    "display",
     "ultrawide",
     "amdFoliageFix",
     "rdna2ShadowFix",
+    "fsrFgMotion",
+    "waterSparkles",
+    "memoryGovernor",
     "ultimateEdition",
     "viceCityPack",
     "mfgUnlocker",
     "xemfgStandalone",
+    "fgBeforeXemfg",
     "dlssInt8FgEngine",
     "allowDevUpdates",
     "debugVars",
@@ -37,6 +42,7 @@ const LOCAL_LAUNCH: &[&str] = &[
     "workersReviewed",
     "weatherFixReviewed",
     "consoleReviewed",
+    "devUpdatesReviewed",
 ];
 
 /// `settings.ini` keys tied to the monitor.
@@ -355,5 +361,20 @@ mod tests {
         assert!(base.join("launcher-config-before-import.json").is_file());
         let saved: Config = serde_json::from_slice(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
         assert_eq!(saved.launch.rt, "off");
+    }
+
+    #[test]
+    fn export_and_import_keep_display_monitor_local() {
+        let mut theirs = LaunchOptions::default();
+        theirs.display = "3".into();
+        let file = build(&theirs, &Values::new()).unwrap();
+        assert!(!file.launch.contains_key("display"));
+
+        let mut mine = LaunchOptions::default();
+        mine.display = "2".into();
+        let incoming = Map::from_iter([("display".to_owned(), Value::String("4".into()))]);
+        let (merged, taken) = merge_launch(&mine, &incoming).unwrap();
+        assert_eq!(taken, 0);
+        assert_eq!(merged.display, "2");
     }
 }

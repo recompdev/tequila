@@ -293,7 +293,7 @@ fn write_embed(dir: &Path, is: &Now, force: bool) {
     let count_line = if is.begins {
         "100 %".to_owned()
     } else {
-        format!("{percent} %  {}", how_long(is.left))
+        format!("{percent} %  {}", how_long(is.left)).trim_end().to_owned()
     };
     let doing_line = if is.begins {
         String::new()
@@ -359,7 +359,7 @@ fn page(now: &Now, over: Spot) -> Page {
     page.more(SIZE_OF[1]);
     // (A window of its own, over whatever there is.)
     page.covers = 1.0;
-    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "GRAND THEFT AUTO VI", How::of(ACCENT).em(0.8).bold());
+    page.words([MARGIN, 1.0], [ROOM / 2.0, 1.4], "TEQUILA", How::of(ACCENT).em(0.8).bold());
     let [title, why, then] = now.words();
     let mark = How::of(if over == Spot::Close { TEXT } else { QUIET }).em(1.4).at(Side::Middle);
     page.words(CLOSE[0], CLOSE[1], "\u{d7}", mark);
@@ -391,7 +391,14 @@ fn page(now: &Now, over: Spot) -> Page {
     page
 }
 
+/// The longest time left that is told: a longer one is too uncertain to be of use.
+const LONGEST_LEFT: Duration = Duration::from_secs(30 * 60);
+
+/// Empty where it takes longer than [`LONGEST_LEFT`].
 fn how_long(left: Option<Duration>) -> String {
+    if left.is_some_and(|left| left > LONGEST_LEFT) {
+        return String::new();
+    }
     match left.map(|l| l.as_secs()) {
         None => "working out how long it takes".into(),
         Some(0..60) => "less than a minute left".into(),
@@ -424,7 +431,7 @@ pub(super) fn em(window: HWND) -> f32 {
 
 fn make() -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("tequila-waiting"), wide("Grand Theft Auto VI"));
+    let (class, name) = (wide("tequila-waiting"), wide("Tequila"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());
@@ -570,6 +577,11 @@ mod tests {
         }
         let long = |s| how_long(Some(Duration::from_secs(s)));
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
+        assert_eq!([long(1799), long(1800), long(1801), long(5400)], ["about 30 minutes left", "about 30 minutes left", "", ""]);
+        assert_eq!(how_long(Some(Duration::from_millis(1_800_001))), "");
+        // How far it is stays where no time is told.
+        let text = page(&Now { left: Some(Duration::from_secs(1801)), ..is }, Spot::None).text().join("|");
+        assert!(text.contains("43 %") && text.contains("Play now") && !text.contains(" left"), "{text}");
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
         assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");

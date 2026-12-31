@@ -23,7 +23,7 @@ pub const RIGHT_STICK: u32 = 0x2000;
 
 /// The buttons an Xbox pad does not have, where the pad and the way it is read give them. They are ours, never the game's.
 ///
-/// A PlayStation pad's Create (its touchpad's click is the game's View), and that click itself.
+/// A PlayStation pad's Create (pressed alone it becomes the game's View, `crate::create_tap`), and its touchpad's click (View at once).
 pub const CREATE: u32 = 0x4000_0000;
 pub const TOUCHPAD: u32 = 0x2000_0000;
 /// The Xbox or PS button; an Xbox Series pad's Share, a DualSense's mute.

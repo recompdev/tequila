@@ -120,9 +120,33 @@ fn sanitize_interp(interp: f32) -> f32 {
     }
 }
 
+/// Between a dry and a wet type, no rain falls until this share of the blend is
+/// the wet one's. The clouds are blended too: rain from the first step on fell
+/// from a clear sky, and at the end it went on under one.
+///
+/// The number is a careful guess. In a log of a clear -> shower -> clear hour a
+/// blend took about 150 s, so rain starts and ends some 45 s nearer the shower.
+/// When the clouds are seen to come was not measured.
+const DRY_SHARE: f32 = 0.3;
+
+/// How much of a wet type's rain falls when `wet` of a blend with a dry type is
+/// its own: none up to [`DRY_SHARE`], all of it at the end, level at both ends.
+/// It goes by the blend alone, so a blend that turns back or that Rain Fix is
+/// switched on in has the same rain at the same place.
+fn dry_edge(wet: f32) -> f32 {
+    let x = ((wet - DRY_SHARE) / (1.0 - DRY_SHARE)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Rain between two types: in step with the blend if both are wet, later in and
+/// earlier out if one is dry ([`dry_edge`]).
 fn blend_rain(prev: f32, next_idx: i32, next: f32, interp: f32) -> f32 {
     if next_idx < 0 {
         prev
+    } else if prev <= 0.0 {
+        next * dry_edge(interp)
+    } else if next <= 0.0 {
+        prev * dry_edge(1.0 - interp)
     } else {
         prev * (1.0 - interp) + next * interp
     }
@@ -501,10 +525,14 @@ impl Types {
         } else {
             self.sample(usize::try_from(blend.next).ok()?, old, cache)?
         };
-        let amount = blend_rain(prev, blend.next, next, sanitize_interp(blend.interp));
-        if amount <= 0.0 {
+        let interp = sanitize_interp(blend.interp);
+        // Whether the wet type has any part in it. While its rain is held back the
+        // patches and an override of 0 stay: let go, the game would rain by itself.
+        let part = if blend.next < 0 { prev } else { prev * (1.0 - interp) + next * interp };
+        if part <= 0.0 {
             return None;
         }
+        let amount = blend_rain(prev, blend.next, next, interp);
         let patches = [a, b];
         if patches != *old && patches.iter().any(Option::is_some) {
             for base in RAINY_BASE_TYPES {
@@ -574,8 +602,8 @@ struct State {
     patches: [Option<Patch>; 2],
     // Original and last written bits, so even a nonstandard override round-trips exactly.
     fx: Option<(u32, u32)>,
-    // Last logged engagement state: Some((prev, next, patched_count)) when active, None when idle.
-    logged_active: Option<(i32, i32, u8)>,
+    // Last logged engagement state: Some((prev, next, patched_count, falls)) when active, None when idle.
+    logged_active: Option<(i32, i32, u8, bool)>,
     logged_disabled_wet: bool,
     // Root pointers (`WEATHER_TYPES_PTR`, `atmos_preset_mgr_ptr`) for `mapped_cache` invalidation.
     last_roots: (usize, usize),
@@ -888,7 +916,7 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
             let patched = state.patches.iter().flatten().count() as u8;
             (b.prev, b.next, patched, f32::from_bits(mine))
         });
-        let compact = active_key.map(|(p, n, c, _)| (p, n, c));
+        let compact = active_key.map(|(p, n, c, rain)| (p, n, c, rain > 0.0));
         if compact != state.logged_active {
             state.logged_active = compact;
             if let Some((prev, next, patched, intensity)) = active_key {
@@ -919,7 +947,8 @@ unsafe fn tick_at(site: &Site, state: &mut State, enabled: bool) {
                     intensity,
                     atmosphere = %atmosphere,
                     precipitation = %precipitation,
-                    "rain fix: driving falling rain"
+                    "rain fix: {}",
+                    if intensity > 0.0 { "driving falling rain" } else { "holding rain back, the sky is still mostly dry" }
                 );
             } else {
                 let reason = if !enabled {
@@ -1010,6 +1039,55 @@ mod tests {
         assert_eq!(sanitize_interp(-0.2), 0.0);
         assert_eq!(blend_rain(0.75, -1, 0.0, 1.0), 0.75);
         assert_eq!(blend_rain(0.75, 8, 0.25, 0.5), 0.5);
+    }
+
+    #[test]
+    fn rain_comes_later_and_goes_earlier_between_dry_and_wet_without_a_jump() {
+        let steps = 1000;
+        let at = |i: i32| i as f32 / steps as f32;
+        let (mut last, mut first) = (0.0f32, None);
+        for i in 0..=steps {
+            let t = at(i);
+            let rain = blend_rain(0.0, 17, 0.8, t);
+            // The way back is the same way.
+            assert!((rain - blend_rain(0.8, 0, 0.0, 1.0 - t)).abs() < 1e-5, "{t}");
+            assert!((0.0..=0.8).contains(&rain) && rain >= last, "{t}");
+            // At most 2.15 times as fast as in step with the blend.
+            assert!(rain - last <= 0.8 * 2.15 / steps as f32 + 1e-6, "{t}");
+            // Never clearly more than in step.
+            assert!(rain <= 0.8 * t + 0.8 * 0.05, "{t}");
+            if rain > 0.0 && first.is_none() {
+                first = Some(t);
+            }
+            last = rain;
+        }
+        assert_eq!((blend_rain(0.0, 17, 0.8, 0.0), blend_rain(0.0, 17, 0.8, 1.0)), (0.0, 0.8));
+        assert_eq!((blend_rain(0.8, 0, 0.0, 0.0), blend_rain(0.8, 0, 0.0, 1.0)), (0.8, 0.0));
+        assert!((first.unwrap() - DRY_SHARE).abs() < 0.005);
+    }
+
+    #[test]
+    fn two_wet_types_blend_in_step_as_before() {
+        for i in 0..=20 {
+            let t = i as f32 / 20.0;
+            assert_eq!(blend_rain(0.2, 18, 0.8, t), 0.2 * (1.0 - t) + 0.8 * t);
+        }
+        // A whole shower, alone or beside itself, keeps all its rain.
+        assert_eq!(blend_rain(0.8, -1, 0.0, 0.0), 0.8);
+        assert_eq!(blend_rain(0.8, 17, 0.8, 0.0), 0.8);
+    }
+
+    #[test]
+    fn the_logged_shower_starts_and_ends_about_45_seconds_nearer_to_itself() {
+        // 2026-12-30, UTC: 0.35733 of 0.8 at 17:04:50.75, 0.29511 at 17:05:02.49.
+        let (a, b) = (1.0 - 0.357_333_57f32 / 0.8, 1.0 - 0.295_109_8f32 / 0.8);
+        let whole = 11.735 / (b - a);
+        assert!((149.0..153.0).contains(&whole), "{whole}");
+        assert!((44.0..47.0).contains(&(whole * DRY_SHARE)));
+        // Its first drops (0.00044) are held back.
+        assert_eq!(blend_rain(0.0, 135, 0.8, 0.000_444_03 / 0.8), 0.0);
+        // Where Rain Fix was switched on again there was less rain, and no jump up.
+        assert!(blend_rain(0.8, 121, 0.0, a) < 0.357);
     }
 
     #[test]
@@ -1346,7 +1424,7 @@ mod tests {
                 }),
                 &world.fx,
             );
-            assert_eq!(world.intensity(), 0.375);
+            assert_eq!(world.intensity(), 0.75 * dry_edge(0.5));
             assert_eq!(types.preset(17), types.preset(8));
             assert_eq!(types.preset(18), Some(world.dry.as_ptr() as usize));
             state.update(Some(types), Some(Blend { next: 18, ..WET }), &world.fx);
@@ -1357,6 +1435,37 @@ mod tests {
                 assert_eq!(types.preset(index), Some(world.dry.as_ptr() as usize));
             }
             assert_eq!(world.intensity(), -1.0);
+        }
+    }
+
+    #[test]
+    fn held_back_rain_is_nought_and_f10_lets_go_of_it_and_takes_it_up_again() {
+        for own_rain in [false, true] {
+            let world = World::new();
+            let types = world.init();
+            // Also where the type's own data rains: let go, it would fall at once.
+            if own_rain {
+                types.slot(17).unwrap().store(world.wet.as_ptr() as usize, Ordering::Relaxed);
+            }
+            let own = types.preset(17);
+            let mut state = State::default();
+            let coming = |interp| Some(Blend { prev: 0, next: 17, interp });
+            let going = |interp| Some(Blend { prev: 17, next: 0, interp });
+            state.update(Some(types), coming(0.0), &world.fx);
+            assert_eq!((world.intensity(), types.preset(17)), (-1.0, own));
+            for blend in [coming(0.001), coming(DRY_SHARE), going(1.0 - DRY_SHARE + 0.001), going(0.999)] {
+                state.update(Some(types), blend, &world.fx);
+                assert_eq!((world.intensity(), types.preset(17)), (0.0, types.preset(8)));
+                // Off gives everything back, On has it as it was.
+                state.update(Some(types), None, &world.fx);
+                assert_eq!((world.intensity(), types.preset(17)), (-1.0, own));
+                state.update(Some(types), blend, &world.fx);
+                assert_eq!(world.intensity(), 0.0);
+            }
+            state.update(Some(types), coming(1.0), &world.fx);
+            assert_eq!(world.intensity(), 0.75);
+            state.update(Some(types), going(1.0), &world.fx);
+            assert_eq!((world.intensity(), types.preset(17)), (-1.0, own));
         }
     }
 
@@ -1736,9 +1845,9 @@ mod tests {
         assert!(run(table, mgr, 17, 18, 0.5, 0.75) > 0);
         for _ in 0..32 {
             assert_eq!(run(table, mgr, 17, 18, 0.25, 0.75), 0);
-            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.375), 0);
+            assert_eq!(run(table, mgr, 18, 0, 0.5, 0.75 * dry_edge(0.5)), 0);
             assert_eq!(run(table, mgr, 0, u32::MAX, 0.0, -1.0), 0);
-            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.5625), 0);
+            assert_eq!(run(table, mgr, 0, 17, 0.75, 0.75 * dry_edge(0.75)), 0);
         }
         // Changing either root independently must invalidate even when the
         // new address lies inside an already cached region.

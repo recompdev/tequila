@@ -171,9 +171,9 @@ dependencies = [
 
 [[package]]
 name = "fast-bcpack"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+checksum = "6bca70bd40f7db5dd90e453e818b72e205197a19196cd83b0bb9f5bbc29d89d0"
 
 [[package]]
 name = "find-msvc-tools"
@@ -228,7 +228,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "larp"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -246,6 +246,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
+ "larp-wide",
  "memchr",
  "mimalloc",
  "tracing",
@@ -256,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "larp-archive"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "larp-shader",
@@ -266,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "larp-core"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -276,21 +277,21 @@ dependencies = [
 
 [[package]]
 name = "larp-deflate"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-formats"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "larp-game"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -304,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -322,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "larp-hle"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "larp-core",
@@ -343,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -358,18 +359,18 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "0.8.2"
+version = "1.1.0"
 
 [[package]]
 name = "larp-opus"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-pack"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "larp-archive",
@@ -378,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pe"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "object",
  "thiserror",
@@ -386,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -397,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "larp-recomp"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "tracing",
@@ -406,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -418,7 +419,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -427,9 +428,16 @@ dependencies = [
 
 [[package]]
 name = "larp-ultrawide"
-version = "0.8.2"
+version = "1.1.0"
 dependencies = [
  "miniz_oxide",
+]
+
+[[package]]
+name = "larp-wide"
+version = "1.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

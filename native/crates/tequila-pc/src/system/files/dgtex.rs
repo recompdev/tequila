@@ -293,6 +293,11 @@ impl Pool {
         let flags = last & !((0x3ff_ffffu64) | (0x3f_ffffu64 << 30));
         words.push(chunk(file.bytes + tail.len() as u64, length)? | flags);
         tracing::info!(pool=%file.name, replaced, added=keys.len()-count, bytes=tail.len(), "Native textures: pool ready");
+        // A plugin is only asked about the original compressed blocks. A
+        // texture replaced here is read from the tail and never reaches it.
+        if replaced != 0 && file.name.ends_with("ttdb_ui.ttpf") && crate::system::storage::client_connected() {
+            tracing::warn!(pool=%file.name, replaced, "Native textures: DGTX files override any plugin picture for the same texture (phone icons, photos)");
+        }
         if !additions.is_empty() {
             residency::schedule();
         }

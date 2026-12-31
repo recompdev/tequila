@@ -350,8 +350,13 @@ impl Http {
     /// Starts a download, at `from` if the site can.
     pub fn open(&self, url: &str, from: u64) -> Result<Opened, FetchError> {
         let range = format!("bytes={from}-");
-        // (GitHub's interface gives an asset itself only when asked like this.)
-        let mut head = vec![(header::ACCEPT, "application/octet-stream, */*;q=0.8")];
+        // (Offered anything else too, GitHub answers with the asset's description.)
+        let accept = if url.starts_with(&self.github_api) {
+            "application/octet-stream"
+        } else {
+            "application/octet-stream, */*;q=0.8"
+        };
+        let mut head = vec![(header::ACCEPT, accept)];
         if from > 0 {
             head.push((header::RANGE, &range));
         }

@@ -110,6 +110,10 @@
   margin: 6px 0;
 }
 
+.market-welcome-actions {
+  justify-content: center;
+}
+
 /* ----------------------------------------------------------- the sources -- */
 
 .market-form {

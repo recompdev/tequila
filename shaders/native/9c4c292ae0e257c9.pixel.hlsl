@@ -247,11 +247,16 @@ Targets main(Input input)
     uint bias = (shifts >> 28) & 12u;
     uint frameBias = (shifts & 3u) << 2;
     uint4 origin = rootData[base + 13u];
-    float3 axis = T0.Load<float3>(address(record + 360u, bias));
-    float3 u = T0.Load<float3>(address(record + 336u, bias));
-    float3 v = T0.Load<float3>(address(record + 348u, bias));
-    float2 span = T0.Load<float2>(address(record + 372u, bias));
-    float extent = T0.Load<float>(address(record + 380u, bias));
+    // Words that lie side by side and are needed at one place come in one read.
+    // Those needed far apart stay apart: held that long they cost more than the read.
+    float4 row336 = T0.Load<float4>(address(record + 336u, bias));
+    float4 row352 = T0.Load<float4>(address(record + 352u, bias));
+    float4 row368 = T0.Load<float4>(address(record + 368u, bias));
+    float3 u = row336.xyz;
+    float3 v = float3(row336.w, row352.xy);
+    float3 axis = float3(row352.zw, row368.x);
+    float2 span = row368.yz;
+    float extent = row368.w;
     float ox = T0.Load<float>(address(record + 12u, bias));
     float oy = T0.Load<float>(address(record + 28u, bias));
     float oz = T0.Load<float>(address(record + 44u, bias));
@@ -287,9 +292,8 @@ Targets main(Input input)
     // implicit gradients. No wave vote or divergent early return is needed.
     if (outside) discard;
 
-    float2 offset = T0.Load<float2>(address(record + 220u, bias));
-    float2 tiling = T0.Load<float2>(address(record + 228u, bias));
-    float2 mapUV = mad(tiling, uv, offset);
+    float4 mapTile = T0.Load<float4>(address(record + 220u, bias));
+    float2 mapUV = mad(mapTile.zw, uv, mapTile.xy);
     if (mode & 8u)
     {
         Texture2D<float4> warp = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 288u, bias)))];
@@ -305,19 +309,18 @@ Targets main(Input input)
         projected = mad(delta.xy, delta.z, projected);
     }
 
-    float2 surfaceOffset = T0.Load<float2>(address(record + 236u, bias));
-    float2 surfaceScale = T0.Load<float2>(address(record + 244u, bias));
-    float2 maskOffset = float2(T0.Load<float>(address(record + 252u, bias)), T0.Load<float>(address(record + 256u, bias)));
-    float2 maskScale = T0.Load<float2>(address(record + 260u, bias));
-    Texture2D<float4> colorMap = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 268u, bias)))];
-    Texture2D<float4> normals = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 272u, bias)))];
-    Texture2D<float4> surfaceMap = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 276u, bias)))];
-    Texture2D<float4> masks = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 280u, bias)))];
+    float4 surfaceTile = T0.Load<float4>(address(record + 236u, bias));
+    float4 maskTile = T0.Load<float4>(address(record + 252u, bias));
+    uint4 maps = T0.Load4(address(record + 268u, bias));
+    Texture2D<float4> colorMap = ResourceDescriptorHeap[descriptor(maps.x)];
+    Texture2D<float4> normals = ResourceDescriptorHeap[descriptor(maps.y)];
+    Texture2D<float4> surfaceMap = ResourceDescriptorHeap[descriptor(maps.z)];
+    Texture2D<float4> masks = ResourceDescriptorHeap[descriptor(maps.w)];
     Texture2D<float4> opacityMap = ResourceDescriptorHeap[descriptor(T0.Load(address(record + 292u, bias)))];
     float2 detail = normals.Sample(S0, mapUV).xy;
-    float4 mask = masks.Sample(S0, mad(maskScale, uv, maskOffset));
+    float4 mask = masks.Sample(S0, mad(maskTile.zw, uv, maskTile.xy));
     float4 color = colorMap.Sample(S0, mapUV);
-    float2 surface = surfaceMap.Sample(S0, mad(surfaceScale, uv, surfaceOffset)).xy;
+    float2 surface = surfaceMap.Sample(S0, mad(surfaceTile.zw, uv, surfaceTile.xy)).xy;
     float opacity = opacityMap.Sample(S0, mapUV).x;
     u = flipX ? -u : u;
     v = flipY ? v : -v;
@@ -364,7 +367,8 @@ Targets main(Input input)
     precise float h = scale(displacement, 1.0f / (2.879521f * gain));
     float signedRoot = asfloat((asuint(h) & 0x80000000u) | (asuint(sqrt(abs(h))) & 0x7fffffffu));
     float shadow = saturate(-src.y);
-    float shading = mad(T0.Load<float>(address(record + 212u, bias)), intensity, max(mad(shadow, intensity, -shadow), src.y));
+    float2 ends = T0.Load<float2>(address(record + 212u, bias));
+    float shading = mad(ends.x, intensity, max(mad(shadow, intensity, -shadow), src.y));
     float specular = saturate(mad(T0.Load<float>(address(record + 200u, bias)), 0.04f, 0.04f));
     float2 range = T128.Load<float2>(1728u + frameBias);
     float peak = max(max(tinted.x, tinted.y), tinted.z);
@@ -376,6 +380,6 @@ Targets main(Input input)
     output.response = float4(response, blend);
     output.surface = float4(saturate(mad(signedRoot, 0.5f, 0.5f)), shading, 1.0f, alpha > 0.0f ? 1.0f : 0.0f);
     output.normal = float4(encoded, alpha);
-    output.mask = float4(0, 0, 0, T0.Load<float>(address(record + 216u, bias)) * alpha);
+    output.mask = float4(0, 0, 0, ends.y * alpha);
     return output;
 }

@@ -1,6 +1,6 @@
 // a53a7977fe762268, compute. Shade an 8x8 probe and fill its folded atlas border.
 // BINDS: 450b4f6d387f2093
-// DXC -T cs_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo a53a7977fe762268.compute.dxil shaders/native/a53a7977fe762268.compute.hlsl
 // Each wave owns 32 logical texels. The near and far paths may both run
 // for one probe. Group votes choose which stages to enter while per-lane
 // selects retain the original inactive values between stages.
@@ -422,6 +422,11 @@ TraceProbeRecordsResult traceProbeRecords(
         uint v1484, v1485, v1486, v1487, v1488, v1489;
         uint v1490, v1491, v1492, v1493, v1494, v1495;
         uint v1496, v1497, v1498;
+        // The center and all eight neighbor taps use the same cascade transform.
+        uint v1252 = v1201 << 4u;
+        uint v1267 = 0x7fffffc0u - dataBias;
+        float4 v1270 = asfloat(probeData.Load4((min((1508u + v1252), v1267) + dataBias)));
+        float v1278 = asfloat(probeData.Load((min((1440u + v1252), v1267) + dataBias)));
         if (v1249)
         {
             v1484 = v1245;
@@ -442,12 +447,8 @@ TraceProbeRecordsResult traceProbeRecords(
         }
         else
         {
-            uint v1252 = v1201 << 4u;
             precise float v1261 = (0.5f + float(v1228)) * inv1102;
             precise float v1262 = (0.5f + float(v1226)) * inv1102;
-            uint v1267 = 0x7fffffc0u - dataBias;
-            float4 v1270 = asfloat(probeData.Load4((min((1508u + v1252), v1267) + dataBias)));
-            float v1278 = asfloat(probeData.Load((min((1440u + v1252), v1267) + dataBias)));
             precise float v1280 = (0.5f + float(v1236)) * inv1103;
             float v1282 = mad(v1278, mad(v1261, 2.0f, -1.0f), v1270.y);
             float v1283 = mad(v1278, mad(v1262, 2.0f, -1.0f), v1270.x);
@@ -599,12 +600,11 @@ TraceProbeRecordsResult traceProbeRecords(
         }
         else
         {
-            uint v1502 = v1201 << 4u;
             float v1504 = mad(asfloat(v1072), 4.0f, 4.0f);
             float v1506 = mad(asfloat(v1202), 4.0f, 4.0f);
             bool v1507 = 8191u == hitTag;
             bool v1508 = 8190u == hitTag;
-            uint v1509 = 1508u + v1502;
+            uint v1509 = 1508u + v1252;
             uint v1511 = 0u;
             uint v1512 = 0u;
             uint v1513 = v1485;
@@ -669,12 +669,9 @@ TraceProbeRecordsResult traceProbeRecords(
                         precise float v1571 = (0.5f + float(v1544)) * inv1102;
                         precise float v1572 = (0.5f + float(v1542)) * inv1102;
                         precise float v1576 = (0.5f + float(v1549)) * inv1103;
-                        uint v1577 = 0x7fffffc0u - dataBias;
-                        float4 v1580 = asfloat(probeData.Load4((min(v1509, v1577) + dataBias)));
-                        float v1588 = asfloat(probeData.Load((min((v1502 + 1440u), v1577) + dataBias)));
-                        float v1600 = mad(v1580.w, mad(v1576, 2.0f, -1.0f), v1580.z);
-                        float v1601 = mad(v1588, mad(v1571, 2.0f, -1.0f), v1580.y);
-                        float v1602 = mad(v1588, mad(v1572, 2.0f, -1.0f), v1580.x);
+                        float v1600 = mad(v1270.w, mad(v1576, 2.0f, -1.0f), v1270.z);
+                        float v1601 = mad(v1278, mad(v1571, 2.0f, -1.0f), v1270.y);
+                        float v1602 = mad(v1278, mad(v1572, 2.0f, -1.0f), v1270.x);
                         float v1604 = v1600 - v1026;
                         float v1605 = v1601 - v1017;
                         float v1606 = v1602 - v1024;
@@ -832,7 +829,7 @@ TraceProbeRecordsResult traceProbeRecords(
             }
             uint v1813 = asuint(v1504);
             uint v1814 = asuint(v1506);
-            uint v1815 = 1428u + v1502;
+            uint v1815 = 1428u + v1252;
             v1818 = v1813;
             v1819 = v1814;
             v1820 = v1815;
@@ -1211,6 +1208,10 @@ RefinePrimaryHitResult refinePrimaryHit(
 
         uint v3219, v3220, v3221, v3222, v3223, v3224;
         uint v3225;
+        // Leave masked lanes out of the fetch. Only the neighbor index changes in the loop.
+        uint v2910 = 0x7fffffc0u - dataBias;
+        float4 v2913 = asfloat(probeData.Load4((min(v2843, v2910) + dataBias)));
+        float v2921 = asfloat(probeData.Load((min((v2828 + 1440u), v2910) + dataBias)));
         [loop] while (true)
         {
             uint v2858 = v2850 >> 2u;
@@ -1242,9 +1243,6 @@ RefinePrimaryHitResult refinePrimaryHit(
                     precise float v2903 = (0.5f + float(v2873)) * inv2266;
                     precise float v2904 = (0.5f + float(v2871)) * inv2266;
                     precise float v2908 = (0.5f + float(v2878)) * inv2270;
-                    uint v2910 = 0x7fffffc0u - dataBias;
-                    float4 v2913 = asfloat(probeData.Load4((min(v2843, v2910) + dataBias)));
-                    float v2921 = asfloat(probeData.Load((min((v2828 + 1440u), v2910) + dataBias)));
                     float v2935 = mad(v2921, mad(v2903, 2.0f, -1.0f), v2913.y) - v2017;
                     float v2936 = mad(v2921, mad(v2904, 2.0f, -1.0f), v2913.x) - v2010;
                     float v2937 = mad(v2913.w, mad(v2908, 2.0f, -1.0f), v2913.z);
@@ -1682,6 +1680,9 @@ RefineSecondaryHitResult refineSecondaryHit(
         float v4234;
         uint v4235, v4236, v4237, v4238, v4239, v4240;
         uint v4241, v4242, v4243, v4244;
+        uint v4047 = 0x7fffffc0u - dataBias;
+        float4 v4050 = asfloat(probeData.Load4((min(v3974, v4047) + dataBias)));
+        float v4058 = asfloat(probeData.Load((min((v3969 + 1520u), v4047) + dataBias)));
         [loop] while (true)
         {
             uint v3990 = v3977 >> 2u;
@@ -1722,9 +1723,6 @@ RefineSecondaryHitResult refineSecondaryHit(
                     precise float v4043 = (0.5f + float(v4005)) * inv2266;
                     precise float v4044 = (0.5f + float(v4003)) * inv2266;
                     precise float v4046 = (0.5f + float(v4010)) * inv2270;
-                    uint v4047 = 0x7fffffc0u - dataBias;
-                    float4 v4050 = asfloat(probeData.Load4((min(v3974, v4047) + dataBias)));
-                    float v4058 = asfloat(probeData.Load((min((v3969 + 1520u), v4047) + dataBias)));
                     float v4066 = mad(v4050.w, mad(v4043, 2.0f, -1.0f), v4050.y);
                     float v4067 = mad(v4050.w, mad(v4044, 2.0f, -1.0f), v4050.x);
                     float v4069 = 3.4641016f * v4050.w;
@@ -2237,6 +2235,9 @@ TraceAdditionalLayersResult traceAdditionalLayers(
 
             float v5333, v5334, v5335;
             uint v5336;
+            uint v5155 = 0x7fffffc0u - dataBias;
+            float v5158 = asfloat(probeData.Load((min((v4957 + 1440u), v5155) + dataBias)));
+            float4 v5162 = asfloat(probeData.Load4((min(v4970, v5155) + dataBias)));
             [loop] while (true)
             {
                 uint v4982 = v4977 >> 2u;
@@ -2293,9 +2294,6 @@ TraceAdditionalLayersResult traceAdditionalLayers(
                         precise float v5147 = (0.5f + float(v4995)) * inv2266;
                         precise float v5148 = (0.5f + float(v4997)) * inv2266;
                         precise float v5152 = (0.5f + float(v5002)) * inv2270;
-                        uint v5155 = 0x7fffffc0u - dataBias;
-                        float v5158 = asfloat(probeData.Load((min((v4957 + 1440u), v5155) + dataBias)));
-                        float4 v5162 = asfloat(probeData.Load4((min(v4970, v5155) + dataBias)));
                         float v5167 = mad(v5158, mad(v5148, 2.0f, -1.0f), v5162.y);
                         float v5168 = mad(v5158, mad(v5147, 2.0f, -1.0f), v5162.x);
                         float v5169 = mad(v5162.w, mad(v5152, 2.0f, -1.0f), v5162.z);
@@ -2800,6 +2798,9 @@ TraceAdditionalLayersResult traceAdditionalLayers(
             uint v6205;
             float v6206;
             uint v6207, v6208, v6209, v6210, v6211, v6212;
+            uint v6016 = 0x7fffffc0u - dataBias;
+            float4 v6019 = asfloat(probeData.Load4((min(v5947, v6016) + dataBias)));
+            float v6027 = asfloat(probeData.Load((min((v5942 + 1520u), v6016) + dataBias)));
             [loop] while (true)
             {
                 uint v5959 = v5950 >> 2u;
@@ -2835,9 +2836,6 @@ TraceAdditionalLayersResult traceAdditionalLayers(
                     {
                         precise float v6011 = (0.5f + float(v5974)) * inv2266;
                         precise float v6012 = (0.5f + float(v5972)) * inv2266;
-                        uint v6016 = 0x7fffffc0u - dataBias;
-                        float4 v6019 = asfloat(probeData.Load4((min(v5947, v6016) + dataBias)));
-                        float v6027 = asfloat(probeData.Load((min((v5942 + 1520u), v6016) + dataBias)));
                         precise float v6029 = (0.5f + float(v5979)) * inv2270;
                         float v6035 = mad(v6019.w, mad(v6011, 2.0f, -1.0f), v6019.y);
                         float v6036 = mad(v6019.w, mad(v6012, 2.0f, -1.0f), v6019.x);
@@ -3538,6 +3536,37 @@ ProjectShadowResult projectShadow(
     return result;
 }
 
+// The plane rows start at byte 160 of a 512-byte light. Adding a row
+// offset through 384 cannot wrap, even with the 0..12 byte view bias.
+// The old wave shortcut only skipped selects when every lane chose row 6.
+// Fetch the chosen row directly and keep the y product, x/z MADs, add
+// and squared weights in the original order.
+float planeWeight(uint base, uint bias, uint index, float3 delta)
+{
+    uint address = min(base + 160u + 32u * index + bias, 0x7fffffc0u);
+    float4 plane = asfloat(data0.Load4(address));
+    precise float d = mad(delta.z, plane.z, mad(delta.x, plane.x, delta.y * plane.y));
+    precise float weight = saturate(d + plane.w);
+    return weight * weight;
+}
+
+float lightPlaneMask(uint base, uint bias, uint count, float3 delta)
+{
+    if (count == 0u) return 1.0f;
+    precise float mask = planeWeight(base, bias, 0u, delta);
+    precise float repeatWeight = mask;
+    [loop] for (uint i = 1u; i < min(count, 8u); ++i)
+    {
+        precise float weight = planeWeight(base, bias, i, delta);
+        mask = (weight * mask);
+    }
+    // The count is a byte. Beyond the eight rows, preserve the select
+    // chain's default row instead of reading the next field.
+    [loop] for (uint j = 8u; j < count; ++j)
+        mask = repeatWeight * mask;
+    return mask;
+}
+
 struct EvaluateShadowMaskResult
 {
     uint v8948;
@@ -3546,7 +3575,7 @@ struct EvaluateShadowMaskResult
 EvaluateShadowMaskResult evaluateShadowMask(
     uint4 dispatchWords, uint hitTag, bool inactive, bool v767, bool v768, bool v926, uint v1929,
     bool v1980, bool v2245, bool v2399, bool v7923, float v7927, float v7931, uint v8305, uint v8308,
-    uint v8309, uint4 v8312, float v8335, float v8336, float v8337, uint lightFlags, uint lightType)
+    uint4 v8312, float v8335, float v8336, float v8337, uint lightFlags, uint lightType)
 {
     EvaluateShadowMaskResult result;
     uint2 v8379 = data0.Load2(min(((v8305 + 104u) + v8308), 0x7fffffc0u));
@@ -3557,137 +3586,14 @@ EvaluateShadowMaskResult evaluateShadowMask(
     }
     else
     {
-        float4 v8394 = asfloat(data0.Load4((min((v8305 | 192u), v8309) + v8308)));
-        float4 v8401 = asfloat(data0.Load4((min((v8305 | 224u), v8309) + v8308)));
-        float4 v8408 = asfloat(data0.Load4((min((v8305 | 256u), v8309) + v8308)));
-        float4 v8415 = asfloat(data0.Load4((min((v8305 | 288u), v8309) + v8308)));
-        float4 v8422 = asfloat(data0.Load4((min((v8305 | 320u), v8309) + v8308)));
-        float4 v8429 = asfloat(data0.Load4((min((v8305 | 352u), v8309) + v8308)));
-        float4 v8436 = asfloat(data0.Load4((min((v8305 | 384u), v8309) + v8308)));
+        // Each path has the same attenuation and differs only in
+        // whether it contributes and which flag overrides are active.
+        // Keep the last path selected for this lane, then shade it once.
         bool v8441 = select(v7923, v2399, true);
-        uint v8464 = v8305 + 60u;
-        uint v8465 = v8464 + v8308;
-        uint v8466 = min(v8465, 0x7fffffc0u);
-        uint v8467 = data0.Load(v8466);
-        float v8568 = max(0.0001f, v7931);
-        float v8569 = rcp(v8568);
-
-        uint v8585;
-        if (v8441)
-        {
-            v8585 = 0u;
-        }
-        else
-        {
-            bool v8450 = select(v926, v1980, true);
-            bool v8451 = and((((lightFlags >> 20u) & 1u) == 1u), v8450);
-            uint v8452 = select(v8451, v1929, 0x3f800000u);
-            bool v8460 = and((((lightFlags >> 21u) & 1u) == 1u), v8450);
-            uint v8461 = select(v8460, asuint((asfloat(v8452) * v7927)), v8452);
-
-            uint v8567;
-            if ((lightFlags & 0x01000000u) != 0u)
-            {
-                float v8554;
-                if (v8467 > 0x00ffffffu)
-                {
-                    uint v8472 = v8467 >> 24u;
-                    float4 v8477 = asfloat(data0.Load4(min(((v8305 + 160u) + v8308), 0x7fffffc0u)));
-                    float v8482 = -v8335;
-                    float v8484 = -v8336;
-                    float v8486 = -v8337;
-                    float v8487 = mad(v8486, v8477.z, mad(v8484, v8477.x, (v8482 * v8477.y)));
-                    float v8489 = saturate((v8487 + v8477.w));
-                    float v8490 = v8489 * v8489;
-                    if (v8472 > 1u)
-                    {
-                        uint v8494 = 0u;
-                        uint v8495 = 1u;
-                        float v8496 = v8490;
-
-                        float v8548;
-                        [loop] while (true)
-                        {
-                            bool v8497 = v8495 == 6u;
-                            bool v8499 = WaveActiveAnyTrue((!v8497));
-
-                            float v8531, v8532, v8533, v8534;
-                            if (v8499)
-                            {
-                                bool v8501 = v8495 == 1u;
-                                bool v8506 = v8495 == 2u;
-                                float v8507 = select(v8506, v8401.x, select(v8501, v8394.x, v8477.x));
-                                float v8508 = select(v8506, v8401.w, select(v8501, v8394.w, v8477.w));
-                                float v8509 = select(v8506, v8401.z, select(v8501, v8394.z, v8477.z));
-                                float v8510 = select(v8506, v8401.y, select(v8501, v8394.y, v8477.y));
-                                bool v8511 = v8495 == 3u;
-                                bool v8516 = v8495 == 4u;
-                                float v8517 = select(v8516, v8415.x, select(v8511, v8408.x, v8507));
-                                float v8518 = select(v8516, v8415.w, select(v8511, v8408.w, v8508));
-                                float v8519 = select(v8516, v8415.z, select(v8511, v8408.z, v8509));
-                                float v8520 = select(v8516, v8415.y, select(v8511, v8408.y, v8510));
-                                bool v8521 = v8495 == 5u;
-                                float v8526 = select(v8497, v8429.x, select(v8521, v8422.x, v8517));
-                                float v8527 = select(v8497, v8429.w, select(v8521, v8422.w, v8518));
-                                float v8528 = select(v8497, v8429.z, select(v8521, v8422.z, v8519));
-                                float v8529 = select(v8497, v8429.y, select(v8521, v8422.y, v8520));
-                                v8531 = v8526;
-                                v8532 = v8527;
-                                v8533 = v8528;
-                                v8534 = v8529;
-                            }
-                            else
-                            {
-                                v8531 = v8429.x;
-                                v8532 = v8429.w;
-                                v8533 = v8429.z;
-                                v8534 = v8429.y;
-                            }
-                            bool v8535 = v8495 == 7u;
-                            uint v8541 = v8495 + 1u;
-                            float v8542 = mad(v8484, select(v8535, v8436.x, v8531), (v8482 * select(v8535, v8436.y, v8534)));
-                            float v8544 = mad(v8486, select(v8535, v8436.z, v8533), v8542);
-                            float v8546 = saturate((v8544 + select(v8535, v8436.w, v8532)));
-                            v8548 = (v8546 * v8546) * v8496;
-                            uint v8549 = v8494 + 1u;
-                            if (or((v8541 >= v8472), (v8549 >= 4096u))) break;
-                            v8494 = v8549;
-                            v8495 = v8541;
-                            v8496 = v8548;
-                        }
-                        v8554 = v8548;
-                    }
-                    else
-                    {
-                        v8554 = v8490;
-                    }
-                }
-                else
-                {
-                    v8554 = 1.0f;
-                }
-                bool v8561 = and((((lightFlags >> 27u) & 1u) == 1u), v8450);
-                float v8564 = select(v8561, (1.0f - v8554), v8554) * asfloat(v8461);
-                uint v8565 = asuint(v8564);
-                v8567 = v8565;
-            }
-            else
-            {
-                v8567 = v8461;
-            }
-            float v8580 = f16tof32((32736u & (lightType >> 17u))) * asfloat(v8567);
-            float v8581 = v8580 * saturate((v8569 * f16tof32(v8312.w)));
-            uint v8582 = asuint(v8581);
-            v8585 = v8582;
-        }
+        bool enabled = !v8441;
+        bool applyFlags = select(v926, v1980, true);
         bool v8586 = and(v7923, v2245);
-
-        uint v8944;
-        if (v8586)
-        {
-            v8944 = v8585;
-        }
-        else
+        if (!v8586)
         {
             uint v8588 = v8380 >> 16u;
             bool v8590 = v8588 != hitTag;
@@ -3697,13 +3603,7 @@ EvaluateShadowMaskResult evaluateShadowMask(
             bool v8601 = and((v8588 != 8189u), and((v8588 != 8191u), (v8588 != 0u)));
             bool v8602 = select(v8601, v8586, v8599);
             bool v8603 = select(v8590, v8602, true);
-
-            uint v8790;
-            if (v8603)
-            {
-                v8790 = v8585;
-            }
-            else
+            if (!v8603)
             {
                 uint v8608 = (lightType >> 9u) & 511u;
                 bool v8616 = select(v7923, and(v768, or(and(v926, (!v767)), inactive)), v768);
@@ -3731,226 +3631,36 @@ EvaluateShadowMaskResult evaluateShadowMask(
                     }
                 }
                 bool v8646 = select((0xffffffffu == v8644), v8602, true);
-                if (v8646)
-                {
-                    v8790 = 0u;
-                }
-                else
-                {
-                    bool v8655 = and((((lightFlags >> 20u) & 1u) == 1u), v8617);
-                    uint v8656 = select(v8655, v1929, 0x3f800000u);
-                    bool v8664 = and((((lightFlags >> 21u) & 1u) == 1u), v8617);
-                    uint v8665 = select(v8664, asuint((asfloat(v8656) * v7927)), v8656);
-
-                    uint v8771;
-                    if ((lightFlags & 0x01000000u) != 0u)
-                    {
-                        float v8758;
-                        if (v8467 > 0x00ffffffu)
-                        {
-                            uint v8676 = v8467 >> 24u;
-                            float4 v8681 = asfloat(data0.Load4(min(((v8305 + 160u) + v8308), 0x7fffffc0u)));
-                            float v8686 = -v8335;
-                            float v8688 = -v8336;
-                            float v8690 = -v8337;
-                            float v8691 = mad(v8690, v8681.z, mad(v8688, v8681.x, (v8686 * v8681.y)));
-                            float v8693 = saturate((v8691 + v8681.w));
-                            float v8694 = v8693 * v8693;
-                            if (v8676 > 1u)
-                            {
-                                uint v8698 = 0u;
-                                uint v8699 = 1u;
-                                float v8700 = v8694;
-
-                                float v8752;
-                                [loop] while (true)
-                                {
-                                    bool v8701 = v8699 == 6u;
-                                    bool v8703 = WaveActiveAnyTrue((!v8701));
-
-                                    float v8735, v8736, v8737, v8738;
-                                    if (v8703)
-                                    {
-                                        bool v8705 = v8699 == 1u;
-                                        bool v8710 = v8699 == 2u;
-                                        float v8711 = select(v8710, v8401.x, select(v8705, v8394.x, v8681.x));
-                                        float v8712 = select(v8710, v8401.w, select(v8705, v8394.w, v8681.w));
-                                        float v8713 = select(v8710, v8401.z, select(v8705, v8394.z, v8681.z));
-                                        float v8714 = select(v8710, v8401.y, select(v8705, v8394.y, v8681.y));
-                                        bool v8715 = v8699 == 3u;
-                                        bool v8720 = v8699 == 4u;
-                                        float v8721 = select(v8720, v8415.x, select(v8715, v8408.x, v8711));
-                                        float v8722 = select(v8720, v8415.w, select(v8715, v8408.w, v8712));
-                                        float v8723 = select(v8720, v8415.z, select(v8715, v8408.z, v8713));
-                                        float v8724 = select(v8720, v8415.y, select(v8715, v8408.y, v8714));
-                                        bool v8725 = v8699 == 5u;
-                                        float v8730 = select(v8701, v8429.x, select(v8725, v8422.x, v8721));
-                                        float v8731 = select(v8701, v8429.w, select(v8725, v8422.w, v8722));
-                                        float v8732 = select(v8701, v8429.z, select(v8725, v8422.z, v8723));
-                                        float v8733 = select(v8701, v8429.y, select(v8725, v8422.y, v8724));
-                                        v8735 = v8730;
-                                        v8736 = v8731;
-                                        v8737 = v8732;
-                                        v8738 = v8733;
-                                    }
-                                    else
-                                    {
-                                        v8735 = v8429.x;
-                                        v8736 = v8429.w;
-                                        v8737 = v8429.z;
-                                        v8738 = v8429.y;
-                                    }
-                                    bool v8739 = v8699 == 7u;
-                                    uint v8745 = v8699 + 1u;
-                                    float v8746 = mad(v8688, select(v8739, v8436.x, v8735), (v8686 * select(v8739, v8436.y, v8738)));
-                                    float v8748 = mad(v8690, select(v8739, v8436.z, v8737), v8746);
-                                    float v8750 = saturate((v8748 + select(v8739, v8436.w, v8736)));
-                                    v8752 = (v8750 * v8750) * v8700;
-                                    uint v8753 = v8698 + 1u;
-                                    if (or((v8745 >= v8676), (v8753 >= 4096u))) break;
-                                    v8698 = v8753;
-                                    v8699 = v8745;
-                                    v8700 = v8752;
-                                }
-                                v8758 = v8752;
-                            }
-                            else
-                            {
-                                v8758 = v8694;
-                            }
-                        }
-                        else
-                        {
-                            v8758 = 1.0f;
-                        }
-                        bool v8765 = and((((lightFlags >> 27u) & 1u) == 1u), v8617);
-                        float v8768 = select(v8765, (1.0f - v8758), v8758) * asfloat(v8665);
-                        uint v8769 = asuint(v8768);
-                        v8771 = v8769;
-                    }
-                    else
-                    {
-                        v8771 = v8665;
-                    }
-                    float v8784 = f16tof32((32736u & (lightType >> 17u))) * asfloat(v8771);
-                    float v8785 = v8784 * saturate((v8569 * f16tof32(v8312.w)));
-                    uint v8786 = asuint(v8785);
-                    v8790 = v8786;
-                }
+                enabled = !v8646;
+                applyFlags = v8617;
             }
             bool v8791 = or(v926, inactive);
             bool v8793 = select(v7923, select(v8791, v768, true), v768);
             bool v8796 = select(v8601, or(v8590, v8586), select(v8590, v8793, v8586));
-            if (v8796)
-            {
-                v8944 = v8790;
-            }
-            else
+            if (!v8796)
             {
                 bool v8807 = select(v8601, false, select(v7923, and(v8791, v8593), v8593));
                 bool v8808 = select(v8590, v8807, v8441);
-                bool v8809 = and((((lightFlags >> 20u) & 1u) == 1u), v8808);
-                uint v8810 = select(v8809, v1929, 0x3f800000u);
-                bool v8818 = and((((lightFlags >> 21u) & 1u) == 1u), v8808);
-                uint v8819 = select(v8818, asuint((asfloat(v8810) * v7927)), v8810);
-
-                uint v8925;
-                if ((lightFlags & 0x01000000u) != 0u)
-                {
-                    float v8912;
-                    if (v8467 > 0x00ffffffu)
-                    {
-                        uint v8830 = v8467 >> 24u;
-                        float4 v8835 = asfloat(data0.Load4(min(((v8305 + 160u) + v8308), 0x7fffffc0u)));
-                        float v8840 = -v8335;
-                        float v8842 = -v8336;
-                        float v8844 = -v8337;
-                        float v8845 = mad(v8844, v8835.z, mad(v8842, v8835.x, (v8840 * v8835.y)));
-                        float v8847 = saturate((v8845 + v8835.w));
-                        float v8848 = v8847 * v8847;
-                        if (v8830 > 1u)
-                        {
-                            uint v8852 = 0u;
-                            uint v8853 = 1u;
-                            float v8854 = v8848;
-
-                            float v8906;
-                            [loop] while (true)
-                            {
-                                bool v8855 = v8853 == 6u;
-                                bool v8857 = WaveActiveAnyTrue((!v8855));
-
-                                float v8889, v8890, v8891, v8892;
-                                if (v8857)
-                                {
-                                    bool v8859 = v8853 == 1u;
-                                    bool v8864 = v8853 == 2u;
-                                    float v8865 = select(v8864, v8401.x, select(v8859, v8394.x, v8835.x));
-                                    float v8866 = select(v8864, v8401.w, select(v8859, v8394.w, v8835.w));
-                                    float v8867 = select(v8864, v8401.z, select(v8859, v8394.z, v8835.z));
-                                    float v8868 = select(v8864, v8401.y, select(v8859, v8394.y, v8835.y));
-                                    bool v8869 = v8853 == 3u;
-                                    bool v8874 = v8853 == 4u;
-                                    float v8875 = select(v8874, v8415.x, select(v8869, v8408.x, v8865));
-                                    float v8876 = select(v8874, v8415.w, select(v8869, v8408.w, v8866));
-                                    float v8877 = select(v8874, v8415.z, select(v8869, v8408.z, v8867));
-                                    float v8878 = select(v8874, v8415.y, select(v8869, v8408.y, v8868));
-                                    bool v8879 = v8853 == 5u;
-                                    float v8884 = select(v8855, v8429.x, select(v8879, v8422.x, v8875));
-                                    float v8885 = select(v8855, v8429.w, select(v8879, v8422.w, v8876));
-                                    float v8886 = select(v8855, v8429.z, select(v8879, v8422.z, v8877));
-                                    float v8887 = select(v8855, v8429.y, select(v8879, v8422.y, v8878));
-                                    v8889 = v8884;
-                                    v8890 = v8885;
-                                    v8891 = v8886;
-                                    v8892 = v8887;
-                                }
-                                else
-                                {
-                                    v8889 = v8429.x;
-                                    v8890 = v8429.w;
-                                    v8891 = v8429.z;
-                                    v8892 = v8429.y;
-                                }
-                                bool v8893 = v8853 == 7u;
-                                uint v8899 = v8853 + 1u;
-                                float v8900 = mad(v8842, select(v8893, v8436.x, v8889), (v8840 * select(v8893, v8436.y, v8892)));
-                                float v8902 = mad(v8844, select(v8893, v8436.z, v8891), v8900);
-                                float v8904 = saturate((v8902 + select(v8893, v8436.w, v8890)));
-                                v8906 = (v8904 * v8904) * v8854;
-                                uint v8907 = v8852 + 1u;
-                                if (or((v8899 >= v8830), (v8907 >= 4096u))) break;
-                                v8852 = v8907;
-                                v8853 = v8899;
-                                v8854 = v8906;
-                            }
-                            v8912 = v8906;
-                        }
-                        else
-                        {
-                            v8912 = v8848;
-                        }
-                    }
-                    else
-                    {
-                        v8912 = 1.0f;
-                    }
-                    bool v8919 = and((((lightFlags >> 27u) & 1u) == 1u), v8808);
-                    float v8922 = select(v8919, (1.0f - v8912), v8912) * asfloat(v8819);
-                    uint v8923 = asuint(v8922);
-                    v8925 = v8923;
-                }
-                else
-                {
-                    v8925 = v8819;
-                }
-                float v8938 = f16tof32((32736u & (lightType >> 17u))) * asfloat(v8925);
-                float v8939 = v8938 * saturate((v8569 * f16tof32(v8312.w)));
-                uint v8940 = asuint(v8939);
-                v8944 = v8940;
+                enabled = true;
+                applyFlags = v8808;
             }
         }
-        result.v8948 = v8944;
+        result.v8948 = 0u;
+        if (enabled)
+        {
+            uint gain = select(and((lightFlags & 0x00100000u) != 0u, applyFlags), v1929, 0x3f800000u);
+            gain = select(and((lightFlags & 0x00200000u) != 0u, applyFlags), asuint(asfloat(gain) * v7927), gain);
+            if ((lightFlags & 0x01000000u) != 0u)
+            {
+                uint count = data0.Load(min(v8305 + 60u + v8308, 0x7fffffc0u)) >> 24u;
+                float mask = lightPlaneMask(v8305, v8308, count, -float3(v8336, v8335, v8337));
+                mask = select(and((lightFlags & 0x08000000u) != 0u, applyFlags), 1.0f - mask, mask);
+                gain = asuint(mask * asfloat(gain));
+            }
+            float strength = f16tof32(32736u & (lightType >> 17u)) * asfloat(gain);
+            float scale = rcp(max(0.0001f, v7931));
+            result.v8948 = asuint(strength * saturate(scale * f16tof32(v8312.w)));
+        }
     }
     return result;
 }
@@ -4004,12 +3714,9 @@ ShadeMaskedLightResult shadeMaskedLight(
     float v8372 = v8358 * v8337;
     float v8373 = v8358 * v8335;
     float v8374 = v8358 * v8336;
-    uint v8443 = v8305 + 24u;
-    uint v8444 = v8443 + v8308;
-    uint v8445 = min(v8444, 0x7fffffc0u);
-    uint lightFlags = data0.Load(v8445);
-    uint v8573 = min(v8324, 0x7fffffc0u);
-    uint lightType = data0.Load(v8573);
+    // The separately clamped +24 word aliases +16 at the ceiling.
+    uint lightFlags = v8324 >= 0x7fffffc0u ? v8326.x : v8326.z;
+    uint lightType = v8326.x;
 
     uint v8948;
     if ((v8326.z & 0x00020000u) != 0u)
@@ -4020,7 +3727,7 @@ ShadeMaskedLightResult shadeMaskedLight(
     {
         EvaluateShadowMaskResult evaluateShadowMaskResult = evaluateShadowMask(
             dispatchWords, hitTag, inactive, v767, v768, v926, v1929, v1980, v2245, v2399, v7923, v7927,
-            v7931, v8305, v8308, v8309, v8312, v8335, v8336, v8337, lightFlags, lightType);
+            v7931, v8305, v8308, v8312, v8335, v8336, v8337, lightFlags, lightType);
         v8948 = evaluateShadowMaskResult.v8948;
     }
     uint v8949 = asuint(v8336);
@@ -8877,10 +8584,7 @@ ScanFirstLightListResult scanFirstLightList(
                     float v16214 = mad(v16205, v16203, (-(v16204 * v16201)));
                     float v16216 = mad(v16204, v16202, (-(v16206 * v16203)));
                     float v16218 = mad(v16206, v16201, (-(v16205 * v16202)));
-                    uint v16220 = v16149 + 24u;
-                    uint v16221 = v16220 + v16151;
-                    uint v16222 = min(v16221, 0x7fffffc0u);
-                    uint v16223 = data0.Load(v16222);
+                    uint v16223 = v16159 >= 0x7fffffc0u ? v16161.x : v16161.z;
 
                     uint v16405;
                     if ((v16161.z & 0x00020000u) != 0u)
@@ -8900,121 +8604,13 @@ ScanFirstLightListResult scanFirstLightList(
                         {
                             uint v16234 = data0.Load(min(((v16149 + 60u) + v16151), 0x7fffffc0u));
 
-                            float v16377;
-                            if (v16234 < 0x01000000u)
-                            {
-                                v16377 = 1.0f;
-                            }
-                            else
-                            {
-                                uint v16239 = v16234 >> 24u;
-                                float4 v16243 = asfloat(data0.Load4(min(((v16149 + 160u) + v16151), 0x7fffffc0u)));
-                                float v16248 = -v16176;
-                                float v16250 = -v16177;
-                                float v16252 = -v16190;
-                                float v16253 = mad(v16252, v16243.z, mad(v16250, v16243.x, (v16248 * v16243.y)));
-                                float v16255 = saturate((v16253 + v16243.w));
-                                float v16256 = v16255 * v16255;
-                                if (v16239 < 2u)
-                                {
-                                    v16377 = v16256;
-                                }
-                                else
-                                {
-                                    float4 v16267 = asfloat(data0.Load4((min((v16149 | 192u), v16165) + v16151)));
-                                    float v16268 = v16267.x;
-                                    float v16269 = v16267.y;
-                                    float v16270 = v16267.z;
-                                    float v16271 = v16267.w;
-                                    float4 v16274 = asfloat(data0.Load4((min((v16149 | 224u), v16165) + v16151)));
-                                    float v16275 = v16274.x;
-                                    float v16276 = v16274.y;
-                                    float v16277 = v16274.z;
-                                    float v16278 = v16274.w;
-                                    float4 v16281 = asfloat(data0.Load4((min((v16149 | 256u), v16165) + v16151)));
-                                    float v16282 = v16281.x;
-                                    float v16283 = v16281.y;
-                                    float v16284 = v16281.z;
-                                    float v16285 = v16281.w;
-                                    float4 v16288 = asfloat(data0.Load4((min((v16149 | 288u), v16165) + v16151)));
-                                    float v16289 = v16288.x;
-                                    float v16290 = v16288.y;
-                                    float v16291 = v16288.z;
-                                    float v16292 = v16288.w;
-                                    float4 v16295 = asfloat(data0.Load4((min((v16149 | 320u), v16165) + v16151)));
-                                    float v16296 = v16295.x;
-                                    float v16297 = v16295.y;
-                                    float v16298 = v16295.z;
-                                    float v16299 = v16295.w;
-                                    float4 v16302 = asfloat(data0.Load4((min((v16149 | 352u), v16165) + v16151)));
-                                    float4 v16309 = asfloat(data0.Load4((min((v16149 | 384u), v16165) + v16151)));
-                                    float v16310 = v16309.x;
-                                    float v16311 = v16309.y;
-                                    float v16312 = v16309.z;
-                                    float v16313 = v16309.w;
-                                    uint v16315 = 0u;
-                                    uint v16316 = 1u;
-                                    float v16317 = v16256;
-
-                                    float v16369;
-                                    [loop] while (true)
-                                    {
-                                        bool v16318 = v16316 == 6u;
-                                        bool v16320 = WaveActiveAnyTrue((!v16318));
-
-                                        float v16352, v16353, v16354, v16355;
-                                        if (v16320)
-                                        {
-                                            bool v16322 = v16316 == 1u;
-                                            bool v16327 = v16316 == 2u;
-                                            float v16328 = select(v16327, v16275, select(v16322, v16268, v16243.x));
-                                            float v16329 = select(v16327, v16278, select(v16322, v16271, v16243.w));
-                                            float v16330 = select(v16327, v16277, select(v16322, v16270, v16243.z));
-                                            float v16331 = select(v16327, v16276, select(v16322, v16269, v16243.y));
-                                            bool v16332 = v16316 == 3u;
-                                            bool v16337 = v16316 == 4u;
-                                            float v16338 = select(v16337, v16289, select(v16332, v16282, v16328));
-                                            float v16339 = select(v16337, v16292, select(v16332, v16285, v16329));
-                                            float v16340 = select(v16337, v16291, select(v16332, v16284, v16330));
-                                            float v16341 = select(v16337, v16290, select(v16332, v16283, v16331));
-                                            bool v16342 = v16316 == 5u;
-                                            float v16347 = select(v16318, v16302.x, select(v16342, v16296, v16338));
-                                            float v16348 = select(v16318, v16302.w, select(v16342, v16299, v16339));
-                                            float v16349 = select(v16318, v16302.z, select(v16342, v16298, v16340));
-                                            float v16350 = select(v16318, v16302.y, select(v16342, v16297, v16341));
-                                            v16352 = v16347;
-                                            v16353 = v16348;
-                                            v16354 = v16349;
-                                            v16355 = v16350;
-                                        }
-                                        else
-                                        {
-                                            v16352 = v16302.x;
-                                            v16353 = v16302.w;
-                                            v16354 = v16302.z;
-                                            v16355 = v16302.y;
-                                        }
-                                        bool v16356 = v16316 == 7u;
-                                        uint v16362 = v16316 + 1u;
-                                        float v16363 = mad(v16250, select(v16356, v16310, v16352), (v16248 * select(v16356, v16311, v16355)));
-                                        float v16365 = mad(v16252, select(v16356, v16312, v16354), v16363);
-                                        float v16367 = saturate((v16365 + select(v16356, v16313, v16353)));
-                                        v16369 = (v16367 * v16367) * v16317;
-                                        uint v16370 = v16315 + 1u;
-                                        if (or((v16362 >= v16239), (v16370 >= 4096u))) break;
-                                        v16315 = v16370;
-                                        v16316 = v16362;
-                                        v16317 = v16369;
-                                    }
-                                    v16377 = v16369;
-                                }
-                            }
+                            float v16377 = lightPlaneMask(v16149, v16151, v16234 >> 24u, -float3(v16177, v16176, v16190));
                             float v16384 = select((((v16223 >> 27u) & 1u) == 1u), (1.0f - v16377), v16377);
                             float v16385 = v16227 * v16384;
                             v16388 = v16385;
                         }
                         float v16392 = rcp(max(0.0001f, v15783)) * f16tof32(v16168.w);
-                        uint v16397 = data0.Load(min(v16159, 0x7fffffc0u)) >> 17u;
+                        uint v16397 = v16161.x >> 17u;
                         float v16401 = (f16tof32((32736u & v16397)) * v16388) * saturate(v16392);
                         uint v16402 = asuint(v16401);
                         v16405 = v16402;
@@ -9407,7 +9003,7 @@ ScanFirstLightListResult scanFirstLightList(
                             v16994 = v16411;
                             v16995 = v16552;
                         }
-                        uint v16999 = data0.Load(min(v16159, 0x7fffffc0u)) & 511u;
+                        uint v16999 = v16161.x & 511u;
                         uint v17003 = (v16999 << 4u) + ((dispatchWords.y >> 22u) & 12u);
                         float4 v17004 = asfloat(data3.Load4(v17003));
                         float v17009 = v17004.z * v17004.w;
@@ -13034,10 +12630,7 @@ ScanSecondLightListResult scanSecondLightList(
                     float v22247 = mad(v22238, v22236, (-(v22237 * v22234)));
                     float v22249 = mad(v22237, v22235, (-(v22239 * v22236)));
                     float v22251 = mad(v22239, v22234, (-(v22238 * v22235)));
-                    uint v22253 = v22182 + 24u;
-                    uint v22254 = v22253 + v22184;
-                    uint v22255 = min(v22254, 0x7fffffc0u);
-                    uint v22256 = data0.Load(v22255);
+                    uint v22256 = v22192 >= 0x7fffffc0u ? v22194.x : v22194.z;
 
                     uint v22438;
                     if ((v22194.z & 0x00020000u) != 0u)
@@ -13057,121 +12650,13 @@ ScanSecondLightListResult scanSecondLightList(
                         {
                             uint v22267 = data0.Load(min(((v22182 + 60u) + v22184), 0x7fffffc0u));
 
-                            float v22410;
-                            if (v22267 < 0x01000000u)
-                            {
-                                v22410 = 1.0f;
-                            }
-                            else
-                            {
-                                uint v22272 = v22267 >> 24u;
-                                float4 v22276 = asfloat(data0.Load4(min(((v22182 + 160u) + v22184), 0x7fffffc0u)));
-                                float v22281 = -v22209;
-                                float v22283 = -v22210;
-                                float v22285 = -v22223;
-                                float v22286 = mad(v22285, v22276.z, mad(v22283, v22276.x, (v22281 * v22276.y)));
-                                float v22288 = saturate((v22286 + v22276.w));
-                                float v22289 = v22288 * v22288;
-                                if (v22272 < 2u)
-                                {
-                                    v22410 = v22289;
-                                }
-                                else
-                                {
-                                    float4 v22300 = asfloat(data0.Load4((min((v22182 | 192u), v22198) + v22184)));
-                                    float v22301 = v22300.x;
-                                    float v22302 = v22300.y;
-                                    float v22303 = v22300.z;
-                                    float v22304 = v22300.w;
-                                    float4 v22307 = asfloat(data0.Load4((min((v22182 | 224u), v22198) + v22184)));
-                                    float v22308 = v22307.x;
-                                    float v22309 = v22307.y;
-                                    float v22310 = v22307.z;
-                                    float v22311 = v22307.w;
-                                    float4 v22314 = asfloat(data0.Load4((min((v22182 | 256u), v22198) + v22184)));
-                                    float v22315 = v22314.x;
-                                    float v22316 = v22314.y;
-                                    float v22317 = v22314.z;
-                                    float v22318 = v22314.w;
-                                    float4 v22321 = asfloat(data0.Load4((min((v22182 | 288u), v22198) + v22184)));
-                                    float v22322 = v22321.x;
-                                    float v22323 = v22321.y;
-                                    float v22324 = v22321.z;
-                                    float v22325 = v22321.w;
-                                    float4 v22328 = asfloat(data0.Load4((min((v22182 | 320u), v22198) + v22184)));
-                                    float v22329 = v22328.x;
-                                    float v22330 = v22328.y;
-                                    float v22331 = v22328.z;
-                                    float v22332 = v22328.w;
-                                    float4 v22335 = asfloat(data0.Load4((min((v22182 | 352u), v22198) + v22184)));
-                                    float4 v22342 = asfloat(data0.Load4((min((v22182 | 384u), v22198) + v22184)));
-                                    float v22343 = v22342.x;
-                                    float v22344 = v22342.y;
-                                    float v22345 = v22342.z;
-                                    float v22346 = v22342.w;
-                                    uint v22348 = 0u;
-                                    uint v22349 = 1u;
-                                    float v22350 = v22289;
-
-                                    float v22402;
-                                    [loop] while (true)
-                                    {
-                                        bool v22351 = v22349 == 6u;
-                                        bool v22353 = WaveActiveAnyTrue((!v22351));
-
-                                        float v22385, v22386, v22387, v22388;
-                                        if (v22353)
-                                        {
-                                            bool v22355 = v22349 == 1u;
-                                            bool v22360 = v22349 == 2u;
-                                            float v22361 = select(v22360, v22308, select(v22355, v22301, v22276.x));
-                                            float v22362 = select(v22360, v22311, select(v22355, v22304, v22276.w));
-                                            float v22363 = select(v22360, v22310, select(v22355, v22303, v22276.z));
-                                            float v22364 = select(v22360, v22309, select(v22355, v22302, v22276.y));
-                                            bool v22365 = v22349 == 3u;
-                                            bool v22370 = v22349 == 4u;
-                                            float v22371 = select(v22370, v22322, select(v22365, v22315, v22361));
-                                            float v22372 = select(v22370, v22325, select(v22365, v22318, v22362));
-                                            float v22373 = select(v22370, v22324, select(v22365, v22317, v22363));
-                                            float v22374 = select(v22370, v22323, select(v22365, v22316, v22364));
-                                            bool v22375 = v22349 == 5u;
-                                            float v22380 = select(v22351, v22335.x, select(v22375, v22329, v22371));
-                                            float v22381 = select(v22351, v22335.w, select(v22375, v22332, v22372));
-                                            float v22382 = select(v22351, v22335.z, select(v22375, v22331, v22373));
-                                            float v22383 = select(v22351, v22335.y, select(v22375, v22330, v22374));
-                                            v22385 = v22380;
-                                            v22386 = v22381;
-                                            v22387 = v22382;
-                                            v22388 = v22383;
-                                        }
-                                        else
-                                        {
-                                            v22385 = v22335.x;
-                                            v22386 = v22335.w;
-                                            v22387 = v22335.z;
-                                            v22388 = v22335.y;
-                                        }
-                                        bool v22389 = v22349 == 7u;
-                                        uint v22395 = v22349 + 1u;
-                                        float v22396 = mad(v22283, select(v22389, v22343, v22385), (v22281 * select(v22389, v22344, v22388)));
-                                        float v22398 = mad(v22285, select(v22389, v22345, v22387), v22396);
-                                        float v22400 = saturate((v22398 + select(v22389, v22346, v22386)));
-                                        v22402 = (v22400 * v22400) * v22350;
-                                        uint v22403 = v22348 + 1u;
-                                        if (or((v22395 >= v22272), (v22403 >= 4096u))) break;
-                                        v22348 = v22403;
-                                        v22349 = v22395;
-                                        v22350 = v22402;
-                                    }
-                                    v22410 = v22402;
-                                }
-                            }
+                            float v22410 = lightPlaneMask(v22182, v22184, v22267 >> 24u, -float3(v22210, v22209, v22223));
                             float v22417 = select((((v22256 >> 27u) & 1u) == 1u), (1.0f - v22410), v22410);
                             float v22418 = v22260 * v22417;
                             v22421 = v22418;
                         }
                         float v22428 = rcp(max(0.0001f, v21798)) * f16tof32(v22201.w);
-                        uint v22430 = data0.Load(min(v22192, 0x7fffffc0u)) >> 17u;
+                        uint v22430 = v22194.x >> 17u;
                         float v22434 = (f16tof32((32736u & v22430)) * v22421) * saturate(v22428);
                         uint v22435 = asuint(v22434);
                         v22438 = v22435;
@@ -13665,7 +13150,7 @@ ScanSecondLightListResult scanSecondLightList(
                             v23069 = v22453;
                             v23070 = v22699;
                         }
-                        uint v23074 = data0.Load(min(v22192, 0x7fffffc0u)) & 511u;
+                        uint v23074 = v22194.x & 511u;
                         uint v23078 = (v23074 << 4u) + ((dispatchWords.y >> 22u) & 12u);
                         float4 v23079 = asfloat(data3.Load4(v23078));
                         float v23084 = v23079.x * v23079.w;
@@ -17079,10 +16564,7 @@ ScanEnvironmentLightsResult scanEnvironmentLights(
                     float v27698 = mad(v27690, v27686, (-(v27688 * v27687)));
                     float v27700 = mad(v27689, v27687, (-(v27690 * v27685)));
                     float v27702 = mad(v27688, v27685, (-(v27689 * v27686)));
-                    uint v27704 = v27633 + 24u;
-                    uint v27705 = v27704 + v27635;
-                    uint v27706 = min(v27705, 0x7fffffc0u);
-                    uint v27707 = data0.Load(v27706);
+                    uint v27707 = v27643 >= 0x7fffffc0u ? v27645.x : v27645.z;
 
                     float v27779;
                     if ((v27645.z & 0x00020000u) != 0u)
@@ -17134,7 +16616,7 @@ ScanEnvironmentLightsResult scanEnvironmentLights(
                             v27763 = v27760;
                         }
                         float v27770 = rcp(max(0.0001f, v27588)) * f16tof32(v27652.w);
-                        uint v27772 = data0.Load(min(v27643, 0x7fffffc0u)) >> 17u;
+                        uint v27772 = v27645.x >> 17u;
                         float v27776 = (f16tof32((32736u & v27772)) * v27763) * saturate(v27770);
                         v27779 = v27776;
                     }
@@ -17392,7 +16874,7 @@ ScanEnvironmentLightsResult scanEnvironmentLights(
                             v27990 = (v27807.x * v27988) * v27987;
                             v28302 = v27990;
                         }
-                        uint v28306 = data0.Load(min(v27643, 0x7fffffc0u)) & 511u;
+                        uint v28306 = v27645.x & 511u;
                         uint v28310 = (v28306 << 4u) + ((dispatchWords.y >> 22u) & 12u);
                         float4 v28311 = asfloat(data3.Load4(v28310));
                         float v28316 = v28311.x * v28311.w;

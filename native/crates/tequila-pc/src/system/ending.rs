@@ -44,9 +44,10 @@ pub(super) fn imports() -> Vec<Ours> {
     ]
 }
 
-/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The last is
-/// the write itself, in a function the first calls: that is where such a crash says it is.
-const STOOD_STILL: [usize; 3] = [0x221_5C35, 0x221_5DA9, 0x23C_F683];
+/// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
+/// is a routine that the thread with the clock calls before it would do so itself, at the next two. Parts of the engine that take long put routines of
+/// their own in its place: the last four.
+const STOOD_STILL: [usize; 7] = [0x23C_F683, 0x221_5C35, 0x221_5DA9, 0x258_B000, 0x29E_0880, 0x390_E0C0, 0x402_AC70];
 
 fn stood_still(rva: usize) -> bool {
     STOOD_STILL.contains(&rva)
@@ -440,6 +441,21 @@ mod tests {
     fn a_game_that_stood_still_is_known_by_where_it_ends_itself() {
         assert!(stood_still(0x23C_F683));
         assert!(!stood_still(0x23C_F68E) && !stood_still(0));
+    }
+
+    /// In the program itself: each of them is such a write, and there is no other.
+    #[test]
+    #[ignore = "set TEQUILA_TEST_PROGRAM to the player's program"]
+    fn every_place_where_the_engine_ends_itself_is_known() {
+        const WRITES_TO_NOUGHT: [u8; 7] = [0xC7, 0x04, 0x25, 0, 0, 0, 0]; // mov dword ptr [0], ...
+        let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
+        assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
+        let info = larp_pe::ImageInfo::parse(&file).unwrap();
+        for place in STOOD_STILL {
+            let at = info.rva_to_file_offset(place as u32).unwrap() as usize;
+            assert_eq!(file[at..at + 7], WRITES_TO_NOUGHT, "+{place:#x}");
+        }
+        assert_eq!(file.windows(7).filter(|w| *w == WRITES_TO_NOUGHT).count(), STOOD_STILL.len());
     }
 
     /// What crashed may never let go of a lock.

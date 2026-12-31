@@ -79,6 +79,8 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 // (15). Bit 19 remains available for SSS.
 static const uint HIGH_COAT_F0 = 1u << 24u;
 static const uint TEST_SPEC = 1u << 15u;
+// Materials whose decode needs the specular texel.
+static const uint SPEC_AT_DECODE = TEST_SPEC | 1u | 1024u | 8192u;
 
 uint material_flags(uint id, uint f)
 {
@@ -427,7 +429,16 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         // Start the dependent water lookup alongside the GBuffer reads.
         float4 gb1 = gb1Tex.Load(int3(pix, 0));
         float4 gbNorm = gbNormTex.Load(int3(pix, 0));
-        float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
+        // Foliage never uses these channels. The other materials without a coat, eye,
+        // car or specular test, plain surfaces among them, only take their albedo from
+        // here, and only the last test of a pixel that is not traced asks for it.
+        const bool readSpec = (matFlags & 128u) == 0u && (matFlags & SPEC_AT_DECODE) != 0u;
+        float4 gbSpec = 0.0f;
+        [branch]
+        if (readSpec)
+        {
+            gbSpec = gbSpecTex.Load(int3(pix, 0));
+        }
         uint wetParams = matBuf.Load(matBias + 504u);
 
         uint2 maskCoord = min(maskDim - 1u, uint2(pix.x, gid.y >> 1u));
@@ -922,6 +933,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         {
             // Eye tint was resolved before the pick. For all other materials
             // this is the first and only consumer of decoded albedo.
+            // Foliage keeps its traced flag, so it never gets here.
+            [branch]
+            if ((flags & SPEC_AT_DECODE) == 0u)
+            {
+                baseColor = gbSpecTex.Load(int3(pix, 0)).xyz;
+            }
             float3 alb = baseColor;
             if ((flags & 1024u) == 0u)
             {

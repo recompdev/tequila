@@ -113,7 +113,7 @@ pub fn publish_hdr_join() {
 /// bind is as without RenoDX.
 pub(crate) fn renodx_host() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| renodx_asked(std::env::var("LARP_RENODX").ok().as_deref()))
+    is_renodx() || *ON.get_or_init(|| renodx_asked(std::env::var("LARP_RENODX").ok().as_deref()))
 }
 
 fn renodx_asked(value: Option<&str>) -> bool {
@@ -171,6 +171,25 @@ fn status_text(state: u8, asked: Mode, display: bool, paper_white: f32) -> Strin
 /// the F10 menu shows from the next frame.
 pub fn paper_white() -> f32 {
     paper_white_asked().unwrap_or(150.0)
+}
+
+// The scene and the HUD have distinct reference whites in RenoDX.
+static UI_NITS: AtomicU32 = AtomicU32::new(203.0f32.to_bits());
+
+pub fn ask_ui_nits(value: Option<f32>) {
+    let white = value.filter(|n| n.is_finite()).unwrap_or(203.0).clamp(48.0, 500.0);
+    if UI_NITS.swap(white.to_bits(), Ordering::Relaxed) != white.to_bits() {
+        tracing::info!(white, "RenoDX.4 HUD brightness changed");
+    }
+}
+
+pub fn ui_nits() -> f32 {
+    f32::from_bits(UI_NITS.load(Ordering::Relaxed))
+}
+
+/// The reference maps scene diffuse white to 203 nits absent an override.
+pub(crate) fn lut_white() -> f32 {
+    paper_white_asked().unwrap_or(203.0)
 }
 
 fn paper_white_asked() -> Option<f32> {
@@ -309,10 +328,11 @@ fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
 fn metadata([min, max, max_full]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     let xy = |x: f64, y: f64| [(x * 50000.0).round() as u16, (y * 50000.0).round() as u16];
     let nits = |n: f32| n.clamp(0.0, 10000.0).round() as u16;
+    let [r,g,b] = if is_renodx() {crate::reno4::primaries()} else {[[0.708,0.292],[0.170,0.797],[0.131,0.046]]};
     DXGI_HDR_METADATA_HDR10 {
-        RedPrimary: xy(0.708, 0.292),
-        GreenPrimary: xy(0.170, 0.797),
-        BluePrimary: xy(0.131, 0.046),
+        RedPrimary: xy(r[0],r[1]),
+        GreenPrimary: xy(g[0],g[1]),
+        BluePrimary: xy(b[0],b[1]),
         WhitePoint: xy(0.3127, 0.3290),
         MaxMasteringLuminance: max.clamp(0.0, 10000.0).round() as u32,
         MinMasteringLuminance: (min.clamp(0.0, 1.0) * 10000.0).round() as u32,
@@ -434,19 +454,8 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     SWAP_CHAIN.store(chain_after(before, display.is_some(), ten_bit, ok), Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display, swap_chain.cast::<IDXGISwapChain4>()) {
-                let m = metadata(info);
-                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
-                let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(
-                        std::ptr::from_ref(&m).cast::<u8>(),
-                        std::mem::size_of_val(&m),
-                    );
-                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
-                };
-                if let Err(e) = set {
-                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
-                }
+            if let Some(info) = display {
+                send_metadata(swap_chain, info, true);
             }
             tracing::info!(
                 paper_white = paper_white(),
@@ -643,5 +652,51 @@ mod tests {
         ask_paper_white(None);
         // SAFETY: 0 is none.
         unsafe { title_white_at(0) };
+    }
+}
+
+static PREPARE_RENO4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn keep_join(hash: &str) -> bool {
+    PREPARE_RENO4.load(Ordering::Relaxed) && crate::tonemap::joined(hash)
+}
+
+/// Select the translated versions before any shader cache is opened.
+pub fn prepare_ui_blit(enabled: bool) {
+    PREPARE_RENO4.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn gamut() -> Option<[f32; 9]> {
+    let d = output_desc()?;
+    if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 { return None; }
+    crate::reno4::matrix(d.RedPrimary, d.GreenPrimary, d.BluePrimary)
+}
+
+pub(crate) fn refresh_metadata(swap_chain: &IDXGISwapChain3) {
+    if is_renodx() && hdr_active() && let Some(info) = display_info() {
+        send_metadata(swap_chain, info, false);
+    }
+}
+
+fn send_metadata(swap_chain: &IDXGISwapChain3, mut info: [f32; 3], force: bool) {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    if is_renodx() {
+        info = with_peak(info, Some(crate::reno4::effective_peak(info[1])));
+    }
+    let key = (info[1].round() as u32) << 2 | crate::reno4::gamut_target();
+    if LAST.swap(key, Ordering::Relaxed) == key && !force { return; }
+    if let Ok(sc4) = swap_chain.cast::<IDXGISwapChain4>() {
+        let m = metadata(info);
+        // SAFETY: our live swap chain; the struct's own bytes (plain integers).
+        let set = unsafe {
+            let bytes = std::slice::from_raw_parts(
+                std::ptr::from_ref(&m).cast::<u8>(),
+                std::mem::size_of_val(&m),
+            );
+            sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
+        };
+        if let Err(e) = set {
+            tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
+        }
     }
 }

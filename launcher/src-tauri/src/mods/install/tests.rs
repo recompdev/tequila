@@ -217,6 +217,15 @@ fn too_much_content_is_refused() {
     assert!(!bench.mods().exists());
 }
 
+/// Large texture and map releases unpack to several GiB.
+#[test]
+fn a_release_of_several_gib_is_within_the_limits() {
+    let mut budget = super::LIMITS;
+    super::spend(&mut budget, 5 << 30, "big.zip").unwrap();
+    assert_eq!(super::LIMITS.bytes, 16 << 30);
+    assert!(super::spend(&mut budget, 12 << 30, "big.zip").is_err());
+}
+
 /// The size an archive claims is not trusted: the bytes are counted.
 #[test]
 fn an_archive_that_lies_about_its_size_is_refused() {

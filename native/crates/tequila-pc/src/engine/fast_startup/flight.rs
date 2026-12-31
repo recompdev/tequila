@@ -1,6 +1,10 @@
 //! Follow the opening script only while its first loading picture is up.
-//! A later mission scene created in the same window is not sufficient: its
-//! name must also be in the actual response to the respawn query.
+//! Once the script has asked which scenes bring the player back into the
+//! world, the scenes it creates behind that picture are the ones it chooses
+//! from, and the one that plays is shortened. That is the rule of Zlizz3R's
+//! Faster Startup 1.2.5 (`source/parts/camera-flight.h`, MIT). What the query
+//! answers is not read: the script may ask several times, and an answer can
+//! be empty while it goes on with the scenes of an earlier one.
 use super::*;
 use std::sync::{Mutex, PoisonError};
 use windows_sys::Win32::System::{Diagnostics::Debug::WriteProcessMemory, Threading::GetCurrentProcess};
@@ -32,7 +36,8 @@ pub(super) fn create_hook() -> Hook {
 
 #[derive(Default)]
 struct Opening {
-    candidates: Vec<u32>,
+    /// The script is choosing how the player comes back into the world.
+    asked: bool,
     created: Vec<u32>,
     shortened: Option<u32>,
     waits: Waits,
@@ -41,12 +46,7 @@ struct Opening {
 
 impl Opening {
     fn created(&mut self, name: u32) {
-        if self.shortened.is_none()
-            && name != 0
-            && self.created.len() < 8
-            && self.candidates.contains(&name)
-            && !self.created.contains(&name)
-        {
+        if self.asked && self.shortened.is_none() && name != 0 && self.created.len() < 8 && !self.created.contains(&name) {
             self.created.push(name);
         }
     }
@@ -91,8 +91,8 @@ impl Waits {
     }
 }
 
-// The title owns the scene manager, its groups and script arrays. Take
-// checked snapshots instead of following stale pointers across updates.
+// The title owns the scene manager and its groups. Take checked snapshots
+// instead of following stale pointers across updates.
 fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
     let mut out = [0; N];
     image::read(at, &mut out).then_some(out)
@@ -107,46 +107,23 @@ fn word(at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes(at)?))
 }
 
-// The query writes a script array through its second argument and the
-// count through the result slot. Copy only the inline hash elements.
-fn candidates(call: usize) -> Option<Vec<u32>> {
-    let args = pointer(call)?;
-    let result = pointer(call.checked_add(8)?)?;
-    let n = word(result)? as usize;
-    if !(1..=256).contains(&n) {
-        return None;
-    }
-    let array = pointer(pointer(args.checked_add(8)?)?)?;
-    let stride = word(array.checked_add(0x10)?)? as usize;
-    if !matches!(stride, 4 | 8) || bytes::<1>(array.checked_add(0x14)?)?[0] & 1 != 0 {
-        return None;
-    }
-    let mut data = vec![0; n * stride];
-    image::read(array.checked_add(0x28)?, &mut data).then_some(())?;
-    Some(
-        data.chunks_exact(stride)
-            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-            .filter(|&name| name != 0)
-            .collect(),
-    )
-}
-
 type Native = extern "system" fn(usize);
 extern "system" fn scenes(call: usize) {
     // SAFETY: the loader published the matching script handler trampoline.
     unsafe { std::mem::transmute::<usize, Native>(QUERY.load(Acquire))(call) };
-    if PHASE.load(Acquire) != PASSED || !loading() || word(call.wrapping_add(16)).is_none_or(|n| !(2..=32).contains(&n)) {
+    // (Whoever confirmed the account screen, we or the player: the world is loading.)
+    if !active() || !loading() || word(call.wrapping_add(16)).is_none_or(|n| !(1..=32).contains(&n)) {
         return;
     }
     let mut opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
-    if opening.shortened.is_none() && active() {
+    if active() {
         opening.seen_loading = true;
-        opening.candidates = candidates(call).unwrap_or_default();
+        opening.asked = true;
     }
 }
 
 extern "system" fn create(call: usize) {
-    if PHASE.load(Acquire) == PASSED
+    if active()
         && loading()
         && word(call.wrapping_add(16)).is_some_and(|n| (1..=32).contains(&n))
         && let Some(name) = pointer(call).and_then(word)
@@ -206,6 +183,8 @@ pub(super) fn tick() {
             crate::render::startup_profiles::finish();
             shaders::finish();
             tracing::info!(
+                asked = opening.asked,
+                scenes = opening.created.len(),
                 flight = opening.shortened.is_some(),
                 waits = opening.waits.steps,
                 "fast startup: first load finished"
@@ -213,7 +192,7 @@ pub(super) fn tick() {
         }
         return;
     }
-    if PHASE.load(Acquire) != PASSED {
+    if PHASE.load(Acquire) != PASSED && !opening.asked {
         return;
     }
     opening.seen_loading = true;
@@ -251,24 +230,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_queried_and_created_scene_can_change() {
-        let mut array = [0u32; 13];
-        array[4] = 4;
-        array[10..].copy_from_slice(&[0, 42, 73]);
-        let object = array.as_ptr() as usize;
-        let args = [123usize, &object as *const _ as usize];
-        let result = 3usize;
-        let call = [args.as_ptr() as usize, &result as *const _ as usize, 2];
-        let mut opening = Opening {
-            candidates: candidates(call.as_ptr() as usize).unwrap(),
-            ..Default::default()
-        };
-        assert_eq!(opening.candidates, [42, 73]);
-        opening.created(0);
+    fn only_a_scene_created_after_the_question_can_change() {
+        let mut opening = Opening::default();
         opening.created(999);
-        assert!(!opening.matches(999, 8.0));
-        assert!(!opening.matches(42, 8.0));
+        assert!(!opening.matches(999, 8.0), "made before the script asked");
+        opening.asked = true;
+        opening.created(0);
+        assert!(opening.created.is_empty());
+        assert!(!opening.matches(42, 8.0), "asked, but not made");
         opening.created(42);
+        opening.created(42);
+        assert_eq!(opening.created, [42]);
         assert!(opening.matches(42, 8.0));
         for length in [0.0, 0.5, 60.0, f32::NAN, f32::INFINITY] {
             assert!(!opening.matches(42, length));
@@ -277,8 +249,13 @@ mod tests {
         opening.created(73);
         assert!(!opening.matches(42, 8.0));
         assert!(!opening.matches(73, 8.0));
-        assert!(candidates(0).is_none());
-        assert!(candidates(usize::MAX).is_none());
+    }
+
+    #[test]
+    fn no_more_than_eight_scenes_are_kept() {
+        let mut opening = Opening { asked: true, ..Default::default() };
+        (1..=20).for_each(|name| opening.created(name));
+        assert_eq!(opening.created, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -333,15 +310,16 @@ pub(super) unsafe fn exercise_initial_load(base: usize) {
     row[16..20].copy_from_slice(&7u32.to_le_bytes());
     row[24..32].copy_from_slice(&(scene.as_mut_ptr() as usize).to_le_bytes());
     let manager = [0usize, 1, row.as_ptr() as usize];
-    let mut opening = Opening {
-        candidates: vec![42],
-        ..Default::default()
-    };
+    let mut opening = Opening::default();
     unsafe {
         title::put(base + MANAGER, manager.as_ptr() as usize);
         title::put(base + CURRENT, 7u32);
         title::put(base + CLOCK, [1000u32, 33, 984]);
         title::put(base + BUSY, 1u8);
+        opening.created(42);
+        loading_frame(base, &mut opening, 0);
+        assert_eq!(scene[0x480 / 4], 8.0f32.to_bits());
+        opening.asked = true;
         opening.created(43);
         loading_frame(base, &mut opening, 0);
         assert_eq!(scene[0x480 / 4], 8.0f32.to_bits());

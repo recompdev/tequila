@@ -1,0 +1,54 @@
+# City Flight (Day): 4-segment street-level flythrough covering boulevard, overpass, river bridge and south avenue.
+# Tests streaming, traffic (empty off), water reflections across the bridge and 1% lows.
+benchmark city-flight
+wanted 0
+empty off
+player hide
+
+go city-north -432.0 737.0 5.5 -
+invincible on
+clock 15:00
+weather am_clear
+camera -432.0 737.0 5.5 -1 181 58
+ready 120
+wait 9
+shot city-north-a
+wait 1
+glide -422.0 221.0 5.5 -1 181 58
+measure boulevard-north 37
+
+go city-mid -422.0 221.0 5.5 -
+invincible on
+clock 15:00
+weather am_clear
+camera -422.0 221.0 5.5 -1 178 58
+ready 30
+wait 2
+shot city-mid-a
+wait 1
+glide -442.0 -393.0 5.5 -1 178 58
+measure boulevard-mid 44
+
+go city-bridge -458.0 -510.0 7.5 -
+invincible on
+clock 15:00
+weather am_clear
+camera -458.0 -510.0 7.5 -1 160 58
+ready 30
+wait 2
+shot city-bridge-a
+wait 1
+glide -530.0 -705.0 12.0 -1 160 58
+measure river-bridge 24
+
+go city-south -554.0 -775.0 6.0 -
+invincible on
+clock 15:00
+weather am_clear
+camera -554.0 -775.0 6.0 -1 146 58
+ready 30
+wait 2
+shot city-south-a
+wait 1
+glide -720.0 -1025.0 5.5 -1 146 58
+measure south-avenue 24

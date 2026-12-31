@@ -179,6 +179,16 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
 
+type Groups = (Part, [u32; 2], u32);
+
+const PLACE: Groups = (Part::Place, [8, 9], 1);
+const GATHER: Groups = (Part::Gather, [5, 90], 1);
+
+/// What follows where reflections find nothing. (They read a point's own surface, and none of those beside it.)
+fn behind_reflections(groups: [u32; 2]) -> [Groups; 3] {
+    [PLACE, GATHER, (Part::Reflect, groups, 1)]
+}
+
 struct Passes {
     signature: ID3D12RootSignature,
     parts: Vec<ID3D12PipelineState>,
@@ -513,7 +523,7 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
+        const GATHERED: [(Part, [u32; 2], u32); 3] = [PLACE, GATHER, (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
         if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
             return;
@@ -558,7 +568,7 @@ impl Recorder {
                     };
                     match depth {
                         Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
+                            let parts = behind_reflections(groups);
                             self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
                         }
                         None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),
@@ -576,7 +586,7 @@ impl Recorder {
             let (param, entry) = written(Role::Measures);
             let Some(i) = roots.table_at(param) else { return };
             let record = self.cell(1, i, entry).record;
-            let Some((address, bytes)) = (record != 0).then(|| self.r.views.bytes_shown(record)).flatten() else {
+            let Some((address, bytes)) = (record != 0).then(|| self.r.views.own_bytes_shown(record)).flatten() else {
                 return self.r.why("light estimate: no bytes where the engine measures light");
             };
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));

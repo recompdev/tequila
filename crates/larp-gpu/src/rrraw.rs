@@ -1241,6 +1241,24 @@ fn prepare() {
     {
         tracing::warn!("LARP_RR_RAW_WORDS refused=\"{why}\"");
     }
+    guides_ahead();
+}
+
+/// Makes the programs that put water and glass into the guides, on a thread of its own. They are first used when either comes into view, in the
+/// middle of recording a frame: compiled only then, that frame waits for them. If one is wanted while it is being made, only the rest is waited for.
+fn guides_ahead() {
+    let begun = crate::pipeline::worker_builder().name("larp-rr-guides".into()).spawn(|| {
+        let begun = std::time::Instant::now();
+        for (what, made) in [("water", guides::water::prepare as fn() -> _), ("glass", guides::glass::prepare)] {
+            if let Err(why) = made() {
+                tracing::warn!("LARP_RR_RAW_GUIDES {what} refused=\"{why}\"");
+            }
+        }
+        tracing::debug!(ms = begun.elapsed().as_millis() as u64, "Beer RR: the programs for water and glass are made");
+    });
+    if let Err(e) = begun {
+        tracing::warn!("Beer RR: no thread to make the programs for water and glass on: {e}");
+    }
 }
 
 fn poll_words() {

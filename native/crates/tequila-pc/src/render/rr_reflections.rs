@@ -15,14 +15,14 @@ const VECTORS: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 const KEEP_WATER: u32 = 1 << 13;
 const WATER: u32 = 1 << 14;
 const KEEP_RAYS: u32 = 1 << 15;
-const SCENE_RAYS: u32 = 1 << 16;
+pub(super) const SCENE_RAYS: u32 = 1 << 16;
 const WATER_RAYS: u32 = 1 << 17;
 const MOTION: u32 = 1 << 18;
 const OBJECTS: u32 = 1 << 19;
 
 fn water() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| dlss_inputs::says("LARP_RR_WATER"))
+    *ON.get_or_init(|| dlss_inputs::asks("LARP_RR_WATER"))
 }
 
 fn rays() -> bool {
@@ -112,10 +112,25 @@ pub(super) fn take(w: &Wanted, frame: u64) -> Snapshots {
     let mut pending = held(&PENDING);
     pending.view = Some(picture);
     let mut result = Snapshots { stamp: stamp(frame), ..Default::default() };
-    if pending.scene.take() == Some(picture) {
-        result.scene = held(&SCENE).acquire(|s| *s == w.render);
+    if pending.scene.is_some_and(|p| p.frame < frame) {
+        pending.scene = None;
     }
-    if let Some(pre) = pending.water.take().filter(|p| p.picture == picture && p.ready) {
+    if pending.scene == Some(picture) {
+        pending.scene = None;
+        result.scene = held(&SCENE).acquire(|s| *s == w.render);
+        if result.scene.is_none() {
+            note_miss("snapshot pool empty for matching scene resolve");
+        }
+    } else if let Some(other) = pending.scene.filter(|p| p.frame == frame) {
+        note_miss(&format!(
+            "scene snapshot depth/size mismatch on frame {frame}: got depth {} {:?}, want depth {} {:?}",
+            other.depth, other.render, picture.depth, picture.render
+        ));
+    }
+    if pending.water.as_ref().is_some_and(|p| p.picture.frame < frame) {
+        pending.water = None;
+    }
+    if let Some(pre) = pending.water.take_if(|p| p.picture == picture && p.ready) {
         result.turn = pre.turn;
         result.surface = held(&SURFACES_KEPT).acquire(|s| *s == w.render);
         if pre.resolved.is_some() {
@@ -123,6 +138,14 @@ pub(super) fn take(w: &Wanted, frame: u64) -> Snapshots {
         }
     }
     result
+}
+
+fn note_miss(why: &str) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Relaxed) + 1;
+    if n <= 3 || n.is_multiple_of(300) {
+        tracing::warn!("Ray Reconstruction: reflection snapshot dropped ({n}): {why}");
+    }
 }
 
 fn pair(device: &ID3D12Device, pool: &'static Mutex<Pool>, render: [u32; 2], surface: bool) -> Option<Arc<Pair>> {

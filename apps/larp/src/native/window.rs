@@ -202,7 +202,10 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// "about 32 min left" from the step's recent pace, once there is enough of it to go by.
+/// The longest time left that is told, in seconds: a longer one is too uncertain to be of use.
+const LONGEST_LEFT: f64 = 30.0 * 60.0;
+
+/// "about 30 min left" from the step's recent pace, once there is enough of it to go by. More than [`LONGEST_LEFT`] is not told.
 fn time_left(p: &Progress, now: Instant) -> Option<String> {
     let (when, was) = p.pace[0]?;
     let secs = now.duration_since(when).as_secs_f64();
@@ -210,8 +213,15 @@ fn time_left(p: &Progress, now: Instant) -> Option<String> {
         return None;
     }
     let left = secs * (p.total - p.done) as f64 / (p.done - was) as f64;
+    if left > LONGEST_LEFT {
+        return None;
+    }
     let of = if p.step < p.steps { " in this step" } else { "" };
-    Some(if left < 90.0 { format!("about a minute left{of}") } else { format!("about {:.0} min left{of}", left / 60.0) })
+    Some(if left < 90.0 {
+        format!("about a minute left{of}")
+    } else {
+        format!("about {:.0} min left{of}", left / 60.0)
+    })
 }
 
 /// "7:05" or "1:02:09".
@@ -926,6 +936,10 @@ mod tests {
         let from = |secs, was| [now.checked_sub(Duration::from_secs(secs)).map(|when| (when, was)), None];
         let p = Progress { step: 1, steps: 1, done: 21000, total: 84000, pace: from(100, 17500), ..Progress::NEW };
         assert_eq!(lines(&p, now).1, "25 %  about 30 min left");
+        // A second slower, or much slower: how far it is stays, and no time is told.
+        assert_eq!(lines(&Progress { pace: from(101, 17500), ..p.clone() }, now).1, "25 %");
+        let slow = Progress { step: 1, steps: 1, done: 21000, total: 84000, pace: from(500, 20000), ..Progress::NEW };
+        assert_eq!(lines(&slow, now).1, "25 %");
         // Too early to say; the slow ones at the start say nothing about the rest; and nothing new since the pace began.
         for (done, pace) in [(9000, from(2, 1)), (1056, from(100, 1)), (21000, from(90, 21000))] {
             assert_eq!(time_left(&Progress { done, pace, ..p.clone() }, now), None);

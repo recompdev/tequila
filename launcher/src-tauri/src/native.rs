@@ -161,6 +161,11 @@ pub fn environment(config: &Config, logs: &Path, inherited_log: Option<PathBuf>)
     if launch.skip_intro && kept(config, "skip_intro").is_none_or(|v| !v.eq_ignore_ascii_case("all")) {
         set.push(("LARP_SKIP_INTRO", "on".into()));
     }
+    if launch.pad_menu
+        && let Some(chord) = crate::config::pad_chord(&launch.pad_menu_chord).filter(|chord| !chord.is_empty())
+    {
+        set.push(("LARP_PAD_MENU_CHORD", chord));
+    }
     if !launch.rdna2_shadow_fix {
         set.push(("LARP_RDNA2_BENT_CONES", "0".into()));
         set.push(("LARP_RDNA2_NIGHT_SHADOWS", "0".into()));
@@ -709,6 +714,38 @@ mod tests {
         config.paths.larp_exe = temp.path().join("tequila.exe");
         config.paths.cache_dir = temp.path().join("cache");
         (temp, config)
+    }
+
+    #[test]
+    fn the_controller_menu_chord_is_passed_only_when_switched_on_and_survives_the_file() {
+        let base = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(base.path());
+        let chord = |config: &Config| {
+            environment(config, base.path(), None).into_iter().find(|(name, _)| *name == "LARP_PAD_MENU_CHORD").map(|(_, to)| to)
+        };
+        assert!(!config.launch.pad_menu && config.launch.pad_menu_chord.is_empty());
+        assert_eq!(chord(&config), None);
+        config.launch.pad_menu_chord = "rb + lb".into();
+        assert_eq!(chord(&config), None, "switched off");
+        config.launch.pad_menu = true;
+        assert_eq!(chord(&config).as_deref(), Some("LB+RB"));
+        config.launch.pad_menu_chord = String::new();
+        assert_eq!(chord(&config), None, "no buttons");
+
+        config.launch.pad_menu_chord = "View+Menu".into();
+        let saved = serde_json::to_vec(&config).unwrap();
+        let text = String::from_utf8(saved.clone()).unwrap();
+        assert!(text.contains(r#""padMenu":true"#) && text.contains(r#""padMenuChord":"View+Menu""#));
+        assert_eq!(Config::parse_saved(&saved).unwrap().launch, config.launch);
+        let old = Config::parse_saved(br#"{"launch":{}}"#).unwrap();
+        assert!(!old.launch.pad_menu && old.launch.pad_menu_chord.is_empty());
+
+        assert_eq!(crate::config::pad_chord("a+RT+lt").as_deref(), Some("A+LT+RT"));
+        assert_eq!(crate::config::pad_chord("LB+nope"), None);
+        config.launch.pad_menu_chord = "LB+nope".into();
+        assert!(config.validate().is_err());
+        assert!(config.repair_values());
+        assert!(config.launch.pad_menu_chord.is_empty());
     }
 
     #[test]

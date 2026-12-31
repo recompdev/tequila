@@ -300,6 +300,9 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
     uint2  fullPix  = uint2(fullPixF);
     float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
     uint gbufMatY = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
+    // Most pixels of this list need the material and its noise. Asked for out here,
+    // they share the wait for the surface texels.
+    float gbufCw = gbufCTex.Load(int3(fullPix, 0)).w;
     float2 fullNdc  = float2(
         mad(cam.cam68.z + cam.cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam.cam68.w + cam.cam68.w), (float)fullPix.y + 0.5f, 1.0f));
@@ -326,6 +329,10 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
     float3 N = decode_oct24(normRough.xyz);
     float negPlaneD = -dot(posRel, N);
 
+    // 128x128x8 blue noise volume.
+    uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
+    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
+
     // 4. Resolve material while fullPix is live. The 13-bit word crossing the walk holds
     // hasTrans, isSub3, material 19, profile +1504 (else +1508), foliage, packed output,
     // then the original seven roughness bits. Keep thickness in full precision.
@@ -335,7 +342,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
 
     if (((gbufMatY & 3u) != 1u) & ((gbufMatY & 7u) != 4u))
     {
-        uint matId = ((uint)(255.0f * gbufCTex.Load(int3(fullPix, 0)).w)) & 31u;
+        uint matId = ((uint)(255.0f * gbufCw)) & 31u;
         uint matBit = 1u << matId;
         // 5, 7, 18, 19, 20, 27 and 28 always transmit. Only 2, 3,
         // 4, 11 and 12 additionally qualify with positive thickness.
@@ -345,6 +352,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
         if (alwaysTrans | condTrans)
         {
             float gbufDw = gbufDTex.Load(int3(fullPix, 0)).w;
+            float gbufEy = gbufETex.Load(int3(fullPix, 0)).y;
             bool hasTrans = alwaysTrans | (gbufDw > 0.0f);
             transBits |= hasTrans ? select((gbufMatY & 7u) == 3u, 3u, 1u) : 0u;
             [branch]
@@ -357,7 +365,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
             }
             else if ((matId == 5u) | (matId == 27u) | (gbufDw > 0.0f))
             {
-                float oneMinusEy = 1.0f - gbufETex.Load(int3(fullPix, 0)).y;
+                float oneMinusEy = 1.0f - gbufEy;
                 float thickIn = select(
                     matId == 27u,
                     (float)(((uint)(255.0f * gbufDw) >> 4u) & 15u) * 0.0666666701f,
@@ -377,9 +385,6 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
 
     if (maxLayers > 0)
     {
-        // 128x128x8 blue noise volume.
-        uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
-        uint noiseWord = asuint(noiseBuf[noiseIdx].x);
         // Load GI grid dimensions.
         const uint giBias = srv_bias(1u, viewBias);
         const uint probeBase = tsrv_bias(0u, viewBias);
@@ -591,7 +596,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
     RWTexture2D<float4> outMetaTex = uavTab1_352;
     outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
 
-    // Finish back-lighting before SH so both loops can rotate the same slots.
+    // Resolve the back-lighting tint first, so the SH walk knows whether to add it up.
     float3 transTint = 0.0f;
     [branch]
     if (hasTrans)
@@ -605,9 +610,9 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
             uint sssBase = tsrv_bias(2u, viewBias);
             uint profOff = profIdx * 48u;
             float3 sssRGB = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 16u))) * 0.00100000005f;
+            float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
             if (any(sssRGB > 0.0f))
             {
-                float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
                 float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
                 float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
                 transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
@@ -626,36 +631,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
         }
     }
 
-    float3 transLight = 0.0f;
-    bool addTrans = hasTrans & any(transTint > 0.0f);
-    [branch]
-    if (addTrans)
-    {
-        // Use the first empty slot as a terminator. Fetch the selected
-        // probe only for an empty prefix. A positive weight with a
-        // clamped index still contributes here, unlike the SH path.
-        float3 transAcc = 0.0f;
-        float transWSum = 0.0f;
-        int4 transIds = topIdx;
-        float4 transWeights = topWeight;
-        [loop]
-        do
-        {
-            uint idx = asuint(transWeights.x == 0.0f ? selectedProbe : transIds.x);
-            float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(idx, BUF_MAX_INDEX)].x));
-            if (transWeights.x == 0.0f)
-            {
-                transAcc = rgb;
-                break;
-            }
-            transAcc = mad(rgb, transWeights.x, transAcc);
-            transWSum += transWeights.x;
-            transIds = int4(transIds.yzw, -1);
-            transWeights = float4(transWeights.yzw, 0.0f);
-        } while (transWeights.x > 0.0f);
-        float3 transIrr = transWSum > 0.0f ? transAcc / transWSum : transAcc;
-        transLight = transIrr * transTint;
-    }
+    const bool addTrans = hasTrans & any(transTint > 0.0f);
 
     float c2 = coneCos * coneCos;
     float oneMinusC2 = 1.0f - c2;
@@ -681,15 +657,24 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
 
     // Each accepted key replaces the first minimum. Positive weights
     // therefore fill a dense prefix. Stop at the first empty slot.
+    // Back-lighting adds up the same slots in the same order, so one walk serves both.
     int4 ids = topIdx;
     float4 weights = topWeight;
+    float3 transAcc = 0.0f;
     [loop]
     do
     {
         bool fallback = weights.x == 0.0f;
+        int slotProbe = fallback ? selectedProbe : ids.x;
+        [branch]
+        if (addTrans)
+        {
+            float3 back = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(slotProbe), BUF_MAX_INDEX)].x));
+            transAcc = fallback ? back : mad(back, weights.x, transAcc);
+        }
         if (fallback | (ids.x != -1))
         {
-            float3 rgb = eval_probe_sh(shBase, fallback ? selectedProbe : ids.x, shB);
+            float3 rgb = eval_probe_sh(shBase, slotProbe, shB);
             if (fallback)
             {
                 shAcc = rgb;
@@ -703,6 +688,7 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
         weights = float4(weights.yzw, 0.0f);
         // A nonempty prefix with only sentinel IDs still needs fallback.
     } while ((weights.x != 0.0f) | (shWSum == 0.0f));
+    float3 transLight = (shWSum > 0.0f ? transAcc / shWSum : transAcc) * transTint;
 
     float2 expCur = asfloat(expBuf.Load2(srv_bias(3u, viewBias)));
 
@@ -823,7 +809,9 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
     {
         return;
     }
+    // The even pixels of the wave want both of the probe, so wait for it once.
     uint3 selProbeRaw = probeBuf.Load3(raw_off(tailProbeBase, asuint(selectedProbe) * 12u));
+    uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
 
     if ((giFlags & 12u) != 0u)
     {
@@ -944,9 +932,6 @@ void main(uint3 gid : SV_GroupID, uint index : SV_GroupIndex)
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), tailPos.z);
 
         float invRange = asfloat(cbTile_d[172].w); // +2752 .w
-        // min(selectedProbe, BUF_MAX_INDEX) in select form, so the index is rebuilt here, not carried.
-        uint selU = asuint(selectedProbe);
-        uint p16  = asuint(probeColorBuf[(selU > BUF_MAX_INDEX) ? BUF_MAX_INDEX : selU].x);
 
         float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
         c0 = saturate(mad(invRange, c0, dz) / invRange);

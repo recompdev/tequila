@@ -1,8 +1,7 @@
 // ea2eadde55090b27, mesh. Two rows of a colour palette and two normalized tangent frames.
 // BINDS: 57c21e5923ad785c
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo ea2eadde55090b27.mesh.dxil shaders/native/ea2eadde55090b27.mesh.hlsl
-#define RIGID_HELPERS_ONLY
-#include "b7a81f5b96f4ca93.mesh.hlsl"
+#include "ea2eadde55090b27.hlsli"
 
 struct Out {
     precise float4 pos : SV_Position;
@@ -28,46 +27,57 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint shift = (c[4].z >> 28) & 12;
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
-    const Piece p = promotedPiece(group.x, tid, shift);
-
-    SetMeshOutputCounts(p.nv, p.np);
-    if (tid < p.np) tris[tid] = p.indicesOf(promoted.Load(shift + p.triAt));
-    if (tid >= p.nv) return;
-
-    const uint vtx = p.vertex(promoted.Load(min(shift + (p.vertexAt & 0x7ffffffc), LIMIT)));
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
     const uint h16 = vertices_.Load(16);
     const float4 scale = vertices_.Load<float4>(112);
-    const Palette lut = paletteOf(meta.x, c[3].z + 4);
+    const uint2 head = promoted.Load2(shift);
+
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
-    const uint prop = props.L(min(buf(streams.x).L(20) * 48, LIMIT - props.base));
-    const float row = (float)(uint)rowOf(wRow, prop, row1(cbv(wK), 0));
-    const float3 local = localOf(h.x, vtx, lo, scale.xyz);
+    const uint instance = buf(streams.x).L(20);
+    const float fallback = row1(cbv(wK), 0);
+    const uint slot = paletteSlot(meta.x, c[3].z + 4);
+    const Piece p = pieceAt(head, promoted.Load2(shift + 12 + (pieceOf(c[3].y, group.x, head.x) << 4)), tid);
+
+    const uint prop = props.L(min(instance * 48, LIMIT - props.base));
+    const uint corners = promoted.Load(shift + p.triAt);
+    const uint number = promoted.Load(min(shift + (p.vertexAt & 0x7ffffffc), LIMIT));
+    SetMeshOutputCounts(p.nv, p.np);
+    if (tid < p.np) tris[tid] = p.indicesOf(corners);
+    if (tid >= p.nv) return;
+
+    const uint vtx = p.vertex(number), width = paletteWidth(slot);
+    const uint2 xyz = vertices_.Load2(place(h.x, vtx));
     const uint nw = vertices_.Load(place(h.z, vtx)), sw = vertices_.Load(place(h44.x, vtx));
-    const float4 col = colorOf(h.y, vtx), col1 = rgba(vertices_.Load(place(h44.y, vtx)));
+    const uint4 first = colourWords(h.y, vtx);
+    const uint mask = vertices_.Load(place(h44.y, vtx));
+    const uint2 u0 = uvWords(h.w, vtx), u1 = uvWords(h16, vtx), u2 = uvWords(h44.w, vtx);
+    const float kept = keptRow(wRow, prop);
+    const Rigid m = rigidFrom(world);
+    const View before = viewAt(world, 64), now = viewAt(cam, 352), then = viewAt(cam, 416);
+    const float2 jitter = row2(buf(streams.z), 68);
 
+    const Rows rows = rowsOf(slot, width, kept, fallback);
+    const float4 col = colourFrom(h.y, first), col1 = unorms(mask);
     Out v;
-    v.c0 = float4(lut.lookup((uint)row, col.z).rgb, col.w);
+    v.c0 = float4(rows.of(col.z), col.w);
     v.c1 = float4(col1.xy, col.xy);
-    v.c2 = float4(lut.lookup((uint)(row + 1), col1.w).rgb, col.w);
-    v.uv = float4(uvOf(h.w, vtx, scale.w), uvOf(h16, vtx, scale.w));
-    v.uv2 = float3(uvOf(h44.w, vtx, scale.w), col1.z);
+    v.c2 = float4(rows.nextOf(mask >> 24), col.w);
+    v.uv = float4(uvFrom(h.w, u0, scale.w), uvFrom(h16, u1, scale.w));
+    v.uv2 = float3(uvFrom(h44.w, u2, scale.w), col1.z);
 
-    const Rigid m = {row3(world, 0), row3(world, 16), row3(world, 32), row3(world, 48)};
+    const float3 local = localFrom(xyz, lo, scale.xyz);
     v.scale = sqrt(mad(m.x.z, m.x.z, mad(m.x.y, m.x.y, m.x.x * m.x.x)));
     v.at = m.origin + m.rotate(local);
-    v.pos = project(cam, 352, v.at);
-    const float4 was = row4(world, 112) + mad(row4(world, 96), local.z,
-                       mad(row4(world, 80), local.y, row4(world, 64) * local.x));
-    v.prev = motion(project(cam, 416, was), streams.z);
+    v.pos = now.project(v.at);
+    v.prev = moved(then.project(before.project(local)), jitter);
 
     float3 n, t;
-    frameOf(nw, n, t);
-    const float4 second = secondFrame(sw);
+    framesFrom(nw, n, t);
+    const float4 second = frameFrom(sw);
     v.normal = unit(m.rotate(n));
     v.tangent = unit(m.rotate(t));
     v.tangent2 = unit(m.rotate(second.xyz));
-    v.bitangent = unit(crossed(v.tangent, v.normal, (nw & 0x40000000) ? -1 : 1));
+    v.bitangent = unitCrossed(v.tangent, v.normal, nw);
     v.bitangent2 = unit(crossed(v.tangent2, v.normal, second.w));
     verts[tid] = v;
 }

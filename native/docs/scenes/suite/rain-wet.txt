@@ -1,0 +1,65 @@
+# Rain & Wet Surfaces: a boulevard and bridge flythrough: wet reflections, rain particles and temporal stability.
+# The weather is a wind-and-rain type given by hash: the title turns the names rain and am_rain into a dry sky.
+# The first place gets 10 seconds for the roads to turn wet before anything is measured.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark rain-wet
+wanted 0
+empty on
+player hide
+
+go rain-north -432.00 737.00 5.50 -
+invincible on
+clock 22:00
+weather 0x2392c7ac
+camera -432.00 737.00 5.50 -6 181.1 55
+ready 120
+wait 10
+freeze on
+wait 1
+shot rain-north-a
+wait 1
+shot rain-north-b
+wait 1
+shot rain-north-c
+freeze off
+clock 22:00
+ready 30
+wait 1
+glide -422.00 221.00 5.50 -6 181.1 55
+measure rain-north-glide 37
+
+go rain-mid -422.00 221.00 5.50 -
+invincible on
+clock 22:00
+weather 0x2392c7ac
+camera -422.00 221.00 5.50 -6 178.1 55
+ready 30
+wait 2
+shot rain-mid-a
+wait 1
+glide -442.00 -393.00 5.50 -6 178.1 55
+measure rain-mid-glide 44
+
+go rain-ramp -442.00 -393.00 5.50 -
+invincible on
+clock 22:00
+weather 0x2392c7ac
+camera -442.00 -393.00 5.50 -6 172.2 55
+ready 30
+wait 2
+shot rain-ramp-a
+wait 1
+glide -458.00 -510.00 7.50 -6 172.2 55
+measure rain-ramp-glide 24
+
+go rain-bridge -458.00 -510.00 7.50 -
+invincible on
+clock 22:00
+weather 0x2392c7ac
+camera -458.00 -510.00 7.50 -6 159.7 55
+ready 30
+wait 2
+shot rain-bridge-a
+wait 1
+glide -530.00 -705.00 11.50 -6 159.7 55
+measure rain-bridge-glide 24

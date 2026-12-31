@@ -44,11 +44,65 @@ fn asked(value: &str) -> u32 {
     }
 }
 
+/// Pairs that hold fewer groups at a time than this take their packed form, in which the 16-bit
+/// values go from one program to the other two to a dword (`larp_shader::emit::translate_packed`).
+/// `LARP_MESH_PACK`: none unset, those below [`ENOUGH`] with `1`, every pair that gets more of
+/// them with `all`; the Native version has the same. NVIDIA only, as [`below`], and like it not
+/// a runtime-only switch.
+fn packs_below(host: &crate::host::Host) -> u32 {
+    static BELOW: OnceLock<u32> = OnceLock::new();
+    *BELOW.get_or_init(|| {
+        let asked = asked_to_pack(&std::env::var("LARP_MESH_PACK").unwrap_or_default());
+        let below = if host.nr_adapter().is_some_and(|a| a.VendorId == 0x10de) { asked } else { 0 };
+        tracing::info!(below, "groups at a time below which a mesh hands on its 16-bit values two to a dword (LARP_MESH_PACK)");
+        below
+    })
+}
+
+fn asked_to_pack(value: &str) -> u32 {
+    match value.trim() {
+        "1" | "on" | "true" => ENOUGH,
+        "all" => u32::MAX,
+        _ => 0,
+    }
+}
+
+/// Whether a mesh program has so little room that its packed form is worth a look.
+pub(super) fn packs(host: &crate::host::Host, mesh: &[u8]) -> bool {
+    let below = packs_below(host);
+    below != 0 && room(mesh).is_some_and(|room| room < below)
+}
+
+/// How many groups of a mesh program the card holds at a time, by all it declares.
+pub(super) fn room(mesh: &[u8]) -> Option<u32> {
+    let mesh = Container::parse(mesh).ok()?;
+    let outputs = rows(part(&mesh, FourCC::OSG1)?)?;
+    let maxima = word(part(&mesh, FourCC::PSV0)?, 4 + 12)?;
+    Some(groups(maxima & 0xffff, maxima >> 16, outputs.iter().map(|o| o.mask().count_ones()).sum()))
+}
+
+/// Pipelines made of packed pairs, and those the host refused so.
+static PACKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn packed() {
+    PACKED[0].fetch_add(1, Relaxed);
+}
+
+pub(super) fn packed_refused(error: &windows::core::Error, name: &str) {
+    if PACKED[1].fetch_add(1, Relaxed) == 0 {
+        tracing::warn!(%error, name, "mesh pipeline: refused with its 16-bit values packed, made without");
+    }
+}
+
 /// Pipelines looked at, made with fewer outputs, and refused by the host so.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Logs how many pipelines took part.
 pub(super) fn report() {
+    let [packed, refused] = PACKED.each_ref().map(|n| n.load(Relaxed));
+    if packed != 0 {
+        tracing::info!(packed, refused, "mesh pipelines: 16-bit values handed on two to a dword");
+    }
     let [asked, trimmed, refused] = COUNTS.each_ref().map(|n| n.load(Relaxed));
     if asked != 0 {
         tracing::info!(asked, trimmed, refused, "mesh pipelines: unread outputs left out");
@@ -1415,6 +1469,65 @@ mod tests {
         assert_eq!(records, [&[22, 1 << 33][..], &[2], &[1, 1 << 40]]);
         // Cut short.
         assert!(Module::parse(&out.bytes[..out.bytes.len() - 4]).is_none());
+    }
+
+    #[test]
+    fn a_mesh_has_room_by_all_it_declares() {
+        let place = ("SV_Position", 0, 1, 0, 15, 15);
+        let few = program(1, &[place, ("COLOR", 0, 0, 1, 1, 1)], vec![]);
+        // (What it declares counts, whether it writes it or not.)
+        let many = program(1, &[place, ("COLOR", 0, 0, 1, 15, 1), ("COLOR", 1, 0, 2, 15, 15)], vec![]);
+        assert_eq!((room(&few), room(&many)), (Some(groups(128, 128, 5)), Some(groups(128, 128, 12))));
+        assert!(room(&few) > room(&many));
+        assert_eq!(room(b"no program"), None);
+    }
+
+    #[test]
+    fn pairs_are_packed_only_when_asked() {
+        assert_eq!(
+            ["", "0", "off", "false", "1", " on ", "true", "all"].map(asked_to_pack),
+            [0, 0, 0, 0, ENOUGH, ENOUGH, ENOUGH, u32::MAX]
+        );
+    }
+
+    /// `TEQUILA_TEST_CREATED`: a folder with a copy of somebody's created-pipelines.bin and
+    /// created-shaders.bin. Their mesh pipelines are made on this PC's card, packed where they are.
+    #[test]
+    #[ignore = "needs a hardware D3D12 adapter and the lists of somebody's play (TEQUILA_TEST_CREATED)"]
+    fn the_card_takes_packed_pairs_of_a_run() {
+        use super::super::{blobs, created, host::{GraphicsState, HostPipeline}};
+        /// (Its pointers are to names it owns, and nobody changes it here.)
+        struct Work(Vec<std::sync::Arc<super::super::Shader>>, std::sync::Arc<GraphicsState>);
+        // SAFETY: as above.
+        unsafe impl Send for Work {}
+        // SAFETY: as above.
+        unsafe impl Sync for Work {}
+        blobs::use_pipeline_cache(std::env::var_os("TEQUILA_TEST_CREATED").expect("a folder").into());
+        crate::shader_replace::open().unwrap();
+        let most = std::env::var("TEQUILA_TEST_MOST").ok().and_then(|n| n.parse().ok()).unwrap_or(150);
+        let mut containers = created::containers();
+        let mut seen = std::collections::HashSet::new();
+        let mut list: Vec<_> = created::list();
+        list.retain(|l| matches!(&l.shaders[..], [("mesh", _), ("pixel", _)]) && seen.insert(l.shaders.clone()));
+        let step = list.len().div_ceil(most).max(1);
+        println!("{} different pairs, every {step}. of them made", list.len());
+        let work: Vec<Work> = list.iter().step_by(step).filter_map(|l| {
+            let shaders = l.shaders.iter().map(|(stage, key)| Some(containers.get_mut(key)?.resolve(stage))).collect::<Option<Vec<_>>>()?;
+            Some(Work(shaders, l.graphics()?))
+        }).collect();
+        let (next, made, none) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                let run = || while let Some(Work(shaders, graphics)) = work.get(next.fetch_add(1, Relaxed) as usize) {
+                    let count = if HostPipeline::new(shaders, Some(graphics), false).is_some() { &made } else { &none };
+                    count.fetch_add(1, Relaxed);
+                };
+                std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(s, run).unwrap();
+            }
+        });
+        let [packed, refused] = PACKED.each_ref().map(|n| n.load(Relaxed));
+        println!("{} made, {} not, {packed} of them packed, {refused} refused by the card so", made.into_inner(), none.load(Relaxed));
+        assert!(packed != 0 && refused == 0 && none.into_inner() == 0);
     }
 
     /// `LARP_TEST_MESH_PAIRS`: a file with a mesh container, a pixel container and a name on each

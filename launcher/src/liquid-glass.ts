@@ -17,8 +17,9 @@
 
 /** Surfaces the lamp can light: the glass sheets (same list as in tequila-ui.css). */
 const LIT = [
-  '.quick-card', '.card', '.shader-drawer', '.onboarding-card', '.console-surface', '.runtimes-header-bar', '.notice',
+  '.quick-card', '.v-play-strip', '.card', '.shader-drawer', '.onboarding-card', '.console-surface', '.runtimes-header-bar', '.notice',
   '.update-banner', '.callout', '.kb-toolbar', '.settings-content > .flat-rows', '.settings-content > .adv-section',
+  '.v-list', '.v-preview', '.v-note',
 ].join(', ')
 /** How far the light reaches, in pixels (the gradients of tequila-ui.css). */
 const REACH = 460

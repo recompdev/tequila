@@ -148,6 +148,7 @@ pub fn run(
     // The image takes its place first: the libraries that come with the
     // device would take addresses and TLS indices before it.
     let mapped = larp_loader::map(&prepared, &images)?;
+    let image_file = images.join(prepared.file_name());
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -181,7 +182,13 @@ pub fn run(
         // SAFETY: load finished TLS redirection and clzero patching. This
         // thread exclusively owns the mapped image until the hooks below.
         unsafe { larp_ultrawide::apply_now(image.base()) }.context("applying ultrawide patches")?;
-        larp_ultrawide::settle();
+        if larp_ultrawide::settle()
+            && hash.as_str() == larp_wide::PROGRAM
+            && let Some(target) = crate::mods::ultrawide_target()
+        {
+            // SAFETY: as above, and the patches for this picture are in.
+            unsafe { crate::wide_interface::install(image.base(), target.output, target.ui) };
+        }
     }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -471,6 +478,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    larp_hle::mapmark::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     larp_hle::modules::achievements::install_for(&hash, image.base());
@@ -523,11 +531,20 @@ pub fn run(
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hair::install(image.base(), image.info().size_of_image as usize);
+    // The streets' globe lamps light the road from afar as well (`LARP_STREET_LAMPS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::street_lamps::install(&hash, image.base()) };
     // The ripples and foam of small waters against their turn of every frame
     // (`LARP_WATER_DISTURBER_ORDER`): before the lock it compares is replaced.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The waves of shallow water at one speed at any frame rate (`LARP_WATER_STEP`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::water_step::install(&hash, image.base()) };
     crate::hooks::mip_counts(&hash, image.base());
+    // Saves wait as long for memory at 240 fps as at 30 (`LARP_BUFFER_DEADLINE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::buffer_deadline::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
@@ -553,7 +570,10 @@ pub fn run(
     // Title image mapping, TLS rewrites, import binding, and all Tequila hooks
     // are complete while no title thread runs yet. Load deferred native mods
     // and plugin hosts now so they see the final image without racing hooks.
-    deferred_mods.load();
+    deferred_mods.load(&image_file, image.base(), image.info().size_of_image);
+    // After the mods: one may have the title's script update already.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modules::gameinput::install_impulse_triggers(&hash, image.base()) };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

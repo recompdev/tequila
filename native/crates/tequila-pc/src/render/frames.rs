@@ -18,6 +18,7 @@ const SAID: Duration = Duration::from_secs(5);
 static MOST: AtomicU32 = AtomicU32::new(0);
 static BEGUN: AtomicU64 = AtomicU64::new(0);
 static IN_THE_WORLD: AtomicBool = AtomicBool::new(false);
+static IN_WORLD_FRAME: AtomicBool = AtomicBool::new(false);
 
 /// At most so many frames a second from here on; none: as many as the engine likes.
 pub fn limit(most: Option<u32>) {
@@ -157,13 +158,18 @@ mod caps {
         (!in_front()).then_some(asked)
     }
 
-    fn in_front() -> bool {
+    pub(super) fn in_front() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
         let mut of = 0;
         // SAFETY: plain questions.
         unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut of)) };
         of == std::process::id()
     }
+}
+
+/// Whether this program's window is the one in front.
+pub(crate) fn in_front() -> bool {
+    caps::in_front()
 }
 
 /// All draws since the start, up to the frame that ended last.
@@ -179,6 +185,11 @@ pub fn now() -> u64 {
 /// The world has been drawn: the game is past its menus.
 pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
+}
+
+/// Whether the most recently completed engine frame drew the active 3D world (not a pause menu or loading screen).
+pub(super) fn in_world_now() -> bool {
+    IN_WORLD_FRAME.load(Relaxed)
 }
 
 static WORLD_SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -200,7 +211,9 @@ static DRAWN: AtomicU64 = AtomicU64::new(0);
 pub(super) fn ends(draws: u64) {
     crate::mods::late_plugins::refresh();
     let of_it = draws.saturating_sub(DRAWN.swap(draws, Relaxed));
-    if of_it >= WORLD {
+    let in_world = of_it >= WORLD;
+    IN_WORLD_FRAME.store(in_world, Relaxed);
+    if in_world {
         IN_THE_WORLD.store(true, Relaxed);
         WORLD_SINCE.get_or_init(|| {
             let now = Instant::now();
@@ -232,7 +245,7 @@ pub(crate) fn loading(phase: &str) {
 }
 
 /// How many the window has shown.
-pub(super) fn so_far() -> u64 {
+pub(crate) fn so_far() -> u64 {
     SHOWN.all.load(Relaxed)
 }
 
@@ -367,6 +380,11 @@ pub(super) fn usual() -> Duration {
     SHOWN.usual()
 }
 
+/// How long the last presented frame took (zero before two frames have been shown).
+pub(super) fn last() -> Duration {
+    SHOWN.back().next().map_or(Duration::ZERO, |us| Duration::from_micros(u64::from(us)))
+}
+
 /// It shows another one.
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
@@ -381,6 +399,7 @@ pub(super) fn shown() {
         SHOWN.one(took);
         if world_drawn() {
             super::sides::shown(took, usual);
+            super::pressure::presented(took.as_micros().min(u128::from(u32::MAX)) as u32);
         }
         if world_drawn() {
             crate::engine::jobs::frame(took);
@@ -403,6 +422,9 @@ pub(super) fn shown() {
         }
         slow.iter().for_each(|long| tracing::info!("{long}"));
         times_out(past.frames as usize);
+        let fps = f64::from(past.frames) / past.gone.as_secs_f64().max(1e-6);
+        let draws_per_frame = past.draws as f64 / f64::from(past.frames.max(1));
+        crate::engine::draw_distance::observe_rate(fps, draws_per_frame, most().unwrap_or(0));
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }

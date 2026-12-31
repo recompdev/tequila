@@ -252,6 +252,7 @@ fn main() {
     forwarder("fmp");
     // (What stands between AMD's compiler and the program: `src/render/guard.rs`.)
     println!("cargo:rerun-if-changed=guard");
+    cc::Build::new().cpp(true).file("guard/antilag.cpp").compile("tequila_antilag");
     cc::Build::new().file("guard/seh_guard.c").compile("tequila_guard");
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());

@@ -2,7 +2,7 @@
 //! shimmer over hot ground, and the blur of what is out of focus.
 //!
 //! The engine has a way without each of them, for frames that want none. It takes that way whenever the player wants it to; a change counts from
-//! the next frame on. (The corners that go dark when the player aims or moves fast are another matter: `small.rs`.)
+//! the next frame on. The blur of what is out of focus can also be had in cutscenes alone. (The corners that go dark when the player aims or moves fast are another matter: `small.rs`.)
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 use larp_game::hooks::Function;
@@ -33,6 +33,18 @@ pub fn keep(effect: ScreenEffect, kept: bool) {
         ScreenEffect::AimVignette => return,
     };
     WITHOUT[effect].store(!kept, Relaxed);
+}
+
+/// The blur of what is out of focus is wanted while a cutscene plays, and not else.
+static FOCUS_IN_CUTSCENES_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn focus_in_cutscenes_only(only: bool) {
+    FOCUS_IN_CUTSCENES_ONLY.store(only, Relaxed);
+}
+
+/// Whether the blur is left out of the frame to come. A cutscene is only asked about where that decides it: the first question starts the looking.
+fn focus_left_out(cutscene_plays: impl FnOnce() -> bool) -> bool {
+    left_out(FOCUS) || FOCUS_IN_CUTSCENES_ONLY.load(Relaxed) && !cutscene_plays()
 }
 
 /// How much there is of the darker edges and of what is laid over the picture, the bits of it. [`BY_EACH`]: whether there is all or nothing of each is
@@ -150,7 +162,7 @@ extern "system" fn corners(which: usize, out: *mut Corners, settings: usize) {
 /// Whether a frame has shimmering air. The engine asks this before it draws anything of a frame, and leaves out all that has to do with it if not.
 extern "system" fn haze(settings: usize) -> u8 {
     // SAFETY: the engine's own object, on a thread of its that is not at it yet.
-    unsafe { focus(BASE.load(Relaxed) + focus::OBJECT) };
+    unsafe { focus(BASE.load(Relaxed) + focus::OBJECT, crate::trainer::cutscene_plays) };
     if left_out(HAZE) {
         return 0;
     }
@@ -171,9 +183,14 @@ mod focus {
     pub(super) const MADE_FOR: usize = 0xA4;
 }
 
+/// The way was set to nought for the player, and not set back since.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Without the player's word the way is left as it is: a mod may have set it for its own camera. (Found by TheBen, Darner issue 1315.)
+///
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
-unsafe fn focus(kept: usize) {
+unsafe fn focus(kept: usize, cutscene_plays: impl FnOnce() -> bool) {
     // SAFETY: by contract.
     unsafe {
         let object = (kept as *const usize).read();
@@ -181,7 +198,13 @@ unsafe fn focus(kept: usize) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) { 0 } else { ((object + focus::MADE_FOR) as *const u32).read() };
+        let out = focus_left_out(cutscene_plays);
+        let wanted = match out {
+            true => 0,
+            false if TAKEN.load(Relaxed) => ((object + focus::MADE_FOR) as *const u32).read(),
+            false => return,
+        };
+        TAKEN.store(out, Relaxed);
         if way.read() != wanted {
             way.write(wanted);
         }
@@ -307,7 +330,7 @@ mod tests {
         (object[way], object[made_for]) = (4, 4);
         let kept = object.as_mut_ptr() as usize;
         // SAFETY: this test's own.
-        let turn = || unsafe { focus(&raw const kept as usize) };
+        let turn = || unsafe { focus(&raw const kept as usize, || panic!("nobody is to be asked")) };
         let now = || unsafe { ((kept + focus::WAY) as *const u32).read() };
         turn();
         assert_eq!(now(), 4);
@@ -315,8 +338,39 @@ mod tests {
         assert_eq!(now(), 0);
         turn();
         assert_eq!(now(), 4);
+        // Somebody else's choice, as a mod's for its own camera, stays: only what was taken away here comes back.
+        // SAFETY: this test's own.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        turn();
+        assert_eq!(now(), 0);
+        without(ScreenEffect::DepthOfField, turn);
+        turn();
+        assert_eq!(now(), 4);
         // There is none yet.
         // SAFETY: as above.
-        unsafe { focus(&raw const *Box::new(0usize) as usize) };
+        unsafe { focus(&raw const *Box::new(0usize) as usize, || false) };
+    }
+
+    #[test]
+    fn the_blur_is_there_by_the_choice_and_the_cutscene() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut object = vec![0u32; 0x2A0 / 4];
+        let (way, made_for) = (focus::WAY / 4, focus::MADE_FOR / 4);
+        (object[way], object[made_for]) = (4, 4);
+        let kept = object.as_mut_ptr() as usize;
+        // SAFETY: this test's own.
+        let turn = |plays: bool| unsafe {
+            focus(&raw const kept as usize, || plays);
+            ((kept + focus::WAY) as *const u32).read()
+        };
+        // Off, cutscenes only and on, each in play, in a cutscene and in play again.
+        for (kept_at_all, only, want) in [(false, false, [0, 0, 0]), (true, true, [0, 4, 0]), (true, false, [4, 4, 4])] {
+            keep(ScreenEffect::DepthOfField, kept_at_all);
+            focus_in_cutscenes_only(only);
+            assert_eq!([turn(false), turn(true), turn(false)], want, "kept {kept_at_all}, only {only}");
+        }
+        keep(ScreenEffect::DepthOfField, true);
+        focus_in_cutscenes_only(false);
+        assert_eq!(turn(false), 4);
     }
 }

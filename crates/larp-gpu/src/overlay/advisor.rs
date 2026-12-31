@@ -165,6 +165,16 @@ pub fn note_frame_cap(fps: Option<u32>) {
     FRAME_CAP.store(fps.unwrap_or(0), Ordering::Relaxed);
 }
 
+/// The frame cap is the idle power saver's (`pause_idle`), not one the
+/// player set.
+static IDLE_SAVER: AtomicBool = AtomicBool::new(false);
+
+/// Whether the idle power saver holds the title back now. Only the native
+/// way has one.
+pub fn note_idle_saver(on: bool) {
+    IDLE_SAVER.store(on, Ordering::Relaxed);
+}
+
 /// The title's frames that reached the host's present.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -210,6 +220,8 @@ pub struct AdvisorSample {
     pub startup: bool,
     /// The frame cap, frames a second.
     pub cap: Option<u32>,
+    /// The cap is the idle power saver's.
+    pub idle_saver: bool,
     pub neural_rendering: bool,
     pub ray_reconstruction: bool,
     pub frame_generation: bool,
@@ -289,6 +301,8 @@ pub enum Diagnosis {
     /// `left`: commit headroom, or with `shared` the shared GPU memory left.
     LowMemory { left: u64, shared: bool },
     CompilingShaders { left: u64 },
+    /// The game is paused, nobody touches it, and it runs slowly on purpose.
+    IdleSaver { cap: u32 },
     FrameCap { cap: u32 },
     GpuBound { busy: f32, fix: GpuFix },
     CpuBound { busy: f32, frame_generation: bool },
@@ -311,6 +325,9 @@ pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
     }
     if compiling(s) {
         return Diagnosis::CompilingShaders { left: s.compiling };
+    }
+    if let Some(cap) = s.cap.filter(|_| s.idle_saver) {
+        return Diagnosis::IdleSaver { cap };
     }
     if let (Some(cap), Some(fps)) = (s.cap.filter(|&c| c > 0), s.fps)
         && fps >= cap as f32 * CAP_SHARE
@@ -517,6 +534,7 @@ impl Diagnosis {
                 format!("SHARED GPU MEMORY LOW ({:.1} GB left) - close background apps", gb(left))
             }
             Diagnosis::CompilingShaders { left } => format!("Compiling shaders ({left} left)"),
+            Diagnosis::IdleSaver { cap } => format!("Idle power saver ({cap} FPS) - ends when you touch something"),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
                 format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
             }
@@ -554,6 +572,7 @@ impl Diagnosis {
             },
             Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
             Diagnosis::CompilingShaders { left } => format!("shaders {} left", left.min(99_999)),
+            Diagnosis::IdleSaver { cap } => format!("{cap} FPS on purpose"),
             Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
             Diagnosis::GpuBound { busy, .. } | Diagnosis::Fine { busy } => format!("GPU {busy:.0}% busy"),
             Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
@@ -572,6 +591,7 @@ impl Diagnosis {
             Diagnosis::LowMemory { shared: false, .. } => "close apps / grow page file",
             Diagnosis::LowMemory { shared: true, .. } => "close background apps",
             Diagnosis::CompilingShaders { .. } => "clears by itself",
+            Diagnosis::IdleSaver { .. } => "ends when you touch something",
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "no higher cap in F10",
             Diagnosis::FrameCap { .. } => "raise the cap in F10",
             Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "turn off Neural Rendering",
@@ -602,6 +622,7 @@ impl Diagnosis {
             Diagnosis::LowMemory { shared: true, .. } => Some(AlertKind::SharedMemory),
             Diagnosis::CompilingShaders { .. } => Some(AlertKind::Shaders),
             Diagnosis::Measuring
+            | Diagnosis::IdleSaver { .. }
             | Diagnosis::FrameCap { .. }
             | Diagnosis::GpuBound { .. }
             | Diagnosis::CpuBound { .. }
@@ -620,7 +641,8 @@ impl Diagnosis {
             Diagnosis::Measuring => Tone::Dim,
             Diagnosis::VramFull { .. } | Diagnosis::LowMemory { .. } => Tone::Rgb(super::danger_rgb()),
             Diagnosis::CompilingShaders { .. } => Tone::Fixed,
-            Diagnosis::FrameCap { .. }
+            Diagnosis::IdleSaver { .. }
+            | Diagnosis::FrameCap { .. }
             | Diagnosis::GpuBound { .. }
             | Diagnosis::CpuBound { .. }
             | Diagnosis::Fine { .. } => Tone::Value,
@@ -941,7 +963,7 @@ pub(super) fn alert_panel(cause: Cause) -> Panel {
         .zip(tones)
         .map(|(text, tone)| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] })
         .collect();
-    Panel { columns: ALERT_COLUMNS, rows }
+    Panel { columns: ALERT_COLUMNS, rows, tabs: Vec::new(), active_tab: 0 }
 }
 
 fn bar_panel(diagnosis: &Diagnosis) -> Panel {
@@ -949,7 +971,7 @@ fn bar_panel(diagnosis: &Diagnosis) -> Panel {
         Span { column: 0, text: "Limiter:".into(), tone: Tone::Dim },
         Span { column: BAR_VALUE_AT, text: diagnosis.summary(), tone: diagnosis.tone() },
     ];
-    Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
+    Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }], tabs: Vec::new(), active_tab: 0 }
 }
 
 /// The latest diagnosis, the raw sample it came from, and a generation number
@@ -1185,6 +1207,7 @@ fn gather(fps: Option<f32>) -> AdvisorSample {
         compiling: waiting,
         startup: crate::pipeline::startup_active(),
         cap: Some(FRAME_CAP.load(Ordering::Relaxed)).filter(|&c| c > 0),
+        idle_saver: IDLE_SAVER.load(Ordering::Relaxed),
         neural_rendering: crate::dlss::nr::asked(),
         ray_reconstruction: crate::rr::ready() && crate::rr::switching(false),
         frame_generation: crate::dlssfg::generated_each() > 0 || crate::xefg::status().is_some(),
@@ -1300,6 +1323,7 @@ mod tests {
             compiling: 0,
             startup: false,
             cap: None,
+            idle_saver: false,
             neural_rendering: false,
             ray_reconstruction: false,
             frame_generation: true,
@@ -1353,6 +1377,13 @@ mod tests {
         let capped_25 = AdvisorSample { cap: Some(25), fps: Some(25.0), ..capped };
         assert!(!impaired(&capped_25));
         assert_eq!(diagnose(&capped_25), Diagnosis::FrameCap { cap: 25 });
+        // Paused and left alone, the native way runs at five frames a second:
+        // that is no cap to raise. Above it only what is wrong is named.
+        let idle = AdvisorSample { idle_saver: true, cap: Some(5), fps: Some(5.0), ..capped };
+        assert_eq!(diagnose(&idle), Diagnosis::IdleSaver { cap: 5 });
+        assert_eq!(diagnose(&AdvisorSample { fps: None, gpu_busy: None, ..idle }), Diagnosis::IdleSaver { cap: 5 });
+        assert_eq!(diagnose(&AdvisorSample { compiling: 10, ..idle }), Diagnosis::CompilingShaders { left: 10 });
+        assert_eq!(diagnose(&AdvisorSample { idle_saver: false, ..idle }), Diagnosis::FrameCap { cap: 5 });
         let under_cap = AdvisorSample { cap: Some(60), fps: Some(50.0), ..s };
         assert!(matches!(diagnose(&under_cap), Diagnosis::GpuBound { .. }));
         // Ten pipelines are the limiter even at the cap; four only below it.
@@ -1822,6 +1853,7 @@ mod tests {
             (Diagnosis::LowMemory { left: 0, shared: true }, Some(AlertKind::SharedMemory)),
             (Diagnosis::CompilingShaders { left: 42 }, Some(AlertKind::Shaders)),
             (Diagnosis::Measuring, None),
+            (Diagnosis::IdleSaver { cap: 5 }, None),
             (Diagnosis::FrameCap { cap: 60 }, None),
             (Diagnosis::GpuBound { busy: 99.0, fix: GpuFix::Resolution }, None),
             (Diagnosis::CpuBound { busy: 40.0, frame_generation: false }, None),
@@ -1995,6 +2027,7 @@ mod tests {
         }
         cases.extend([1, 42, 99_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
         cases.extend([20, 25, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
+        cases.push(Diagnosis::IdleSaver { cap: 5 });
         cases.push(diagnose(&s));
         for d in cases {
             let summary = d.summary();
@@ -2024,6 +2057,7 @@ mod tests {
             assert!(!d.summary().contains("raise") && !d.tip().unwrap().contains("raise"), "{}", d.summary());
         }
         assert_eq!(Diagnosis::FrameCap { cap: 60 }.summary(), "FPS cap (60 FPS) - raise cap in F10");
+        assert_eq!(Diagnosis::IdleSaver { cap: 5 }.summary(), "Idle power saver (5 FPS) - ends when you touch something");
         assert_eq!(Diagnosis::FrameCap { cap: 240 }.summary(), "Capped at 240 FPS (F10 -> Frame-rate cap)");
         assert_eq!(
             Diagnosis::CpuBound { busy: 54.0, frame_generation: false }.summary(),

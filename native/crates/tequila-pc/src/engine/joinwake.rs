@@ -9,6 +9,8 @@
 //! From Tequila (`crates/larp-hle/src/joinwake.rs`), after larp-more-better v0.6.3 (GPL-3.0-or-later): a standalone, byte-verified
 //! entry hook on `TaskGraph_WaitAndReset`. Only report mode or an explicit
 //! `LARP_JOIN_WAKE_MS` needs the end hook and per-join counters.
+//! Once the workers are woken, the main thread looks on for a moment before it sleeps itself
+//! (`update_spin.rs`, `LARP_UPDATE_SPIN_US`); measuring its waits (`LARP_UPDATE_WAITS`) needs the end hook too.
 //!
 //! Only the title's main thread acts (learned at its world join, `World_JoinGraphUpdate`
 //! 0x14067b774); joins made by job workers are not touched. All 8 code sites are compared
@@ -64,12 +66,12 @@ fn requested() -> Mode {
 
 // ---- places (image offsets for retail build b99f876b74d4a77f) ----
 
-const WAIT_RESET: usize = 0x0509_8940;
-const WAIT_RESET_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
+pub(super) const WAIT_RESET: usize = 0x0509_8940;
+pub(super) const WAIT_RESET_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x20];
 
-const WAIT_END: usize = 0x0509_8990;
-const WAIT_END_BYTES: [u8; 7] = [0xc7, 0x41, 0x48, 0x00, 0x00, 0x00, 0x00];
-const WAIT_END_AFTER: [u8; 2] = [0xeb, 0xb3];
+pub(super) const WAIT_END: usize = 0x0509_8990;
+pub(super) const WAIT_END_BYTES: [u8; 7] = [0xc7, 0x41, 0x48, 0x00, 0x00, 0x00, 0x00];
+pub(super) const WAIT_END_AFTER: [u8; 2] = [0xeb, 0xb3];
 
 const CREATE_POOL: usize = 0x0582_cab0;
 const CREATE_POOL_BYTES: [u8; 21] =
@@ -108,7 +110,7 @@ const WAKE_BYTES: [u8; 150] = [
 const POOLS: usize = 0x071b_fd00;
 const POOL_STRIDE: usize = 0x40;
 /// The world join's return address (call at 0x14067b774): the main thread.
-const MAIN_JOIN_RET: u64 = 0x0067_b779;
+pub(super) const MAIN_JOIN_RET: u64 = 0x0067_b779;
 
 const DESC_WAIT_FN: usize = 0x005d_f600;
 const DESC_WAIT_BODY: [u8; 81] = [
@@ -121,7 +123,7 @@ const DESC_WAIT_BODY: [u8; 81] = [
 ];
 const DESC_WAIT_CALL: usize = 0x005d_f640;
 const DESC_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0x8b, 0x8e, 0xb9, 0xff];
-const WAIT_THUNK: usize = 0x0017_84d0;
+pub(super) const WAIT_THUNK: usize = 0x0017_84d0;
 const WAIT_THUNK_BYTES: [u8; 12] = [0xba, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0x25, 0x44, 0xb6, 0x61, 0x06];
 
 // ---- state ----
@@ -314,6 +316,12 @@ pub(super) fn unmodified_events(base: usize) -> bool {
         && super::image::matches(base, WAIT_THUNK, &WAIT_THUNK_BYTES)
 }
 
+/// Includes the flag store and SetEvent call at +0x4da42a7, before the
+/// futex takes over the entire function, and the final retry's destination.
+pub(super) fn retail_worker_calls(base: usize) -> bool {
+    unmodified_events(base) && super::image::matches(base, POOL_POP, &POOL_POP_BYTES)
+}
+
 unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if !ACTIVE.load(Relaxed) {
         return;
@@ -339,6 +347,11 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     // Only identification needs the return offset.
     let ret_off = if main == 0 { ret.wrapping_sub(BASE.load(Relaxed) as u64) } else { 0 };
     entered(graph, ret_off, count, nodes, start, main, tid);
+    // (Those it waits for are awake now.)
+    if count != 0 && acts_on(MAIN_TID.load(Relaxed), tid) {
+        // SAFETY: the same graph; the title's function reads it next.
+        unsafe { super::update_spin::before(graph, ret) };
+    }
 }
 
 fn main_priority(raw: Option<&str>, before: i32, report_only: bool) -> Option<i32> {
@@ -561,6 +574,7 @@ unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
 unsafe extern "C" fn ended(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved registers.
     let graph = unsafe { (*regs).rcx };
+    super::update_spin::after(graph);
     let Ok(open) = OPEN.try_with(Cell::get) else { return };
     if open.0 == 0 || open.0 != graph {
         return;
@@ -645,6 +659,10 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
         std::thread::sleep(Duration::from_millis(20));
         let elapsed_us = (i0.elapsed().as_micros() as u64).max(1);
         TICKS_PER_MS.store(((tsc().wrapping_sub(t0) * 1000) / elapsed_us).max(1), Relaxed);
+    }
+    // SAFETY: mapped image before title execution. (It compares the whole function, before the hooks below change it.)
+    let waits_measured = unsafe { super::update_spin::install(base, mode == Mode::Report) };
+    if mark != 0 || waits_measured {
         // SAFETY: bytes verified above; no title threads running yet.
         if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
             tracing::warn!("join wake: failed to hook join end ({e}); nothing placed");

@@ -978,6 +978,7 @@ export default {
   "Finish setup on the Play page first": "먼저 플레이 화면에서 초기 설정을 완료하세요",
   "Fire / Attack": "사격 / 공격",
   "First-person FOV": "1인칭 시야각",
+  "Third-person FOV": "3인칭 시야각",
   "Base horizontal field of view at 16:9. Zoom still works.": "16:9 기준 기본 수평 시야각입니다. 확대 기능은 그대로 사용할 수 있습니다.",
   "First-person view": "1인칭 시점",
   "First-time setup": "초기 설정",

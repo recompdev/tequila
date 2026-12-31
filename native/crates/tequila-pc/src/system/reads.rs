@@ -748,6 +748,12 @@ impl Reads {
         }
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
+        // A live plugin's replacement must win over cached data and must
+        // never be persisted as the contents of the compressed source.
+        if read.packing == Packing::Stream && super::storage::supply(read, out) {
+            self.counts.bytes.fetch_add(u64::from(read.bytes), Relaxed);
+            return true;
+        }
         let (mut why, mut damaged) = (String::new(), true);
         // (Damaged bytes are read once more.)
         for _ in 0..2 {

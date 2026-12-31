@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use windows::Win32::Graphics::Dxgi::*;
 
+pub(crate) use super::card::segments;
 use super::slow::{self, KINDS};
 use super::{card, frames, handles, hdr, hooks, reflex, upscaler};
 

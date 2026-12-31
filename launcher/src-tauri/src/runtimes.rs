@@ -82,7 +82,7 @@ impl Package {
     }
 
     fn is_optional(&self) -> bool {
-        self.is_nr() || self.id == "virage"
+        self.is_nr() || matches!(self.id, "virage" | "optiscaler" | "dlssg-to-xefg")
     }
 
     fn download_limit(&self) -> u64 {
@@ -335,7 +335,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
+        detail: "Native DLSS frame generation and Reflex; also required by the experimental OptiScaler XeFG route on AMD/Intel.",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
@@ -389,6 +389,44 @@ const PACKAGES: &[Package] = &[
             "MFGUnlocker.dll",
             "b61d7f8441a369b2b2c795b73ed4a17d2ca379ed26ab48f45bd31c50a442089a",
         )],
+    },
+    Package {
+        id: "optiscaler",
+        title: "OptiScaler v10.0.1-pre1 (nightly-20261229)",
+        detail: "Required bridge for OptiScaler XeSS Multi-Frame Generation (2×–6×) on NVIDIA, AMD, and Intel GPUs. Reuses the Intel XeSS runtime for libxess_fg.dll and libxell.dll.",
+        // Distinct from `<root>\OptiScaler` because Windows paths are case-insensitive.
+        folder: "optiscaler-runtime",
+        source: Source::Archive {
+            url: "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261229/OptiScaler_v10.0.1-pre1_20261229_17fca3b9.7z",
+            pin: Some("b07906223ca32e9f596ad7f9c6fb774484904080483234e12a0069ca12ce36b2"),
+        },
+        members: &[Member::new(
+            "OptiScaler.dll",
+            "OptiScaler.dll",
+            "7cb8b416d6dc4fab92845f2ff236f496e4eaa6852d37d9e305c5958f9f107c69",
+        )],
+    },
+    Package {
+        id: "dlssg-to-xefg",
+        title: "dlssg-to-xefg build-37",
+        detail: "Custom OptiScaler plugin translating DLSS Frame Generation to Intel XeSS Multi-Frame Generation (2×–6×) across NVIDIA, AMD, and Intel GPUs (FakeMichau/dlssg-to-xefg).",
+        folder: "dlssg-to-xefg",
+        source: Source::Archive {
+            url: "https://github.com/FakeMichau/dlssg-to-xefg/releases/download/build-37/dlssg-to-xefg-37.zip",
+            pin: Some("58e57ba6f5ed555abafce7f237eb562f3a48371ad4c786391931e78240bdbc04"),
+        },
+        members: &[
+            Member::new(
+                "dlssg_to_xefg_intel_is_better.dll",
+                "custom/dlssg-to-xefg/dlssg/dlssg_to_xefg_intel_is_better.dll",
+                "b33753405d17fe92963ad09e829c07e47d9420da353def267921c20160f20064",
+            ),
+            Member::new(
+                "LICENSE",
+                "custom/dlssg-to-xefg/LICENSE",
+                "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
+            ),
+        ],
     },
     Package {
         id: "virage",
@@ -628,6 +666,44 @@ fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedT
 
 type Staged<'a> = Vec<(&'a Member, NamedTempFile)>;
 
+fn is_7z_archive(package: &Package) -> bool {
+    matches!(package.source, Source::Archive { url, .. } if url.ends_with(".7z"))
+}
+
+fn extract_7z<'a>(
+    archive: impl Read + Seek,
+    parent: &Path,
+    package: &'a Package,
+) -> Result<Staged<'a>> {
+    let mut reader = sevenz_rust2::ArchiveReader::new(archive, sevenz_rust2::Password::empty())
+        .context("Opening the 7z runtime archive")?;
+    let mut staged: Vec<Option<NamedTempFile>> = (0..package.members.len()).map(|_| None).collect();
+    reader
+        .for_each_entries(|entry, mut data| {
+            let name = entry.name().replace('\\', "/");
+            if let Some(index) = package
+                .members
+                .iter()
+                .position(|member| member.in_archive.eq_ignore_ascii_case(&name))
+            {
+                let file = stage(&mut data, parent, &package.members[index])
+                    .map_err(|err| sevenz_rust2::Error::Other(err.to_string().into()))?;
+                staged[index] = Some(file);
+            }
+            Ok(true)
+        })
+        .context("Extracting the 7z runtime archive")?;
+    package
+        .members
+        .iter()
+        .zip(staged)
+        .map(|(member, file)| {
+            let file = file.with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
+            Ok((member, file))
+        })
+        .collect()
+}
+
 fn extract<'a>(
     mut archive: impl Read + Seek,
     parent: &Path,
@@ -640,6 +716,9 @@ fn extract<'a>(
             "the runtime archive",
         )?;
         archive.seek(SeekFrom::Start(0))?;
+    }
+    if is_7z_archive(package) {
+        return extract_7z(archive, parent, package);
     }
     let mut archive = ZipArchive::new(archive).context("Opening the runtime archive")?;
     package
@@ -758,11 +837,26 @@ fn install_one(
     commit(&dir, staged)
 }
 
-fn bulk_packages() -> impl Iterator<Item = &'static Package> {
-    PACKAGES.iter().filter(|p| !p.is_optional())
+fn bulk_packages_for(optiscaler_xefg_active: bool) -> impl Iterator<Item = &'static Package> {
+    PACKAGES
+        .iter()
+        .filter(move |p| !p.is_optional() && !(optiscaler_xefg_active && p.id == "mfg"))
 }
 
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
+#[cfg(test)]
+fn bulk_packages() -> impl Iterator<Item = &'static Package> {
+    bulk_packages_for(false)
+}
+
+fn check_mfg_allowed(id: &str, optiscaler_xefg_active: bool) -> Result<()> {
+    ensure!(
+        !(optiscaler_xefg_active && id == "mfg"),
+        "MFG-Unlocker cannot be installed while OptiScaler + dlssg-to-xefg MFG is enabled"
+    );
+    Ok(())
+}
+
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
     let client = Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
@@ -770,6 +864,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .user_agent("LARP Launcher/0.1")
         .build()?;
     if let Some(id) = id {
+        check_mfg_allowed(id, optiscaler_xefg_active)?;
         let package = lookup(id)?;
         let current = status(root, package);
         if current.status != State::Verified || !current.extras.is_empty() {
@@ -778,7 +873,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in bulk_packages() {
+    for package in bulk_packages_for(optiscaler_xefg_active) {
         let current = status(root, package);
         if current.status == State::Missing
             && let Err(error) = install_one(app, &client, root, package, &current)
@@ -1053,5 +1148,69 @@ mod tests {
         assert!(stage("modified".as_bytes(), temp.path(), &member).is_err());
         assert_eq!(fs::read_to_string(old).unwrap(), "original");
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn optiscaler_and_dlssg_to_xefg_are_pinned_optional_and_suppress_mfg() {
+        let opti = lookup("optiscaler").unwrap();
+        let dtx = lookup("dlssg-to-xefg").unwrap();
+        let xess = lookup("xess").unwrap();
+        assert!(opti.is_optional() && dtx.is_optional());
+        assert!(!bulk_packages_for(false).any(|p| p.id == "optiscaler" || p.id == "dlssg-to-xefg"));
+        assert!(is_7z_archive(opti) && !is_7z_archive(dtx));
+        assert!(bulk_packages_for(false).any(|p| p.id == "mfg"));
+        assert!(!bulk_packages_for(true).any(|p| p.id == "mfg"));
+        assert!(check_mfg_allowed("mfg", true).is_err());
+        assert!(check_mfg_allowed("mfg", false).is_ok());
+        assert!(check_mfg_allowed("optiscaler", true).is_ok());
+        assert!(check_mfg_allowed("dlssg-to-xefg", true).is_ok());
+        assert!(check_mfg_allowed("xess", true).is_ok());
+        // The build in the title, the address and the hashes move together.
+        let Source::Archive { url, pin } = &dtx.source else { panic!("dlssg-to-xefg is an archive") };
+        assert!(dtx.title.ends_with("build-37") && url.ends_with("/build-37/dlssg-to-xefg-37.zip"));
+        assert_eq!(*pin, Some("58e57ba6f5ed555abafce7f237eb562f3a48371ad4c786391931e78240bdbc04"));
+        assert!(dtx.members.iter().any(|m| m.name == "dlssg_to_xefg_intel_is_better.dll" && m.sha256 == "b33753405d17fe92963ad09e829c07e47d9420da353def267921c20160f20064"));
+        // Existing XeSS runtime pins match the exact DLLs required by OptiScaler + dlssg-to-xefg.
+        assert!(xess.members.iter().any(|m| m.name == "libxess_fg.dll" && m.sha256 == "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27"));
+        assert!(xess.members.iter().any(|m| m.name == "libxell.dll" && m.sha256 == "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7"));
+    }
+
+    #[test]
+    fn extract_7z_verifies_member_hash_and_rejects_missing_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("sample.7z");
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&archive_path).unwrap();
+        writer
+            .push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("OptiScaler.dll"), Some(&b"abc"[..]))
+            .unwrap();
+        writer.finish().unwrap();
+
+        const MEMBERS: [Member; 1] = [Member::new(
+            "OptiScaler.dll",
+            "OptiScaler.dll",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )];
+        let package = Package {
+            id: "opti-test",
+            title: "Fixture",
+            detail: "",
+            folder: "optiscaler",
+            source: Source::Archive { url: "https://example.invalid/sample.7z", pin: None },
+            members: &MEMBERS,
+        };
+        let staged = extract(File::open(&archive_path).unwrap(), temp.path(), &package).unwrap();
+        assert_eq!(staged.len(), 1);
+        let out = temp.path().join("out");
+        commit(&out, staged).unwrap();
+        assert_eq!(fs::read(out.join("OptiScaler.dll")).unwrap().as_slice(), b"abc");
+
+        // Wrong hash fails cleanly without leaving files.
+        const BAD: [Member; 1] = [Member::new(
+            "OptiScaler.dll",
+            "OptiScaler.dll",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )];
+        let bad_pkg = Package { members: &BAD, ..package };
+        assert!(extract(File::open(&archive_path).unwrap(), temp.path(), &bad_pkg).is_err());
     }
 }

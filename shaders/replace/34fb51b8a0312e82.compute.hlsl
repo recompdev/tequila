@@ -521,7 +521,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             float specHistScale = asfloat(cbMain_d[30].z); // +480 .z
             float specHistFactor = specHistScale * roughMod4;
-            effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
+
+            // rough4 is not a roughness here: the final gather (2dc364df5d3278b8) stores the pixel's probe there, 15 for
+            // steady light down to 0 where the probe says its light just changed, and the history is cut to a frame. Far
+            // away one step of the probes' jitter lands on another tree or stretch of water: the same false alarm every
+            // 32 frames, and a patch of light that drops and builds up again. So where a pixel covers more than a leaf,
+            // the matte light keeps its history through the alarm; the tests on depth, normal and class stay.
+            float pixelMetres = linearZ * (2.0f * spZW.x) * length(float3(cam8.z, cam24.y, cam40.x));
+            float farAway = select(isMat1Or2, 0.0f, saturate((pixelMetres - 0.05f) * 12.5f));
+            float histKeep = (16.0f * conf) * lerp(specHistFactor, specHistScale, farAway);
+            effHistCount = min((int)max(1.0f, histKeep), histCount);
             int2 maxHist = asint(cbMain_d[8].yz);
             int clampedHist = min(select(isMat1Or2, maxHist.y, maxHist.x), effHistCount);
 

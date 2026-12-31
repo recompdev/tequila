@@ -1,5 +1,5 @@
 // BINDS: 980e2c557a80231a
-// Compile main with DXC -T cs_6_6 -HV 2021 -O3 -Gis -WX -Qstrip_reflect.
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Gis -WX -Qstrip_reflect -Fo 6697dff15287e544.compute.dxil shaders/native/6697dff15287e544.compute.hlsl
 // Apply build_ada_lighting.restore_mad to the -dumpbin listing to keep
 // explicit FMads fusible. Assemble and sign with native/tools/meshes/asm.cpp.
 // GatherRaymarchedLocalLightsClassified16. One warp covers an 8 x 4 tile.
@@ -141,10 +141,10 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float v4753, v4754, v4755, v5419, v5420, v6510, v6511, v6514, v6515, v6516;
     float v6517, v6519, v6520, v6521, v6522, v6523, v6524, v6848, v8242, v8298;
     float v8306, v8307, v8308, v8313, v8318, v8319, v8320, v8321, v8322;
-    uint v269, v270, v281, v292, v293, v304, v305, v1313, v1687, v2227;
+    uint v269, v270, v281, v292, v293, v304, v305, v1313, v1687;
     uint v2228, v2229, v2233, v2249, v2523, v2542, v2550, v2569, v2758, v2759;
     uint v2760, v3256, v4671, v4790, v4791, v4802, v4806, v4818, v4913, v4924;
-    uint v5245, v5794, v5795, v5796, v5800, v5812, v6090, v6108, v6117, v6135;
+    uint v5245, v5795, v5796, v5800, v5812, v6090, v6108, v6117, v6135;
     uint v6325, v6326, v6327, v6823, v8238, v8357, v8358, v8369, v8373, v8385;
     uint v8480, v8491, v8500, v8511;
 
@@ -271,8 +271,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float invRange = 1.0f / (asfloat(0x33d6bf95u) + cb128[167].w);
     float4 viewParams = asfloat(t1_128.Load4(592u + viewOffset));
     float phaseScale = asfloat(t1_129.Load(1756u + (v129 & 12u)));
-    uint2 third = uint2(v39, v38) / 3u;
+    // The output lattice depends only on the dispatch coordinates.
+    bool onLattice = all((uint2(v39, v38) % 3u) == 0u);
+    uint fixedStepCount = asuint(cb128[147u].z) & 255u;
 
+    // Both intervals project the same view ray for every light.
+    float3 viewAxis = cb130[10u].xyz;
+    float rayProjection = mad(-viewAxis.z, v200, mad(-viewAxis.x, v201, -(viewAxis.y * v197)));
     [loop] while (true)
     {
         // Classified tile masks. Advance to the next word only after the set-bit walk.
@@ -319,7 +324,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 uint v311 = v310 | 16u;
                 uint v312 = v310 | 124u;
                 uint v313 = v310 | 32u;
-                uint v315 = v310 | 400u;
                 uint v317 = (v129 >> 28u) & 12u;
                 uint v318 = 0x7fffffc0u - v317;
                 uint v320 = min(v311, v318) + v317;
@@ -1150,23 +1154,19 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     float v1382 = v1372 * v200;
                     float v1383 = v1372 * v197;
                     float v1384 = v1372 * v201;
-                    uint v1386 = asuint(cb128[147u]).z;
-                    float4 v1387 = cb130[10u];
-                    float v1389 = v1387.y;
+                    float v1389 = viewAxis.y;
                     float2 v1397 = viewParams.xy;
                     float v1398 = v1397.x;
                     float v1399 = v1397.y;
-                    uint v1400 = v1386 & 255u;
-                    bool v1401 = v1400 != 0u;
-                    float v1403 = -v1387.x;
+                    bool v1401 = fixedStepCount != 0u;
+                    float v1403 = -viewAxis.x;
                     float v1406 = invScale;
-                    float v1407 = -v1387.z;
-                    float v1408 = mad(v1407, v200, (mad(v1403, v201, (-(v1389 * v197)))));
-                    float v1409 = v1408 * v1374;
-                    float v1411 = v1408 * v1379;
+                    float v1407 = -viewAxis.z;
+                    float v1409 = rayProjection * v1374;
+                    float v1411 = rayProjection * v1379;
                     float v1412 = v1409 * v1406;
                     bool v1413 = v1409 == 0.0f;
-                    float v1416 = min((v1408 * v1373), v71);
+                    float v1416 = min((rayProjection * v1373), v71);
                     float v1417 = mad((saturate((v1413 ? 0.0f : v1412))), v1399, 1.0f);
                     float v1419 = v1398 * log2(v1417);
                     bool v1420 = v1398 == 0.0f;
@@ -1177,7 +1177,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     float v1426 = v1373 * v200;
                     if (v1401)
                     {
-                        v2194 = float(v1400);
+                        v2194 = float(fixedStepCount);
                     }
                     else
                     {
@@ -1403,13 +1403,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     v1687 = 0u;
                                     v1688 = 0.0f;
                                     v1689 = 0.0f;
+                                    // The segment direction and its squared length are fixed for the walk.
+                                    float v1691 = asfloat(0x3de38e39u) * v1379;
+                                    float v1692 = v396 * v382;
+                                    float v1693 = v395 * v382;
+                                    float v1694 = v397 * v382;
+                                    float v1708 = mad(v1694, v1694, (mad(v1693, v1693, (v1692 * v1692))));
+                                    float v1709 = 1.0f / v1708;
                                     [loop] while (true)
                                     {
                                         float v1690 = float(int(v1687));
-                                        float v1691 = asfloat(0x3de38e39u) * v1379;
-                                        float v1692 = v396 * v382;
-                                        float v1693 = v395 * v382;
-                                        float v1694 = v397 * v382;
                                         uint v1695 = v1687 + 1u;
                                         float v1696 = mad(v1691, v1690, v1374);
                                         float v1697 = -v1683;
@@ -1417,8 +1420,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                         float v1701 = -v1685;
                                         float v1704 = mad(mad(v1696, v201, v1699), v1693, (mad(v1696, v197, v1697) * v1692));
                                         float v1705 = mad(mad(v1696, v200, v1701), v1694, v1704);
-                                        float v1708 = mad(v1694, v1694, (mad(v1693, v1693, (v1692 * v1692))));
-                                        float v1709 = 1.0f / v1708;
                                         float v1710 = v1705 * v1709;
                                         bool v1711 = v1705 == 0.0f;
                                         float v1713 = saturate((v1711 ? 0.0f : v1710));
@@ -1731,7 +1732,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     bool v2222 = v1409 < v1416;
                     if (v2222 && v2221)
                     {
-                        v2227 = 0u;
                         v2228 = 0u;
                         v2229 = v293;
                         v2230 = v294;
@@ -1754,20 +1754,21 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                         v2247 = 0.0f;
                         v2248 = 0.0f;
                         v2249 = 0u;
+                        // Set up the step distribution once per nonempty interval.
+                        float v2251 = 1.0f / v2194;
+                        bool v2253 = 0.0f < v2220;
+                        float v2261 = 1.0f - (sqrt(abs(v2220)));
+                        float v2262 = 1.0f / v2261;
+                        float v2263 = v2253 ? v2262 : v2261;
                         [loop] while (true)
                         {
                             // March the first froxel interval.
                             float v2250 = float(int(v2228));
-                            float v2251 = 1.0f / v2194;
                             float v2252 = v1416 - v2245;
-                            bool v2253 = 0.0f < v2220;
                             float v2254 = 1.0f + v2250;
                             float v2257 = v2254 * v2251;
                             bool v2258 = v2254 == 0.0f;
                             float v2260 = saturate((v2258 ? 0.0f : v2257));
-                            float v2261 = 1.0f - (sqrt(abs(v2220)));
-                            float v2262 = 1.0f / v2261;
-                            float v2263 = v2253 ? v2262 : v2261;
                             bool v2265 = 1.0f > v2260;
                             float v2267 = 1.0f / (mad(v2263, (1.0f - v2260), v2260));
                             float v2268 = v2250 * v2251;
@@ -3581,29 +3582,26 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             float v4681 = exp2((v4672 * v3198));
                             float v4682 = exp2((v4672 * v3196));
                             float4 projectionZ = asfloat(t2_0.Load4(min(v310 | 432u, v318) + v317));
-                            float4 v4686 = asfloat(t2_0.Load4((min(v315, v318) + v317)));
+                            float4 v4686 = asfloat(t2_0.Load4((min(v310 | 400u, v318) + v317)));
                             float v4687 = v4686.x;
                             float v4688 = v4686.y;
                             float v4689 = v4686.z;
                             float v4690 = v4686.w;
-                            float4 v4694 = asfloat(t2_0.Load4(((min((v315 + 16u), v318)) + v317)));
+                            float4 v4694 = asfloat(t2_0.Load4(((min(v310 | 416u, v318)) + v317)));
                             float v4695 = v4694.x;
                             float v4696 = v4694.y;
                             float v4698 = v4694.w;
                             float v4699 = exp2(v4677);
                             float v4702 = 1.0f / v4632;
-                            uint v4705 = v38 - ((third.y << 1u) + third.y);
                             float v4706 = 1.0f / v4637;
                             float v4709 = 1.0f - v4699;
                             float v4710 = (1.0f - v4682) * v4636;
                             float v4711 = 1.0f / v4633;
-                            uint v4713 = v39 - ((third.x << 1u) + third.x);
                             float v4716 = (1.0f - v4681) * v4634;
                             float v4717 = v4688 * v2322;
                             float v4718 = (v4709 * v4635) * v4702;
                             float v4719 = mad(v4694.z, v2332, (v4689 * v2322));
                             float v4720 = v4710 * v4711;
-                            uint v4721 = v4705 | v4713;
                             float v4722 = v4687 * v2322;
                             float v4723 = v4716 * v4706;
                             float v4724 = mad(v4696, v2332, v4717);
@@ -3637,7 +3635,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             v4753 = mad(v4742, v4735, v2240);
                             v4754 = mad(v4743, v4735, v2241);
                             v4755 = mad(v4738, v4735, v2239);
-                            if (0u == v4721)
+                            if (onLattice)
                             {
                                 bool v4762 = asfloat(0x38d1b717u) < (v4729 * v121);
                                 bool v4763 = asfloat(0x38d1b717u) < (v4726 * v121);
@@ -3683,10 +3681,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             }
                             else
                             {
-                                uint v4798 = v2227 + 1u;
-                                if (v4798 < 4096u)
+                                if (v4792 < 4096u)
                                 {
-                                    v2227 = v4798;
                                     v2228 = v4792;
                                     v2229 = v4790;
                                     v2230 = v4668;
@@ -3883,23 +3879,19 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     float v4941 = v1370 * v200;
                     float v4942 = v1370 * v197;
                     float v4943 = v1370 * v201;
-                    uint v4945 = asuint(cb128[147u]).z;
-                    float4 v4946 = cb130[10u];
-                    float v4948 = v4946.y;
+                    float v4948 = viewAxis.y;
                     float2 v4956 = viewParams.xy;
                     float v4957 = v4956.x;
                     float v4958 = v4956.y;
-                    uint v4959 = v4945 & 255u;
-                    bool v4960 = v4959 != 0u;
+                    bool v4960 = fixedStepCount != 0u;
                     float v4962 = invScale;
-                    float v4963 = -v4946.x;
-                    float v4966 = -v4946.z;
-                    float v4967 = mad(v4966, v200, (mad(v4963, v201, (-(v4948 * v197)))));
-                    float v4968 = v4967 * v4933;
-                    float v4970 = v4967 * v4937;
+                    float v4963 = -viewAxis.x;
+                    float v4966 = -viewAxis.z;
+                    float v4968 = rayProjection * v4933;
+                    float v4970 = rayProjection * v4937;
                     float v4971 = v4968 * v4962;
                     bool v4972 = v4968 == 0.0f;
-                    float v4975 = min((v4967 * v1371), v71);
+                    float v4975 = min((rayProjection * v1371), v71);
                     float v4976 = mad((saturate((v4972 ? 0.0f : v4971))), v4958, 1.0f);
                     float v4978 = v4957 * log2(v4976);
                     bool v4979 = v4957 == 0.0f;
@@ -3909,7 +3901,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     float v4984 = v4981.z;
                     if (v4960)
                     {
-                        v5761 = float(v4959);
+                        v5761 = float(fixedStepCount);
                     }
                     else
                     {
@@ -4050,7 +4042,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             bool v5569 = v5534 == 0.0f;
                             float v5570 = v5569 ? 0.0f : v5568;
                             float v5571 = v5538 * v197;
-                            uint v5575 = v320 == 0x7fffffc0u ? v322 : v325;
+                            // The 512-byte record and 0..12 bias put +16 at the cap only for a high-bit base.
+                            uint v5575 = v310 >= 0x80000000u ? v322 : v325;
                             float v5576 = mad(v381, v5561, v5556);
                             float v5577 = mad(v5563, v5563, v5567);
                             float v5578 = v5538 * v201;
@@ -4140,13 +4133,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     v5245 = 0u;
                                     v5246 = 0.0f;
                                     v5247 = 0.0f;
+                                    // The segment direction and its squared length are fixed for the walk.
+                                    float v5249 = asfloat(0x3de38e39u) * v4937;
+                                    float v5250 = v396 * v382;
+                                    float v5251 = v395 * v382;
+                                    float v5252 = v397 * v382;
+                                    float v5266 = mad(v5252, v5252, (mad(v5251, v5251, (v5250 * v5250))));
+                                    float v5267 = 1.0f / v5266;
                                     [loop] while (true)
                                     {
                                         float v5248 = float(int(v5245));
-                                        float v5249 = asfloat(0x3de38e39u) * v4937;
-                                        float v5250 = v396 * v382;
-                                        float v5251 = v395 * v382;
-                                        float v5252 = v397 * v382;
                                         uint v5253 = v5245 + 1u;
                                         float v5254 = mad(v5249, v5248, v4933);
                                         float v5255 = -v5241;
@@ -4154,8 +4150,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                         float v5259 = -v5243;
                                         float v5262 = mad(mad(v5254, v201, v5257), v5251, (mad(v5254, v197, v5255) * v5250));
                                         float v5263 = mad(mad(v5254, v200, v5259), v5252, v5262);
-                                        float v5266 = mad(v5252, v5252, (mad(v5251, v5251, (v5250 * v5250))));
-                                        float v5267 = 1.0f / v5266;
                                         float v5268 = v5263 * v5267;
                                         bool v5269 = v5263 == 0.0f;
                                         float v5271 = saturate((v5269 ? 0.0f : v5268));
@@ -4475,7 +4469,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     bool v5789 = v4968 < v4975;
                     if (v5789 && v5788)
                     {
-                        v5794 = 0u;
                         v5795 = 0u;
                         v5796 = v4913;
                         v5797 = v4914;
@@ -4498,20 +4491,21 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                         v5814 = v4983;
                         v5815 = v4984;
                         v5816 = v4968;
+                        // Set up the step distribution once per nonempty interval.
+                        float v5818 = 1.0f / v5761;
+                        bool v5820 = 0.0f < v5787;
+                        float v5828 = 1.0f - (sqrt(abs(v5787)));
+                        float v5829 = 1.0f / v5828;
+                        float v5830 = v5820 ? v5829 : v5828;
                         [loop] while (true)
                         {
                             // March the second interval with its own accumulation order.
                             float v5817 = float(int(v5795));
-                            float v5818 = 1.0f / v5761;
                             float v5819 = v4975 - v5816;
-                            bool v5820 = 0.0f < v5787;
                             float v5821 = 1.0f + v5817;
                             float v5824 = v5821 * v5818;
                             bool v5825 = v5821 == 0.0f;
                             float v5827 = saturate((v5825 ? 0.0f : v5824));
-                            float v5828 = 1.0f - (sqrt(abs(v5787)));
-                            float v5829 = 1.0f / v5828;
-                            float v5830 = v5820 ? v5829 : v5828;
                             bool v5832 = 1.0f > v5827;
                             float v5834 = 1.0f / (mad(v5830, (1.0f - v5827), v5827));
                             float v5835 = v5817 * v5818;
@@ -6330,29 +6324,26 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             float v8248 = exp2((v8239 * v6765));
                             float v8249 = exp2((v8239 * v6763));
                             float4 projectionZ = asfloat(t2_0.Load4(min(v310 | 432u, v318) + v317));
-                            float4 v8253 = asfloat(t2_0.Load4((min(v315, v318) + v317)));
+                            float4 v8253 = asfloat(t2_0.Load4((min(v310 | 400u, v318) + v317)));
                             float v8254 = v8253.x;
                             float v8255 = v8253.y;
                             float v8256 = v8253.z;
                             float v8257 = v8253.w;
-                            float4 v8261 = asfloat(t2_0.Load4(((min((v315 + 16u), v318)) + v317)));
+                            float4 v8261 = asfloat(t2_0.Load4(((min(v310 | 416u, v318)) + v317)));
                             float v8262 = v8261.x;
                             float v8263 = v8261.y;
                             float v8265 = v8261.w;
                             float v8266 = exp2(v8244);
                             float v8269 = 1.0f / v8199;
-                            uint v8272 = v38 - ((third.y << 1u) + third.y);
                             float v8273 = 1.0f / v8204;
                             float v8276 = 1.0f - v8266;
                             float v8277 = (1.0f - v8249) * v8203;
                             float v8278 = 1.0f / v8200;
-                            uint v8280 = v39 - ((third.x << 1u) + third.x);
                             float v8283 = (1.0f - v8248) * v8201;
                             float v8284 = v8255 * v5889;
                             float v8285 = (v8276 * v8202) * v8269;
                             float v8286 = mad(v8261.z, v5899, (v8256 * v5889));
                             float v8287 = v8277 * v8278;
-                            uint v8288 = v8272 | v8280;
                             float v8289 = v8254 * v5889;
                             float v8290 = v8283 * v8273;
                             float v8291 = mad(v8263, v5899, v8284);
@@ -6386,7 +6377,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             v8320 = mad(v8309, v8302, v5807);
                             v8321 = mad(v8310, v8302, v5808);
                             v8322 = mad(v8305, v8302, v5806);
-                            if (0u == v8288)
+                            if (onLattice)
                             {
                                 bool v8329 = asfloat(0x38d1b717u) < (v8296 * v121);
                                 bool v8330 = asfloat(0x38d1b717u) < (v8293 * v121);
@@ -6432,10 +6423,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             }
                             else
                             {
-                                uint v8365 = v5794 + 1u;
-                                if (v8365 < 4096u)
+                                if (v8359 < 4096u)
                                 {
-                                    v5794 = v8365;
                                     v5795 = v8359;
                                     v5796 = v8357;
                                     v5797 = v8235;
@@ -6675,8 +6664,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
 
     // Resolve the accumulated lighting into the persistent targets.
-    uint v8527 = (v38 - ((third.y << 1u) + third.y)) | (v39 - ((third.x << 1u) + third.x));
-    if (0u == v8527)
+    if (onLattice)
     {
         float v8531 = asfloat(v8511);
         u2_4[uint2(v100, v99)] = float4(v8531, v8531, v8531, v8531);

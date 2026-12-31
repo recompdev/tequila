@@ -624,6 +624,20 @@ impl PadLayout {
         from ^ ((self.0 >> (4 * from)) & 15) as u8
     }
 
+    /// The same layout with LT (9) and RT (12) on themselves. What shares a cycle with one of them stays literal too,
+    /// so no two sources meet on one button that did not before.
+    pub(crate) fn with_literal_triggers(self) -> Self {
+        let mut result = Self::default();
+        for from in 0..14 {
+            let to = self.source(from);
+            let moves_a_trigger = std::iter::successors(Some(from), |&at| Some(self.source(at))).take(16).any(|at| matches!(at, 9 | 12));
+            if !moves_a_trigger {
+                result.set(from, to);
+            }
+        }
+        result
+    }
+
     fn set(&mut self, from: u8, to: u8) {
         debug_assert!(from < 14 && to < 16);
         let shift = 4 * from;

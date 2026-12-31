@@ -9,16 +9,29 @@ A mod is a `.dll` or `.asi` file in the `mods` folder beside `tequila.exe`. Grap
 input proxy DLLs (such as `dxgi.dll`, `xinput1_4.dll` and `winmm.dll`) load early before the
 game image is mapped; native mods and plugin hosts (`ViceHook.dll`, trainers and `.asi` plugins)
 load after the title image, TLS rewrites, import binding and Tequila's hooks are in place, right
-before the title starts. Tequila's job-system CPU hooks clash with most ASI
+before the title starts. A mod that waits for the game image to be loaded (its file names
+`LdrRegisterDllNotification` and `larp-image-`, as some translation mods do) is told of the image
+once, as soon as the mod has loaded. In the classic version that is the mapped
+`larp-image-<hash>.dll`, after Tequila's hooks are in place. In the native version the image is the
+program itself, and the compressed reads of `data.rpf` go by what the mod puts in the way of
+DirectStorage. `LARP_MODS_TITLE_WATCH=0` turns this off in both. It needs the mod to look up the
+registration with `GetProcAddress`. In the native version, where a mod that started earlier already hooks the game's text lookup, its hook stands aside until the waiting
+mod has put its own there, and both then run; the log says so, or why they cannot. Tequila's job-system CPU hooks clash with most ASI
 mods, so they are off while mods are loaded, which is a little slower.
 `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them on if your mods run well with them;
 `LARP_MODS_DISABLE_JOB_HOOKS=<list>` (for example `LARP_TTAS_SPINFIX`) turns off only the ones
 you name. The native version loads mods before its own hooks and turns these off only for a mod
 that touches the same code, that cannot be looked through (packed), that loads plugins of its
-own (ViceHook, VISE, a proxy DLL beside `tequila.exe`), or that waits for ViceHook; the log says
-which and why. A mod for the controls in `mods` usually leaves them on. If a mod misbehaves
-there, try `LARP_MODS_KEEP_JOB_HOOKS=0`, which turns them off with any mod. Changes made with any
+own (ViceHook, a proxy DLL beside `tequila.exe`), or that waits for ViceHook; the log says
+which and why. VISE's own files and everything in its `plugins` folder are looked through the same
+way; if its plugins lie elsewhere, the hooks go off. A mod for the controls in `mods` usually
+leaves them on. If a mod misbehaves there, try `LARP_MODS_KEEP_JOB_HOOKS=0`, which turns them off with any mod. Changes made with any
 of the tools below apply at the next start.
+
+In the native version, a mod can also find `GameInputCreate` (`GameInput.dll` ordinal 1) through
+the import directory in the game image's headers, and replace methods of the interfaces it returns
+in place. The game's controls then go through them. `LARP_MOD_PE_COMPAT=0` or `LARP_MOD_COMPAT=0`
+leaves that directory out.
 
 ## The mods folder
 
@@ -46,13 +59,23 @@ when a change starts; a link created while it runs is not seen. Mod file names t
 reserves for devices (`CON`, `NUL`, `COM1`, `LPT1` and so on) or that end in a dot or a space
 are refused.
 
+`mods`, `plugins` and `scripts` themselves may be links or junctions to folders elsewhere, to
+share them with another launcher for example. Links inside them are not written through. Keep
+linked folders on one drive: switching a marketplace mod off moves its files into `mods\`.
+
+An `.asi` that exports `vise_plugin_init` is installed into `plugins\`, by the marketplace as by
+**Add files…**, with the `.ini`, `.json` or `.toml` named after it. Where VISE is installed, the
+marketplace does the same with an `.asi` that loads `ViceHook.dll`. It also installs into `plugins\`
+any `.asi` whose name is already there, so that an update does not leave two copies.
+
 ## VISE
 
 The VISE runner appears under **Mods > Installed** in the launcher as a switch that is **off** by
 default. Until you turn it on, nothing of it is downloaded, installed, or loaded, and it costs nothing.
 Turning it on downloads the pinned, SHA-256-verified VISE release archive and installs its files
 automatically beside `tequila.exe` and in `native`; the same switch takes its loader and plugins out
-again. While it is on, the job-system CPU hooks are off, as described above.
+again. While it is on, the job-system CPU hooks stay on only if none of its files or plugins touches
+the same code, as described above.
 
 ## Turning mods off
 
@@ -114,6 +137,22 @@ build 198, Tequila starts the client through an adapter of its own, once the wor
 The adapter lies in `native\tequila-fmp-v7\`; FasterMP's own files are not changed.
 `TEQUILA_FMP_ADAPTER=0` starts without the adapter. Any other host or client, a `sixm-mods` folder
 or a `larp_freemode.dll` beside the pair does the same.
+
+## Handset refresh in Native
+
+GameDevice edits the handset mesh and VISE supplies its screen pixels. Native can keep a
+separate copy on the card even when the title reuses the same address. Two optional exports
+in `tequila_native.dll` let the producer report a completed write on the script tick. Resolve
+them at runtime and keep the usual display if they are absent. Both use the Windows x64 ABI.
+
+- `int32_t tequila_handset_geometry_v1(uintptr_t object, uintptr_t cpu, size_t bytes, uint32_t upload)`
+  checks a live buffer and its CPU base address. Use 0 to validate all parts before editing,
+  then 1 to publish each edited or restored prefix (up to 256 KiB). Returns 1 on success, 0
+  on refusal. Keep the object and its bytes stable through the call.
+- `int32_t tequila_handset_texture_v1(uintptr_t key)` refreshes a CPU-backed 512 × 1024 color
+  texture after filling it and before publishing the sprite. Supply the live resource first.
+  Only on 0 (unknown) try the placed address of an existing view. A return of 1 means ready.
+  On -1 keep the last complete frame. The wait for the upload is limited to 2 ms.
 
 ## Command line
 

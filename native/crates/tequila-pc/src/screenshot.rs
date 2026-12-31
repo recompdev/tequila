@@ -74,11 +74,9 @@ pub(crate) fn take() {
 }
 
 /// Photo Mode takes one of the next picture shown, as `path`; nobody waits for it, and it is said when it is there.
+/// If Windows Controlled Folder Access blocks writing into `Pictures`, falls back to Tequila's own screenshots folder.
 pub(crate) fn photo(path: PathBuf) {
-    let folder = path.parent().unwrap_or(Path::new("."));
-    if let Err(e) = std::fs::create_dir_all(folder) {
-        tracing::warn!("photo: {}: {e}", folder.display());
-    }
+    let path = resolve_photo_path(path, folder());
     pictures::want_next(&path);
     let work = move || {
         match written(&path) {
@@ -95,6 +93,52 @@ pub(crate) fn photo(path: PathBuf) {
     };
     if let Err(e) = std::thread::Builder::new().name("pc-photo".into()).spawn(work) {
         tracing::warn!("photo: {e}");
+    }
+}
+
+/// Ensures `dir` exists and can actually be written to (Windows Controlled Folder Access can block
+/// file creation inside `Pictures` with `os error 2` even when the folder already exists).
+fn ensure_writable(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".tequila-photo-probe-{}", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe)?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Picks `primary` when its folder is writable; otherwise falls back to `fallback` (same filename)
+/// when `fallback` is a different writable folder.
+fn resolve_photo_path(primary: PathBuf, fallback: Option<PathBuf>) -> PathBuf {
+    let folder = primary.parent().unwrap_or(Path::new("."));
+    match ensure_writable(folder) {
+        Ok(()) => primary,
+        Err(err) => {
+            if let Some(alt_dir) = fallback.filter(|alt| alt != folder)
+                && let Some(file_name) = primary.file_name()
+            {
+                match ensure_writable(&alt_dir) {
+                    Ok(()) => {
+                        let alt = alt_dir.join(file_name);
+                        tracing::warn!(
+                            "photo: {} is not writable ({err}); saving to {} instead",
+                            folder.display(),
+                            alt_dir.display()
+                        );
+                        return alt;
+                    }
+                    Err(alt_err) => {
+                        tracing::warn!(
+                            "photo: {} ({err}) and fallback {} ({alt_err}) are not writable",
+                            folder.display(),
+                            alt_dir.display()
+                        );
+                    }
+                }
+            } else {
+                tracing::warn!("photo: {}: {err}", folder.display());
+            }
+            primary
+        }
     }
 }
 
@@ -144,5 +188,27 @@ mod tests {
         assert_eq!(name(&folder, "2026-12-17_16-35-12").unwrap().file_name().unwrap(), "Tequila_2026-12-17_16-35-12_1.png");
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(time().len(), 19);
+    }
+
+    #[test]
+    fn photo_falls_back_when_primary_folder_is_not_writable() {
+        let root = std::env::temp_dir().join(format!("tequila-photo-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A regular file at the primary folder path forces create_dir_all to fail (like CFA blocking Pictures).
+        let blocked = root.join("blocked-pictures");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let fallback = root.join("screenshots");
+        let chosen = resolve_photo_path(blocked.join("2026-12-29_16-00-00-000.png"), Some(fallback.clone()));
+        assert_eq!(chosen, fallback.join("2026-12-29_16-00-00-000.png"));
+        assert!(fallback.is_dir());
+
+        // When primary is writable, it stays untouched.
+        let ok_dir = root.join("ok-pictures");
+        let ok_path = ok_dir.join("2026-12-29_16-00-01-000.png");
+        assert_eq!(resolve_photo_path(ok_path.clone(), Some(fallback)), ok_path);
+        assert!(ok_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,3 +1,8 @@
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D PT_LIVE_MODE=1 -I . -Fo pt_reuse_write_r.dxil pt_reuse_write.hlsl
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -WX -D PT_LIVE_MODE=2 -I . -Fo pt_reuse_write_c.dxil pt_reuse_write.hlsl
+#ifndef PT_LEAN
+#define PT_LEAN 1
+#endif
 #include "pt_reuse_live.hlsli"
 
 #if PT_LIVE_MODE & 1
@@ -75,10 +80,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         } else if (gi_override == 0u) {
             float3 incoming = 0.0;
             bool usable = exposure_known && Incoming(px, depth, incoming);
+#if PT_LEAN
+            PtCount(counts, STAT_REAL_EXPOSURE, exposure_known);
+            PtCount(counts, STAT_REAL_NO_EXPOSURE, !exposure_known);
+            PtCount(counts, STAT_REAL_REPLACED, usable);
+            PtCount(counts, STAT_REAL_FALLBACK, !usable);
+#else
             counts[STAT_REAL_EXPOSURE] = exposure_known ? 1u : 0u;
             counts[STAT_REAL_NO_EXPOSURE] = exposure_known ? 0u : 1u;
             counts[STAT_REAL_REPLACED] = usable ? 1u : 0u;
             counts[STAT_REAL_FALLBACK] = usable ? 0u : 1u;
+#endif
             if (usable) shown = float4(clamp(incoming * exposed, 0.0, 65504.0), stock.a);
             if (usable && any(incoming > 0.0)) PtTally(TALLY_LIT_PIXELS);
         }
@@ -86,5 +98,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     gi_out[px] = shown;
     PtFlushTally();
     uint reasons[PT_UNKNOWN_REASONS] = (uint[PT_UNKNOWN_REASONS])0;
+#if PT_LEAN
+    FlushCounts(counts, reasons, all(px == 0u));
+#else
     FlushCounts(counts, reasons);
+#endif
 }

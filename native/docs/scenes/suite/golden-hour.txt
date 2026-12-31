@@ -1,0 +1,63 @@
+# Golden Hour Horizon: a flythrough over the bridge and up the avenue: long shadows, horizon lighting, distant reflections.
+# Camera poses have not been looked at in the game yet: check the first run's pictures.
+benchmark golden-hour
+wanted 0
+empty on
+player hide
+
+go golden-rise -554.00 -775.00 6.00 -
+invincible on
+clock 17:30
+weather am_sunny
+camera -554.00 -775.00 6.00 0 338.6 55
+ready 120
+wait 5
+freeze on
+wait 1
+shot golden-rise-a
+wait 1
+shot golden-rise-b
+wait 1
+shot golden-rise-c
+freeze off
+clock 17:30
+ready 30
+wait 1
+glide -503.00 -645.00 13.00 0 338.6 55
+measure golden-rise-glide 24
+
+go golden-fall -503.00 -645.00 13.00 -
+invincible on
+clock 17:30
+weather am_sunny
+camera -503.00 -645.00 13.00 0 341.6 55
+ready 30
+wait 2
+shot golden-fall-a
+wait 1
+glide -458.00 -510.00 7.50 0 341.6 55
+measure golden-fall-glide 24
+
+go golden-ramp -458.00 -510.00 7.50 -
+invincible on
+clock 17:30
+weather am_sunny
+camera -458.00 -510.00 7.50 0 352.2 55
+ready 30
+wait 2
+shot golden-ramp-a
+wait 1
+glide -442.00 -393.00 5.50 0 352.2 55
+measure golden-ramp-glide 24
+
+go golden-avenue -442.00 -393.00 5.50 -
+invincible on
+clock 17:30
+weather am_sunny
+camera -442.00 -393.00 5.50 0 358.1 55
+ready 30
+wait 2
+shot golden-avenue-a
+wait 1
+glide -422.00 221.00 5.50 0 358.1 55
+measure golden-avenue-glide 44

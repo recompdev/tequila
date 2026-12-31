@@ -4,6 +4,7 @@
 //! the user's cache directory (outside the repository).
 
 mod agility;
+mod buffer_deadline;
 mod census;
 mod copyback;
 mod csm_tuning;
@@ -13,17 +14,22 @@ mod heap_events;
 mod hooks;
 mod inspect;
 mod jobpool;
+mod long_noise;
 mod mips;
 mod mods;
 mod native;
+mod patch_pair;
 mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
+#[cfg(test)]
+mod real;
 #[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
 mod record_room;
 mod run;
 mod shader;
+mod street_lamps;
 mod subrender;
 mod thread_policy;
 mod title_opt;
@@ -32,7 +38,9 @@ mod tree_keys;
 mod tree_quality;
 mod vehfree;
 mod vehlock;
+mod water_step;
 mod weather;
+mod wide_interface;
 
 use std::path::PathBuf;
 

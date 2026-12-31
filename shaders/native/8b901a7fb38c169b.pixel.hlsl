@@ -1,5 +1,12 @@
 // 8b901a7fb38c169b | Height search and detail normals
-// Build standalone DXIL with build_gbuffer.py to retain form-0 arithmetic and packing.
+// Build: dxc -T ps_6_6 -E main -nologo -WX -Gis -HV 2021 -O3 -Qstrip_reflect -Fo 8b901a7fb38c169b.pixel.dxil shaders/native/8b901a7fb38c169b.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -nologo -WX -Gis -HV 2021 -O3 -Qstrip_reflect -D QUAD_MASK=1 -Fo 8b901a7fb38c169b.quad-mask-pixel.dxil shaders/native/8b901a7fb38c169b.pixel.hlsl
+// Standalone only. Use build_gbuffer.py for both builds. It also restores
+// explicit FMad contraction, places TEXCOORD9 in 6.w and signs the result.
+// Set LARP_MATERIAL_MAPS=0 at compile time to restore the original schedule.
+#ifndef LARP_MATERIAL_MAPS
+#define LARP_MATERIAL_MAPS 1
+#endif
 #ifndef QUAD_MASK
 // BINDS: 179b483fe5512d50
 #else
@@ -159,7 +166,8 @@ Output main(Input input)
         float v292 = v268 + input.t0.y;
         float v296 = saturate(mad(-0.06666666f, v114, 1.0f));
         float2 uv = float2(v291, v292);
-        float height = heightMap.SampleGrad(samp3, uv, gradientX, gradientY).z + 1e-06f;
+        float firstHeight = heightMap.SampleGrad(samp3, uv, gradientX, gradientY).z;
+        float height = firstHeight + 1e-06f;
         float v304 = mad(0.06711056f, (v290 + input.pos.x), (0.00583715f * (v290 + input.pos.y)));
         float v305 = frac(v304);
         float v311 = stream128.Load<float>(964u + ((rawShifts & 3u) << 2u));
@@ -175,12 +183,24 @@ Output main(Input input)
         precise float depth = 1.0f;
         float previousDepth = depth;
         float previousHeight = height;
-        [loop] for (uint stepIndex = 1; stepIndex < 16 && height < depth; ++stepIndex) {
-            previousDepth = depth;
-            previousHeight = height;
-            uv += float2(stepU, stepV);
-            depth -= depthStep;
-            height = heightMap.SampleGrad(samp3, uv, gradientX, gradientY).z;
+        // The zero guards above pin both steps to zero in this case.
+        // Reuse the unbiased tap, retaining each rounded depth subtraction.
+        [branch]
+        if (LARP_MATERIAL_MAPS && v266 == 0.0f && v267 == 0.0f) {
+            [loop] for (uint i = 1; i < 16 && height < depth; ++i) {
+                previousDepth = depth;
+                previousHeight = height;
+                depth -= depthStep;
+                height = firstHeight;
+            }
+        } else {
+            [loop] for (uint stepIndex = 1; stepIndex < 16 && height < depth; ++stepIndex) {
+                previousDepth = depth;
+                previousHeight = height;
+                uv += float2(stepU, stepV);
+                depth -= depthStep;
+                height = heightMap.SampleGrad(samp3, uv, gradientX, gradientY).z;
+            }
         }
         float currentDelta = depth - height;
         float previousDelta = previousDepth - previousHeight;
@@ -224,6 +244,11 @@ Output main(Input input)
     float4 v662 = v661.Sample(samp3, float2(v601, v600));
     Texture2D<float4> v668 = ResourceDescriptorHeap[textureSlot(material01.x)];
     float4 v669 = v668.Sample(samp18, float2(v601, v600));
+#if LARP_MATERIAL_MAPS
+    // Issue the normal sample here with its original UV and full quad.
+    Texture2D<float4> v902 = ResourceDescriptorHeap[textureSlot(material56.y)];
+    float4 v903 = v902.Sample(samp11, float2(v601, v600));
+#endif
     float v674 = 1.0f - v638.w;
     float v677 = v627.x * v674;
     float v679 = mad(-v674, v627.x, 1.0f);
@@ -276,6 +301,15 @@ Output main(Input input)
         v858 = (v850 * mad(detail.x, 2.0f, -1.0f));
         v859 = (mad((-0.5f + detail.z), v723, 0.5f));
     }
+#if LARP_MATERIAL_MAPS
+    // Start the uniform instance read while shading the material.
+    float4 v1294 = cb129[12u + zero];
+    uint v1298 = (rawShifts & 3u) << 2u;
+    float v1314 = input.t3.x - v1294.x;
+    float v1315 = input.t3.y - v1294.y;
+    float v1318 = stream131.Load<float>((rawShifts >> 4u) & 12u);
+    float4 v1332 = cb128[3u + zero];
+#endif
     float4 v861 = cb128[11u + zero];
     float4 v863 = cb128[19u + zero];
     float v869 = v638.z + v638.z;
@@ -287,8 +321,10 @@ Output main(Input input)
     float v894 = saturate((0.5f - v677) * 2.0f);
     float v895 = mad(mad(saturate(v859), 2.0f, -1.0f), v863.x, 1.0f);
     bool v898 = (v861.w < 1.0f) || (v861.w > 1.0f);
+#if !LARP_MATERIAL_MAPS
     Texture2D<float4> v902 = ResourceDescriptorHeap[textureSlot(material56.y)];
     float4 v903 = v902.Sample(samp11, float2(v601, v600));
+#endif
     float4 v911 = cb128[20u + zero];
     float v915 = mad(v627.y, mad((v879 * v879), mad(v879, -2.0f, 3.0f), -v679), v679);
     bool v917 = 0.04045f < v873.x;
@@ -468,6 +504,79 @@ Output main(Input input)
     float v1290 = mad((v1271 - v1052), v1232, v1052);
     float v1291 = mad((v1270 - v1050), v1232, v1050);
     float v1292 = mad((v1269 - v1053), v1232, v1053);
+
+#if LARP_MATERIAL_MAPS
+    float v1338 = (1.0f - v1226) * v638.w;
+    float v1341 = mad(v1332.z, v1226, v1035);
+    float v1342 = mad(-v1332.w, v1226, 1.0f) * v1280;
+    float v1346 = mad(v1226, -v1228.x, v662.x);
+    float v1355;
+    if (v1282.w != 4785u) {
+        v1355 = 0.0f;
+    } else {
+        v1355 = (saturate(8.0f * (-0.125f + input.color0.y)));
+    }
+    bool v1360 = 4785u == v1282.w;
+    float v1362 = 1.0f - v953;
+    uint v1367 = (rawShifts & 3u) << 2u;
+    float4 v1377 = stream128.Load<float4>(764u + v1367);
+    float2 v1395 = stream128.Load<float2>(780u + v1367);
+    float v1414 = saturate(v1395.y * v1362);
+    uint v1405 = stream128.Load(504u + v1367);
+    float v1515 = 0.50392157f - (f16tof32(v1405 >> 16u));
+
+    // A nonzero instance flag selects zero for both terms.
+    // Only explicit LOD reads move inside. Material 4785 still needs
+    // its own data4 tap below, and the quad operations stay converged.
+    float v1516 = 0.0f, v1466 = 0.0f;
+    [branch]
+    if (!(abs(v1318) > 0.0f)) {
+        float v1300 = stream128.Load<float>(800u + v1298);
+        float4 v1303 = stream128.Load<float4>(384u + v1298);
+        float4 v1309 = stream128.Load<float4>(400u + v1298);
+        float4 v1327 = data6.SampleLevel(samp0, float2(mad(v1303.y, v1314, v1303.w), mad(v1303.z, v1315, v1309.x)), 0.0f);
+        float4 v1329 = data4.SampleLevel(samp2, float2((v1285.w * (v1300 * v1314)), (v1285.w * (v1300 * v1315))), 0.0f);
+        float v1347 = mad(v1309.w, mad(v1329.x, 2.0f, -1.0f), mad((v1309.z - v1309.y), v1327.x, v1309.y));
+        float v1359 = max(input.t1.z, v962);
+        float v1364 = saturate(20.0f * v1327.x);
+        float v1365 = max(0.0f, mad(v1355, 2.0f, -1.0f));
+        float4 v1369 = stream128.Load<float4>(536u + v1367);
+        uint v1373 = asuint(v1369.z);
+        uint v1375 = asuint(v1369.w);
+        precise float v1384 = 1.0f - v1369.y;
+        float v1385 = f16tof32(v1373);
+        precise float v1386 = 1.0f - v1377.y;
+        precise float v1387 = 1.0f - v1377.x;
+        float4 v1388 = data5.SampleLevel(samp2, float2(mad(v1369.x, v1314, 0.5f), mad(v1369.x, v1315, 0.5f)), 0.0f);
+        precise float v1391 = 1.0f / v1384;
+        uint v1392 = asuint(v1391);
+        float v1398 = f16tof32(v1373 >> 16u);
+        float v1400 = stream128.Load<float>(232u + v1367);
+        precise float v1402 = 1.0f / v1386;
+        uint v1403 = asuint(v1402);
+        float v1407 = v1359 - v1377.y;
+        uint v1408 = v1375 >> 16u;
+        uint v1411 = isinf(v1391) ? (0x7fffffffu & v1392) : v1392;
+        float v1419 = saturate(1.5384616f * (input.t1.z - v1400));
+        float v1423 = (v1407 == 0.0f) ? 0.0f : ((asfloat(isinf(v1402) ? (0x7fffffffu & v1403) : v1403)) * v1407);
+        float v1424 = saturate(v1423);
+        precise float v1429 = 1.0f / v1387;
+        uint v1430 = asuint(v1429);
+        float v1431 = v1359 - v1377.x;
+        float v1432 = f16tof32(v1375);
+        float v1433 = (max(min(v1388.y, v1385), (min(max(v1388.y, v1385), v1398)))) - v1369.y;
+        float v1438 = saturate((v1433 == 0.0f) ? 0.0f : (asfloat(v1411) * v1433));
+        float v1442 = sqrt(v1438);
+        float v1445 = v1438 * v1438;
+        float v1449 = max(min(v1388.x, v1432), (min(max(v1388.x, v1432), f16tof32(v1408))));
+        float v1454 = (v1431 == 0.0f) ? 0.0f : ((asfloat(isinf(v1429) ? (0x7fffffffu & v1430) : v1430)) * v1431);
+        v1516 = (v1419 * v1449) * v1515;
+        float v1465 = (mad(mad(-v1438, v1438, v1442), v1355, v1445)) * (saturate((mad(v1303.x, (v1365 * v1438), v1347)) * v1364));
+        v1466 = v1465 * (max(saturate(v1454), (v1414 * v1424)));
+    }
+    float v1464 = v1285.x * input.color0.y;
+#else
+    // Keep the original interleaving for a byte-exact rollback.
     float4 v1294 = cb129[12u + zero];
     uint v1298 = (rawShifts & 3u) << 2u;
     float v1300 = stream128.Load<float>(800u + v1298);
@@ -534,6 +643,8 @@ Output main(Input input)
     float v1464 = v1285.x * input.color0.y;
     float v1465 = (mad(mad(-v1438, v1438, v1442), v1355, v1445)) * (saturate((mad(v1303.x, (v1365 * v1438), v1347)) * v1364));
     float v1466 = v1465 * (max(saturate(v1454), (v1414 * v1424)));
+#endif
+
     float v1509, v1510;
     if (v1360) {
         float v1472 = v1285.x * (saturate(1.3333334f * (-0.25f + input.color0.y)));
@@ -557,9 +668,11 @@ Output main(Input input)
         v1509 = 1.0f;
         v1510 = v1464;
     }
+#if !LARP_MATERIAL_MAPS
     bool v1512 = abs(v1318) > 0.0f;
     float v1515 = 0.50392157f - (f16tof32(v1405 >> 16u));
     float v1516 = v1462 * v1515;
+#endif
     precise float v1517 = 1.0f - v1395.x;
     float v1518 = input.t1.z - v1395.x;
     precise float v1521 = 1.0f / v1517;
@@ -606,8 +719,13 @@ Output main(Input input)
     float v1617 = saturate(v1554.x * saturate(v1613));
     precise float v1623 = 1.0f / v1581;
     uint v1624 = asuint(v1623);
+#if LARP_MATERIAL_MAPS
+    float v1629 = max(v1466, (v1570 * (mad(mad(v1607, -v1515, v1617), v1617, v1615))));
+    float v1631 = max((saturate((max(v1516, v1615)) * v1509)), min(v1509, v1629));
+#else
     float v1629 = max((v1512 ? 0.0f : v1466), (v1570 * (mad(mad(v1607, -v1515, v1617), v1617, v1615))));
     float v1631 = max((saturate((max((v1512 ? 0.0f : v1516), v1615)) * v1509)), min(v1509, v1629));
+#endif
     float v1635 = max(saturate(v1631), (v1608 ? 0.0f : v1601));
     float v1645 = mad((-(saturate(mad(-10.0f, v1635, 1.0f)))), (max(v1551, (v1608 ? v1594 : 0.0f))), v1635);
     float v1646 = 1.0f - (sqrt(abs(v1545.z)));

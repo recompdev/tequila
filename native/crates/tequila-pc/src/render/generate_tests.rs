@@ -57,6 +57,23 @@ fn a_card_that_is_late_does_not_put_the_engine_s_own_behind_the_next_frame() {
     }
 }
 
+/// (That takes a second set of pictures: `State::overlaps` in `screen_generated.rs`.)
+#[test]
+fn a_card_that_is_late_keeps_the_steps_even_if_the_engine_s_own_may_wait() {
+    for each in 1..=3 {
+        let (mut pace, now) = steady(30);
+        pace.patient = true;
+        pace.plan(now, each, 7);
+        assert!(!pace.begins(6, now + ms(22)), "more than a step is no reason to begin without it");
+        assert!(pace.begins(7, now + ms(23)));
+        let step = ms(30) / (each + 1);
+        (1..=each).for_each(|k| assert_eq!(pace.due(now + ms(23) + step * k).is_some_and(|one| one == One::Real), k == each));
+        // A card that never says so holds nothing up for longer than a frame.
+        pace.plan(now, each, 8);
+        assert!(pace.begins(7, now + ms(31)));
+    }
+}
+
 #[test]
 fn a_count_that_is_not_the_one_asked_for_is_told() {
     // From players' logs: an RTX 3060 at 3x, an RTX 5060 at 3x, an RTX 4060 whose unlocker was set to 6x.
@@ -228,6 +245,33 @@ fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
 
 const SAID: Said =
     Said { render: [64, 32], vectors_size: [64, 32], vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: false, planes: [900.0, 0.2], fov: 1.0, inverted: true, vectors_jittered: false };
+
+#[test]
+fn ring_fills_four_slots_before_reusing_and_retires_on_shape_change() {
+    let mut ring: Ring<4, (u32, u32)> = Ring::new();
+    let shape_a = 10u32;
+    let shape_b = 20u32;
+    // Cold fill allocates 4 distinct slots without retiring earlier matching entries.
+    for id in 0..4u32 {
+        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0);
+        assert_eq!((idx, existing, retired.is_empty()), (id as usize, None, true));
+        ring.slots[idx] = Some((shape_a, id));
+    }
+    // Next rotation reuses slot 0, then 1, with no retirements.
+    for expected in [0u32, 1] {
+        let (idx, existing, retired) = ring.take_slot(&shape_a, |item| &item.0);
+        assert_eq!((idx, existing, retired.is_empty()), (expected as usize, Some((shape_a, expected)), true));
+        ring.slots[idx] = Some((shape_a, expected));
+    }
+    // Shape change retires all 4 populated slots at once.
+    let (idx, existing, retired) = ring.take_slot(&shape_b, |item| &item.0);
+    assert_eq!((idx, existing, retired.len()), (2, None, 4));
+    ring.slots[idx] = Some((shape_b, 99));
+    // Drain returns remaining entries and resets the cursor.
+    let drained = ring.drain();
+    assert_eq!(drained, vec![(shape_b, 99)]);
+    assert_eq!(ring.next, 0);
+}
 
 #[test]
 fn changing_mip_count_replaces_the_copy_even_when_the_extent_matches() {

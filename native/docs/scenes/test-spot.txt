@@ -8,7 +8,7 @@
 #                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
 #                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
 #   clock H:MM                  the world clock
-#   weather NAME                a weather by the title's name, like am_sunny
+#   weather NAME|0xHASH         a weather by the title's name, like am_sunny, or by its hash
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
 #   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log
@@ -21,6 +21,8 @@
 #   set KEY VALUE               one of the settings of settings.ini gets another value while the title runs; the file stays as it is
 #   empty [on|off]              no pedestrians or traffic: those within 300 m go, and no new ones come. Only at a scene's beginning: later, beside
 #                               another script of the title's, it has crashed the title once
+# A `view:` line of the log (where the picture was taken from; LARP_VIEW_LOG=0 leaves it out) can be pasted as it is, from
+# `view:` on: its steps stand between `|`. Add a `wait` after it, else the scene ends and hands the camera back at once.
 # Whoever sits there can take over at any time: pads, keys and the mouse always reach the title. From the first touch to
 # ten seconds after the last one the scene's camera, stopped time and hidden player are let go, and the title does not end
 # before a minute without a touch. The log says so: a picture from then shows their view. The title's idle camera is sent away.

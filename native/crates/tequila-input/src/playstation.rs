@@ -469,7 +469,22 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     // SAFETY: the slot is in the mapped image's read-only data; the original is known before it is replaced.
     let placed = unsafe { larp_loader::patch(base + APPLY_SLOT_RVA, &original.to_le_bytes(), &ours.to_le_bytes()) };
     if let Err(error) = placed {
-        tracing::warn!(%error, "adaptive triggers: none, the pad apply slot is not as expected");
+        let slot = base + APPLY_SLOT_RVA;
+        let actual = if APPLY_SLOT_RVA + 8 <= size {
+            // SAFETY: inside the mapped image bounds checked above.
+            let raw = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+            format!("{raw:#x}")
+        } else {
+            "out-of-bounds".to_owned()
+        };
+        tracing::warn!(
+            %error,
+            slot = format_args!("{slot:#x}"),
+            expected = format_args!("{original:#x}"),
+            actual = %actual,
+            base = format_args!("{base:#x}"),
+            "adaptive triggers: none, the pad apply slot is not as expected"
+        );
         return;
     }
     if !hooks_enabled() {
@@ -661,7 +676,7 @@ const BUTTONS: [(usize, u8, u32); 11] = [
     (0, 0x80, Y), // triangle
     (1, 0x01, LEFT_SHOULDER),
     (1, 0x02, RIGHT_SHOULDER),
-    (1, 0x10, CREATE), // create: not the game's View (`crate::hotkeys`)
+    (1, 0x10, CREATE), // create: the game's View only when pressed alone (`crate::create_tap`)
     (1, 0x20, MENU), // options
     (1, 0x40, LEFT_STICK),
     (1, 0x80, RIGHT_STICK),
@@ -793,7 +808,7 @@ fn dongle_empty(report: &[u8]) -> bool {
 }
 
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(super) fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
     for byte in parts.iter().flat_map(|p| p.iter()) {
         crc ^= u32::from(*byte);
@@ -1129,7 +1144,7 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
     report.get(at).is_some_and(|status| status & 0x01 != 0)
 }
 
-pub(super) use host::{BluetoothHaptics, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{BluetoothHaptics, Ds4Stream, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1286,6 +1301,8 @@ mod host {
         /// Whether this pad is a Bluetooth DualSense with an output report
         /// (eligible for `0x32` Bluetooth haptics / `0x35` speaker streaming).
         bluetooth_dualsense: bool,
+        /// Whether this pad can be sent the sound stream of [`crate::ds4_audio`].
+        ds4_stream: bool,
         /// Latest headphone-jack detect bit read from the pad's input report.
         headphones: Arc<AtomicBool>,
     }
@@ -1483,6 +1500,7 @@ mod host {
             releasing: false,
             wired_dualsense: wired,
             bluetooth_dualsense: bluetooth,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         });
         let any_ds = pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense);
@@ -1503,6 +1521,7 @@ mod host {
             releasing,
             wired_dualsense: false,
             bluetooth_dualsense: false,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         });
         CONNECTED_NOW.store(true, Ordering::Release);
@@ -1527,6 +1546,7 @@ mod host {
             releasing: false,
             wired_dualsense: false,
             bluetooth_dualsense: false,
+            ds4_stream: false,
             headphones: Arc::new(AtomicBool::new(false)),
         };
         let t0 = Instant::now();
@@ -1950,6 +1970,76 @@ mod host {
         }
     }
 
+    /// Connection id of the DualShock 4 whose audio a [`Ds4Stream`] wants on, or `u64::MAX`.
+    static DS4_STREAM_PAD: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// Whether that pad's reader has told it so.
+    static DS4_ARMED: AtomicBool = AtomicBool::new(false);
+
+    /// A Bluetooth DualShock 4's own write handle for the sound stream. While
+    /// this lives the pad's reader keeps the pad's audio on.
+    pub(in super::super) struct Ds4Stream {
+        id: u64,
+        handle: HANDLE,
+        event: HANDLE,
+        length: usize,
+    }
+
+    impl Ds4Stream {
+        /// The first open DualShock 4 that takes the stream, but not `except`.
+        pub(in super::super) fn open(except: Option<u64>) -> Option<Self> {
+            if RELEASING.load(Ordering::Acquire) {
+                return None;
+            }
+            let (id, path) = lock()
+                .iter()
+                .find(|pad| pad.ds4_stream && !pad.releasing && Some(pad.id) != except)
+                .map(|pad| (pad.id, pad.path.clone()))?;
+            let (handle, reports, _, _) = open(&path)?;
+            // SAFETY: unnamed manual-reset event; no security attributes.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                // SAFETY: opened above; not handed out.
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            DS4_ARMED.store(false, Ordering::Release);
+            DS4_STREAM_PAD.store(id, Ordering::Release);
+            Some(Self { id, handle, event, length: reports.output })
+        }
+
+        pub(in super::super) fn id(&self) -> u64 {
+            self.id
+        }
+
+        pub(in super::super) fn length(&self) -> usize {
+            self.length
+        }
+
+        pub(in super::super) fn armed(&self) -> bool {
+            DS4_ARMED.load(Ordering::Acquire)
+        }
+
+        pub(in super::super) fn send(&self, report: &[u8]) -> bool {
+            write(self.handle, self.event, report)
+        }
+
+        pub(in super::super) fn connected(&self) -> bool {
+            !RELEASING.load(Ordering::Acquire)
+                && lock().iter().any(|pad| pad.id == self.id && !pad.releasing)
+        }
+    }
+
+    impl Drop for Ds4Stream {
+        fn drop(&mut self) {
+            DS4_STREAM_PAD.store(u64::MAX, Ordering::Release);
+            // SAFETY: owned exclusively by this struct.
+            unsafe {
+                CloseHandle(self.event);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
         if RELEASING.load(Ordering::Acquire) {
@@ -2032,6 +2122,12 @@ mod host {
                             bluetooth_dualsense: pad == Sony::DualSense
                                 && bluetooth
                                 && reports.output > 0,
+                            ds4_stream: crate::ds4_audio::takes_stream(
+                                pad == Sony::DualShock4,
+                                dongle,
+                                bluetooth,
+                                reports.output,
+                            ),
                             headphones: Arc::new(AtomicBool::new(false)),
                         });
                         id
@@ -2149,6 +2245,7 @@ mod host {
             .unwrap_or_default();
         let mut headphones = false;
         let is_dualsense = kind == Sony::DualSense;
+        let mut ds4_audio = crate::ds4_audio::Arming::default();
         let mut write_failed = false;
         // A report that did not go out: all of it is said again, after a pause.
         let (mut again, mut not_before, mut pause) = (false, Instant::now(), AGAIN);
@@ -2203,7 +2300,15 @@ mod host {
             let mut failed = sending == Sending::Failed;
             if on_its_way && sending == Sending::Free {
                 (on_its_way, pause) = (false, AGAIN);
+                ds4_audio.arrived();
             }
+            // Only the stream's own pad, and only while there is a stream.
+            let wanted_audio = if !is_dualsense && DS4_STREAM_PAD.load(Ordering::Acquire) == id {
+                DS4_ARMED.store(ds4_audio.armed(), Ordering::Release);
+                crate::ds4_audio::route()
+            } else {
+                None
+            };
             // While one is on its way the newest is kept for the report after
             // it: this runs again at the pad's next input report.
             if !failed
@@ -2212,6 +2317,7 @@ mod host {
                 || need_lightbar
                 || need_path
                 || need_mode
+                || ds4_audio.due(wanted_audio)
                 || again)
                 && Instant::now() >= not_before
                 && sending != Sending::Busy
@@ -2247,6 +2353,7 @@ mod host {
                         }
                     );
                 }
+                ds4_audio.add(&mut report, wanted_audio);
                 on_its_way = output.start(report);
                 failed = !on_its_way;
             }
@@ -2255,6 +2362,7 @@ mod host {
                 pause = (pause * 2).min(Duration::from_secs(1));
                 sent_triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
                 sent_path = None;
+                ds4_audio.failed();
                 (sent_lightbar, light_again) = (told_lightbar, true);
             }
             if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
@@ -2390,6 +2498,9 @@ mod host {
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
                 if is_dualsense {
                     with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+                }
+                if ds4_audio.on() {
+                    ds4_audio.add(&mut report, None);
                 }
                 let _ = write(handle, wrote, &report);
             }

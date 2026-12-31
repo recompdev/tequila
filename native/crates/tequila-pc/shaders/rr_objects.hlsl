@@ -113,8 +113,9 @@ void ask(uint3 id : SV_DispatchThreadID) {
             uint entry = pairs.Load(HEADS + 4 * blas_bucket(blas));
             for (uint step = 0; step < 512 && entry != 0 && entry <= last; ++step) {
                 uint other = entry - 1;
-                if (other < first || other >= end) consider(blas, place, name, other, s);
+                // Ahead of its instance, for both reads to be under way together. Nothing here writes the links.
                 entry = pairs.Load(NEXT + 4 * other);
+                if (other < first || other >= end) consider(blas, place, name, other, s);
             }
         }
     }

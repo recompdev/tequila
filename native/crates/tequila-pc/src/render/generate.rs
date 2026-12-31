@@ -158,6 +158,17 @@ pub(super) fn unlocked() -> bool {
     count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), super::streamline::most(BY_ITSELF.load(Relaxed)))
 }
 
+/// How many pictures to a frame the driver offers for the card by itself.
+pub(super) fn by_itself() -> u32 {
+    BY_ITSELF.load(Relaxed)
+}
+
+/// DLSS's pictures are asked for, and the player's library makes them with Intel's XeSS instead.
+pub(super) fn by_xemfg() -> bool {
+    let (count, who) = asked();
+    count > 0 && who == Generator::Dlss && super::unlock::xemfg_makes()
+}
+
 /// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
 pub(super) fn offered_by_amd(versions: Result<String, String>) {
     if FSR.offered.get().is_some() {
@@ -448,7 +459,48 @@ pub(super) struct Inputs {
     pub(super) consumed: super::warp::ConsumedInput,
 }
 
-static COPIES: Mutex<Option<Arc<Copies>>> = Mutex::new(None);
+/// Rotating `(depth, vectors)` copy slots, matching `streamline.rs`'s `KEPT = 4`
+/// so in-flight frames never overwrite depth or motion vectors while frame generation
+/// reads an earlier frame's tagged resources.
+const COPIES_RING: usize = 4;
+
+struct Ring<const N: usize, T> {
+    slots: [Option<T>; N],
+    next: usize,
+}
+
+impl<const N: usize, T: Clone> Ring<N, T> {
+    const fn new() -> Self {
+        Self { slots: [const { None }; N], next: 0 }
+    }
+
+    fn take_slot<K: PartialEq>(&mut self, of: &K, key: impl Fn(&T) -> &K) -> (usize, Option<T>, Vec<T>) {
+        let idx = self.next % N;
+        self.next = self.next.wrapping_add(1);
+        let prev = self.slots[idx].take();
+        if let Some(item) = prev.as_ref().filter(|item| key(item) == of) {
+            return (idx, Some(item.clone()), Vec::new());
+        }
+        // Only retire already-filled slots when the shape/format changes, never during cold fill.
+        let mut retired = Vec::new();
+        if prev.as_ref().is_some_and(|item| key(item) != of)
+            || self.slots.iter().any(|s| s.as_ref().is_some_and(|item| key(item) != of))
+        {
+            retired.extend(prev);
+            for s in &mut self.slots {
+                retired.extend(s.take());
+            }
+        }
+        (idx, None, retired)
+    }
+
+    fn drain(&mut self) -> Vec<T> {
+        self.next = 0;
+        self.slots.iter_mut().filter_map(Option::take).collect()
+    }
+}
+
+static COPIES: Mutex<Ring<COPIES_RING, Arc<Copies>>> = Mutex::new(Ring::new());
 /// Copies nobody makes any more, which lists on their way may still use.
 static LEFT: Mutex<Vec<(Instant, Arc<Copies>)>> = Mutex::new(Vec::new());
 
@@ -525,13 +577,23 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
     let of = Copies::are(depth, vectors)?;
-    let mut now = held(&COPIES);
-    if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
-        return Ok(copies.clone());
+    let (idx, existing, retired) = held(&COPIES).take_slot(&of, |c| &c.of);
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
+    }
+    if let Some(copies) = existing {
+        held(&COPIES).slots[idx] = Some(copies.clone());
+        return Ok(copies);
     }
     let made = Arc::new(Copies::new(device, of)?);
-    tracing::info!("copies of a frame's depth and movement: {of:?}");
-    held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
+    if idx == 0 {
+        tracing::info!("copies of a frame's depth and movement ({COPIES_RING}-slot ring): {of:?}");
+    }
+    let replaced = held(&COPIES).slots[idx].replace(made.clone());
+    if let Some(old) = replaced {
+        held(&LEFT).push((Instant::now(), old));
+    }
     Ok(made)
 }
 
@@ -710,8 +772,11 @@ pub(super) fn let_go() {
 
 /// Nobody wants the copies; who still does has them made anew.
 pub(super) fn copies_go() {
-    let last = held(&COPIES).take();
-    held(&LEFT).extend(last.map(|old| (Instant::now(), old)));
+    let retired = held(&COPIES).drain();
+    if !retired.is_empty() {
+        let now = Instant::now();
+        held(&LEFT).extend(retired.into_iter().map(|old| (now, old)));
+    }
 }
 
 // ---- When each is shown --------------------------------------------------------------------------------------------------------------------
@@ -773,6 +838,8 @@ pub(super) struct Pace {
     late: Duration,
     /// When the engine's own was last shown.
     shown: Option<Instant>,
+    /// The engine's own may still wait when its next frame is here: the first picture has all the time the card needs.
+    pub(super) patient: bool,
 }
 
 impl Pace {
@@ -831,14 +898,14 @@ impl Pace {
     /// first and come at once with it: 3x and 4x that look like 2x.
     pub(super) fn begins(&mut self, done: u64, now: Instant) -> bool {
         let Some((n, since)) = self.first else { return true };
-        // (The engine's own stays ahead of its next frame.)
+        // (The engine's own stays ahead of its next frame, unless that waits its turn.)
         let others = self.waiting.len() as u32;
         let step = self.every / (others + 1);
         let spare = (step / 4).min(Duration::from_millis(1));
-        let most = step.saturating_sub(spare);
+        let most = if self.patient { self.every } else { step.saturating_sub(spare) };
         let took = now.saturating_duration_since(since);
         // (All are handed over before that frame, however late the card is: with V-Sync the screen takes them one after the other.)
-        let last = self.every.saturating_sub(spare * (others + 1));
+        let last = if self.patient { self.every } else { self.every.saturating_sub(spare * (others + 1)) };
         if done < n && took < last {
             return false;
         }

@@ -990,6 +990,7 @@ export default {
   "Finish setup on the Play page first": "Сначала завершите настройку на вкладке «Играть»",
   "Fire / Attack": "Огонь / атака",
   "First-person FOV": "Угол обзора от первого лица",
+  "Third-person FOV": "Угол обзора от третьего лица",
   "Base horizontal field of view at 16:9. Zoom still works.": "Базовый угол обзора по горизонтали для 16:9. Приближение по-прежнему работает.",
   "First-person view": "Вид от первого лица",
   "First-time setup": "Первоначальная настройка",

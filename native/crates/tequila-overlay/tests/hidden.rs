@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tequila_overlay::overlay::{self, Band, Panel, Row, Span, Tone};
 
 fn panel() -> Panel {
-    Panel { columns: 12, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: "shown".into(), tone: Tone::Value }] }] }
+    Panel { columns: 12, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: "shown".into(), tone: Tone::Value }] }], tabs: Vec::new(), active_tab: 0 }
 }
 
 #[test]

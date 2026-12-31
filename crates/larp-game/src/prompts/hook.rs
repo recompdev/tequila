@@ -475,6 +475,7 @@ fn combined(
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
     driving: &OnceCell<Option<Vec<u8>>>,
+    flight: &OnceCell<Option<Vec<u8>>>,
     fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
@@ -492,10 +493,10 @@ fn combined(
             return base_movie;
         }
     }
-    // Prepare the five extra driving caps once, shared by the combined
+    // Prepare the extra driving and flight caps once, shared by the combined
     // movies. On a cache hit no font is opened and no movie is redrawn.
-    let driving = driving.get_or_init(|| {
-        let bound = super::DRIVING_KEYS.get()?;
+    let caps = |keys: &OnceLock<Vec<_>>| {
+        let bound = keys.get()?;
         if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
             return None;
         }
@@ -503,8 +504,10 @@ fn combined(
         super::draw_key_caps(original, &glyph, &|controls| {
             super::labels_for(Some(bound), controls)
         }).ok()
-    });
-    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
+    };
+    let driving = driving.get_or_init(|| caps(&super::DRIVING_KEYS));
+    let flight = flight.get_or_init(|| caps(&super::FLIGHT_KEYS));
+    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref(), flight.as_deref()) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -556,9 +559,9 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-            let driving = OnceCell::new();
+            let (driving, flight) = (OnceCell::new(), OnceCell::new());
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks, &driving, &fonts)));
+                served.push((base, combined(original, base, base_movie, &looks, &driving, &flight, &fonts)));
             }
         }
     }
@@ -704,8 +707,18 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
+    for (probe, keys) in [(super::STICK_PROBE, &super::STICK_KEYS), (super::FLIGHT_PROBE, &super::FLYING)] {
+        if name == probe {
+            let look = match pick() {
+                Some(Style::KeyCaps) if keys.load(Ordering::Relaxed) => super::STICK_LOOK,
+                other => look_index(other),
+            };
+            return Some(LOOK_MARKERS[look]);
+        }
+    }
     if let Some(number) = super::cap_number(name) {
         let marker = match pick() {
+            Some(Style::KeyCaps) if super::FLYING.load(Ordering::Relaxed) => super::FLIGHT_LOOK,
             Some(Style::KeyCaps) => super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number),
             controller => look_index(controller),
         };
@@ -779,7 +792,10 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::super::playstation::tests::title_like;
-    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
+    use super::super::{
+        FLIGHT_LOOK, FLIGHT_PROBE, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, STICK_PROBE, Style, cap_probe, icon_class,
+        show_flight_keys, show_stick_keys,
+    };
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
@@ -1040,6 +1056,25 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
+        // The right stick's icons have one look more, among key caps alone.
+        for (keys, caps) in [(false, 1), (true, 3), (false, 1)] {
+            show_stick_keys(keys);
+            for (style, marker) in [(None, 0), (Some(Style::KeyCaps), caps), (Some(Style::PlayStation), 2)] {
+                want(style);
+                assert_eq!(redirected(STICK_PROBE), Some(LOOK_MARKERS[marker]), "{style:?} {keys}");
+            }
+        }
+        // So have the left stick's and the buttons' for a pilot.
+        for (flying, stick, button) in [(false, 1, 1), (true, 3, FLIGHT_LOOK), (false, 1, 1)] {
+            show_flight_keys(flying);
+            for (style, stick, button) in [(None, 0, 0), (Some(Style::KeyCaps), stick, button), (Some(Style::PlayStation), 2, 2)] {
+                want(style);
+                assert_eq!(redirected(FLIGHT_PROBE), Some(LOOK_MARKERS[stick]), "{style:?} {flying}");
+                assert_eq!(redirected(&cap_probe(37).unwrap()), Some(LOOK_MARKERS[button]), "{style:?} {flying}");
+                assert_eq!(redirected(STICK_PROBE), redirected(LOOK_PROBE), "{style:?} {flying}");
+            }
+        }
+        want(None);
         // Other classes, and icons no copy exports, are looked up as asked.
         assert_eq!(redirected(b"platform_xbsx.input_icons.Main"), None);
         assert_eq!(redirected(b"rockstar.input_icons.InputIconV2"), None);

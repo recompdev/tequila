@@ -325,6 +325,41 @@ pub(crate) fn constants() -> [u32; LAYER_CONSTANTS_DWORDS as usize] {
     values
 }
 
+/// The two TonemapOnly 64^3 compute programs. These use the mqhaji
+/// RenoDX.4 layout, independent of the legacy replacement / UI layout.
+pub(crate) fn lut_builder(hash: &str) -> bool {
+    matches!(hash, "9cf35ba02ea589f6" | "56a4ccd7485ca6c1")
+}
+
+static LUT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn lut_active() -> bool {
+    LUT_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn lut_bound(active: bool, hash: &str, words: &[u32; 36]) {
+    if LUT_ACTIVE.swap(active, std::sync::atomic::Ordering::AcqRel) != active {
+        tracing::info!(hash, active, mapper = f32::from_bits(words[0]), peak = f32::from_bits(words[1]), white = f32::from_bits(words[2]),
+            "RenoDX.4: TonemapOnly 64^3 LUT bound; presentation grade bypassed while active");
+    }
+}
+
+pub(crate) fn joined(hash: &str) -> bool {
+    u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::hdr_join::needs_layer_constants)
+}
+
+pub(crate) fn layer_words(reno4: bool) -> [u32; 36] {
+    if reno4 {
+        let active = crate::hdr::is_renodx() && crate::hdr::title_display_info().is_some();
+        let mut words = crate::reno4::constants(active, peak_in_use(), crate::hdr::lut_white(), crate::hdr::ui_nits());
+        words[3] = larp_shader::emit::heap_view_slot();
+        return words;
+    }
+    let mut words = [0; 36];
+    words[..32].copy_from_slice(&constants());
+    words
+}
+
 /// Changes one setting (the F10 menu); taken at the next draw.
 pub fn set(field: Field, value: f32) {
     start();

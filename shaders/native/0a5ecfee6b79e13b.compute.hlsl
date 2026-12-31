@@ -1000,6 +1000,9 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
         uint v1577 = v1440;
         uint v1578 = v1441;
         uint v1579 = v1442;
+        // The depth interval is shared by every plane of every light.
+        precise float invDepthSpan = 1.0f / (v1506.w - v1506.z);
+        precise float shadowSlope = abs(constants2[26u].y);
         [loop] while (true) {
             uint v1580 = (v1563 + 1u);
             uint v1581 = select(inBounds, group.x, v1565);
@@ -1069,6 +1072,9 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                         float3 v1637 = records1.Load<float3>(min((v1633 + v1634), 0x7fffffc0u));
                         uint v1641 = (v1633 + 16u);
                         uint3 v1644 = records1.Load3(min((v1641 + v1634), 0x7fffffc0u));
+                        // The base is 512-byte aligned with at most 12 bytes of bias.
+                        // The +24 scalar read aliases the +16 word when both clamp.
+                        uint lightFlags = v1633 < 0x7fffffc0u ? v1644.z : v1644.x;
                         precise float v1648 = f16tof32((v1644.y >> 16u));
                         precise float v1650 = (v1637.y - v605);
                         precise float v1652 = (v1637.x - v595);
@@ -1141,8 +1147,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                             }
                             v1768 = v1763;
                         }
-                        uint v1776 = records1.Load(min(((v1633 + 24u) + v1634), 0x7fffffc0u));
-                        uint v1781 = select(and(inBounds, (((v1776 >> 27u) & 1u) == 1u)), asuint((1.0f - asfloat(v1768))), v1768);
+                        uint v1781 = select(and(inBounds, (((lightFlags >> 27u) & 1u) == 1u)), asuint((1.0f - asfloat(v1768))), v1768);
                         uint2 v1785 = records1.Load2(min(((v1633 + 136u) + v1634), 0x7fffffc0u));
                         precise float v1788 = asfloat(v1781);
                         bool v1795 = or((((v1785.y >> 2u) & 1u) == 0u), or((1.0f <= v1788), (and((v1667 > 0x00ffffffu), inBounds) != true)));
@@ -1156,14 +1161,12 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                             uint v1879;
                             [loop] while (true) {
                                 float4 v1806 = records1.Load<float4>((min((v1633 + ((v1798 << 5u) + 144u)), (0x7fffffc0u - v1634)) + v1634));
-                                float3 v1813 = records1.Load<float3>(min((v1633 + v1634), 0x7fffffc0u));
-                                precise float v1817 = (-v1813.y);
+                                precise float v1817 = (-v1637.y);
                                 precise float v1822 = guardedProduct(v1817, v1806.y);
-                                bool v1828 = (0.0f <= (v1806.w + mad((-v1813.z), v1806.z, mad((-v1813.x), v1806.x, v1822))));
+                                bool v1828 = (0.0f <= (v1806.w + mad((-v1637.z), v1806.z, mad((-v1637.x), v1806.x, v1822))));
                                 if (and(v1828, ((v232.z & 8u) != 0u))) {
                                     v1879 = v1799;
                                 } else {
-                                    precise float v1834 = (1.0f / (v1506.w - v1506.z));
                                     precise float v1836 = rsqrt(mad(v1806.z, v1806.z, mad(v1806.x, v1806.x, (v1806.y * v1806.y))));
                                     precise float v1840 = guardedProduct(v1806.y, v1836);
                                     precise float v1844 = guardedProduct(v1806.x, v1836);
@@ -1171,7 +1174,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                     precise float v1849 = asfloat(v1522);
                                     precise float v1854 = guardedProduct(v1840, v1849);
                                     precise float v1862 = (mad((-v1848), asfloat(v1524), mad((-v1844), asfloat(v1526), (-v1854))) - v1506.z);
-                                    precise float v1867 = guardedProduct(v1862, v1834);
+                                    precise float v1867 = guardedProduct(v1862, invDepthSpan);
                                     precise float v1868 = saturate(v1867);
                                     precise float v1869 = (v1868 * v1868);
                                     precise float v1874 = select((v1869 == 0.0f), 0.0f, (v1869 * asfloat(v1799)));
@@ -1192,7 +1195,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                         precise float v1891 = asfloat(v1613);
                         precise float v1892 = f16tof32(v1667);
                         uint v1893 = asuint(v1890);
-                        uint v1894 = (v1776 >> 30u);
+                        uint v1894 = (lightFlags >> 30u);
                         precise float v1896 = f16tof32((v1785.x >> 16u));
                         bool v1898 = (v1894 != 1u);
                         uint v2133, v2134;
@@ -1345,8 +1348,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                         uint v8875, v8876, v8877, v8878, v8879, v8880;
                         uint v8881, v8882, v8883;
                         if (and(or(v2183, v2182), and(v2177, inBounds))) {
-                            uint v2193 = records1.Load(min((v1641 + v1634), 0x7fffffc0u));
-                            uint v2195 = ((v2193 >> 9u) & 511u);
+                            uint v2195 = ((v1644.x >> 9u) & 511u);
                             bool v2196 = (511u == v2195);
                             uint v2212;
                             if (or(v2196, v1898)) {
@@ -1389,10 +1391,9 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                     uint4 v2221 = constants0[9u];
                                     uint v2238, v2239, v2240;
                                     if (v2221.x == v2195) {
-                                        uint4 v2234 = constants0[9u];
                                         v2238 = 1u;
-                                        v2239 = v2234.z;
-                                        v2240 = v2234.y;
+                                        v2239 = v2221.z;
+                                        v2240 = v2221.y;
                                     } else {
                                         uint4 v2225 = constants0[10u];
                                         bool v2229 = (v2195 == v2225.x);
@@ -1408,7 +1409,6 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                     bool v2248 = (2u == (6u & v480));
                                     bool v2249 = (1u == (1u & v2160));
                                     bool v2250 = (1u == (1u & v2158));
-                                    float4 v2252 = constants2[26u];
                                     uint v5275, v5277;
                                     precise float v5276;
                                     if (v2238 != 0u) {
@@ -1503,16 +1503,15 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                     precise float v2551;
                                                     if (v2500) {
                                                         precise float v2505 = rsqrt(mad(v2448, v2448, mad(v2480, v2480, (v2450 * v2450))));
-                                                        precise float v2508 = params1.Load<float>((308u + (dispatchWords.w & 12u)));
                                                         precise float v2514 = guardedProduct(v2450, v2505);
                                                         precise float v2518 = guardedProduct(v2480, v2505);
                                                         precise float v2522 = guardedProduct(v2448, v2505);
                                                         precise float v2523 = asfloat(v1522);
                                                         precise float v2528 = guardedProduct(v2523, v2514);
                                                         precise float v2535 = mad((-asfloat(v1524)), v2522, mad(asfloat(v1526), (-v2518), (-v2528)));
-                                                        precise float v2537 = (v2508 * -0.5f);
+                                                        precise float v2537 = (v320 * -0.5f);
                                                         precise float v2542 = guardedProduct(v2535, v1423);
-                                                        precise float v2548 = (abs(max(min(v2542, v2537), min(max(v2542, v2537), (v2508 * 0.5f)))) * v2497);
+                                                        precise float v2548 = (abs(max(min(v2542, v2537), min(max(v2542, v2537), (v320 * 0.5f)))) * v2497);
                                                         precise float v2549 = select(v2498, 0.0f, v2548);
                                                         v2551 = v2549;
                                                     } else {
@@ -1631,7 +1630,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                             precise float v5078 = guardedProduct(v5069, v4941);
                                                             float4 v5079 = imageView(min((v4830 & 0x07ffffffu), 0x0009423eu)).SampleLevel(filter2, float2(mad(v4931, (-v5066), v4854), mad(0.621386707f, v5043, v4855)), 0.0f);
                                                             float4 v5082 = imageView(min((v4830 & 0x07ffffffu), 0x0009423eu)).SampleLevel(filter2, float2(mad(v4931, v5078, v4854), mad(0.798136711f, v5052, v4855)), 0.0f);
-                                                            precise float v5087 = min(0.0199999996f, mad(abs(v2252.y), asfloat(v2562), v4814));
+                                                            precise float v5087 = min(0.0199999996f, mad(shadowSlope, asfloat(v2562), v4814));
                                                             precise float v5092 = guardedProduct(v5087, v2486);
                                                             precise float v5093 = mad(v4931, v4814, v5092);
                                                             bool v5101 = (mad(-0.03515625f, v5093, v4853) > v4986.x);
@@ -1999,7 +1998,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                             precise float v3039 = f16tof32((v2474.x >> 16u));
                                                             bool v3044 = ((v2675 & 2u) == 0u);
                                                             precise float v3045 = f16tof32(v2474.x);
-                                                            precise float v3047 = min(0.0199999996f, mad(abs(v2252.y), asfloat(v2562), v2642));
+                                                            precise float v3047 = min(0.0199999996f, mad(shadowSlope, asfloat(v2562), v2642));
                                                             precise float v3050 = f16tof32(v2474.y);
                                                             precise float v3056 = guardedProduct(v3047, v2486);
                                                             precise float v3057 = rsqrt(mad(v3050, v3050, mad(v3045, v3045, (v3039 * v3039))));
@@ -2025,13 +2024,12 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                                     float2 v3887 = records0.Load<float2>((min((v2406 + 24u), v3878) + v3877));
                                                                     float2 v3893 = records0.Load<float2>((min((v2406 + 32u), v3878) + v3877));
                                                                     float2 v3899 = records0.Load<float2>((min((v2406 + 40u), v3878) + v3877));
-                                                                    precise float v3904 = records0.Load<float>((min((v2406 + 48u), v3878) + v3877));
                                                                     precise float v3910 = guardedProduct(v3893.x, v3059);
                                                                     precise float v3914 = guardedProduct(v3881.y, v3059);
                                                                     precise float v3918 = guardedProduct(v3899.y, v3059);
                                                                     precise float v3922 = mad(v3893.y, v3060, mad(v3887.y, v3058, v3910));
                                                                     precise float v3923 = mad(v3887.x, v3060, mad(v3881.x, v3058, v3914));
-                                                                    precise float v3924 = mad(v3904, v3060, mad(v3899.x, v3058, v3918));
+                                                                    precise float v3924 = mad(v2273, v3060, mad(v3899.x, v3058, v3918));
                                                                     precise float v3929 = guardedProduct(v3922, v2780);
                                                                     precise float v3931 = asfloat(v2778);
                                                                     precise float v3933 = (-mad(v3924, v3931, mad(v3923, v2779, v3929)));
@@ -2489,13 +2487,12 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                                         float2 v3212 = records0.Load<float2>((min((v2406 + 24u), v3203) + v3202));
                                                                         float2 v3218 = records0.Load<float2>((min((v2406 + 32u), v3203) + v3202));
                                                                         float2 v3224 = records0.Load<float2>((min((v2406 + 40u), v3203) + v3202));
-                                                                        precise float v3229 = records0.Load<float>((min((v2406 + 48u), v3203) + v3202));
                                                                         precise float v3235 = guardedProduct(v3218.x, v3059);
                                                                         precise float v3239 = guardedProduct(v3206.y, v3059);
                                                                         precise float v3243 = guardedProduct(v3224.y, v3059);
                                                                         precise float v3247 = mad(v3218.y, v3060, mad(v3212.y, v3058, v3235));
                                                                         precise float v3248 = mad(v3212.x, v3060, mad(v3206.x, v3058, v3239));
-                                                                        precise float v3249 = mad(v3229, v3060, mad(v3224.x, v3058, v3243));
+                                                                        precise float v3249 = mad(v2273, v3060, mad(v3224.x, v3058, v3243));
                                                                         precise float v3254 = guardedProduct(v3247, v2780);
                                                                         precise float v3256 = asfloat(v2778);
                                                                         precise float v3258 = (-mad(v3249, v3256, mad(v3248, v2779, v3254)));
@@ -2971,15 +2968,14 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                         precise float v5431;
                                         if (v5385) {
                                             precise float v5390 = rsqrt(mad(v5375, v5375, mad(v5377, v5377, (v5376 * v5376))));
-                                            precise float v5392 = params1.Load<float>((308u + v5330));
                                             precise float v5398 = guardedProduct(v5376, v5390);
                                             precise float v5402 = guardedProduct(v5377, v5390);
                                             precise float v5406 = guardedProduct(v5375, v5390);
                                             precise float v5410 = guardedProduct(v5278, v5398);
                                             precise float v5415 = mad((-v5287), v5406, mad(v5285, (-v5402), (-v5410)));
-                                            precise float v5417 = (v5392 * -0.5f);
+                                            precise float v5417 = (v320 * -0.5f);
                                             precise float v5422 = guardedProduct(v5415, v1423);
-                                            precise float v5428 = (abs(max(min(v5422, v5417), min(max(v5422, v5417), (v5392 * 0.5f)))) * v5382);
+                                            precise float v5428 = (abs(max(min(v5422, v5417), min(max(v5422, v5417), (v320 * 0.5f)))) * v5382);
                                             precise float v5429 = select(v5383, 0.0f, v5428);
                                             v5431 = v5429;
                                         } else {
@@ -3115,7 +3111,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                 precise float v7998 = guardedProduct(v7989, v7862);
                                                 float4 v7999 = imageView(min(v7835, 0x0009423eu)).SampleLevel(filter2, float2(mad(v7852, (-v7986), v7776), mad(0.621386707f, v7963, v7775)), 0.0f);
                                                 float4 v8002 = imageView(min(v7835, 0x0009423eu)).SampleLevel(filter2, float2(mad(v7852, v7998, v7776), mad(0.798136711f, v7972, v7775)), 0.0f);
-                                                precise float v8007 = min(0.0199999996f, mad(abs(v2252.y), asfloat(v5443), v7725));
+                                                precise float v8007 = min(0.0199999996f, mad(shadowSlope, asfloat(v5443), v7725));
                                                 precise float v8012 = guardedProduct(v8007, v5368);
                                                 precise float v8013 = mad(v7852, v7725, v8012);
                                                 bool v8021 = (mad(-0.03515625f, v8013, v7778) > v7906.x);
@@ -3504,7 +3500,7 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                 v8175 = 0u;
                                             } else {
                                                 bool v5944 = ((v5578 & 2u) == 0u);
-                                                precise float v5946 = min(0.0199999996f, mad(abs(v2252.y), asfloat(v5443), v5473));
+                                                precise float v5946 = min(0.0199999996f, mad(shadowSlope, asfloat(v5443), v5473));
                                                 precise float v5952 = guardedProduct(v5946, v5368);
                                                 precise float v7421, v7422, v7431, v7439, v7441, v7442;
                                                 precise float v7456, v7459, v7464, v7469, v7475, v7479;
@@ -3519,20 +3515,14 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                     precise float v6763 = guardedProduct(v6754, v5437);
                                                     precise float v6846, v6847, v6848;
                                                     if (v6750) {
-                                                        uint v6769 = ((dispatchWords.w >> 28u) & 12u);
-                                                        uint v6770 = (0x7fffffc0u - v6769);
-                                                        float2 v6773 = records0.Load<float2>((min((v5284 + 16u), v6770) + v6769));
-                                                        float2 v6779 = records0.Load<float2>((min((v5284 + 24u), v6770) + v6769));
-                                                        float2 v6785 = records0.Load<float2>((min((v5284 + 32u), v6770) + v6769));
-                                                        float2 v6791 = records0.Load<float2>((min((v5284 + 40u), v6770) + v6769));
-                                                        precise float v6798 = guardedProduct(v6773.y, v5359);
-                                                        precise float v6802 = guardedProduct(v6785.x, v5359);
-                                                        precise float v6806 = guardedProduct(v6791.y, v5359);
-                                                        precise float v6810 = mad(v6779.x, v5360, mad(v6773.x, v5358, v6798));
-                                                        precise float v6811 = mad(v6785.y, v5360, mad(v6779.y, v5358, v6802));
+                                                        // Reuse the five projection loads from this same shadow record.
+                                                        precise float v6798 = guardedProduct(v5502.y, v5359);
+                                                        precise float v6802 = guardedProduct(v5514.x, v5359);
+                                                        precise float v6806 = guardedProduct(v5520.y, v5359);
+                                                        precise float v6810 = mad(v5508.x, v5360, mad(v5502.x, v5358, v6798));
+                                                        precise float v6811 = mad(v5514.y, v5360, mad(v5508.y, v5358, v6802));
                                                         precise float v6816 = guardedProduct(v6811, v5681);
-                                                        precise float v6820 = records0.Load<float>((min((v5284 + 48u), v6770) + v6769));
-                                                        precise float v6822 = mad(v6820, v5360, mad(v6791.x, v5358, v6806));
+                                                        precise float v6822 = mad(v5477.x, v5360, mad(v5520.x, v5358, v6806));
                                                         precise float v6824 = (-mad(v6822, v5679, mad(v6810, v5680, v6816)));
                                                         precise float v6825 = mad(v6824, v5681, v6811);
                                                         precise float v6826 = mad(v6824, v5680, v6810);
@@ -3987,20 +3977,14 @@ void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex)
                                                         precise float v6088 = guardedProduct(v6079, v5437);
                                                         precise float v6171, v6172, v6173;
                                                         if (v6075) {
-                                                            uint v6094 = ((dispatchWords.w >> 28u) & 12u);
-                                                            uint v6095 = (0x7fffffc0u - v6094);
-                                                            float2 v6098 = records0.Load<float2>((min((v5284 + 16u), v6095) + v6094));
-                                                            float2 v6104 = records0.Load<float2>((min((v5284 + 24u), v6095) + v6094));
-                                                            float2 v6110 = records0.Load<float2>((min((v5284 + 32u), v6095) + v6094));
-                                                            float2 v6116 = records0.Load<float2>((min((v5284 + 40u), v6095) + v6094));
-                                                            precise float v6123 = guardedProduct(v6098.y, v5359);
-                                                            precise float v6127 = guardedProduct(v6110.x, v5359);
-                                                            precise float v6131 = guardedProduct(v6116.y, v5359);
-                                                            precise float v6135 = mad(v6104.x, v5360, mad(v6098.x, v5358, v6123));
-                                                            precise float v6136 = mad(v6110.y, v5360, mad(v6104.y, v5358, v6127));
+                                                            // Both filters project with the same rows, including the clamped +48 word.
+                                                            precise float v6123 = guardedProduct(v5502.y, v5359);
+                                                            precise float v6127 = guardedProduct(v5514.x, v5359);
+                                                            precise float v6131 = guardedProduct(v5520.y, v5359);
+                                                            precise float v6135 = mad(v5508.x, v5360, mad(v5502.x, v5358, v6123));
+                                                            precise float v6136 = mad(v5514.y, v5360, mad(v5508.y, v5358, v6127));
                                                             precise float v6141 = guardedProduct(v6136, v5681);
-                                                            precise float v6145 = records0.Load<float>((min((v5284 + 48u), v6095) + v6094));
-                                                            precise float v6147 = mad(v6145, v5360, mad(v6116.x, v5358, v6131));
+                                                            precise float v6147 = mad(v5477.x, v5360, mad(v5520.x, v5358, v6131));
                                                             precise float v6149 = (-mad(v6147, v5679, mad(v6135, v5680, v6141)));
                                                             precise float v6150 = mad(v6149, v5681, v6136);
                                                             precise float v6151 = mad(v6149, v5680, v6135);

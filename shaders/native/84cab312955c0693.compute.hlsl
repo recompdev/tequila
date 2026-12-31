@@ -23,22 +23,9 @@ float4 weighted(float2 uv, float gain)
     return float4(product(w, rgb), w);
 }
 
-// Keep all eight planes contiguous in lane order. The two grids use the same
-// neighbour offsets for colour and weight. The centre stays in registers.
-groupshared float tile[8][256];
-
-void put(uint plane, uint i, float4 v)
-{
-    tile[plane][i] = v.r;
-    tile[plane + 1][i] = v.g;
-    tile[plane + 2][i] = v.b;
-    tile[plane + 3][i] = v.w;
-}
-
-float4 get(uint plane, uint i)
-{
-    return float4(tile[plane][i], tile[plane + 1][i], tile[plane + 2][i], tile[plane + 3][i]);
-}
+// Colour and weight of a sample lie side by side, so the driver can bring all four with one load.
+// The two grids use the same neighbour offsets. The centre stays in registers.
+groupshared float4 centres[256], corners[256];
 
 float4 box(float4 first, float4 centre, float4 third, float4 last)
 {
@@ -75,18 +62,24 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint i : SV_Gr
     float gain = exposure.Load<float>((ud[1].z & 3u) << 2);
     float4 a = weighted(uv, gain);
     float4 b = weighted(corner, gain);
-    put(0, i, a);
-    put(4, i, b);
+    // The tint is worked out before the neighbours are read, not while their colours
+    // are held. On an RTX 4080 that gains about as much again as the layout above.
+    float3 y = gradient(uv.y, ramp.Load(int3(2, 0, 0)).rgb, float3(k[5].zw, k[6].x),
+                        k[2].xyz, k[3].xyz, k[4].xyz, float4(k[5].y, k[3].w, k[5].x, k[2].w), k[4].w, k[10].z);
+    float3 x = gradient(uv.x, ramp.Load(int3(3, 0, 0)).rgb, float3(k[9].w, k[10].xy),
+                        k[6].yzw, k[7].yzw, k[8].yzw, float4(k[9].z, k[8].x, k[9].y, k[7].x), k[9].x, k[10].w);
+    centres[i] = a;
+    corners[i] = b;
     GroupMemoryBarrierWithGroupSync();
     if (any(tid.xy - 1u >= 14u)) return;
 
-    float4 north = get(0, i - 16), west = get(0, i - 1);
-    float4 east = get(0, i + 1), south = get(0, i + 16);
-    float4 nw = box(get(0, i - 17), a, north, west);
-    float4 ne = box(north, a, get(0, i - 15), east);
-    float4 sw = box(west, a, get(0, i + 15), south);
-    float4 se = box(east, a, south, get(0, i + 17));
-    float4 inner = box(get(4, i + 16), b, get(4, i + 1), get(4, i + 17));
+    float4 north = centres[i - 16], west = centres[i - 1];
+    float4 east = centres[i + 1], south = centres[i + 16];
+    float4 nw = box(centres[i - 17], a, north, west);
+    float4 ne = box(north, a, centres[i - 15], east);
+    float4 sw = box(west, a, centres[i + 15], south);
+    float4 se = box(east, a, south, centres[i + 17]);
+    float4 inner = box(corners[i + 16], b, corners[i + 1], corners[i + 17]);
     float3 sum = product(nw.rgb, 1.0f / nw.w);
     sum = mad(ne.rgb, 1.0f / ne.w, sum);
     sum = mad(sw.rgb, 1.0f / sw.w, sum);
@@ -94,10 +87,5 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint i : SV_Gr
     float3 filtered = mad(0.125f, sum, mad(0.5f, product(inner.rgb, 1.0f / inner.w), -0.0f));
     float3 rgb = select(all(isfinite(filtered)), clamp(filtered, 0.0f, 65535.0f), 0.0f);
     rgb = select(rgb == 0.0f, 0.0f, k[0].rgb * rgb);
-
-    float3 y = gradient(uv.y, ramp.Load(int3(2, 0, 0)).rgb, float3(k[5].zw, k[6].x),
-                        k[2].xyz, k[3].xyz, k[4].xyz, float4(k[5].y, k[3].w, k[5].x, k[2].w), k[4].w, k[10].z);
-    float3 x = gradient(uv.x, ramp.Load(int3(3, 0, 0)).rgb, float3(k[9].w, k[10].xy),
-                        k[6].yzw, k[7].yzw, k[8].yzw, float4(k[9].z, k[8].x, k[9].y, k[7].x), k[9].x, k[10].w);
     outputImage[pixel] = float4(product(product(rgb, y), x), k[0].w);
 }

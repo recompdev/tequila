@@ -4,7 +4,7 @@
 
 use super::{
     Camera, Frame, KeyLight, LightingFrame, LiveExposure, MaterialFrame, PtWorkMode, TargetIds,
-    call, global, probe_resolve, read, runtime, scene_hook, sites::*,
+    call, global, lights, probe_resolve, read, runtime, scene_hook, sites::*,
 };
 use std::sync::{
     Mutex,
@@ -93,6 +93,7 @@ fn reset_state() {
     *views() = Default::default();
     GATES.iter().for_each(Gate::clear);
     probe_resolve::reset();
+    lights::reset();
 }
 
 // Native maps title TLS via the engine's thread_block. All subsequent reads

@@ -3,7 +3,18 @@ export type Values = Record<string, string>
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced' | 'debug'
+export type SettingsTab =
+  | 'graphics'
+  | 'upscaling'
+  | 'raytracing'
+  | 'hdrfx'
+  | 'world'
+  | 'interface'
+  | 'sound'
+  | 'keybinds'
+  | 'game'
+  | 'advanced'
+  | 'debug'
 /** An output of Windows': its name for it, and the one people see. */
 export interface AudioOutput {
   id: string
@@ -30,6 +41,8 @@ export interface LaunchOptions {
   engine: string
   console: string
   resolution: string
+  /** Target monitor index (`"default"` or `"1"`..=`"16"`, passed via `LARP_DISPLAY`). */
+  display: string
   skipIntro: boolean
   fastStartup: boolean
   streamBudget: number | null
@@ -39,16 +52,28 @@ export interface LaunchOptions {
   quadPrewarm: boolean
   rainBarriers: string | null
   amdFoliageFix: boolean
+  /** Native with DLSS or DLAA. On by default. */
+  fineHair: boolean
   rdna2ShadowFix: boolean
+  /** Native's early texture trimming. Off by default. */
+  memoryGovernor: boolean
+  fsrFgMotion: boolean
+  waterSparkles: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
   rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
+  /** Water in Ray Reconstruction's inputs. Off by default. */
+  rrWater: boolean
   /** What the DLSS INT8 package generates frames with: `dlss` or `xess`. */
   dlssInt8FgEngine: string
   rt: string
   rrForce: boolean
+  /** Stricter texture pacing in Native. Off is the usual pacing, not none. */
+  smoothTurns: boolean
+  /** Native: fill gaps at camera cuts with DLSS frame generation. */
+  fgFillGaps: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string
@@ -60,6 +85,10 @@ export interface LaunchOptions {
   trophyPlace: string
   trophyVolume: string
   keyboardMouse: boolean
+  /** A combination of controller buttons opens and closes the native menu. Off by default. */
+  padMenu: boolean
+  /** Such as `LB+RB`, or empty. */
+  padMenuChord: string
   ultrawide: boolean
   allowTearing: boolean
   vsync: boolean
@@ -69,6 +98,7 @@ export interface LaunchOptions {
   /** The Debug tab's text, one variable to a line. */
   debugVars: string
   rtFarObjects: boolean
+  consoleDetail: boolean
   sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -77,6 +107,7 @@ export interface LaunchOptions {
   xboxTriggers: boolean
   dsHaptics: boolean
   dsSpeaker: 'off' | 'police' | 'all'
+  dsPhoneCalls: boolean
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
@@ -86,11 +117,17 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** The MFG Unlocker generates with Intel XeSS ("XeMFG standalone"). */
   xemfgStandalone: boolean
+  /** The 3× or 4× of Frame Generation that XeMFG holds at 2×, for the time after it. Empty: none. */
+  fgBeforeXemfg: string
+  /** OptiScaler v10 + dlssg-to-xefg + Intel XeSS Multi-Frame Generation (2×–6×) for RTX 20/30. */
+  optiscalerXefg: boolean
+  /** Multiplier for OptiScaler + dlssg-to-xefg MFG (2..=6). */
+  optiscalerXefgMultiplier: number
   /** What DLSS Frame Generation is told of the camera: `real` or `projection`. */
   fgCamera: string
   /** The cap on all frames shown, generated ones too: `off`, `auto` (just below the screen's refresh) or a rate. */
   frameCap: string
-  /** Updates may also be the pre-release builds of Ememas07/tequila. On by default. */
+  /** Updates may also be the pre-release builds of Ememas07/tequila. Opt-in. */
   allowDevUpdates: boolean
 }
 
@@ -104,6 +141,7 @@ export interface DiscordRpcConfig {
   clientId: string
   configUrl?: string
   showActivity: boolean
+  showPlaytime?: boolean
 }
 
 export interface DiscordRpcStatus {
@@ -126,7 +164,9 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  language?: string
   discord?: DiscordRpcConfig
+  showPlaytime?: boolean
 }
 
 export interface Definition {
@@ -139,6 +179,15 @@ export interface Definition {
   launchOnly: boolean
 }
 
+export interface Playtime {
+  totalSeconds: number
+  sessions: number
+  lastPlayedAt: number | null
+  lastSessionSeconds: number
+  activeSessionSeconds: number | null
+  sessionStartedAtMs: number | null
+}
+
 export interface Bootstrap {
   appVersion: string
   config: Config
@@ -146,6 +195,31 @@ export interface Bootstrap {
   defaultLaunch: LaunchOptions
   definitions: Definition[]
   notice: string | null
+  playtime: Playtime
+  autoPlay?: boolean
+}
+
+export interface ReleaseEntry {
+  tag: string
+  version: string
+  name: string
+  publishedAt: string
+  prerelease: boolean
+  assetUrl: string
+  assetSize: number
+  checksumsUrl: string
+  source: string
+  isCurrent: boolean
+  isNewer: boolean
+  /** A release candidate, by its tag. */
+  candidate: boolean
+}
+
+export interface LaunchCommandPreview {
+  executable: string
+  args: string[]
+  env: [string, string][]
+  formatted: string
 }
 
 export interface UpdateInfo {
@@ -183,16 +257,27 @@ export interface SupportBundle {
   savedTo: string
 }
 
+export interface MonitorInfo {
+  index: number
+  name: string
+  width: number
+  height: number
+  primary: boolean
+}
+
 export interface Hardware {
   displayWidth: number | null
   displayHeight: number | null
+  monitors: MonitorInfo[]
   gpu: string | null
+  vendorId: number | null
   vramBytes: number | null
   vramBudgetBytes: number | null
   ramBytes: number | null
   logicalCores: number
   os: string
   developerModeTip: boolean
+  smtTip: { cores: number; logical: number } | null
   cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
   cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
   cpuProfiles: CpuProfile[]
@@ -323,6 +408,8 @@ export interface MfgStatus {
   path: string | null
   /** NVIDIA Streamline is there, without which a start does not use the file. */
   streamline: boolean
+  /** Intel's XeSS FG pair is installed and discoverable for XeMFG standalone. */
+  xessPair: boolean
 }
 
 export interface SetupCheck {

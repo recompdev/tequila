@@ -23,6 +23,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub mod lcp1;
 pub mod truekeys;
 
 pub const DISABLED_DIR: &str = "disabled";

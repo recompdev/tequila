@@ -41,15 +41,16 @@ const CONTROL_NEW: &str = r#"{"followGame":true,"mode":"follow","multiplier":2,"
 /// Whether a start is to have it: the option is on, and nothing else makes the pictures between two. DLSS INT8 does
 /// that itself (the two crash together), and with FSR's or XeSS's own frame generation there would be two at once.
 pub fn wanted(launch: &LaunchOptions, settings: &Values) -> bool {
-    let value = |key: &str| settings.get(key).map(String::as_str);
-    let generates = !matches!(value("frame_generation"), None | Some("off" | "default"));
-    let other = matches!(value("frame_generator"), Some("fsr" | "xess"));
-    launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
+    let value = |key: &str| settings.get(key).map(|v| v.trim().to_ascii_lowercase());
+    let generates = !matches!(value("frame_generation").as_deref(), None | Some("off" | "default"));
+    let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess"));
+    !launch.optiscaler_xefg && launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
 }
 
 /// How many times the frames the player asks for in Frame Generation, for a first start with it.
 pub fn multiplier(settings: &Values) -> Option<u32> {
-    let times = settings.get("frame_generation")?.strip_suffix('x')?.parse().ok()?;
+    let value = settings.get("frame_generation")?.trim().to_ascii_lowercase();
+    let times = value.strip_suffix('x')?.parse().ok()?;
     (2..=6).contains(&times).then_some(times)
 }
 
@@ -192,10 +193,14 @@ fn is_on(text: &str) -> bool {
     parsed(text).is_ok_and(|map| map.get(SWITCH).and_then(Value::as_u64) == Some(1))
 }
 
+fn ready(text: &str) -> bool {
+    parsed(text).is_ok_and(|map| map.get(SWITCH).and_then(Value::as_u64) == Some(1) && map.contains_key("multiplier"))
+}
+
 fn switch_on(dir: &Path, said: Option<OsString>, times: Option<u32>) -> Result<()> {
     let path = control(dir, said);
     let old = read(&path)?;
-    if old.as_deref().is_some_and(is_on) {
+    if old.as_deref().is_some_and(ready) {
         return Ok(());
     }
     let new = switched_on(old.as_deref().unwrap_or(CONTROL_NEW), times).with_context(|| format!("Changing {}", path.display()))?;
@@ -340,6 +345,23 @@ fn settle_follow(dir: &Path, said: Option<OsString>, times: Option<u32>) -> Resu
         put(&path, new.as_bytes())?;
     }
     Ok(())
+}
+
+/// Takes back only what Tequila marked for XeMFG, leaving DLSS metering, `followGame`, and player-owned files alone.
+/// Used when the unlocker is not loaded for a start (for example AMD/Intel without Streamline, or with the unlocker off).
+pub fn cleanup(dirs: &[PathBuf], unlocker: Option<&Path>) {
+    let said = || std::env::var_os("RTX_MFG_CONFIG_PATH");
+    let done = |what: Result<()>| {
+        if let Err(error) = what {
+            eprintln!("XeMFG standalone: {error:#}");
+        }
+    };
+    for dir in dirs {
+        done(switch_off(dir, said()));
+    }
+    if let Some(unlocker) = unlocker {
+        done(remove_pair(unlocker));
+    }
 }
 
 /// Before a start of the programs in `dirs` with `unlocker`: with the folder of Intel's files the option is on, without
@@ -712,7 +734,39 @@ mod tests {
         launch.dlss_int8 = "off".into();
         launch.use_mfg_unlocker = false;
         assert!(!wanted(&launch, &dlss));
+        launch.use_mfg_unlocker = true;
+        launch.optiscaler_xefg = true;
+        assert!(!wanted(&launch, &dlss), "OptiScaler XeFG suppresses MFG Unlocker XeMFG");
+        launch.optiscaler_xefg = false;
         assert_eq!((multiplier(&dlss), multiplier(&Values::new())), (Some(3), None));
         assert_eq!(multiplier(&values(&[("frame_generation", "off")])), None);
+        // Case-insensitive and trimmed values from settings.ini.
+        launch.use_mfg_unlocker = true;
+        assert!(!wanted(&launch, &values(&[("frame_generation", " 2X "), ("frame_generator", " FSR ")])));
+        assert!(!wanted(&launch, &values(&[("frame_generation", "3X"), ("frame_generator", "XeSS")])));
+        assert!(wanted(&launch, &values(&[("frame_generation", " OFF "), ("frame_generator", "FSR")])));
+        assert_eq!(multiplier(&values(&[("frame_generation", " 4X ")])), Some(4));
+    }
+
+    #[test]
+    fn cleanup_and_missing_multiplier_are_handled_safely() {
+        let place = Place::new();
+        // A manual file with `xemfgStandalone: 1` but no `multiplier` is ignored by MFG-Unlocker: fill defaults.
+        fs::create_dir_all(place.json().parent().unwrap()).unwrap();
+        fs::write(place.json(), r#"{"xemfgStandalone":1}"#).unwrap();
+        assert!(place.settle(true, Some(3)));
+        let map = parsed(&fs::read_to_string(place.json()).unwrap()).unwrap();
+        assert_eq!((&map["xemfgStandalone"], &map["multiplier"], &map["xemfgFrames"]), (&1.into(), &2.into(), &3.into()));
+        assert!(place.pair().join(PAIR_MARK).is_file());
+        // `cleanup` takes back marked XeMFG files without creating RTX40MFG-UI.ini.
+        cleanup(&[place.temp.path().to_owned()], Some(&place.unlocker));
+        assert!(!place.pair().exists());
+        assert!(!is_on(&fs::read_to_string(place.json()).unwrap()));
+        assert!(!place.json().with_file_name(CONTROL_MARK).exists());
+        assert!(!place.temp.path().join(UI).exists());
+        // Without a mark, `cleanup` leaves nothing changed.
+        let before = files(place.temp.path());
+        cleanup(&[place.temp.path().to_owned()], Some(&place.unlocker));
+        assert_eq!(files(place.temp.path()), before);
     }
 }

@@ -75,9 +75,14 @@ float3 storedLight(int3 at, float exposure);
 
 #include "612df2975f0911b8.lighting.hlsli"
 
+// The texel of storedLight(). Its read starts with those of the surface, so
+// nothing waits for it behind the lights.
+static float4 emissiveTexel;
+
 Surface fetchSurface(int3 at)
 {
     Surface s;
+    emissiveTexel = emissiveTexture.Load(at);
     float4 normal = normalTexture.Load(at);
     float4 albedo = albedoTexture.Load(at);
     float4 layer = layerTexture.Load(at);
@@ -103,7 +108,7 @@ void transmissionRects(uint descriptorBase, uint bundle, out float4 outer, out f
 // Light baked into the g-buffer: three 9-bit mantissas and one exponent.
 float3 storedLight(int3 at, float exposure)
 {
-    uint4 b = uint4(round(255.0f * saturate(emissiveTexture.Load(at))));
+    uint4 b = uint4(round(255.0f * saturate(emissiveTexel)));
     uint low = b.x | (b.y << 8u);
     float3 mantissa = float3(low & 510u, ((b.y >> 1u) | (b.z << 7u)) & 510u, ((b.z >> 2u) | (b.w << 6u)) & 510u);
     return exposure * (mantissa * exp2(float(int((b.w >> 3u) - 24u))));

@@ -1,0 +1,15 @@
+[package]
+name = "larp-wide"
+description = "What the title lays out for 16:9, put where it belongs on a wider picture (both versions)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Both versions link it, each with a loader of its own ([`Loader`] in `src/lib.rs`): no crate of either is used here.
+[dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
+[lints]
+workspace = true

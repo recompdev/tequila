@@ -302,3 +302,24 @@ fn all_kinds_of_lists_in_any_order() {
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));
     assert!(is_empty(&p) && WRONG.get() == 0);
 }
+
+#[test]
+fn impossible_request_with_free_room_is_counted() {
+    let mut p = pool(64 * MB, 64 * MB);
+    let mut small = Asks::new(&[16 * MB], &[]);
+    assert!(p.hand_out(small.list()));
+    // Larger than the 48 MiB that are free.
+    let mut huge = Asks::new(&[52 * MB], &[]);
+    assert!(!p.hand_out(huge.list()));
+    assert!(!p.hand_out(huge.list()));
+    assert_eq!(p.counts.over_budget, 2);
+    assert_eq!(p.counts.impossible_repeats, 2);
+    // A nearly full pool refuses normally and does not increment impossible_repeats.
+    let mut more = Asks::new(&[32 * MB], &[]);
+    assert!(p.hand_out(more.list()));
+    let mut usual = Asks::new(&[20 * MB], &[]);
+    assert!(!p.hand_out(usual.list()));
+    assert_eq!(p.counts.impossible_repeats, 2);
+    p.give_back(more.list());
+    p.give_back(small.list());
+}

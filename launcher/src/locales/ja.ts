@@ -876,6 +876,7 @@ export default {
   "Finish setup on the Play page first": "先に「プレイ」ページでセットアップを完了してください",
   "Fire / Attack": "射撃 / 攻撃",
   "First-person FOV": "一人称視点の FOV",
+  "Third-person FOV": "三人称視点の FOV",
   "Base horizontal field of view at 16:9. Zoom still works.": "16:9 での基準となる水平視野角です。ズームは引き続き使えます。",
   "First-person view": "一人称視点",
   "Choose data folder": "データフォルダーを選択",

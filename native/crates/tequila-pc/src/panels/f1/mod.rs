@@ -73,6 +73,8 @@ impl Opt {
         let with = |word: &str, value: String| format!("{} ({value})", i18n::text(word));
         match (pick, self.def.target.layer_default(), self.title) {
             (Some(i), ..) => display_choice(self.def.target, self.def.choices[i].text),
+            // A render scale between the steps, from the launcher's slider.
+            (None, _, Some(v)) if self.def.target == Target::UpscalerScale && self.def.choices.iter().all(|c| (c.value - v).abs() >= 1e-4) => format!("{:.0}%", v * 100.0),
             (None, Some(_), _) if matches!(self.def.target, Target::Upscaler | Target::FrameGenerator) => with("menu.value.default", i18n::text("menu.default.dlss_or_fsr").to_owned()),
             (None, Some(usual), _) => with("menu.value.default", display_choice(self.def.target, usual)),
             (None, None, Some(v)) => with("menu.value.title", self.number(v)),
@@ -192,6 +194,7 @@ fn choose(s: &mut State, o: usize, to: Pick, keep: bool) {
     if opt.def.target == Target::Language {
         let tag = to.map(|i| opt.def.choices[i].text);
         i18n::set_language(tag);
+        tequila_overlay::overlay::clear_perf_caches();
         if keep {
             menu::set_value(s, key, tag);
         }
@@ -274,7 +277,7 @@ fn menu_value(settings: &Path, key: &str) -> Option<String> {
 }
 
 /// Keys of the settings file that are no option of the menu.
-const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines", "pad_menu", "pad_menu_chord"];
 
 /// Writes a file's text, through a new one put in its place.
 /// The settings' file as it is now, before the menu puts lines of its own into it: `crate::settings` writes it too. `false`: it could not be read, and

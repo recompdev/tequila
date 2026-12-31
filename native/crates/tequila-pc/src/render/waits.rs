@@ -95,7 +95,7 @@ const ACCESSES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 
 const TOGETHER: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x1_0000, 0x8, 0x20 | 0x40, 0x1000];
 
 /// More different waits than this at one place, and it is waited for everything.
-const MOST: usize = 6;
+pub(super) const MOST: usize = 6;
 
 /// The engine's bits, by the stages Direct3D takes them with. A union of stages permits the union of their accesses.
 fn valid(sync: u32, access: u32) -> bool {

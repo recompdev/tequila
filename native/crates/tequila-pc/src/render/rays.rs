@@ -13,9 +13,12 @@
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
 use std::cell::{Cell, LazyCell};
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -32,8 +35,22 @@ use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
 
+pub(super) mod bvh_mem_eh;
 mod numbers;
+mod prebuild;
+pub(super) use prebuild::{MAX_GEOMETRIES, Prebuild};
 pub(super) mod room;
+
+/// LARP_PC_RT_V2=0 restores RC2 sizing, decode lookup, bindings and build ordering.
+pub(super) fn rt_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_V2"))
+}
+
+pub(super) fn structures_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| enabled(&v)))
+}
 
 /// Roll back batch-local input sharing, binding and build command optimizations together.
 pub(super) fn rt_opt() -> bool {
@@ -86,11 +103,11 @@ const UNKEPT: u32 = NOWHERE - 1;
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
 pub(super) const TOP: u32 = 0;
-const BOTTOM: u32 = 1;
+pub(super) const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
-const FAST_TRACE: u32 = 4;
-const FAST_BUILD: u32 = 8;
+pub(super) const FAST_TRACE: u32 = 4;
+pub(super) const FAST_BUILD: u32 = 8;
 const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
@@ -99,9 +116,9 @@ const KNOWN: u32 = 0x3f;
 /// PC's two floats).
 const PACKED: u32 = 53;
 const SMALL: u32 = 16;
-const NUMBERS_16: u32 = 57;
+pub(super) const NUMBERS_16: u32 = 57;
 const NUMBERS_32: u32 = 42;
-const FLOATS_3: u32 = 6;
+pub(super) const FLOATS_3: u32 = 6;
 /// The bytes in front of positions in 8 bytes that say how to read them.
 pub(super) const SMALL_HEAD: u64 = 32;
 /// Words before a packed buffer's blocks, and the least it has behind them.
@@ -139,7 +156,6 @@ impl Inputs {
         Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
     }
 
-    #[cfg(test)]
     pub(super) fn new(kind: u32, flags: u32, count: u32, at: u64) -> Inputs {
         Inputs { kind, flags, count, layout: 0, at }
     }
@@ -316,17 +332,75 @@ pub(super) struct Built {
     pub(super) small: bool,
 }
 
+/// Cached unpacked 16-bit index buffer for an updatable BLAS sub-geometry.
+#[derive(Clone, Debug)]
+struct CachedIb {
+    key: (u64, u32, u32, bool),
+    off: u64,
+    bytes: u64,
+    /// Recording list (`listing::number()`) that scheduled `Step::Triangles` into `off`.
+    list: u64,
+    /// Flipped to `true` once `list` is handed over to a GPU queue ([`ran`]).
+    /// Entries whose list has not been handed over (or was discarded before submission) only
+    /// hit on `list` itself, so another list re-unpacks instead of reading an unfilled buffer.
+    ready: Arc<AtomicBool>,
+}
+
+/// Lists that recorded an unpacked index buffer into `ib_cache` and have not yet been handed over.
+/// Weak references expire automatically if an entry is replaced, cleared, or its structure is freed.
+static PENDING_IBS: Mutex<Vec<(u64, Weak<AtomicBool>)>> = Mutex::new(Vec::new());
+static HAS_PENDING_IB: AtomicBool = AtomicBool::new(false);
+
+fn pending_ib_ready(list: u64) -> Arc<AtomicBool> {
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if let Some((_, w)) = pending.iter().find(|(n, _)| *n == list)
+        && let Some(ready) = w.upgrade()
+    {
+        return ready;
+    }
+    let ready = Arc::new(AtomicBool::new(false));
+    pending.push((list, Arc::downgrade(&ready)));
+    HAS_PENDING_IB.store(true, Release);
+    ready
+}
+
+/// List `list` has been handed over to a GPU queue: any unpacked index buffers recorded in it
+/// now count as filled for subsequent `PERFORM_UPDATE` refits.
+pub(super) fn ran(list: u64) {
+    if !HAS_PENDING_IB.load(Acquire) {
+        return;
+    }
+    let mut pending = PENDING_IBS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pending.iter().position(|(n, _)| *n == list) {
+        let (_, w) = pending.swap_remove(i);
+        if let Some(ready) = w.upgrade() {
+            ready.store(true, Release);
+        }
+    }
+    pending.retain(|(_, w)| w.strong_count() > 0);
+    if pending.is_empty() {
+        HAS_PENDING_IB.store(false, Release);
+    }
+}
+
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Taken {
     len: u64,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
+    /// It lies among all others in place of a piece of the stretch that begins there ([`bvh_mem_eh`]), and goes with that at the latest.
+    instead: Option<u64>,
     built: Option<Built>,
     /// The lookup table publishes a geometry offset here (instances publish NOWHERE).
     geometry: bool,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+    /// Cached `UpdateScratchDataSizeInBytes` from the build's prebuild query.
+    update_scratch: u64,
+    /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
+    unpacked_ibs: Vec<Option<CachedIb>>,
 }
 
 /// Programs of ours that run for builds.
@@ -385,6 +459,12 @@ pub(crate) struct Counts {
     pub(super) of_instances: AtomicU64,
     pub(super) instances: AtomicU64,
     pub(super) made_small: AtomicU64,
+    /// Those of them that were copied at their full size.
+    pub(super) kept_whole: AtomicU64,
+    /// Those that should have been, but the engine had too little room for them: made smaller all the same.
+    pub(super) no_room: AtomicU64,
+    /// Updates of a copy, at its full size or a smaller one.
+    pub(super) small_updated: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
     /// Lists of builds that ran beside the graphics queue, times builds were recorded in the engine's order, and the bytes the first kind had
@@ -398,8 +478,8 @@ pub(crate) struct Counts {
     pub(super) disabled: AtomicU64,
     pub(super) listed: AtomicU64,
     pub(super) no_queue: AtomicU64,
-    /// Sizes the engine asked for; memory it took and gave back; what there was none for.
-    asked: AtomicU64,
+    /// Driver size queries after both caches, memory taken and given back, and failures.
+    pub(super) asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
@@ -407,6 +487,16 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
     /// The engine's room for the corners of moving objects.
     pub(super) corners: room::Fill,
+    /// Cumulative scratch pool diagnostics, recorded only when explicitly requested.
+    pub(super) bench_requested_max: AtomicU64,
+    pub(super) bench_hits: AtomicU64,
+    pub(super) bench_misses: AtomicU64,
+    pub(super) bench_allocated: AtomicU64,
+    pub(super) bench_allocated_bytes: AtomicU64,
+    pub(super) bench_returns: AtomicU64,
+    pub(super) bench_returned_bytes: AtomicU64,
+    pub(super) bench_trimmed: AtomicU64,
+    pub(super) bench_trimmed_bytes: AtomicU64,
 }
 
 /// Batches that wait behind the one being freed, at the most.
@@ -454,10 +544,13 @@ impl<T: Send + 'static> Drops<T> {
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
+    prebuild: prebuild::Shared,
     structures: Field,
     _numbers: Option<numbers::Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
+    /// Persistent unpacked 16-bit index buffers for updatable bottom-level structures.
+    ib_cache: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
@@ -478,6 +571,8 @@ pub(crate) struct Rays {
     on: bool,
     /// Flags a structure is not brought up to date with, though it was built with them.
     not_again: u32,
+    /// Structures that take updates keep their full size: see [`Self::kept_whole`].
+    keep_whole: bool,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
@@ -580,6 +675,19 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     emit(list, &[memory, structures]);
 }
 
+/// Narrow barrier after unpacking compute passes (`Triangles`, `Corners`, `Instances`): makes UAV
+/// writes visible to BuildRaytracingAccelerationStructure and Positions SRVs without draining
+/// unrelated graphics or ray-tracing work via SYNC_ALL.
+pub(super) fn barrier_after_unpack(list: &ID3D12GraphicsCommandList7) {
+    let unpacked = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    emit(list, &[unpacked]);
+}
+
 pub(super) fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -606,7 +714,7 @@ pub(super) fn inputs(kind: u32, flags: u32, count: u32, instances: u64, descript
 }
 
 /// How much a structure takes, a build's own notes, and an update's.
-fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
+pub(super) fn ask(device: &ID3D12Device5, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) -> [u64; 3] {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description that lives for the call, and our own answer.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
@@ -683,6 +791,7 @@ impl Rays {
             (make()?, None)
         };
         let pool = Field::new(device, mapper, POOL, false)?;
+        let ib_cache = Field::new(device, mapper, 128 << 20, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -692,16 +801,21 @@ impl Rays {
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         let reaper = if async_drop { Reaper::shared() } else { None };
+        let keep_whole = keeps_whole(of_nvidia(device), crate::panels::f1::base::rig::on_wine(), std::env::var("LARP_PC_RT_KEEP_WHOLE").ok().as_deref());
+        tracing::info!("PC renderer: ray structures that take updates {} (LARP_PC_RT_KEEP_WHOLE)", if keep_whole { "keep their full size" } else { "are made smaller when the engine asks" });
         Ok(Rays {
             device: own,
+            prebuild: prebuild::Shared::new(builds && rt_v2() && structures_opt()),
             nothing,
             least,
             on: super::light::rays() && tier >= D3D12_RAYTRACING_TIER_1_1.0,
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
+            keep_whole,
             radeon,
             structures,
             pool,
+            ib_cache,
             places,
             _numbers: reserved,
             taken: RwLock::default(),
@@ -735,6 +849,14 @@ impl Rays {
     /// beside them either. (VODKA's, too.)
     pub(super) fn at_once(&self) -> Option<usize> {
         (self.radeon == Some(Radeon::Rdna2)).then_some(4)
+    }
+
+    /// Whether a structure built with `flags` keeps its full size where the engine wants it smaller. The engine shrinks what moves and then updates the
+    /// shrunken copy where it lies. On NVIDIA through vkd3d-proton such updates can end in reads from addresses nothing was ever bound to, and the card
+    /// is lost. The size the engine is told and the kind of copy have to agree. (After dekrom, larpcity/larp #4021, and lysergia25, #6204.)
+    pub(super) fn kept_whole(&self, flags: u32) -> bool {
+        const BOTH: u32 = ALLOW_COMPACTION | ALLOW_UPDATE;
+        self.keep_whole && flags & BOTH == BOTH
     }
 
     /// The flags a structure built with `flags` is brought up to date with.
@@ -776,8 +898,14 @@ impl Rays {
     // What the engine asks.
     // -----------------------------------------------------------------------
 
-    /// How big a structure gets.
+    /// The hook has no recorder. A recorder miss can often use the very answer
+    /// that sized the allocation, even when a different worker made the call.
     pub(super) fn sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
+        self.prebuild.get(of, geometries, || self.raw_sizes(of, geometries))
+    }
+
+    /// How big a structure gets, directly from this device.
+    pub(super) fn raw_sizes(&self, of: &Inputs, geometries: &[Geometry]) -> [u64; 3] {
         self.counts.asked.fetch_add(1, Relaxed);
         if !self.builds {
             return [NOBODY; 3];
@@ -883,7 +1011,7 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = self.taken().extract_if(|a, t| (at..at + bytes).contains(a) || t.instead == Some(at)).collect();
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -927,6 +1055,9 @@ impl Rays {
         self.places.put((at / ALIGN) as u32, NOWHERE);
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
+        }
+        for entry in t.unpacked_ibs.iter().flatten() {
+            self.ib_cache.leave(entry.off, entry.bytes, now);
         }
         if t.dealt {
             self.structures.leave_memory(at, t.len, now);
@@ -1045,24 +1176,111 @@ impl Rays {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
         let mut taken = self.taken();
-        let Some(&source) = taken.get(&from) else { return };
+        let Some(source) = taken.get(&from).cloned() else { return };
         if !taken.contains_key(&to) {
             return;
         }
         if let Some(t) = taken.get_mut(&from) {
             t.beside = None;
+            t.unpacked_ibs.clear();
         }
         if let Some(t) = taken.get_mut(&to) {
+            let now = self.frame.load(Relaxed);
             if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+                self.pool.leave(place, bytes, now);
+            }
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
             }
             t.geometry = source.geometry;
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
+            (t.update_scratch, t.unpacked_ibs) = (source.update_scratch, source.unpacked_ibs);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
         drop(taken);
         if source.built.is_some() && !source.geometry {
             self.tells(Change::Built(self.structures.va + to));
+        }
+    }
+
+    /// The scratch bytes an update of the structure at `address` takes, as last asked. 0: not known.
+    pub(super) fn update_scratch(&self, address: u64) -> u64 {
+        self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va)).map_or(0, |t| t.update_scratch))
+    }
+
+    pub(super) fn set_update_scratch(&self, address: u64, bytes: u64) {
+        let at = address.wrapping_sub(self.structures.va);
+        if self.update_scratch(address) != bytes
+            && let Some(t) = self.taken().get_mut(&at)
+        {
+            t.update_scratch = bytes;
+        }
+    }
+
+    /// The index buffer [`Self::cached_ib`] has filled for these numbers, without taking a place when there is none.
+    pub(super) fn cached_ib_hit(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, list: u64) -> Option<u64> {
+        if !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        self.inspect(|taken| {
+            let entry = taken.get(&(address - self.structures.va))?.unpacked_ibs.get(geom_idx)?.as_ref()?;
+            (entry.key == key && entry.bytes >= bytes && (entry.ready.load(Acquire) || entry.list == list)).then(|| self.ib_cache.va + entry.off)
+        })
+    }
+
+    /// Gives back one sub-geometry's place: its build reads the output of another, so nothing fills its own.
+    pub(super) fn forget_cached_ib(&self, address: u64, geom_idx: usize) {
+        if !self.holds(address) {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(entry) = self.taken().get_mut(&(address - self.structures.va)).and_then(|t| t.unpacked_ibs.get_mut(geom_idx)?.take()) {
+            self.ib_cache.leave(entry.off, entry.bytes, now);
+        }
+    }
+
+    /// Returns `(gpu_va, hit)` for an unpacked 16-bit index buffer belonging to `address` sub-geometry
+    /// `geom_idx`. When `allow_hit` is true, `(title_va, triangles, vertices, turned)` matches, and
+    /// the list that recorded `Step::Triangles` has already been handed over to a queue ([`ran`]) —
+    /// or is `list` itself — returns `(va, true)` so the unpack dispatch can be skipped on
+    /// `PERFORM_UPDATE` refits.
+    pub(super) fn cached_ib(&self, address: u64, geom_idx: usize, key: (u64, u32, u32, bool), bytes: u64, allow_hit: bool, list: u64) -> Option<(u64, bool)> {
+        if !self.holds(address) || bytes == 0 {
+            return None;
+        }
+        if allow_hit && let Some(va) = self.cached_ib_hit(address, geom_idx, key, bytes, list) {
+            return Some((va, true));
+        }
+        let at = address - self.structures.va;
+        let now = self.frame.load(Relaxed);
+        let mut taken = self.taken();
+        let t = taken.get_mut(&at)?;
+        if t.unpacked_ibs.len() <= geom_idx {
+            t.unpacked_ibs.resize(geom_idx + 1, None);
+        }
+        if let Some(old) = t.unpacked_ibs[geom_idx].take() {
+            self.ib_cache.leave(old.off, old.bytes, now);
+        }
+        let off = self.ib_cache.take(bytes).ok()?;
+        let ready = pending_ib_ready(list);
+        t.unpacked_ibs[geom_idx] = Some(CachedIb { key, off, bytes, list, ready });
+        Some((self.ib_cache.va + off, false))
+    }
+
+    /// Releases any previously cached unpacked index buffers for `address`.
+    pub(super) fn clear_cached_ibs(&self, address: u64) {
+        if !self.holds(address) {
+            return;
+        }
+        let at = address - self.structures.va;
+        if !self.inspect(|taken| taken.get(&at).is_some_and(|t| !t.unpacked_ibs.is_empty())) {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(t) = self.taken().get_mut(&at) {
+            for entry in t.unpacked_ibs.drain(..).flatten() {
+                self.ib_cache.leave(entry.off, entry.bytes, now);
+            }
         }
     }
 
@@ -1082,6 +1300,7 @@ impl Rays {
         let tight = LazyCell::new(super::field::pressure_trim);
         self.structures.collect(now, || *tight);
         self.pool.collect(now, || *tight);
+        self.ib_cache.collect(now, || *tight);
         // (The lock goes at the end of the statement. Recorders that give a buffer up do not wait until others are freed.)
         let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
         if done.is_empty() {
@@ -1109,7 +1328,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.inspect(|taken| taken.iter().map(|(&at, &t)| (at, t)).collect());
+        let mut lines: Vec<(u64, Taken)> = self.inspect(|taken| taken.iter().map(|(&at, t)| (at, t.clone())).collect());
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -1129,11 +1348,12 @@ impl Rays {
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
+        let (mut alive, mut pieces, mut instead, mut built) = (0u64, 0u64, 0u64, 0u64);
         self.inspect(|taken| {
             for t in taken.values() {
                 alive += 1;
                 pieces += if t.dealt { t.len } else { 0 };
+                instead += if t.instead.is_some() { t.len } else { 0 };
                 built += u64::from(t.built.is_some());
             }
         });
@@ -1144,7 +1364,8 @@ impl Rays {
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
-             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits",
+             {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; \
+             {} of those made smaller kept their full size, {} had no room for it; {} updates of such copies, full or smaller; {} MiB among all others in place of pieces",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1177,6 +1398,10 @@ impl Rays {
             n(&c.repeated_files),
             n(&c.indices_reused[0]),
             n(&c.indices_reused[1]),
+            n(&c.kept_whole),
+            n(&c.no_room),
+            n(&c.small_updated),
+            instead >> 20,
         )
     }
 }
@@ -1229,6 +1454,17 @@ fn recording_workers_share_the_same_built_structure_and_compaction_room() {
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
+fn keeps_whole(nvidia: bool, wine: bool, setting: Option<&str>) -> bool {
+    nvidia && wine && setting.is_none_or(|s| s.trim() != "0")
+}
+
+#[test]
+fn updated_structures_stay_whole_on_nvidia_under_wine_alone() {
+    assert!(keeps_whole(true, true, None) && keeps_whole(true, true, Some("1")));
+    assert!(!keeps_whole(true, true, Some(" 0 ")));
+    assert!(!keeps_whole(true, false, Some("1")) && !keeps_whole(false, true, None));
+}
+
 fn of_nvidia(device: &ID3D12Device) -> bool {
     // SAFETY: plain queries.
     unsafe {

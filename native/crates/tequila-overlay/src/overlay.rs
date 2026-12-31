@@ -97,6 +97,11 @@ pub struct Row {
 pub struct Panel {
     pub columns: u16,
     pub rows: Vec<Row>,
+    /// Optional structured category tab names for the F10 settings menu.
+    /// Empty for legacy panels (which fall back to parsing row 0).
+    pub tabs: Vec<String>,
+    /// Index of the active tab in [`Self::tabs`].
+    pub active_tab: usize,
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -112,9 +117,11 @@ enum Place {
     /// In the middle of the top too, below the panel at [`Place::Top`]
     /// while that one shows (the startup progress bar is never covered).
     Alert = 3,
+    /// Compact bar pinned to the bottom edge (the quick card).
+    Bottom = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Alert];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Alert, Place::Bottom];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -123,7 +130,26 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static TRANSLATOR: OnceLock<fn(&str) -> Option<&'static str>> = OnceLock::new();
+
+/// Registers the runtime localization callback (e.g. `larp_core::i18n::lookup`).
+pub fn set_translator(f: fn(&str) -> Option<&'static str>) {
+    let _ = TRANSLATOR.set(f);
+}
+
+/// Looks up a UI translation key, falling back to `fallback` when unset or missing.
+#[inline]
+pub(crate) fn tr<'a>(key: &str, fallback: &'a str) -> &'a str {
+    TRANSLATOR.get().and_then(|f| f(key)).unwrap_or(fallback)
+}
+
+/// Drops cached performance HUD and pipeline-progress backdrops (e.g. after a language change).
+pub fn clear_perf_caches() {
+    tequila_perf::clear_backdrop_cache();
+    tequila_perf::clear_pipeline_backdrop_cache();
+}
+
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -169,7 +195,7 @@ pub fn hide() {
 static HIDES: AtomicU64 = AtomicU64::new(0);
 
 /// Cached Tequila F10 layout for exact pointer / FOV slider hit-testing.
-static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), tequila_ui::MenuLayout)>> = Mutex::new(None);
+static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), MenuStyle, tequila_ui::MenuLayout)>> = Mutex::new(None);
 
 /// Opt-out switch (`LARP_OVERLAY_LEGACY=1`) to fall back to the classic grid F10 menu.
 fn legacy_menu_forced() -> bool {
@@ -206,6 +232,59 @@ pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
 }
 
+/// Visual style / layout theme for the F10 in-game settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MenuStyle {
+    /// Default translucent Liquid Glass menu matching the Tequila launcher.
+    #[default]
+    Tequila,
+    /// Opt-in dark monochrome style matching the game's own pause/settings menu.
+    Game,
+}
+
+impl MenuStyle {
+    pub fn from_setting(value: Option<f64>) -> Self {
+        if value == Some(1.0) { Self::Game } else { Self::Tequila }
+    }
+
+    pub fn from_env_str(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "tequila" => Some(Self::Tequila),
+            "game" => Some(Self::Game),
+            _ => None,
+        }
+    }
+}
+
+const MENU_STYLE_UNSET: u32 = u32::MAX;
+static MENU_STYLE: AtomicU32 = AtomicU32::new(MENU_STYLE_UNSET);
+
+/// Switches the F10 settings menu style live. Triggers an immediate repaint
+/// and invalidates cached hit-testing layout if the menu is currently open.
+pub fn ask_menu_style(style: MenuStyle) {
+    let next = style as u32;
+    let prev = MENU_STYLE.swap(next, Ordering::Relaxed);
+    if prev != next {
+        *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut slot = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((number, _)) = slot.as_mut() {
+            *number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+    }
+}
+
+/// Active F10 settings menu style (respecting `LARP_F10_STYLE` before any live call).
+pub fn menu_style() -> MenuStyle {
+    match MENU_STYLE.load(Ordering::Relaxed) {
+        0 => MenuStyle::Tequila,
+        1 => MenuStyle::Game,
+        _ => std::env::var("LARP_F10_STYLE")
+            .ok()
+            .and_then(|s| MenuStyle::from_env_str(&s))
+            .unwrap_or(MenuStyle::Tequila),
+    }
+}
+
 /// The F9 background opacity as a fraction of the theme's glass.
 pub(crate) fn panel_opacity() -> f32 {
     PANEL_OPACITY.load(Ordering::Relaxed) as f32 / 100.0
@@ -236,6 +315,16 @@ pub(crate) fn show_alert(panel: Panel) {
 /// Shows no advisor panel from the next present on.
 pub(crate) fn hide_alert() {
     take_away(Place::Alert);
+}
+
+/// Shows the compact DLSS 5 bar at the bottom edge of the screen.
+pub fn show_at_bottom(panel: Panel) {
+    put(Place::Bottom, panel);
+}
+
+/// Hides the compact DLSS 5 bar at the bottom edge.
+pub fn hide_bottom() {
+    take_away(Place::Bottom);
 }
 
 /// Whether the settings menu shows (its panel in the middle).
@@ -386,16 +475,18 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
     }
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
     let panel = &guard.as_ref()?.1;
+    let style = menu_style();
     if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) {
         let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((size, layout)) = cached.as_ref()
+        if let Some((size, cached_style, layout)) = cached.as_ref()
             && *size == output
+            && *cached_style == style
         {
             return layout.slider_column(output.0, output.1, cursor, dragging);
         }
         drop(cached);
         let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-        let layout = tequila_ui::MenuLayout::compute(&model, output.0, output.1)?;
+        let layout = tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?;
         return layout.slider_column(output.0, output.1, cursor, dragging);
     }
     slider_column(panel, output, cursor, dragging)
@@ -425,13 +516,14 @@ pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
     if legacy_menu_forced() || !tequila_ui::is_settings_menu(panel) {
         return None;
     }
+    let style = menu_style();
     let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
     let hit = match cached.as_ref() {
-        Some((size, layout)) if *size == output => layout.hit_test(output.0, output.1, cursor),
+        Some((size, cached_style, layout)) if *size == output && *cached_style == style => layout.hit_test(output.0, output.1, cursor),
         _ => {
             drop(cached);
             let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
-            tequila_ui::MenuLayout::compute(&model, output.0, output.1)?.hit_test(output.0, output.1, cursor)
+            tequila_ui::MenuLayout::compute_for_style(&model, output.0, output.1, style)?.hit_test(output.0, output.1, cursor)
         }
     }?;
     Some(match hit {
@@ -878,7 +970,7 @@ struct Painted {
     image: Option<Prepared>,
 }
 
-static PAINTED: [Mutex<Option<Painted>>; 4] = [const { Mutex::new(None) }; 4];
+static PAINTED: [Mutex<Option<Painted>>; 5] = [const { Mutex::new(None) }; 5];
 
 fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> Option<Prepared> {
     let (dpi, inside) = dots(height);
@@ -887,7 +979,7 @@ fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> 
     match place {
         Place::Middle if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) => {
             let (w, h, rgba, layout) = tequila_ui::paint_settings_panel_premul(panel, width, height)?;
-            *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+            *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), menu_style(), layout));
             Some(Image::of(w, h, &rgba, 0))
         }
         Place::Middle => Some(scale(panel, width, height)).filter(|&s| s > 0).map(|s| plain(Look::menu(s), 0)),
@@ -905,7 +997,204 @@ fn paint(place: Place, panel: &Panel, [width, height]: [u32; 2], room: Room) -> 
             })
         }
         Place::Corner | Place::Top => prepare_corner(panel, CornerOutput { width, height, panel_percent: None }),
+        Place::Bottom => paint_dlss5_card(panel, width, height),
     }
+}
+
+/// Paints the modern Sunset glass square DLSS 5 card anchored to the bottom-right corner.
+fn paint_dlss5_card(panel: &Panel, out_w: u32, out_h: u32) -> Option<Prepared> {
+    use canvas::{Canvas, FontStyle, Rect, TextAlign};
+    if out_w < 640 || out_h < 360 {
+        return None;
+    }
+    let s = (out_h as f32 / 1440.0).clamp(0.60, 1.40);
+    let w = (364.0 * s).round() as u32;
+    let row_h = 24.0 * s;
+    let header_h = 39.0 * s;
+    let has_tabs = panel.tabs.len() == 2;
+    let tab_bar_h = if has_tabs { 34.0 * s } else { 0.0 };
+    let footer_h = 25.0 * s;
+    let pad_x = 15.0 * s;
+    let pad_top = 7.0 * s;
+    let n_rows = panel.rows.len().max(1);
+    let has_split = n_rows >= 18;
+    let split_gap = if has_split { 9.0 * s } else { 0.0 };
+    let splits = if has_split { 2.0 } else { 0.0 };
+    let h = (header_h + tab_bar_h + pad_top + n_rows as f32 * row_h + splits * split_gap + 7.0 * s + footer_h).round() as u32;
+    let mut c = Canvas::new(w, h);
+    let card = Rect::new(0.0, 0.0, w as f32, h as f32);
+    let rad = 14.0 * s;
+
+    // Translucent dark Sunset plum glass card + subtle accent border
+    c.fill_rounded_rect_grad_v(card, rad, [28, 19, 46, 232], [15, 12, 26, 238]);
+    c.stroke_rounded_rect(
+        Rect::new(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0),
+        rad,
+        1.2 * s.max(0.8),
+        [255, 108, 172, 95],
+    );
+
+    // Top Sunset gradient bar (pink -> violet -> amber)
+    let bar = Rect::new(pad_x, 0.0, w as f32 - 2.0 * pad_x, 3.0 * s);
+    c.fill_rounded_rect_stops_h(
+        bar,
+        1.5 * s,
+        &[
+            (0.0, [255, 92, 168, 255]),
+            (0.55, [168, 106, 255, 255]),
+            (1.0, [255, 186, 107, 255]),
+        ],
+    );
+
+    // Header: DLSS 5 + live status pill
+    let nr_row = panel
+        .rows
+        .iter()
+        .find(|r| r.spans.first().is_some_and(|sp| sp.text == "Neural Rendering"))
+        .or_else(|| panel.rows.first());
+    let nr_on = nr_row
+        .and_then(|r| r.spans.get(1))
+        .is_some_and(|sp| sp.text != "off");
+    let title = if panel.active_tab == 1 { "PRO / RT" } else { "DLSS 5 PRO" };
+    c.draw_text(
+        pad_x,
+        11.5 * s,
+        FontStyle::Display,
+        16.0 * s,
+        [248, 244, 255, 255],
+        TextAlign::Left,
+        title,
+    );
+    let pill_w = 52.0 * s;
+    let pill_h = 19.0 * s;
+    let pill = Rect::new(w as f32 - pad_x - pill_w, 12.0 * s, pill_w, pill_h);
+    let (pill_bg, pill_fg, pill_txt) = if nr_on {
+        ([255, 92, 168, 220], [255, 255, 255, 255], "ON")
+    } else {
+        ([58, 48, 78, 220], [186, 176, 206, 255], "OFF")
+    };
+    c.fill_rounded_rect(pill, pill_h * 0.5, pill_bg);
+    c.draw_text(
+        pill.x + pill.w * 0.5,
+        pill.y + 3.0 * s,
+        FontStyle::UiBold,
+        10.5 * s,
+        pill_fg,
+        TextAlign::Center,
+        pill_txt,
+    );
+
+    // Dedicated pill tab bar right below header
+    if has_tabs {
+        let gap = 8.0 * s;
+        let tab_w = (w as f32 - 2.0 * pad_x - gap) * 0.5;
+        let tab_h = 24.0 * s;
+        let ty = header_h + 2.0 * s;
+        let labels = ["DLSS 5", "PRO / RT"];
+        for (i, label) in labels.iter().enumerate() {
+            let active = panel.active_tab == i;
+            let tr = Rect::new(pad_x + i as f32 * (tab_w + gap), ty, tab_w, tab_h);
+            if active {
+                c.fill_rounded_rect_stops_h(
+                    tr,
+                    7.5 * s,
+                    &[
+                        (0.0, [255, 92, 168, 195]),
+                        (1.0, [142, 96, 245, 195]),
+                    ],
+                );
+                c.stroke_rounded_rect(tr, 7.5 * s, 1.0, [255, 164, 210, 170]);
+            } else {
+                c.fill_rounded_rect(tr, 7.5 * s, [44, 34, 64, 175]);
+                c.stroke_rounded_rect(tr, 7.5 * s, 0.8, [255, 255, 255, 26]);
+            }
+            c.draw_text(
+                tr.x + tr.w * 0.5,
+                tr.y + 5.0 * s,
+                if active { FontStyle::UiBold } else { FontStyle::UiSemi },
+                11.0 * s,
+                if active { [255, 255, 255, 255] } else { [184, 174, 208, 225] },
+                TextAlign::Center,
+                label,
+            );
+        }
+    }
+
+    // Thin divider below header / tab bar
+    let div_y = header_h + tab_bar_h - 1.0;
+    c.fill_rounded_rect(
+        Rect::new(pad_x, div_y, w as f32 - 2.0 * pad_x, 1.0),
+        0.5,
+        [255, 255, 255, 28],
+    );
+
+    // Setting rows with subtle dividers between Automation / DLSS 5 / Color & Optics
+    let mut y = header_h + tab_bar_h + pad_top;
+    for (idx, row) in panel.rows.iter().enumerate() {
+        if has_split && (idx == 6 || idx == 16) {
+            c.fill_rounded_rect(
+                Rect::new(pad_x, y + 3.0 * s, w as f32 - 2.0 * pad_x, 1.0),
+                0.5,
+                [255, 255, 255, 26],
+            );
+            y += split_gap;
+        }
+        let selected = row.band == Band::Selected;
+        let label = row.spans.first().map_or("", |sp| sp.text.as_str());
+        let val = row.spans.get(1).map_or("", |sp| sp.text.as_str());
+        let row_rect = Rect::new(pad_x - 6.0 * s, y, w as f32 - 2.0 * (pad_x - 6.0 * s), row_h - 2.5 * s);
+        if selected {
+            c.fill_rounded_rect_stops_h(
+                row_rect,
+                6.5 * s,
+                &[
+                    (0.0, [255, 92, 168, 56]),
+                    (1.0, [142, 96, 245, 40]),
+                ],
+            );
+            c.stroke_rounded_rect(row_rect, 6.5 * s, 1.0, [255, 112, 178, 125]);
+        }
+        let text_y = y + 4.5 * s;
+        c.draw_text(
+            pad_x + 2.0 * s,
+            text_y,
+            if selected { FontStyle::UiSemi } else { FontStyle::Ui },
+            12.2 * s,
+            if selected { [255, 246, 252, 255] } else { [202, 196, 222, 240] },
+            TextAlign::Left,
+            label,
+        );
+        let val_text = if selected { format!("<  {val}  >") } else { val.to_owned() };
+        c.draw_text(
+            w as f32 - pad_x - 2.0 * s,
+            text_y,
+            if selected { FontStyle::UiBold } else { FontStyle::NumericBody },
+            12.2 * s,
+            if selected { [255, 194, 122, 255] } else { [170, 226, 220, 245] },
+            TextAlign::Right,
+            &val_text,
+        );
+        y += row_h;
+    }
+
+    // Footer hint
+    let fy = h as f32 - footer_h + 2.0 * s;
+    c.fill_rounded_rect(
+        Rect::new(pad_x, fy - 4.0 * s, w as f32 - 2.0 * pad_x, 1.0),
+        0.5,
+        [255, 255, 255, 22],
+    );
+    c.draw_text(
+        w as f32 * 0.5,
+        fy + 3.0 * s,
+        FontStyle::Mono,
+        10.0 * s,
+        [168, 160, 192, 210],
+        TextAlign::Center,
+        "PgUp/PgDn Tab  •  Arrows  •  Home A/B  •  End Save",
+    );
+
+    Some(Image::of(c.width, c.height, &c.pixels, 0))
 }
 
 /// Something of [`PAINTED`] may be there.
@@ -969,6 +1258,7 @@ pub fn lay(size: [u32; 2]) -> Vec<Laid> {
             }
             Place::Top => Some(((width - w) / 2, inset)),
             Place::Alert => alert_at(width, height, room, w, h, inset).map(|(_, x, y)| (x, y)),
+            Place::Bottom => Some((width.saturating_sub(w + 22), height.saturating_sub(h + 48))),
         };
         let Some((x, y)) = at else { continue };
         match place {
@@ -976,7 +1266,7 @@ pub fn lay(size: [u32; 2]) -> Vec<Laid> {
             Place::Corner if minibar::corner() != [false; 2] => {}
             Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
             Place::Top => room.top_bottom = y + h,
-            Place::Middle | Place::Alert => {}
+            Place::Middle | Place::Alert | Place::Bottom => {}
         }
         all.push(Laid { at: [x, y], image });
     }

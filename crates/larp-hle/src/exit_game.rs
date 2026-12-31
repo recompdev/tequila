@@ -100,8 +100,32 @@ unsafe fn put(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn native_quit_installed() -> bool {
+    // SAFETY: querying a loaded module by its basename does not alter process state.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!("NativeQuit.asi")) }.is_null()
+}
+
+fn wanted_for(value: Option<&str>, has_native_quit: bool) -> bool {
+    if let Some(v) = value {
+        let trimmed = v.trim();
+        if trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("false")
+        {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case("1")
+            || trimmed.eq_ignore_ascii_case("on")
+            || trimmed.eq_ignore_ascii_case("true")
+        {
+            return true;
+        }
+    }
+    !has_native_quit
+}
+
 fn wanted(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+    wanted_for(value, false)
 }
 
 /// Without it the menu stays as it is.
@@ -109,14 +133,28 @@ fn wanted(value: Option<&str>) -> bool {
 /// # Safety
 /// The title whose original file has this hash is mapped at `base` and nothing of it runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    let env = std::env::var("LARP_EXIT_GAME").ok();
+    let has_nq = native_quit_installed();
     // SAFETY: by contract.
-    unsafe { install_if(wanted(std::env::var("LARP_EXIT_GAME").ok().as_deref()), blake3_hex, base) };
+    unsafe { install_if_with_reason(wanted_for(env.as_deref(), has_nq), has_nq, blake3_hex, base) };
 }
 
 /// # Safety
 /// As [`put`].
 unsafe fn install_if(wanted: bool, blake3_hex: &str, base: usize) {
+    // SAFETY: by contract.
+    unsafe { install_if_with_reason(wanted, false, blake3_hex, base) };
+}
+
+/// # Safety
+/// As [`put`].
+unsafe fn install_if_with_reason(wanted: bool, skipped_for_native_quit: bool, blake3_hex: &str, base: usize) {
     if !wanted {
+        if skipped_for_native_quit {
+            return tracing::info!(
+                "pause menu: no Exit Game (NativeQuit.asi loaded; set LARP_EXIT_GAME=1 to force)"
+            );
+        }
         return tracing::info!("pause menu: no Exit Game (LARP_EXIT_GAME=0)");
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
@@ -238,6 +276,25 @@ mod tests {
         for other in [0, 1, EXIT_GAME - 1, EXIT_GAME + 1, EXIT_GAME ^ 0x8000_0000, hash("pause_menu"), u32::MAX] {
             assert!(!taken(other, |_| panic!("{other:#x} ended the game")));
         }
+    }
+
+    #[test]
+    fn native_quit_skips_exit_game_unless_forced() {
+        assert!(wanted_for(None, false));
+        assert!(!wanted_for(None, true));
+        assert!(!wanted_for(Some("0"), false));
+        assert!(wanted_for(Some("1"), true));
+        assert!(wanted_for(Some("true"), true));
+
+        // A plugin file on disk alone must not hide the game's built-in row.
+        let tmp = std::env::temp_dir().join(format!("larp_hle_nq_test_{}", std::process::id()));
+        let plugins = tmp.join("plugins");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("NativeQuit.asi"), b"not a loaded module").unwrap();
+        assert!(!native_quit_installed());
+        let _ = std::fs::remove_dir_all(&tmp);
+
     }
 
     #[test]

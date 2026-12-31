@@ -1,6 +1,9 @@
 //! The whole panel, as Darner's F3 draws it (its `overlay/dstats.rs`): a slim dark box with a bar from pink to cyan along its top, names on the left
 //! and numbers on the right, lines between the parts, then the graphs, and bars split into what they are made of, the largest first, each part named
 //! on a line of its own below.
+use std::sync::Arc;
+
+use super::super::Pane;
 use super::super::page::Colour;
 use super::draw::{Face, Sheet, border, layout_scale, s, shadow, text_px, theme};
 
@@ -154,20 +157,8 @@ pub(super) fn paint(of: &Stats, pct: u32, ground: f32) -> Result<([u32; 2], Vec<
         y += m.divider;
     }
     let (x0, x1) = (m.pad, w - m.pad);
-    for (samples, (name, colour)) in of.graphs.iter().flatten().zip(GRAPH_LOOKS) {
-        c.fill([x0, y], [x1, y + m.graph], theme::GRAPH_BG);
-        for dx in 0..x1 - x0 {
-            // (All of the history across it, however wide it is.)
-            let back = (x1 - x0 - 1 - dx) as usize * HISTORY / (x1 - x0) as usize;
-            let Some(&value) = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k)) else { continue };
-            let high = (value.clamp(0.0, 1.0) * m.graph as f32).round() as u32;
-            c.fill([x0 + dx, y + m.graph - high], [x0 + dx + 1, y + m.graph], colour);
-        }
-        // (On a patch of the ground: what is under it is bright.)
-        let face = Face(text_px(9, pct), true);
-        let patch = c.width(name, face).max(0) as u32 + 2 * line + 2;
-        c.fill([x0, y], [(x0 + patch).min(x1), y + (face.0 + 2 * line).min(m.graph)], theme::GRAPH_BG);
-        c.text([x0 as i32 + 2, y as i32], name, face, theme::TEXT, 0, false);
+    for (samples, look) in of.graphs.iter().flatten().zip(GRAPH_LOOKS) {
+        graph(&mut c, samples, look, y, &m, |c, high, colour| (0..x1 - x0).for_each(|dx| c.fill([x0 + dx, y + m.graph - high(dx)], [x0 + dx + 1, y + m.graph], colour)));
         y += m.graph + m.gap;
     }
     for row in &of.below {
@@ -176,6 +167,115 @@ pub(super) fn paint(of: &Stats, pct: u32, ground: f32) -> Result<([u32; 2], Vec<
     }
     let texels = c.texels(ground);
     Ok((size, texels))
+}
+
+/// A graph with its name; `columns` draws them, each as high as it is told.
+fn graph(c: &mut Sheet, samples: &[f32], (name, colour): (&str, Colour), y: u32, m: &Measures, columns: impl FnOnce(&mut Sheet, &dyn Fn(u32) -> u32, Colour)) {
+    let (line, x0, x1) = (border(m.pct), m.pad, c.size[0] - m.pad);
+    c.fill([x0, y], [x1, y + m.graph], theme::GRAPH_BG);
+    let high = |dx: u32| {
+        // (All of the history across it, however wide it is.)
+        let back = (x1 - x0 - 1 - dx) as usize * HISTORY / (x1 - x0) as usize;
+        let value = samples.len().checked_sub(1 + back).and_then(|k| samples.get(k));
+        value.map_or(0, |value| (value.clamp(0.0, 1.0) * m.graph as f32).round() as u32)
+    };
+    columns(c, &high, colour);
+    // (On a patch of the ground: what is under it is bright.)
+    let face = Face(text_px(9, m.pct), true);
+    let patch = c.width(name, face).max(0) as u32 + 2 * line + 2;
+    c.fill([x0, y], [(x0 + patch).min(x1), y + (face.0 + 2 * line).min(m.graph)], theme::GRAPH_BG);
+    c.text([x0 as i32 + 2, y as i32], name, face, theme::TEXT, 0, false);
+}
+
+/// Paints the panel out of the last one, for most of its rows say what they said half a second ago: such a row is copied from there, wherever it lies
+/// now, and only the others are drawn, one by one on a small sheet that stays, with its letters. (EngineHook's panel keeps its ink and its picture's
+/// memory in the same way: `enginehook-d3d12`'s `overlay/panel/canvas.rs`, GPL-3.0-or-later.) The texels are those of [`paint`], every one of them.
+#[derive(Default)]
+pub(super) struct Painter {
+    desk: Option<Desk>,
+    /// The last panel's rows, and at which of its texels each begins; and that panel, once it is laid.
+    rows: Vec<(Row, usize)>,
+    last: Option<Arc<Pane>>,
+}
+
+/// What stays the same for a scale and a ground.
+struct Desk {
+    pct: u32,
+    ground: f32,
+    sheet: Sheet,
+    /// The panel above its first row, and below its last one.
+    top: Vec<u32>,
+    bottom: Vec<u32>,
+    /// Letters reach from one row into another here: what a row looks like is not its own affair, and the panel is painted as a whole.
+    mixed: bool,
+}
+
+impl Desk {
+    /// Room above a row on the sheet, to see that nothing is there.
+    const ABOVE: u32 = 4;
+
+    fn new(m: &Measures, wide: u32, ground: f32) -> Option<Desk> {
+        let line = border(m.pct);
+        let high = (Self::ABOVE + m.step.max(m.graph + m.gap) + m.step).max(m.top + m.bottom + 2 * line);
+        let mut sheet = Sheet::new([wide, high]).ok()?;
+        sheet.ground(line, s(3, layout_scale(m.pct)));
+        let mut top = sheet.texels(ground);
+        let bottom = top.split_off(((high - m.bottom) * wide) as usize);
+        top.truncate((m.top * wide) as usize);
+        Some(Desk { pct: m.pct, ground, sheet, top, bottom, mixed: false })
+    }
+
+    /// Adds what `draw` makes from a row of the sheet on, and is so high, to the texels.
+    fn add(&mut self, high: u32, out: &mut Vec<u32>, draw: impl FnOnce(&mut Sheet, u32)) {
+        let line = border(self.pct);
+        self.sheet.blank(line);
+        draw(&mut self.sheet, Self::ABOVE);
+        self.mixed |= !self.sheet.strip(Self::ABOVE, high, line, self.ground, out);
+    }
+}
+
+impl Painter {
+    /// None: it is [`paint`]'s.
+    pub(super) fn paint(&mut self, of: &Stats, pct: u32, ground: f32) -> Option<([u32; 2], Vec<u32>)> {
+        let (size, m, last) = (size(of, pct), Measures::of(pct), self.last.take());
+        let mut before = std::mem::take(&mut self.rows);
+        if self.desk.as_ref().is_none_or(|d| (d.pct, d.ground) != (pct, ground)) {
+            self.desk = Desk::new(&m, size[0], ground);
+            before.clear();
+        }
+        let desk = self.desk.as_mut().filter(|d| !d.mixed)?;
+        let wide = size[0] as usize;
+        let mut texels = Vec::with_capacity(wide * size[1] as usize);
+        texels.extend_from_slice(&desk.top);
+        let mut rows: Vec<(Row, usize)> = Vec::with_capacity(before.len());
+        let mut add = |desk: &mut Desk, texels: &mut Vec<u32>, row: &Row| {
+            let (at, high) = (texels.len(), m.step(row));
+            // (Most are where they were.)
+            let there = before.get(rows.len()).filter(|b| b.0 == *row).or_else(|| before.iter().find(|b| b.0 == *row));
+            match there.and_then(|&(_, from)| last.as_ref()?.texels.get(from..from + high as usize * wide)) {
+                Some(same) => texels.extend_from_slice(same),
+                None => desk.add(high, texels, |c, y| draw(c, row, y, &m)),
+            }
+            rows.push((row.clone(), at));
+        };
+        let line = ((of.graphs.is_some() || !of.below.is_empty()) && !of.rows.is_empty()).then_some(&Row::Divider);
+        of.rows.iter().chain(line).for_each(|row| add(desk, &mut texels, row));
+        for (i, (samples, look)) in of.graphs.iter().flatten().zip(GRAPH_LOOKS).enumerate() {
+            let gap = if i + 1 == GRAPHS && of.below.is_empty() { 0 } else { m.gap };
+            desk.add(m.graph + gap, &mut texels, |c, y| {
+                graph(c, samples, look, y, &m, |c, high, colour| c.columns([m.pad, size[0] - m.pad], y + m.graph, colour, high));
+            });
+        }
+        of.below.iter().for_each(|row| add(desk, &mut texels, row));
+        texels.extend_from_slice(&desk.bottom);
+        self.rows = rows;
+        (!desk.mixed && texels.len() == wide * size[1] as usize).then_some((size, texels))
+    }
+
+    /// This is the panel that was painted last.
+    pub(super) fn laid(&mut self, pane: &Arc<Pane>) {
+        self.last = Some(pane.clone());
+    }
 }
 
 fn draw(c: &mut Sheet, row: &Row, y: u32, m: &Measures) {
@@ -241,6 +341,21 @@ mod tests {
         let parts = [piece("A", 30), piece("B", 20)];
         assert_eq!(spans(&parts, 100, 10, 110), [(10, 40), (40, 60)]);
         assert_eq!(spans(&parts, 40, 0, 40).last(), Some(&(30, 40)), "none goes beyond the end");
+    }
+
+    #[test]
+    fn letters_that_reach_into_another_row_are_seen() {
+        let of = Stats { rows: vec![metric("FPS", "60".into(), theme::TEXT)], ..Stats::default() };
+        for (by, mixed) in [(0, false), (-3, true), (4, true)] {
+            let mut painter = Painter::default();
+            assert!(painter.paint(&of, 117, 1.0).is_some());
+            let desk = painter.desk.as_mut().unwrap();
+            // (As high as its letters without the room that a row leaves around them.)
+            desk.add(text_px(12, 117), &mut Vec::new(), |c, y| c.fill([20, y.saturating_add_signed(by)], [30, y.saturating_add_signed(by) + 14], theme::TEXT));
+            assert_eq!((desk.mixed, painter.paint(&of, 117, 1.0).is_none()), (mixed, mixed), "{by}");
+            // Another scale has a sheet of its own.
+            assert!(painter.paint(&of, 156, 1.0).is_some());
+        }
     }
 
     #[test]

@@ -26,10 +26,6 @@
   "readOnlyTitle": "Read only.",
   "readOnlyText": "tequila.exe is inside the game folder, where Tequila never writes. Move tequila.exe out of it to manage mods here.",
 
-  "conflictOne": "{0} is already installed.",
-  "conflictMany": "These files are already installed: {0}.",
-  "conflictText": "Replace? The old copy is moved to mods\\removed.",
-  "replace": "Replace",
   "cancel": "Cancel",
 
   "notesTitle": "Please check:",
@@ -66,5 +62,48 @@
   "nothingAdded": "Nothing to change: these files are already installed.",
   "removed": "Removed {0}. Its files were moved to mods\\removed.",
   "busy": "Another change to the mods is still running.",
-  "cannotDrop": "Mods cannot be added to this folder."
+  "cannotDrop": "Mods cannot be added to this folder.",
+
+  "previewing": "Checking what this would change?",
+  "previewTitle": "Review before installing",
+  "previewBlocked": "Cannot install",
+  "previewConflicts": "New conflicts",
+  "previewUpdate": "Update from {0} to {1}",
+  "previewFiles": "Files: {0}",
+  "previewReplaced": "Replaced or removed: {0}",
+  "previewDisabled": "Stays switched off after the update.",
+  "previewMissing": "Missing dependencies: {0}",
+  "previewDestinations": "Destinations",
+  "previewConfirm": "Install",
+  "previewReplaces": "Replaces existing files",
+  "previewReplaceConfirm": "Replace & install",
+  "fileAdd": "New",
+  "fileReplace": "Replaced",
+  "fileMerge": "Settings merged",
+  "fileKeep": "Settings kept",
+  "fileSame": "Unchanged",
+  "fileRemove": "Removed",
+
+  "warningsCount": "Warnings to review: {0}",
+  "warningsIgnored": "Warnings ignored",
+  "warningIgnore": "Ignore",
+  "warningShow": "Stop ignoring",
+
+  "undo": "Undo",
+  "undoTitle": "Undo the last change: {0}",
+  "undoNothing": "Nothing to undo",
+
+  "iniOpen": "Settings",
+  "iniClose": "Close settings",
+  "iniSave": "Save",
+  "iniUnchanged": "No values were changed.",
+  "internallyDisabled": "Internally disabled",
+
+  "filesDeleted": "Files deleted",
+  "filesDeletedDetail": "Deleted outside Mod Manager: {0}",
+  "filesDeletedOff": "Turned off because its files were deleted. Turn it on to restore them.",
+  "repair": "Repair",
+  "filesModified": "Changed on disk",
+  "filesModifiedDetail": "Changed outside Mod Manager: {0}",
+  "acceptChanges": "Accept changes"
 }

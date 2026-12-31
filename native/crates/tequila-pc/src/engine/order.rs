@@ -14,9 +14,10 @@
 //!
 //! The engine hands the memory for commands out in the jobs' order: the first one that is not done can always go on, one far behind it waits until those
 //! before it are done. Were every thread in a job it took ahead of its turn, the first one could wait in the ring for them, and they for it. At least
-//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]). And a job only goes ahead of its turn if it can have
-//! enough of that memory first: else it stands still in the middle of a draw, and may hold what the first one needs ([`super::command_pages`]).
-//! `LARP_PC_ORDER_PAGES=0` leaves that out, as up to 0.8.2-rc2.
+//! two of the title's five to eight workers therefore always take the oldest job ([`ahead_limit`]). On the title's own five threads, where every rank keeps
+//! enough pages of its own to reach list end, a job also goes ahead only if it can borrow as much from the pool first: else it stands still in the middle of
+//! a draw, and may hold what the first one needs ([`super::command_pages`]). On six to eight threads the later in-turn ranks already draw on that pool, so
+//! page lending defaults off there (`LARP_PC_ORDER_PAGES=1` turns it on; `=0` turns it off on five threads as well).
 //!
 //! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
 //! threads, and pushed the lighting's off its processor twelve times a frame.
@@ -26,6 +27,7 @@
 //! order, where every larger pool has three or more. `LARP_PC_ORDER_TUNE=1` has the new choice there too.
 //!
 //! LARP_PC_JOB_ORDER=0 disables promotion. When lending, a worker can still take the oldest drawing job if all compute contexts are busy.
+//! With split recording and lent contexts, `LARP_PC_ORDER_V2=0` restores the full queue scans under the worker lock.
 //!
 //! Async context lending and ordered completion adapted from larp-nerr 7.1 (7c50a66), GPL-3.0-or-later.
 use std::cell::Cell;
@@ -106,6 +108,9 @@ struct Tally {
     done: [u32; 600],
     /// Until the next frame's first job was queued, all together (microseconds).
     rest: u64,
+    /// Time between the last two finishes, in microseconds, and frames with both.
+    gap: u64,
+    pairs: u32,
     /// How often each kind was the last one done.
     last: [u32; KINDS],
 }
@@ -142,6 +147,8 @@ struct Side {
     jobs: AtomicU64,
     done: [AtomicU32; 600],
     rest: AtomicU64,
+    gap: AtomicU64,
+    pairs: AtomicU32,
     last: [AtomicU32; KINDS],
 }
 
@@ -153,6 +160,8 @@ impl Default for Side {
             jobs: AtomicU64::new(0),
             done: [const { AtomicU32::new(0) }; 600],
             rest: AtomicU64::new(0),
+            gap: AtomicU64::new(0),
+            pairs: AtomicU32::new(0),
             last: [const { AtomicU32::new(0) }; KINDS],
         }
     }
@@ -163,13 +172,17 @@ impl Tallies {
     const SIDE: u32 = 63;
 
     /// A frame of so many jobs was done after `done` microseconds, `rest` before the next one began, and a job of the kind `last` ended it.
-    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize) {
+    fn count(&self, jobs: u32, done: u32, rest: u64, last: usize, gap: Option<u32>) {
         // (Acquire: what a line took from this side before is nought here.)
         let side = &self.sides[(self.began.fetch_add(1, Acquire) >> Self::SIDE) as usize];
         side.frames.fetch_add(1, Relaxed);
         side.jobs.fetch_add(u64::from(jobs), Relaxed);
         side.done[(done as usize / 100).min(side.done.len() - 1)].fetch_add(1, Relaxed);
         side.rest.fetch_add(rest, Relaxed);
+        if let Some(us) = gap {
+            side.gap.fetch_add(u64::from(us), Relaxed);
+            side.pairs.fetch_add(1, Relaxed);
+        }
         side.last[last % KINDS].fetch_add(1, Relaxed);
         side.over.fetch_add(1, Release);
     }
@@ -197,6 +210,8 @@ impl Tallies {
             jobs: side.jobs.swap(0, Relaxed),
             done: std::array::from_fn(|i| side.done[i].swap(0, Relaxed)),
             rest: side.rest.swap(0, Relaxed),
+            gap: side.gap.swap(0, Relaxed),
+            pairs: side.pairs.swap(0, Relaxed),
             last: std::array::from_fn(|i| side.last[i].swap(0, Relaxed)),
         }
     }
@@ -219,14 +234,15 @@ struct State {
     /// Whether anything is changed.
     on: bool,
     tune: bool,
+    order_v2: bool,
     long: u32,
     kinds: [Kind; KINDS],
     since: Instant,
-    /// The frame under way: when its first job was queued (microseconds after `since`), how many there are, and which was done last, and when: that times
-    /// 256, and its kind.
+    /// The frame under way: when its first job was queued (microseconds after `since`), how many there are and the last two finishes.
     began: AtomicU64,
     jobs: AtomicU32,
-    last: AtomicU32,
+    last: AtomicU64,
+    measure_gap: bool,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     tally: Tallies,
@@ -248,6 +264,13 @@ struct Waits {
 
 fn tune_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|s| ["0", "off", "false", "no"].iter().any(|v| s.trim().eq_ignore_ascii_case(v)))
+}
+
+fn pages_lent(five: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => tune_enabled(Some(v)),
+        None => five,
+    }
 }
 
 /// Round up on odd pools with room for two FIFO workers. A worker taking the head needs no credit.
@@ -434,12 +457,14 @@ impl State {
             passed: AtomicU32::new(0),
             on,
             tune: on && tune,
+            order_v2: true,
             long,
             kinds: [const { Kind { takes: AtomicU32::new(0), taken: AtomicU32::new(0), ready: AtomicU32::new(0), begins: AtomicU32::new(0) } }; KINDS],
             since: Instant::now(),
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
-            last: AtomicU32::new(0),
+            last: AtomicU64::new(0),
+            measure_gap: crate::render::programs::state_scan(),
             ahead: AtomicU32::new(0),
             tally: Tallies::default(),
         }
@@ -454,16 +479,33 @@ impl State {
         u32::try_from(self.clock().saturating_sub(self.began.load(Relaxed))).unwrap_or(u32::MAX)
     }
 
+    /// One relaxed update as before. A worker can be delayed after reading the clock, so keep
+    /// the two greatest stamps together, latest in the high word. A tie counts twice, even for
+    /// the same kind. Start at one so a finish in the first microsecond is distinct from none.
+    fn finished(&self, ended: u32, kind: usize) {
+        let stamp = (ended.min(u32::MAX / 256 - 1) + 1) * 256 + kind as u32;
+        if !self.measure_gap {
+            self.last.fetch_max(u64::from(stamp) << 32, Relaxed);
+            return;
+        }
+        let _ = self.last.try_update(Relaxed, Relaxed, |both| {
+            let last = (both >> 32) as u32;
+            (stamp > both as u32).then(|| (u64::from(last.max(stamp)) << 32) | u64::from(last.min(stamp)))
+        });
+    }
+
     /// The first job of another frame is queued: all of the one before are done.
     fn begins(&self) {
         let now = self.clock();
-        let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
-        let done = last / 256;
+        let (before, both, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
+        let (last, second) = ((both >> 32) as u32, both as u32);
+        let done = (last / 256).saturating_sub(1);
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
         }
-        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256);
+        let gap = (second != 0).then(|| last / 256 - second / 256);
+        self.tally.count(jobs, done, (now - before).saturating_sub(u64::from(done)), last as usize % 256, gap);
     }
 
     /// Whether the job at `task` may go ahead of its turn, for which it is lent its pages.
@@ -476,6 +518,83 @@ impl State {
         let lent = unsafe { pages.lend(task) };
         took.lent = lent.then_some(task);
         lent
+    }
+
+    fn use_split_choice(&self) -> bool {
+        self.order_v2 && self.tune && self.split_pick.is_some() && self.ring.len == MOST
+    }
+
+    /// The tuned, split case of [`lent_choice`]. Look up submission order first. Neither a FIFO
+    /// worker nor one honoring an eligible split pick needs any timings or semaphores.
+    /// Return the chosen slot, or the length of the wave if it needs a context we don't have.
+    ///
+    /// # Safety
+    /// As [`Self::take`]. The nonempty ring has MOST slots and the first is a job.
+    unsafe fn split_choice(
+        &self, b: &Beside, slots: *const usize, read: usize, count: usize, promote: bool, took: &mut Took,
+    ) -> Result<usize, usize> {
+        // SAFETY: the queue is locked. Stop at the first sleep token, including across wrap.
+        let job = |i: usize| unsafe { slots.add((read + 1 + i) % MOST).read() };
+        let number = |task: usize| unsafe { ((task + b.table.number) as *const u32).read() };
+        let needs = |n: u32| self.needs[n as usize % beside::COUNT].load(Relaxed);
+        let head = number(job(0));
+        // A split rotation can put either kind of job in front of the oldest. Remember
+        // both minima so losing a context or a page loan never calls for a new search.
+        let none = (u32::MAX, MOST);
+        let (mut draw, mut compute) = (none, none);
+        let mut n = 0;
+        for task in (0..count).map(job).take_while(|&task| task != 0) {
+            let id = number(task);
+            let first = if needs(id) { &mut compute } else { &mut draw };
+            *first = (*first).min((id, n));
+            n += 1;
+        }
+        let oldest = draw.min(compute);
+        let hoisted = oldest.0 < head;
+        // A split draw is already the winner if no page loan is required. In that case
+        // and for an in-turn draw, avoid the context pool mutex inside the queue lock.
+        if promote && hoisted && !needs(head) && self.pages.is_none() {
+            took.ahead = true;
+            took.speaks_for = Some(head);
+            return Ok(0);
+        }
+        let free = compute != none && (promote || oldest == compute) && b.free() != 0;
+        let fifo = if free { oldest } else { draw };
+        if fifo == none {
+            return Err(n);
+        }
+        let mut chosen = fifo.1;
+        if promote {
+            let passes = free && self.passed.load(Relaxed) + 1 < b.contexts();
+            let can = |i, id| !needs(id) || free && (passes || compute.1 == i);
+            if hoisted && can(0, head) {
+                chosen = 0;
+            } else {
+                let mut best = self.long - 1;
+                for i in 0..n {
+                    let task = job(i);
+                    // SAFETY: the first n slots are live tasks under the same lock.
+                    let kind = unsafe { ((task + self.ring.task_id) as *const u32).read() };
+                    let takes = self.kinds[(kind as usize).min(KINDS - 1)].takes.load(Relaxed);
+                    if takes > best && can(i, number(task)) && unsafe { ready_now(task) } {
+                        best = takes;
+                        chosen = i;
+                    }
+                }
+            }
+            // Only the original FIFO choice is allowed after a refused loan.
+            if chosen != fifo.1 && !unsafe { self.goes_ahead(job(chosen), took) } {
+                chosen = fifo.1;
+            }
+        }
+        let id = number(job(chosen));
+        took.ahead = oldest.0 < id;
+        if needs(id) {
+            took.passed = compute.0 < id;
+        } else {
+            took.speaks_for = Some(id);
+        }
+        Ok(chosen)
     }
 
     /// The worker holds the queue lock and has returned its previous loan.
@@ -504,57 +623,65 @@ impl State {
             let jobs = (0..count.min(MOST)).map(job).take_while(|&task| task != 0);
             let mut took = Took::default();
             let chosen = if let Some(b) = self.beside {
-                let mut waits = [std::mem::MaybeUninit::uninit(); MOST];
-                let mut n = 0;
-                let mut has_compute = false;
-                let split = self.split_pick.is_some();
-                for task in jobs {
-                    let number = ((task + b.table.number) as *const u32).read();
-                    let needs = self.needs[number as usize % beside::COUNT].load(Relaxed);
-                    has_compute |= needs;
-                    // A FIFO pick only needs submission order and loan eligibility.
-                    let (takes, ready) = if promote {
-                        let k = &self.kinds[kind(task).min(KINDS - 1)];
-                        let takes = k.takes.load(Relaxed);
-                        let ready = if self.tune { takes >= self.long && ready_now(task) } else { k.ready.load(Relaxed) <= now };
-                        (takes, ready)
-                    } else {
-                        (0, false)
-                    };
-                    waits[n].write(Waits { takes, ready, needs, number });
-                    n += 1;
-                }
-                // SAFETY: n advances only after writing each entry, up to the sentinel.
-                let waits = waits[..n].assume_init_ref();
-                // free() takes the context pool mutex inside the queue lock.
-                let passes = has_compute && promote && self.passed.load(Relaxed) + 1 < b.contexts();
-                let free = has_compute && b.free() != 0;
-                let choice = |promote| lent_choice(waits, threads, b.contexts(), free, passes, promote, split, self.tune, self.long);
-                let mut chosen = choice(promote);
-                if promote && let Some(i) = chosen {
-                    let in_turn = choice(false);
-                    if in_turn != chosen && !self.goes_ahead(job(i), &mut took) {
-                        chosen = in_turn;
-                    }
-                }
-                let Some(i) = chosen else {
-                    if n == count {
-                        return Comes::Later;
-                    }
-                    // Only compute work remains in this wave. Return this worker's own sleep token.
-                    put_first(slots, r.len, read, n);
-                    return Comes::Rest;
-                };
-                let w = waits[i];
-                if w.needs {
-                    if !b.lend(seat) {
-                        return Comes::Later;
-                    }
-                    took.passed = waits.iter().any(|other| other.needs && other.number < w.number);
+                let pick = if self.use_split_choice() {
+                    self.split_choice(b, slots, read, count, promote, &mut took)
                 } else {
-                    took.speaks_for = Some(w.number);
+                    let mut waits = [std::mem::MaybeUninit::uninit(); MOST];
+                    let mut n = 0;
+                    let mut has_compute = false;
+                    let split = self.split_pick.is_some();
+                    for task in jobs {
+                        let number = ((task + b.table.number) as *const u32).read();
+                        let needs = self.needs[number as usize % beside::COUNT].load(Relaxed);
+                        has_compute |= needs;
+                        // A FIFO pick only needs submission order and loan eligibility.
+                        let (takes, ready) = if promote {
+                            let k = &self.kinds[kind(task).min(KINDS - 1)];
+                            let takes = k.takes.load(Relaxed);
+                            let ready = if self.tune { takes >= self.long && ready_now(task) } else { k.ready.load(Relaxed) <= now };
+                            (takes, ready)
+                        } else {
+                            (0, false)
+                        };
+                        waits[n].write(Waits { takes, ready, needs, number });
+                        n += 1;
+                    }
+                    // SAFETY: n advances only after writing each entry, up to the sentinel.
+                    let waits = waits[..n].assume_init_ref();
+                    // free() takes the context pool mutex inside the queue lock.
+                    let passes = has_compute && promote && self.passed.load(Relaxed) + 1 < b.contexts();
+                    let free = has_compute && b.free() != 0;
+                    let choice = |promote| lent_choice(waits, threads, b.contexts(), free, passes, promote, split, self.tune, self.long);
+                    let mut chosen = choice(promote);
+                    if promote && let Some(i) = chosen {
+                        let in_turn = choice(false);
+                        if in_turn != chosen && !self.goes_ahead(job(i), &mut took) {
+                            chosen = in_turn;
+                        }
+                    }
+                    if let Some(i) = chosen {
+                        let w = waits[i];
+                        if w.needs {
+                            took.passed = waits.iter().any(|other| other.needs && other.number < w.number);
+                        } else {
+                            took.speaks_for = Some(w.number);
+                        }
+                        took.ahead = if split { waits.iter().any(|other| other.number < w.number) } else { i != 0 };
+                    }
+                    chosen.ok_or(n)
+                };
+                let i = match pick {
+                    Ok(i) => i,
+                    Err(n) if n == count => return Comes::Later,
+                    Err(n) => {
+                        // Only compute work remains in this wave. Return this worker's own sleep token.
+                        put_first(slots, r.len, read, n);
+                        return Comes::Rest;
+                    }
+                };
+                if took.speaks_for.is_none() && !b.lend(seat) {
+                    return Comes::Later;
                 }
-                took.ahead = if split { waits.iter().any(|other| other.number < w.number) } else { i != 0 };
                 i
             } else if !promote || count == 1 {
                 0
@@ -621,7 +748,7 @@ impl State {
         let ended = self.now();
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
         kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
-        self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
+        self.finished(ended, took.kind);
         if took.passed {
             self.passed.fetch_sub(1, Relaxed);
         }
@@ -652,9 +779,14 @@ impl State {
             b.stretch_ends();
             line
         });
+        let gap = if t.pairs == 0 {
+            String::new()
+        } else {
+            format!(", mean gap between the last two {:.3} ms", t.gap as f64 / f64::from(t.pairs) / 1000.0)
+        };
         Some(format!(
             "recording{}: {} frames of {:.0} jobs; all done {:.1} ms after the first was queued (half of the frames; 9 of 10 {:.1}, 99 of 100 {:.1}), and {:.1} ms until the \
-             next frame's; last done: {}; the longest: {}{loans}",
+             next frame's{gap}; last done: {}; the longest: {}{loans}",
             if self.on { "" } else { " in the engine's order" },
             t.frames,
             t.jobs as f64 / f64::from(t.frames),
@@ -680,6 +812,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
+            super::job_room::look();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
@@ -746,19 +879,20 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let phases = super::known(hooks.render_phases.as_ref(), WHAT)?;
     let ring = &phases.ring;
     let on = std::env::var("LARP_PC_JOB_ORDER").map_or(true, |v| v.trim() != "0");
-    let lends = on && tune_enabled(std::env::var("LARP_PC_ORDER_PAGES").ok().as_deref());
+    let beside = beside::get();
+    let five = beside.is_none() && !super::threads::expanded();
+    let lends = on && pages_lent(five, std::env::var("LARP_PC_ORDER_PAGES").ok().as_deref());
     // SAFETY: by contract.
     let pages = if lends { unsafe { Pages::find(base) } } else { None };
     // (Without its pages no job goes ahead, unless that was asked for.)
     let on = on && (pages.is_some() || !lends);
     let mut take = ring.take;
-    let beside = beside::get();
-    let five = beside.is_none() && !super::threads::expanded();
     let asked = ["LARP_PC_ORDER_TUNE", "LARP_PC_ORDER_LONG_US"].map(|name| std::env::var(name).ok());
     let (tune, long) = usual(five, asked[0].as_deref(), asked[1].as_deref());
     let tune = on && tune;
     let lock = beside::goes_to(base, &take);
     let mut state = State::new(ring, phases.names, [lock, base + ring.threads], on, tune, long, beside);
+    state.order_v2 = tune_enabled(std::env::var("LARP_PC_ORDER_V2").ok().as_deref());
     state.pages = pages;
     if let Some(b) = beside {
         state.unlock = beside::goes_to(base, &b.table.unlock);
@@ -779,6 +913,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
             state.split_pick = Some(beside::goes_to(base, &take));
         }
     }
+    let order_v2 = state.use_split_choice();
     STATE.set(state).map_err(|_| format!("{WHAT}: already installed"))?;
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
@@ -787,7 +922,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         larp_loader::call_site(base + take.rva, &take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
     }
-    tracing::info!(tune, long_us = long, five, pages_lent = lends && on, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
+    tracing::info!(tune, long_us = long, five, pages_lent = lends && on, order_v2, "the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
 }
 
@@ -893,7 +1028,8 @@ mod tests {
         phase: usize,
         kind: u32,
         dep: usize,
-        _pad: [u32; 5],
+        _pad: [u32; 4],
+        pages: u32,
         number: u32,
     }
 
@@ -940,7 +1076,7 @@ mod tests {
                 let (read, count) = (self.at(r.read_at) as usize, self.at(r.count_at));
                 self.words[(read + 1 + count as usize) % r.len] = kind.map_or(0, |kind| {
                     let number = self.jobs.len() as u32;
-                    let mut job = Box::new(Job { phase: 0, kind, dep: 0, _pad: [0; 5], number });
+                    let mut job = Box::new(Job { phase: 0, kind, dep: 0, _pad: [0; 4], pages: 0, number });
                     if let Some(b) = self.state.beside {
                         assert_eq!(std::mem::offset_of!(Job, number), b.table.number);
                         self.state.needs[number as usize].store(kind >= 100, Relaxed);
@@ -1091,6 +1227,219 @@ mod tests {
                     let took = Took { kind, ahead: promote, passed: false, speaks_for: Some(number), lent: None };
                     assert_eq!(ring.take(), (Some(kind as u32), Some(took)));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn denied_split_loan_keeps_the_blocked_fifo_head() {
+        let blocked = AtomicI32::new(0);
+        let b = beside::tests::fake(0, vec![]);
+        for v2 in [false, true] {
+            for hoist in [false, true] {
+                let mut ring = Ring::with_workers(126, true, true, 7);
+                ring.state.order_v2 = v2;
+                ring.state.beside = Some(b);
+                ring.state.split_pick = Some(0);
+                ring.state.pages = Some(command_pages::tests::pages(21, 43));
+                ring.queue(&[Some(62), Some(14), Some(1), None, Some(78)]);
+                ring.takes(&[(14, 2_900), (1, 3_200), (78, 8_000)]);
+                ring.jobs[0].dep = blocked.as_ptr() as usize;
+                // Job 14 could run on its own share, but there is no retry after lighting
+                // fails to borrow 22 pages. The next wave is never eligible either.
+                ring.jobs[1].pages = 22;
+                if hoist {
+                    // SAFETY: three live jobs before the sentinel.
+                    unsafe { put_first(ring.words.as_mut_ptr(), MOST, 126, 2) };
+                }
+                assert_eq!(ring.take().1, Some(Took { kind: 62, speaks_for: Some(0), ..Took::default() }));
+                assert_eq!(blocked.load(Relaxed), 0);
+                assert_eq!(command_pages::tests::pool(ring.state.pages.as_ref().unwrap()), 21);
+                assert_eq!(ring.state.ahead.load(Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn split_picks_match_the_original_with_and_without_contexts() {
+        let mut seed = 0x61fa_54d3u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let blocked = AtomicI32::new(0);
+        let ready = AtomicI32::new(-1);
+        let mut contexts = vec![vec![0usize; 0x2500]; 5];
+        let mut seat = [0usize; 8];
+        seat[5] = contexts[0].as_mut_ptr() as usize;
+        let seat = seat.as_mut_ptr() as usize;
+        let free = beside::tests::fake(0, contexts[1..].iter_mut().map(|c| c.as_mut_ptr() as usize).collect());
+        let busy = beside::tests::fake(0, vec![]);
+        for case in 0..4096 {
+            let workers = 6 + random() % 3;
+            let read = random() % MOST as u32;
+            let mut ring = Ring::with_workers(read, true, true, workers);
+            let b = if random() % 3 == 0 { busy } else { free };
+            ring.state.beside = Some(b);
+            ring.state.split_pick = Some(0);
+            let n = 1 + random() as usize % MOST;
+            let jobs = (0..n).map(|i| Some(i as u32)).chain(std::iter::repeat_n(None, (MOST - n).min(random() as usize % 4))).collect::<Vec<_>>();
+            ring.queue(&jobs);
+            for (i, task) in ring.jobs.iter_mut().enumerate() {
+                ring.state.needs[i].store(random() % 5 < case as u32 % 6, Relaxed);
+                ring.state.kinds[i].takes.store([0, LONG - 1, LONG, 3_200, 9_000][random() as usize % 5], Relaxed);
+                task.dep = [0, blocked.as_ptr() as usize, ready.as_ptr() as usize][random() as usize % 3];
+            }
+            for _ in 0..case % 7 {
+                // SAFETY: rotate only inside this wave.
+                unsafe { put_first(ring.words.as_mut_ptr(), MOST, read as usize, random() as usize % n) };
+            }
+            let before = ring.words.clone();
+            let ahead = random() % (ahead_limit(workers, true) + 1);
+            let passed = random() % 4;
+            let mut pick = |v2| {
+                ring.words.copy_from_slice(&before);
+                ring.state.order_v2 = v2;
+                ring.state.ahead.store(ahead, Relaxed);
+                ring.state.passed.store(passed, Relaxed);
+                // SAFETY: one worker owns these test jobs, its seat and the ring.
+                let result = unsafe { ring.state.take(ring.lock(), seat) };
+                let took = match result {
+                    Comes::Job(t) => Ok(t),
+                    Comes::Rest => Err(false),
+                    Comes::Later => Err(true),
+                };
+                let loans = b.free();
+                unsafe { b.take_back(seat) };
+                (took, loans, ring.words.clone())
+            };
+            assert_eq!(pick(false), pick(true), "case {case}");
+        }
+        assert_eq!((blocked.load(Relaxed), ready.load(Relaxed), free.free()), (0, -1, 4));
+    }
+
+    #[test]
+    fn seven_split_workers_return_all_four_contexts_and_retire_in_order() {
+        const JOBS: usize = 86;
+        let mut contexts = vec![vec![0usize; 0x2500]; 4];
+        let b = beside::tests::fake(0, contexts.iter_mut().map(|c| c.as_mut_ptr() as usize).collect());
+        for v2 in [false, true] {
+            let mut ring = Ring::with_workers(121, true, true, 7);
+            ring.state.order_v2 = v2;
+            ring.state.beside = Some(b);
+            ring.state.split_pick = Some(0);
+            ring.queue(&(0..JOBS as u32).map(Some).chain([None; 7]).collect::<Vec<_>>());
+            for i in 0..JOBS {
+                ring.state.needs[i].store(i % 3 != 0, Relaxed);
+            }
+            ring.takes(&[(1, 3_200), (11, 10_200), (14, 2_700), (69, 5_600), (78, 7_600)]);
+            // SAFETY: the split scheduler moved several jobs before waking the workers.
+            for i in [69, 78, 13, 4] {
+                unsafe { put_first(ring.words.as_mut_ptr(), MOST, 121, i) };
+            }
+            let seen = [const { AtomicU32::new(0) }; JOBS];
+            let (lock, start) = (Mutex::new(()), std::sync::Barrier::new(7));
+            std::thread::scope(|scope| {
+                for _ in 0..7 {
+                    scope.spawn(|| {
+                        let mut context = vec![0usize; 0x2500];
+                        let mut seat = [0usize; 8];
+                        seat[5] = context.as_mut_ptr() as usize;
+                        let at = seat.as_mut_ptr() as usize;
+                        let r = ring.state.ring;
+                        start.wait();
+                        loop {
+                            let took = {
+                                let _locked = lock.lock().unwrap();
+                                // SAFETY: just this worker uses its seat, and the ring is locked.
+                                let pick = unsafe {
+                                    b.take_back(at);
+                                    ring.state.take(ring.lock(), at)
+                                };
+                                let read = (ring.at(r.read_at) + 1) % MOST as u32;
+                                ring.set(r.read_at, read);
+                                ring.set(r.count_at, ring.at(r.count_at) - 1);
+                                match pick {
+                                    Comes::Rest => break,
+                                    Comes::Later => panic!("each worker has a sleep token"),
+                                    Comes::Job(t) => t,
+                                }
+                            };
+                            assert_eq!(seat[6] != 0, took.kind % 3 != 0);
+                            ring.state.record(took, || {
+                                seen[took.kind].fetch_add(1, Relaxed);
+                                std::thread::yield_now();
+                            });
+                            if took.speaks_for.is_none() {
+                                // SAFETY: this compute job has just finished recording.
+                                unsafe { b.nothing(took.kind as u32) };
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(seen.iter().all(|n| n.load(Relaxed) == 1));
+            assert_eq!((b.free(), ring.state.ahead.load(Relaxed), ring.state.passed.load(Relaxed)), (4, 0, 0));
+            assert!(beside::tests::frame_ends(b, JOBS as u32));
+        }
+    }
+
+    #[test]
+    #[ignore = "optimized split queue picker microbenchmark"]
+    fn bench_split_picker() {
+        let mut contexts = vec![vec![0usize; 0x2500]; 5];
+        let mut seat = [0usize; 8];
+        seat[5] = contexts[0].as_mut_ptr() as usize;
+        let seat = seat.as_mut_ptr() as usize;
+        let b = beside::tests::fake(0, contexts[1..].iter_mut().map(|c| c.as_mut_ptr() as usize).collect());
+        for jobs in [60, 86] {
+            let mut ring = Ring::with_workers(121, true, true, 7);
+            ring.state.beside = Some(b);
+            ring.state.split_pick = Some(0);
+            ring.queue(&(0..jobs).map(Some).chain([None; 7]).collect::<Vec<_>>());
+            ring.takes(&[(1, 3_200), (11, 10_200), (14, 2_700), (25, 4_100), (65, 2_500), (69, 5_600), (78, 7_600)]);
+            for i in 0..jobs as usize {
+                ring.state.needs[i].store(i % 6 == 5 || matches!(i, 14 | 78), Relaxed);
+            }
+            let words = ring.words.clone();
+            for (case, ahead, promoted, pops) in [
+                ("fifo", 4, 0, 1), ("split draw", 0, 1, 1), ("split compute", 0, 11, 1), ("rank", 0, 0, 1), ("drain", 0, 11, jobs),
+            ] {
+                ring.words.copy_from_slice(&words);
+                // SAFETY: one of this wave's jobs.
+                unsafe { put_first(ring.words.as_mut_ptr(), MOST, 121, promoted) };
+                let initial = ring.words.clone();
+                let mut samples = [Vec::new(), Vec::new()];
+                let repeats = 20_000 / pops;
+                for round in 0..11 {
+                    for v2 in [round % 2 == 0, round % 2 != 0] {
+                        ring.state.order_v2 = v2;
+                        let start = Instant::now();
+                        for _ in 0..repeats {
+                            ring.words.copy_from_slice(&initial);
+                            for pop in 0..pops {
+                                ring.state.ahead.store(ahead, Relaxed);
+                                ring.state.passed.store(0, Relaxed);
+                                // SAFETY: one worker with a private seat. Return each loan immediately.
+                                unsafe {
+                                    let pick = std::hint::black_box(ring.state.take(ring.lock(), seat));
+                                    assert!(matches!(pick, Comes::Job(_)));
+                                    b.take_back(seat);
+                                }
+                                ring.set(ring.state.ring.read_at, (122 + pop) % MOST as u32);
+                                ring.set(ring.state.ring.count_at, jobs + 7 - pop - 1);
+                            }
+                        }
+                        samples[v2 as usize].push(start.elapsed().as_nanos() / u128::from(repeats));
+                    }
+                }
+                let [old, new] = samples.map(|mut times| {
+                    times.sort_unstable();
+                    times[times.len() / 2]
+                });
+                println!("{jobs} jobs, {case}: original {old} ns, v2 {new} ns for {pops} picks including reset");
             }
         }
     }
@@ -1322,6 +1671,49 @@ mod tests {
     }
 
     #[test]
+    fn command_page_lending_defaults_to_five_threads_and_honours_overrides() {
+        // 5 private workers vs 6..8 lending workers and 8 sync workers (`expanded == true`).
+        let cases = [
+            (5u32, false, false, true),
+            (6, true, false, false),
+            (7, true, false, false),
+            (8, true, false, false),
+            (8, false, true, false),
+        ];
+        for (workers, has_beside, expanded, expected_five) in cases {
+            let five = !has_beside && !expanded;
+            assert_eq!(five, expected_five, "workers={workers}");
+            for unset in [None, Some(""), Some("   ")] {
+                assert_eq!(pages_lent(five, unset), expected_five, "workers={workers}, unset={unset:?}");
+            }
+            for on in ["1", " true ", "ON", "yes"] {
+                assert!(pages_lent(five, Some(on)), "workers={workers}, on={on}");
+            }
+            for off in ["0", " No ", "OFF", "False"] {
+                assert!(!pages_lent(five, Some(off)), "workers={workers}, off={off}");
+            }
+        }
+
+        // On 7 threads (largest = 43, pool = 46 -> 22 pages per loan), default `pages_lent = false` lets all 4
+        // ready long jobs promote without exhausting the 46-page pool that ranks 3..6 rely on in turn.
+        let b = beside::tests::fake(0, vec![]);
+        let mut default_seven = Ring::with_workers(120, true, true, 7);
+        default_seven.state.beside = Some(b);
+        if pages_lent(false, None) {
+            default_seven.state.pages = Some(command_pages::tests::pages(46, 43));
+        }
+        default_seven.queue(&[Some(10), Some(12), Some(13), Some(25), Some(14), Some(78), Some(1), None]);
+        default_seven.takes(&[(1, 11_800), (78, 9_000), (14, 5_200), (25, 4_300)]);
+        let promoted: Vec<_> = (0..4).map(|_| default_seven.take().1.unwrap()).collect();
+        assert_eq!(promoted.iter().map(|t| (t.kind, t.ahead, t.lent.is_some())).collect::<Vec<_>>(), [
+            (1, true, false),
+            (78, true, false),
+            (14, true, false),
+            (25, true, false),
+        ]);
+    }
+
+    #[test]
     fn a_long_job_goes_before_others_only_while_it_is_recorded() {
         // SAFETY: the thread's own.
         let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -1334,6 +1726,39 @@ mod tests {
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
         assert_eq!(off.state.record(Took { kind: 1, ahead: false, ..Took::default() }, rank), own);
+    }
+
+    #[test]
+    fn the_gap_uses_the_two_latest_finishes_even_out_of_order() {
+        let mut ring = Ring::new(0, true);
+        let s = &mut ring.state;
+        s.measure_gap = true;
+        for finishes in [&[(2_313, 1), (20, 2), (1_111, 1)][..], &[(80, 1), (80, 1)], &[(700, 2)]] {
+            for &(us, kind) in finishes {
+                s.finished(us, kind);
+            }
+            s.begins();
+        }
+        // The tie contributes zero, the single job contributes no sample.
+        let line = s.line().unwrap();
+        assert!(line.contains("mean gap between the last two 0.601 ms"), "{line}");
+        s.finished(0, 0);
+        s.finished(1_234, 1);
+        s.begins();
+        assert!(s.line().unwrap().contains("1.234 ms"));
+        for enabled in [true, false] {
+            s.measure_gap = enabled;
+            std::thread::scope(|scope| {
+                for (us, kind) in [(5_000, 1), (5_000, 9), (4_999, 4), (5_002, 3)] {
+                    let state = &*s;
+                    scope.spawn(move || state.finished(us, kind));
+                }
+            });
+            s.begins();
+            let t = s.tally.take();
+            assert_eq!((t.last[3], t.done[50]), (1, 1));
+            assert_eq!((t.pairs, t.gap), if enabled { (1, 2) } else { (0, 0) });
+        }
     }
 
     #[test]
@@ -1364,6 +1789,7 @@ mod tests {
         let (tallies, over) = (Tallies::default(), AtomicUsize::new(0));
         let whole = |t: Tally| {
             assert_eq!((t.jobs, t.rest), (u64::from(t.frames) * 50, u64::from(t.frames) * 7));
+            assert_eq!((t.pairs, t.gap), (t.frames, u64::from(t.frames) * 123));
             assert_eq!([t.done.iter().sum::<u32>(), t.last.iter().sum()], [t.frames; 2]);
             for (kind, (_, slot)) in DONE.into_iter().enumerate() {
                 assert_eq!(t.done[slot], t.last[kind]);
@@ -1383,7 +1809,7 @@ mod tests {
             for (kind, (done, _)) in DONE.into_iter().enumerate() {
                 let (tallies, over) = (&tallies, &over);
                 scope.spawn(move || {
-                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind));
+                    (0..FRAMES).for_each(|_| tallies.count(50, done, 7, kind, Some(123)));
                     over.fetch_add(1, Release);
                 });
             }
@@ -1401,7 +1827,7 @@ mod tests {
         for _ in 0..3 {
             s.begins();
             s.jobs.store(5, Relaxed);
-            s.last.store(1_000 * 256 + 1, Relaxed);
+            s.finished(1_000, 1);
         }
         drop(line);
         let t = s.tally.take();

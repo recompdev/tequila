@@ -26,6 +26,8 @@ const RIM: i32 = 40;
 /// smaller on its key than a letter.
 const LETTERING: f64 = 1.0 / 3.0;
 const ARROW: f64 = 0.41;
+/// The names that fit there: an aircraft's usual pitch keys.
+const NAMES: [&str; 4] = ["Shift", "LShift", "RShift", "Ctrl"];
 
 /// The picture for a control's or a few controls' `labels` (`super::key_label`), back to
 /// front; `None` where there is none for them.
@@ -68,7 +70,8 @@ fn place(control: PadControl) -> Option<usize> {
     }
 }
 
-/// The keys of several directions, each with one character: more has no room.
+/// The keys of several directions, each with one character or one of [`NAMES`]: more
+/// has no room.
 fn group(controls: &[PadControl], labels: &[&str]) -> Option<Vec<Layer>> {
     if controls.len() != labels.len() {
         return None;
@@ -76,8 +79,13 @@ fn group(controls: &[PadControl], labels: &[&str]) -> Option<Vec<Layer>> {
     let mut letterings: [Option<Vec<Contour>>; 4] = [const { None }; 4];
     for (&control, label) in controls.iter().zip(labels) {
         let at = place(control)?;
-        let character = Some(label.chars()).filter(|c| c.clone().count() == 1)?.next()?;
-        let scale = if ('\u{2190}'..='\u{2193}').contains(&character) { ARROW } else { LETTERING };
+        let mut characters = label.chars();
+        let scale = match (characters.next()?, characters.next()) {
+            ('\u{2190}'..='\u{2193}', None) => ARROW,
+            (_, None) => LETTERING,
+            _ if NAMES.contains(label) => LETTERING,
+            _ => return None,
+        };
         let (x, y) = PLACES[at];
         let middle = |corner: i32| f64::from(corner + SIDE / 2);
         #[expect(clippy::cast_possible_truncation, reason = "a position inside one icon cell")]
@@ -160,6 +168,8 @@ mod tests {
         pictures.push(("group", picture(&PAD, &["\u{2191}", "\u{2193}", "\u{2190}", "\u{2192}"]).unwrap()));
         pictures.push(("letters", picture(&PAD, &["W", "S", "A", "D"]).unwrap()));
         pictures.push(("wide", picture(&PAD[..2], &["W", "M"]).unwrap()));
+        pictures.push(("pitch", picture(&PAD, &["Shift", "Ctrl", "A", "D"]).unwrap()));
+        pictures.push(("pitch, one side", picture(&PAD[..2], &["LShift", "RShift"]).unwrap()));
         for (label, layers) in pictures {
             assert_eq!((layers[0].0, layers[1].0), (BLACK, WHITE), "{label}");
             for (rgba, outlines) in layers {
@@ -205,6 +215,17 @@ mod tests {
         // The I lies on the up key: its stem is in the middle.
         let layers = picture(&PAD, &["I", "K", "J", "L"]).unwrap();
         assert_eq!(colour(&layers, 640.0, 420.0), Some(BLACK));
+        // An aircraft's stick: the names of its pitch keys are inside their faces.
+        let layers = picture(&PAD, &["Shift", "Ctrl", "A", "D"]).unwrap();
+        assert_eq!(faces(&PAD, &["Shift", "Ctrl", "A", "D"]), [WHITE; 4]);
+        for name in super::NAMES {
+            let of = |names: [&str; 2]| picture(&PAD[..2], &names).unwrap().swap_remove(1).1;
+            let (named, face) = (of([name, "I"]), of(["I", "I"])[0].clone());
+            let inside = |p: larp_formats::gfx::Point| (480..=800).contains(&p.x) && (260..=580).contains(&p.y);
+            let upper: Vec<_> = named.iter().filter(|one| one.points().all(|p| p.y < 620)).collect();
+            assert!(upper.len() > 1 && upper.iter().all(|one| one.points().all(inside)) && *upper[0] == face, "{name}");
+        }
+        assert_eq!(layers.len(), 2);
         // No room for longer names, no place for other buttons, none twice.
         assert!(picture(&PAD, &["Num8", "Num2", "Num4", "Num6"]).is_none());
         assert!(picture(&[C::A, C::B], &["E", "F"]).is_none());

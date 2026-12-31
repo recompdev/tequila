@@ -26,7 +26,7 @@
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
 //! audio to the controller) and +20 dB on the PS5 (`Haptics_PS5_Gain`); the
 //! Xbox build applies neither. With the PS5 feel (`super::feel`) the title
-//! mixes at the PS5's gain and ours defaults to 0 dB; without it, +8 dB.
+//! mixes at the PS5's gain and ours defaults to -6 dB; without it, +8 dB.
 //! `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1` logs the
 //! group's state once and the levels and frame counts every few seconds.
 //!
@@ -132,7 +132,11 @@ const RATE: u32 = 48_000;
 const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
+/// Default output gain (dB) without the PS5 feel.
 const DEFAULT_GAIN_DB: f32 = 8.0;
+/// Default output gain (dB) with it: the title then mixes at the PS5's +20 dB, and this brings it to the +14 dB it has
+/// for a DualSense on PC (`Haptics_PC_With_PS5_Controller_Gain`), so that steady engine haptics do not clip and buzz.
+const PS5_GAIN_DEFAULT_DB: f32 = -6.0;
 /// Safe clamp range for `LARP_HAPTICS_GAIN_DB` (dB).
 const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
@@ -871,6 +875,31 @@ const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
 /// DualSense plays each 480-sample Opus frame over one `512 / 48_000 s` tick
 /// (`10.6667 ms`, effectively 45 kHz), so resample `512 -> 480` (ratio 16:15).
 const BT_SPEAKER_FRAMES: usize = 480;
+
+/// How long the Bluetooth stream stays awake at the end of a wait and looks at the clock. A sleep of Windows' ends some hundredths of a millisecond late,
+/// so a report still goes out in time after 0.3 ms. With feedback off nothing goes out, and it only sleeps. `LARP_DS_BT_WAIT_OPT=0`: 1 ms always, as before.
+fn bluetooth_awake(feedback: bool, short: bool) -> std::time::Duration {
+    std::time::Duration::from_micros(match (short, feedback) {
+        (false, _) => 1000,
+        (true, true) => 300,
+        (true, false) => 0,
+    })
+}
+
+/// Sleeps until `awake` before `next`, and looks at the clock for the rest. How long it did that.
+fn rest_until(next: std::time::Instant, awake: std::time::Duration) -> std::time::Duration {
+    let left = next.saturating_duration_since(std::time::Instant::now());
+    if left > awake {
+        std::thread::sleep(left - awake);
+    }
+    let began = std::time::Instant::now();
+    if !awake.is_zero() {
+        while std::time::Instant::now() < next {
+            std::hint::spin_loop();
+        }
+    }
+    began.elapsed()
+}
 const BT_SPEAKER_BITRATE: i32 = 160_000;
 /// Number of silence frames (~213 ms) sent after speaker audio ends so the
 /// controller's Opus decoder decays cleanly before dropping back to `0x32`.
@@ -912,6 +941,21 @@ impl SpeakerResampler {
     }
 }
 
+/// Eases strong Bluetooth samples towards the limit instead of cutting them off, which turns steady driving haptics into a
+/// buzz: up to `KNEE` they stay as they are. The native version's.
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.75;
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let abs = x.abs();
+    if abs <= KNEE {
+        return x;
+    }
+    let room = 1.0 - KNEE;
+    x.signum() * (KNEE + room * ((abs - KNEE) / room).tanh())
+}
+
 fn bluetooth_samples(
     band: &mut super::band::Band,
     frames: &[[f32; 2]; BT_BLOCK],
@@ -921,17 +965,17 @@ fn bluetooth_samples(
     for (chunk, pair) in frames.chunks_exact(BT_STEP).zip(out.chunks_exact_mut(2)) {
         let mut last = [0.0; 2];
         for frame in chunk {
-            last = band.push([frame[0] * gain, frame[1] * gain]);
+            last = band.push([soft_limit(frame[0] * gain), soft_limit(frame[1] * gain)]);
         }
         for (sample, value) in pair.iter_mut().zip(last) {
-            *sample = (value * 127.0).round() as i8;
+            *sample = (value.clamp(-1.0, 1.0) * 127.0).round() as i8;
         }
     }
     out
 }
 
 fn default_gain_db(ps5_gain: bool) -> f32 {
-    if ps5_gain { 0.0 } else { DEFAULT_GAIN_DB }
+    if ps5_gain { PS5_GAIN_DEFAULT_DB } else { DEFAULT_GAIN_DB }
 }
 
 #[cfg(all(windows, test))]
@@ -1834,6 +1878,8 @@ mod player {
         // and speaker-routing report before the first `0x32`/`0x35` stream packet.
         std::thread::sleep(Duration::from_millis(20));
 
+        let short_waits = !std::env::var("LARP_DS_BT_WAIT_OPT").is_ok_and(|v| v.trim() == "0");
+        let mut feedback = initial_enabled;
         let mut next = Instant::now();
         if encoder.is_some() && SPEAKER.load(Ordering::Relaxed) && BT_SPEAKER.load(Ordering::Relaxed)
         {
@@ -1848,13 +1894,7 @@ mod player {
         while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
             let now = Instant::now();
             if next > now {
-                let rem = next - now;
-                if rem > Duration::from_millis(1) {
-                    std::thread::sleep(rem - Duration::from_millis(1));
-                }
-                while Instant::now() < next {
-                    std::hint::spin_loop();
-                }
+                super::rest_until(next, super::bluetooth_awake(feedback, short_waits));
             } else if now - next > PERIOD * 4 {
                 next = now;
             }
@@ -1868,6 +1908,7 @@ mod player {
                 break;
             }
             let enabled = super::super::Feedback::current().enabled();
+            feedback = enabled;
             BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
             let headphones = link.headphones();
             let want_speaker = encoder.is_some()
@@ -2052,6 +2093,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_bluetooth_stream_sleeps_for_most_of_a_wait() {
+        use std::time::{Duration, Instant};
+        assert_eq!(bluetooth_awake(true, true), Duration::from_micros(300));
+        assert_eq!(bluetooth_awake(false, true), Duration::ZERO, "nothing goes out: nothing to be in time for");
+        assert_eq!([true, false].map(|feedback| bluetooth_awake(feedback, false)), [Duration::from_millis(1); 2], "as before");
+
+        let awake = bluetooth_awake(true, true);
+        let mut looked: Vec<Duration> = (0..41)
+            .map(|_| {
+                let next = Instant::now() + Duration::from_millis(5);
+                let looked = rest_until(next, awake);
+                assert!(Instant::now() >= next, "never before its time");
+                looked
+            })
+            .collect();
+        looked.sort_unstable();
+        assert!(looked[20] <= awake + Duration::from_micros(100), "{:?}", looked[20]);
+        // Late already: it goes on at once.
+        let (began, late) = (Instant::now(), Instant::now() - Duration::from_millis(1));
+        rest_until(late, awake);
+        assert!(began.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
     fn the_motors_hum_on_the_actuators_only_while_they_run() {
         let mut hum = Hum::default();
         let mut frames = [[0.0f32; 2]; 480];
@@ -2094,15 +2159,36 @@ mod tests {
         for _ in 0..4 {
             last = bluetooth_samples(&mut band, &loud, 1.0);
         }
-        assert!(last.chunks_exact(2).all(|pair| pair[0] >= 126 && pair[1] <= -126));
+        // Full level comes out just below the limit (119 of 127), never cut off.
+        assert!(last.chunks_exact(2).all(|pair| (115..127).contains(&pair[0]) && (-126..=-115).contains(&pair[1])));
         assert_eq!(BT_BLOCK, 512);
     }
 
+    /// What a steady `level` comes out as over Bluetooth, once the filter has settled.
+    fn bluetooth_level(level: f32) -> i8 {
+        let mut band = super::super::band::Band::new();
+        let mut last = 0;
+        for _ in 0..4 {
+            last = bluetooth_samples(&mut band, &[[level; 2]; BT_BLOCK], 1.0)[super::super::playstation::HAPTICS_SAMPLES - 1];
+        }
+        last
+    }
+
     #[test]
-    fn with_the_ps5_gain_in_the_title_ours_defaults_to_unity() {
-        assert_eq!(default_gain_db(true), 0.0);
+    fn strong_bluetooth_effects_are_eased_and_the_others_left_alone() {
+        assert!((63..=64).contains(&bluetooth_level(0.5)));
+        assert!((-96..=-95).contains(&bluetooth_level(-0.75)));
+        let strong = [0.8, 0.9, 1.0, 1.1].map(bluetooth_level);
+        assert!(strong.windows(2).all(|pair| pair[0] < pair[1]), "still stronger for more: {strong:?}");
+        assert!(bluetooth_level(5.0) > 120 && bluetooth_level(-5.0) < -120);
+        assert_eq!(bluetooth_level(f32::NAN), 0);
+    }
+
+    #[test]
+    fn with_the_ps5_gain_in_the_title_ours_defaults_to_the_pc_dualsense_level() {
+        assert_eq!(default_gain_db(true), -6.0);
         assert_eq!(default_gain_db(false), DEFAULT_GAIN_DB);
-        assert_eq!(decibels_to_gain(None, default_gain_db(true)), 1.0);
+        assert!((decibels_to_gain(None, default_gain_db(true)) - 10f32.powf(-0.3)).abs() < 1e-6);
         assert!((decibels_to_gain(Some("6"), default_gain_db(true)) - 10f32.powf(0.3)).abs() < 1e-6);
     }
 

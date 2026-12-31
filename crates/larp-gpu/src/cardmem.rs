@@ -326,18 +326,41 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
     card.filter(|f| f.budget != 0)
 }
 
+/// Caps optimistic Windows DXGI budgets at 85% of physical dedicated VRAM on tight `< 10 GiB` cards
+/// (Prosecco v6.5 `CITY_BUDGET47`), leaving headroom for driver/WDDM/swapchain allocations outside DXGI pools.
+fn adaptive_tight_budget(system: u64, dedicated: u64, guard_on: bool) -> u64 {
+    if guard_on && dedicated != 0 && dedicated < SHARE_UNDER {
+        system.min(dedicated.saturating_mul(85) / 100)
+    } else {
+        system
+    }
+}
+
+fn tight_budget_cap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_VRAM_GUARD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
     // Before the system's count: with a heap given back in between the use is
     // too low for a moment. Too high, it would thin far textures.
     let ready = crate::texheap::ready();
+    let dedicated = dedicated_bytes();
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
         // One relaxed store per look: the PC memory the system moved the
         // process's allocations to (and its system-memory heaps), for the
         // summary's spill figures. Never read on a hot path.
         SHARED_USED.store(shared, Relaxed);
-        let budget = if asked == 0 { system } else { system.min(asked) };
+        let budget = if asked == 0 {
+            adaptive_tight_budget(system, dedicated, tight_budget_cap_on())
+        } else {
+            system.min(asked)
+        };
         LAST_BUDGET.store(budget, Relaxed);
         Figures { budget, system, used: used.saturating_sub(ready) }
     })
@@ -1074,6 +1097,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     trim::start();
     let sample = look();
     let card = sample.figures;
+    crate::stream6::observe(card, 0);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -1407,7 +1431,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// heaps reserved now.
 fn may_grow_after(l: Look, heaps: impl FnOnce() -> Option<u64>, slabs: u64, bytes: u64) -> bool {
     let Some(f) = l.figures else { return true };
-    let target = f.target().saturating_sub(l.first_load.headroom(f.budget, first_load_asked()));
+    let target = f
+        .target()
+        .saturating_sub(l.first_load.headroom(f.budget, first_load_asked()))
+        .saturating_sub(crate::stream6::growth_margin(f.budget));
     // Heap growth can only add to the charge. Skip D3D12MA's budget lock
     // when the placement already fails, but always price it before admitting.
     let grown = || heaps().map_or(0, |heaps| heaps.saturating_sub(l.heaps));
@@ -2117,6 +2144,9 @@ mod tests {
         assert_eq!(shortage(7, 2, GIB, sample.map(|f| f.target())), 7);
         let valid = Figures { budget: 3 * GIB, system: 3 * GIB, ..invalid };
         assert!(pressure_figures(Some(valid)).is_some_and(|f| f.used > f.target()));
+        assert_eq!(adaptive_tight_budget(5300 << 20, 6 * GIB, true), (6 * GIB) * 85 / 100);
+        assert_eq!(adaptive_tight_budget(5300 << 20, 6 * GIB, false), 5300 << 20);
+        assert_eq!(adaptive_tight_budget(11 * GIB, 12 * GIB, true), 11 * GIB);
     }
 
     #[test]

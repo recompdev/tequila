@@ -7,7 +7,7 @@
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -405,6 +405,7 @@ struct Pool {
     kept: Kept,
     /// The lists build up work under the lock. Only the thread taking the batch runs it.
     off_lock: bool,
+    smooth: bool,
     cold: Vec<(u32, u32)>,
     evicted: Vec<(u32, u32)>,
     /// All batches' outstanding decommits, by first page, with their exclusive ends.
@@ -430,6 +431,7 @@ struct Counts {
     over_budget: u64,
     no_room: u64,
     landed_late: u64,
+    impossible_repeats: u64,
     lock_us: u64,
     commits: u64,
     decommits: u64,
@@ -444,6 +446,7 @@ impl Pool {
             free: Free::new(pages),
             kept: Kept::new(pages, (KEPT / PAGE) as u32),
             off_lock: false,
+            smooth: false,
             cold: Vec::new(),
             evicted: Vec::new(),
             reserved: BTreeMap::new(),
@@ -461,6 +464,7 @@ impl Pool {
 
     fn optimize(&mut self, ram: u64, asked: Option<&str>) {
         self.off_lock = true;
+        self.smooth = super::reads::enabled("LARP_PC_STREAM_SMOOTH");
         self.kept.most = (kept_bytes(ram, asked) / PAGE).min(self.pages as usize) as u32;
     }
 
@@ -480,8 +484,40 @@ impl Pool {
             self.figures.starved.store(1, Relaxed);
             super::pool_size::refused();
             self.counts.over_budget += 1;
+            TOTAL_OVER_BUDGET.fetch_add(1, Relaxed);
         }
         yes
+    }
+
+    /// Logs callers once per process when a refusal cannot fit even though at least a third of the pool is free.
+    fn note_impossible(&mut self, promised: u64, chunks: usize, largest: u64) {
+        let (used, budget) = (self.figures.used.load(Relaxed), self.figures.budget.load(Relaxed));
+        let free = budget.saturating_sub(used);
+        if promised > budget || (promised > free && free >= budget / 3) {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let mut frames = [std::ptr::null_mut(); 8];
+                // SAFETY: local buffer of 8 pointers.
+                let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, 8, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+                let base = super::base();
+                let callers = frames[..n]
+                    .iter()
+                    .map(|&p| {
+                        let addr = p as usize;
+                        if base != 0 && addr >= base && addr - base < 0x1000_0000 { format!("+{:#x}", addr - base) } else { format!("{addr:#x}") }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                tracing::warn!(
+                    "streamed memory: refused request of {} MiB ({chunks} chunks, largest {} MiB) with {} of {} MiB free (further repeats counted); callers: {callers}",
+                    promised >> 20,
+                    largest >> 20,
+                    free >> 20,
+                    budget >> 20
+                );
+            }
+            self.counts.impossible_repeats += 1;
+        }
     }
 
     fn charge(&self, pages: u32) {
@@ -614,6 +650,8 @@ impl Pool {
         let large = chunks.clone().map(|i| list.bytes(i)).filter(|&bytes| bytes >= LARGE);
         let mut promised = large.fold(0u64, |sum, bytes| sum.saturating_add(u64::from(pages_of(bytes)) * PAGE as u64));
         if !self.allowed(promised) {
+            let largest = chunks.clone().map(|i| list.bytes(i)).max().unwrap_or(0);
+            self.note_impossible(promised, chunks.len(), largest);
             return false;
         }
         // Each pending range needs the readers' places lock. Scan once per list, not once
@@ -753,6 +791,24 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
+static FIGURES_USED_PTR: AtomicUsize = AtomicUsize::new(0);
+static FIGURES_BUDGET_PTR: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free `[used_bytes, budget_bytes, cumulative_over_budget_refusals]` for `render::pressure`.
+pub(super) fn pressure_sample() -> Option<[u64; 3]> {
+    let used_ptr = FIGURES_USED_PTR.load(Relaxed);
+    let budget_ptr = FIGURES_BUDGET_PTR.load(Relaxed);
+    if used_ptr == 0 || budget_ptr == 0 {
+        return None;
+    }
+    // SAFETY: mapped title global atomics stored once in `begin` for the lifetime of the process.
+    unsafe {
+        let used = (*(used_ptr as *const AtomicU64)).load(Relaxed);
+        let budget = (*(budget_ptr as *const AtomicU64)).load(Relaxed);
+        Some([used, budget, TOTAL_OVER_BUDGET.load(Relaxed)])
+    }
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
@@ -772,6 +828,27 @@ fn lock(pool: &Mutex<Pool>) -> MutexGuard<'_, Pool> {
     guard
 }
 
+/// One Windows call per contiguous stretch of this batch, even across chunks.
+/// Sort only the caller's private buffer, outside the pool lock. Keep the individual
+/// records for rollback and reservation removal. Never include buddy padding or gaps.
+fn page_runs(batch: &mut [(u32, u32)], join: bool) -> impl Iterator<Item = (u32, u32)> + '_ {
+    // Single runs and ordered, separated spans can go straight through.
+    let join = join && batch.windows(2).any(|pair| pair[0].0 + pair[0].1 >= pair[1].0);
+    if join {
+        batch.sort_unstable_by_key(|&(page, _)| page);
+    }
+    let mut runs = batch.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let (page, mut pages) = runs.next()?;
+        if join {
+            while let Some((_, n)) = runs.next_if(|&(next, _)| next == page + pages) {
+                pages += n;
+            }
+        }
+        Some((page, pages))
+    })
+}
+
 /// Drop the lock with this batch's runs still reserved, then return them to the allocator
 /// together. This also drains evictions from completed reads and failed allocations.
 fn decommit<'a>(mutex: &'a Mutex<Pool>, mut pool: MutexGuard<'a, Pool>, mut empty: impl FnMut(usize, usize)) -> MutexGuard<'a, Pool> {
@@ -780,13 +857,16 @@ fn decommit<'a>(mutex: &'a Mutex<Pool>, mut pool: MutexGuard<'a, Pool>, mut empt
     }
     debug_assert!(pool.cold.is_empty(), "a pending list must take its commits before unlocking");
     let base = pool.at;
+    let join = pool.smooth && pool.kept.coalesce;
     let mut runs = std::mem::take(&mut pool.evicted);
     drop(pool);
-    for &(page, pages) in &runs {
+    let mut calls = 0;
+    for (page, pages) in page_runs(&mut runs, join) {
+        calls += 1;
         empty(base + page as usize * PAGE, pages as usize * PAGE);
     }
     pool = lock(mutex);
-    pool.counts.decommits += runs.len() as u64;
+    pool.counts.decommits += calls;
     for (page, pages) in runs.drain(..) {
         let end = pool.reserved.remove(&page);
         debug_assert_eq!(end, Some(page + pages));
@@ -813,10 +893,11 @@ fn allocate(mutex: &Mutex<Pool>, list: List, commit: impl Fn(usize, usize) -> bo
     }
     pool.share_cold(false);
     let base = pool.at;
-    let cold = std::mem::take(&mut pool.cold);
+    let join = pool.smooth;
+    let mut cold = std::mem::take(&mut pool.cold);
     drop(decommit(mutex, pool, memory::empty));
     let mut calls = 0;
-    let committed = cold.iter().all(|&(page, pages)| {
+    let committed = page_runs(&mut cold, join).all(|(page, pages)| {
         calls += 1;
         commit(base + page as usize * PAGE, pages as usize * PAGE)
     });
@@ -863,6 +944,8 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         let figure = |rva: usize| AtomicU64::from_ptr(word(rva));
         let starved = AtomicU8::from_ptr(word(place::STARVED).cast());
         let figures = Figures { used: figure(place::USED), most: figure(place::MOST), budget: figure(place::BUDGET), starved };
+        FIGURES_USED_PTR.store(std::ptr::from_ref(figures.used) as usize, Relaxed);
+        FIGURES_BUDGET_PTR.store(std::ptr::from_ref(figures.budget) as usize, Relaxed);
         let asked = ASKED.get();
         let own = figures.budget.load(Relaxed);
         let budget = asked.map_or(own, |asked| super::pool_size::begins(own, asked.asked, bytes as u64, asked.card));
@@ -888,7 +971,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         if super::reads::pool_opt() {
             pool.optimize(physical_memory(), std::env::var("LARP_PC_STREAM_KEPT_MB").ok().as_deref());
         }
-        tracing::info!(off_lock = pool.off_lock, kept_mib = pool.kept.most as usize * PAGE >> 20, "streamed memory: pool configuration");
+        tracing::info!(off_lock = pool.off_lock, kept_mib = pool.kept.most as usize * PAGE >> 20, smooth = pool.smooth, "streamed memory: pool configuration");
         POOL.set(Mutex::new(pool)).is_ok()
     }
 }
@@ -970,7 +1053,7 @@ pub(super) fn line() -> String {
         counts.no_room,
         counts.landed_late,
         counts.lock_us, counts.commits, counts.decommits,
-    )
+    ) + &if counts.impossible_repeats > 0 { format!("; {} impossible requests", counts.impossible_repeats) } else { String::new() }
 }
 
 /// # Safety
@@ -1053,6 +1136,125 @@ mod return_tests {
         assert!(pool.reserved.is_empty() && pool.evicted.is_empty() && pool.cold.is_empty());
         assert_eq!(pool.free.0, Free::new(pool.pages).0);
         assert!(pool.room.iter().flatten().all(BTreeSet::is_empty));
+    }
+
+    #[test]
+    fn a_batch_joins_only_neighbors_and_reserves_every_constituent_until_done() {
+        for (smooth, coalesce) in [(false, true), (true, false), (true, true)] {
+            let mutex = small_pool(9, 0);
+            let base = {
+                let mut pool = lock(&mutex);
+                pool.smooth = smooth;
+                pool.kept.coalesce = coalesce;
+                pool.at
+            };
+            // Allocation order is not address order. Page 7 is buddy padding.
+            let mut chunks = Chunks::new(&[PAGE, 2 * PAGE, PAGE, 3 * PAGE, PAGE]);
+            let original = [(0, 1), (2, 2), (1, 1), (4, 3), (8, 1)];
+            let joined = [(0, 7), (8, 1)];
+            let mut gap = Chunks::new(&[PAGE]);
+            let mut calls = Vec::new();
+            assert!(chunks.take(&mutex));
+            assert_eq!(lock(&mutex).counts.commits, if smooth { 2 } else { 5 });
+            chunks.give(&mutex, |at, bytes| {
+                assert_eq!(mutex.try_lock().unwrap().reserved.len(), original.len());
+                if calls.is_empty() {
+                    assert!(gap.take(&mutex));
+                    assert_eq!(gap.list().address(0), base + 7 * PAGE);
+                    assert!(!Chunks::new(&[PAGE]).take(&mutex));
+                }
+                calls.push(((at - base) / PAGE, bytes / PAGE));
+                memory::empty(at, bytes);
+            });
+            assert_eq!(calls, if smooth && coalesce { &joined[..] } else { &original[..] });
+            assert_eq!(lock(&mutex).counts.decommits, calls.len() as u64);
+            gap.give(&mutex, memory::empty);
+            all_back(&mutex);
+        }
+    }
+
+    #[test]
+    fn a_failed_merged_commit_rolls_back_shared_and_whole_chunks() {
+        let mutex = small_pool(9, 9);
+        lock(&mutex).smooth = true;
+        let mut chunks = Chunks::new(&[SLOT, 2 * PAGE, SLOT, PAGE, 3 * PAGE, PAGE]);
+        let (pool, ok) = allocate(&mutex, chunks.list(), |at, bytes| {
+            let pool = mutex.try_lock().unwrap();
+            assert!(pool.room.iter().flatten().all(BTreeSet::is_empty));
+            if at == pool.at {
+                assert_eq!(bytes, 7 * PAGE);
+                drop(pool);
+                memory::commit(at, bytes)
+            } else {
+                assert_eq!((at, bytes), (pool.at + 8 * PAGE, PAGE));
+                false
+            }
+        });
+        assert!(!ok);
+        assert_eq!((pool.counts.commits, pool.kept.pages, pool.counts.out), (2, 0, 0));
+        drop(pool);
+        all_back(&mutex);
+        assert!(chunks.take(&mutex));
+        chunks.give(&mutex, memory::empty);
+        all_back(&mutex);
+    }
+
+    /// Time the real off-lock Windows calls and pool work. Fault in every 4 KiB
+    /// before returning the lists, outside the timed sections. Alternate order
+    /// on the same addresses with a 1 MiB FIFO, after one warm-up pair.
+    #[test]
+    #[ignore = "streaming pool commit/decommit microbenchmark"]
+    fn stream_pool_churn() {
+        for sizes in [[PAGE; 4], [3 * PAGE, PAGE, 2 * PAGE, PAGE], [3 * PAGE; 4]] {
+            let mutex = &small_pool(256, 16);
+            let mut lists: Vec<_> = (0..16).map(|_| Chunks::new(&sizes)).collect();
+            let mut samples = [const { (Vec::new(), Vec::new(), Vec::new()) }; 2];
+            let mut calls = [(0, 0); 2];
+            for round in 0..=100 {
+                for i in [round % 2, 1 - round % 2] {
+                    {
+                        let mut pool = lock(mutex);
+                        pool.smooth = i == 1;
+                        pool.counts = Counts::default();
+                    }
+                    let start = Instant::now();
+                    for list in &mut lists {
+                        assert!(list.take(mutex));
+                    }
+                    let taking = start.elapsed();
+                    for list in &mut lists {
+                        for (chunk, &bytes) in sizes.iter().enumerate() {
+                            let at = list.list().address(chunk);
+                            for offset in (0..bytes).step_by(SLOT) {
+                                // SAFETY: this list owns the committed chunk until give.
+                                unsafe { ((at + offset) as *mut u8).write_volatile(1) };
+                            }
+                        }
+                    }
+                    let start = Instant::now();
+                    for list in &mut lists {
+                        list.give(mutex, memory::empty);
+                    }
+                    let giving = start.elapsed();
+                    all_back(mutex);
+                    if round != 0 {
+                        let pool = lock(mutex);
+                        calls[i] = (pool.counts.commits, pool.counts.decommits);
+                        samples[i].0.push(taking);
+                        samples[i].1.push(giving);
+                        samples[i].2.push(taking + giving);
+                    }
+                }
+            }
+            for (i, (take, give, total)) in samples.iter_mut().enumerate() {
+                take.sort_unstable();
+                give.sort_unstable();
+                total.sort_unstable();
+                let (commits, decommits) = calls[i];
+                println!("pages={:?} smooth={i} commits={commits} decommits={decommits} take50={:?} give50={:?} median={:?} p95={:?}",
+                    sizes.map(|n| n / PAGE), take[49], give[49], total[49], total[94]);
+            }
+        }
     }
 
     #[test]

@@ -77,7 +77,7 @@ fn steady_rays_have_a_way_back() {
 
 #[test]
 fn a_file_sets_every_parameter() {
-    let text = "\u{feff}# showcase\n[pt]\nmode = \"Sweep\"\nENABLE_SUN = on\nsun_spp=9 ; note\nsun_radius_deg = 1.5\n\
+    let text = "\u{feff}# showcase\n[pt]\nmode = \"Sweep\"\nENABLE_SUN = on\nsun_clouds = off\nplant_shadows = off\nsun_spp=9 ; note\nsun_radius_deg = 1.5\n\
                 sun_override = zero\nenable_gi = 0\ngi_spp = 2\ngi_radius = 8\ngi_strength = 0.25\n\
                 gi_override = ONE\ncontact_mask = 0x58\ngi_bounce_strength = 1.25\ngi_bounce_albedo = 0.5\n\
                 gi_bounce_radius = 5\nbounce_sun = off\n\
@@ -88,6 +88,8 @@ fn a_file_sets_every_parameter() {
         Ok(Params {
             mode: Mode::Sweep,
             enable_sun: true,
+            sun_clouds: false,
+            plant_shadows: false,
             sun_spp: 9,
             sun_radius_deg: 1.5,
             sun_override: Override::Zero,
@@ -119,6 +121,8 @@ fn the_defaults_are_the_shipped_settings() {
         Params {
             mode: Mode::Final,
             enable_sun: false,
+            sun_clouds: true,
+            plant_shadows: true,
             sun_spp: 2,
             sun_radius_deg: 0.27,
             sun_override: Override::None,
@@ -197,6 +201,8 @@ fn every_named_environment_value_reaches_its_parameter() {
             "LARP_PT_GI_SPP" => "5",
             "LARP_PT_SUN_RADIUS" => "0.5",
             "LARP_PT_ENABLE_SUN" => "1",
+            "LARP_PT_SUN_CLOUDS" => "0",
+            "LARP_PT_PLANT_SHADOWS" => "0",
             "LARP_PT_GI_BOUNCE_STRENGTH" => "0.75",
             "LARP_PT_GI_BOUNCE_ALBEDO" => "0.125",
             "LARP_PT_GI_BOUNCE_RADIUS" => "6",
@@ -214,6 +220,8 @@ fn every_named_environment_value_reaches_its_parameter() {
         gi_spp: 5,
         sun_radius_deg: 0.5,
         enable_sun: true,
+        sun_clouds: false,
+        plant_shadows: false,
         gi_strength: 0.5,
         contact_mask: 0x58,
         gi_bounce_strength: 0.75,
@@ -591,7 +599,7 @@ fn packed_words_carry_the_frame_settings_at_the_shader_offsets() {
                 &words[40..48],
                 &[48, 80, 112, 0, 130.0f32.to_bits(), 150.0f32.to_bits(), 0, 0]
             );
-            assert_eq!(&words[48..], &[0; 8]);
+            assert_eq!(&words[48..], &[0; WORDS - 48]);
         }
     }
 }

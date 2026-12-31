@@ -49,8 +49,9 @@ use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Site, Subrender, Table};
+use larp_loader::{MoveError, Moved};
 
-use super::{beside, patch_pair::SavedPatch};
+use super::{beside, patch_pair::SavedPatch, slots};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -64,6 +65,8 @@ struct Live {
     added: &'static [u8],
     /// The adapter check made at activation, even when lending was explicitly requested.
     discrete: bool,
+    /// The arrays by track slot were moved as well (`slots.rs`).
+    more: bool,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
@@ -280,6 +283,21 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_for_async_compute_is_written_as_off() {
+        let s = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender).expect("the table");
+        let site = &s.async_compute;
+        let mut piece = site.old.to_vec();
+        let base = (piece.as_mut_ptr() as usize).wrapping_sub(site.rva);
+        // SAFETY: this test's own buffer.
+        unsafe { async_compute_off(s, base) }.unwrap();
+        let (last, rest) = piece.split_last().unwrap();
+        assert_eq!((*last, rest), (0, &site.old[..site.old.len() - 1]));
+        // SAFETY: as above; already patched bytes must fail verification.
+        assert!(unsafe { async_compute_off(s, base) }.is_err());
+        assert_eq!(piece[0], site.old[0]);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -339,7 +357,7 @@ mod tests {
             let b = beside::get().expect("lending installed");
             let workers = installed_workers().unwrap();
             assert_eq!(b.may(), 0x5c43);
-            assert_eq!(workers + b.contexts() as usize, 11);
+            assert_eq!(b.contexts() as usize, if slots::placed() { 6.min(workers) } else { 11 - workers });
             assert_eq!(((base + s.count.rva + 6) as *const u32).read_unaligned() as usize, workers);
             assert!(!expanded(), "settings must still permit async compute");
             assert!(super::super::image::matches(base, s.async_compute.rva, s.async_compute.old));
@@ -347,6 +365,26 @@ mod tests {
             assert_ne!(super::super::image::matches(base, ring.take.rva, &ring.take.bytes), true);
             assert_eq!(super::super::split::active(), super::super::split::wanted());
         }
+    }
+
+    #[test]
+    fn arrays_for_more_track_slots_never_cost_the_recording_threads() {
+        let of = |rva| Moved { rva, len: 8, room: 16, sites: 1, extra: &[], fields: &[] };
+        let run = |more: &[u32], refuse: fn(&[Moved]) -> Option<MoveError>| {
+            let mut asked = Vec::new();
+            let done = move_with([1, 2].map(of).to_vec(), more.iter().copied().map(of).collect(), |all| {
+                asked.push(all.len());
+                refuse(all).map_or_else(|| Ok(all.iter().map(|m| m.rva as usize * 10).collect()), Err)
+            });
+            (done.ok(), asked)
+        };
+        assert_eq!(run(&[], |_| None), (Some((vec![10, 20], false)), vec![2]));
+        assert_eq!(run(&[3, 4, 5], |_| None), (Some((vec![10, 20], true)), vec![5]));
+        // Those for the slots do not move: the others do.
+        assert_eq!(run(&[3], |all| (all.len() > 2).then_some(MoveError::Sites(2, 3, 0, 1))), (Some((vec![10, 20], false)), vec![3, 2]));
+        assert_eq!(run(&[3], |_| Some(MoveError::NoRoom(1))), (None, vec![3, 2]));
+        // Code that was changed in part is not touched again.
+        assert_eq!(run(&[3], |_| Some(MoveError::Protect(0))), (None, vec![3]));
     }
 
     #[test]
@@ -376,7 +414,7 @@ mod tests {
     fn lighting_uses_the_activated_adapter_and_only_published_lending_contexts() {
         let table = super::super::places().unwrap().subrender.unwrap();
         for workers in [6, 7] {
-            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false };
+            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false, more: false };
             assert_eq!(live.discrete_lending_workers(true), None, "forcing lending on UMA cannot enable automatic splitting");
             live.discrete = true;
             assert_eq!(live.discrete_lending_workers(false), None, "private or failed installation");
@@ -1022,16 +1060,18 @@ pub fn recording_threads(base: usize) {
         return;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
+    // With lending the second contexts can get track slots of their own (`slots.rs`), past the title's twelve.
+    let more = if lend && slots::wanted() { slots::arrays().collect() } else { Vec::new() };
 
     // 1. The arrays.
-    let moved: Vec<larp_loader::Moved> = s
+    let moved: Vec<Moved> = s
         .tables
         .iter()
-        .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
-    let homes = match unsafe { larp_loader::move_data(base, &moved) } {
+    let (homes, more) = match move_with(moved, more, |all| unsafe { larp_loader::move_data(base, all) }) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
@@ -1040,7 +1080,29 @@ pub fn recording_threads(base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false });
+    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false, more });
+}
+
+/// Moves the arrays `own`, which the recording threads need, and `more` with them, which only further track slots do: if they do not all move, the first
+/// alone. Where `own` are, and whether `more` were moved.
+fn move_with(
+    mut own: Vec<Moved>, more: Vec<Moved>, mut go: impl FnMut(&[Moved]) -> Result<Vec<usize>, MoveError>,
+) -> Result<(Vec<usize>, bool), MoveError> {
+    let needed = own.len();
+    if !more.is_empty() {
+        own.extend(more);
+        match go(&own) {
+            Ok(mut homes) => {
+                homes.truncate(needed);
+                return Ok((homes, true));
+            }
+            // (Some of the code is aimed at the new places already: nothing can be moved after that.)
+            Err(why @ MoveError::Protect(_)) => return Err(why),
+            Err(why) => tracing::warn!("track slots: the title's arrays not moved: {why}; the title keeps its twelve"),
+        }
+        own.truncate(needed);
+    }
+    go(&own).map(|homes| (homes, false))
 }
 
 /// Device creation and array relocation have both completed. DXGI exposes a non-local
@@ -1051,10 +1113,32 @@ pub fn recording_threads(base: usize) {
 pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
     // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
     unsafe { activate_prepared(base)? };
+    if active_pool().is_none() && crate::settings::value_of("async_compute_enabled") == Some(0.0)
+        && let Some(s) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender)
+    {
+        // Keep FORCES_SYNC false so the five-worker path does not misreport as expanded.
+        // SAFETY: verified idle image; original bytes are checked before writing.
+        match unsafe { async_compute_off(s, base) } {
+            Ok(()) => tracing::info!("recording threads: keeping the title's {BUILT}; async compute switch forced off"),
+            Err(why) => tracing::warn!("recording threads: {why}; async compute stays on"),
+        }
+    }
     if active_pool().is_none() && super::split::wanted() {
         install_split_on_built(base);
     }
     Ok(())
+}
+
+/// Forces the title's async-compute enable switch to zero at its verified write site.
+///
+/// # Safety
+/// `s` describes the verified idle image mapped at `base`.
+unsafe fn async_compute_off(s: &Subrender, base: usize) -> Result<(), String> {
+    let site = &s.async_compute;
+    let mut new = site.old.to_vec();
+    *new.last_mut().ok_or("async compute's switch: no bytes")? = 0;
+    // SAFETY: by contract; original bytes verified before patching.
+    unsafe { super::change(base, site.rva, site.old, &new, "async compute's switch") }
 }
 
 /// # Safety
@@ -1097,6 +1181,13 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
     if let Err(why) = place(s, base, tls) {
         tracing::warn!("recording threads: {why}, keeping the title's {BUILT}");
         return Ok(());
+    }
+    if may.is_some() && live.more {
+        // SAFETY: the same verified, idle image, with the arrays moved.
+        match unsafe { slots::place(base) } {
+            Ok(()) => tracing::info!("track slots: the second contexts get their own"),
+            Err(why) => tracing::warn!("track slots: {why}; the title keeps its twelve"),
+        }
     }
     let mut saved = Vec::new();
     let commit = || -> Result<_, String> {

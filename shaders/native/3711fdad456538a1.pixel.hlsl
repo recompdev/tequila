@@ -3,6 +3,8 @@
 // Compile with -DQUAD for the masked pass (quad bindings 2b5a498b7e774c44).
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3711fdad456538a1.pixel.dxil shaders/native/3711fdad456538a1.pixel.hlsl
 // Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -D QUAD=1 -Fo 3711fdad456538a1.quad-mask-pixel.dxil shaders/native/3711fdad456538a1.pixel.hlsl
+// The second layer's branch asks the quad, and its samples need no lane outside it.
+#pragma dxc diagnostic ignored "-Winline-asm"
 #include "words.hlsli"
 
 cbuffer Roots : register(b0, space0) { uint4 c[5]; }
@@ -225,8 +227,20 @@ Surface layers(In i, Textures ids0, uint mask, float cutoff) {
         a.detail = detail.z;
     }
 
+    // Where the second layer has no weight, all that stays of it is the light on
+    // the first and one more normalization. Its samples take their slopes from the
+    // quad, so a quad leaves it out only where none of its four lanes needs it.
+    const bool covers = (m17.z != 0 || !independent ? upper.w : base.w) != 0;
+    uint adds = covers && (w != 0 || i.mixMask.y < 0);
+    adds |= QuadReadAcrossX(adds);
+    adds |= QuadReadAcrossY(adds);
     [branch]
-    if ((m17.z != 0 || !independent ? upper.w : base.w) != 0) {
+    if (covers && adds == 0) {
+        a.n = unit(a.n);
+        a.color = mad(mad(saturate(a.detail), 2, -1), m23.x, 1) * a.color;
+    }
+    [branch]
+    if (covers && adds != 0) {
         const float2 normal = tex(ids0.d.z).Sample(surface, uv2).xy;
         const float4 data = tex(ids0.b.y).Sample(channels, uv2);
         const float2 spec = tex(ids0.a.z).Sample(channels, uv2).xy;
@@ -281,10 +295,12 @@ float3 rampColor(float3 color, uint prop, uint shifts) {
     return mad(high - tint, weights.y, tint);
 }
 
-void overlay(inout Surface a, In i, uint id, uint prop, uint mask, uint shifts) {
+float4 overlayMap(In i, uint id) {
+    const float4 m12 = M(12), m13 = M(13);
+    return tex(id).Sample(surface, float2(mad(m12.y, i.uv.z, m13.x), m13.y + mad(-m12.z, 1 - i.uv.w, 1)));
+}
+void overlay(inout Surface a, In i, float4 map, uint prop, uint mask, uint shifts) {
     const float4 m10 = M(10), m12 = M(12), m13 = M(13);
-    const float2 uv = float2(mad(m12.y, i.uv.z, m13.x), m13.y + mad(-m12.z, 1 - i.uv.w, 1));
-    const float4 map = tex(id).Sample(surface, uv);
     const float opacity = float((mask >> 16) & 255) * BYTE_SCALE;
     const float k = opacity < 1 ? opacity : m10.x;
     const float alpha = map.w * i.color.w;
@@ -394,8 +410,10 @@ Out main(In i) {
     const Textures t = textures(c[3 + zero].z, (shifts >> 28) & 12);
     const uint mask = masks.Load(((head >> 16) << 5) + ((shifts >> 24) & 12));
     const float4 params = M(16);
+    // Its place is known here, so it starts with the samples of the layers.
+    const float4 map = overlayMap(i, t.d.x);
     Surface a = layers(i, t, mask, params.x);
-    overlay(a, i, t.d.x, prop, mask, shifts);
+    overlay(a, i, map, prop, mask, shifts);
 
     const float rand = dither(i.pos.xy, frame.Load(f + 1520));
     const float grain = mad(rand, 0.00784313772, -BYTE_SCALE);

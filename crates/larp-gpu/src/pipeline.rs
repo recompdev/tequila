@@ -498,7 +498,7 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let first = || translate(&self.container, false, unpromoted, spill_cell);
-                let mut done = if crate::shader_replace::has_interface(&self.hash, self.stage) {
+                let mut done = if !crate::hdr::keep_join(&self.hash) && crate::shader_replace::has_interface(&self.hash, self.stage) {
                     crate::shader_links::refusal(&self.container, unpromoted, first)
                 } else {
                     first()
@@ -960,6 +960,7 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
+    if !without && crate::hdr::keep_join(hash) { return Ok(false); }
     let stripped = !without && crate::shader_cache::postfx_strips(container).any();
     if stripped && crate::shader_replace::has(hash, stage) {
         tracing::info!(
@@ -1041,6 +1042,7 @@ fn untranslated(
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let stage = stage.or_else(|| crate::shader_replace::stage_name(native.stage))?;
+    if crate::hdr::keep_join(hash) { return None; }
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(native_half(host, programs))
 }
@@ -1740,6 +1742,7 @@ pub(crate) mod gfx_canon;
 pub(crate) mod host;
 mod meshtrim;
 pub(crate) mod samplers;
+mod kin;
 mod make;
 mod manifest;
 mod repeats;

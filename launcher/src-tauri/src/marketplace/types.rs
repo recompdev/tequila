@@ -103,6 +103,9 @@ pub struct SourceConfig {
     /// Where its first list is, which may be another address.
     pub endpoint: String,
     pub added_at: u64,
+    /// Put in by the launcher, and there only in the language it is for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regional: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,11 +153,22 @@ pub struct ProbeResult {
     pub sample: Vec<String>,
 }
 
+/// Result of adding the optional built-in default sources.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultSourcesReport {
+    pub added: Vec<SourceView>,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sort {
     #[default]
     Newest,
+    /// By the counts the sources give; mods without one come last.
+    Downloads,
     Name,
     /// Those of `BrowseQuery::first`, then the newest: what is installed, or has
     /// an update.
@@ -321,6 +335,8 @@ pub struct BrowseResult {
     pub has_more: bool,
     pub categories: Vec<Facet>,
     pub tags: Vec<Facet>,
+    /// Whether a source counts downloads at all.
+    pub has_downloads: bool,
     pub sources: Vec<SourceView>,
 }
 

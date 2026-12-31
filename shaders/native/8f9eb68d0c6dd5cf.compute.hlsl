@@ -41,13 +41,12 @@ struct Frame
     bool negative;
 };
 
-Frame readFrame(ByteAddressBuffer stream, uint bias, uint vertex, uint2 normals, uint2 tangents)
+// other: the tangent's own word, where the section has them.
+Frame unpackFrame(uint bits, uint other, bool own)
 {
     Frame frame;
-    uint bits = stream.Load(address(normals.x + vertex * normals.y, bias));
-    if (tangents.y)
+    if (own)
     {
-        uint other = stream.Load(address(tangents.x + vertex * tangents.y, bias));
         frame.n = unpack10(bits);
         frame.t = unpack10(other);
         frame.negative = other <= 0x3fffffffu;
@@ -113,14 +112,10 @@ uint packFrame(Frame frame)
     return quant.x | (quant.y << 10) | (quant.z << 20) | (frame.negative ? 0xc0000000u : 0x80000000u);
 }
 
-float3 readPosition(ByteAddressBuffer stream, uint bias, uint vertex, uint2 attr)
+float3 unpackPosition(uint3 bits, bool whole, float4 origin, float3 stepSize)
 {
-    uint at = address(vertex * attr.y + attr.x, bias);
-    if (attr.y == 12u)
-        return stream.Load<float3>(at);
-    float4 origin = stream.Load<float4>(96u + bias);
-    float3 stepSize = stream.Load<float3>(112u + bias);
-    uint2 bits = stream.Load2(at);
+    if (whole)
+        return asfloat(bits);
     float3 q = float3(bits.x >> 8, (bits.x & 255u) | ((bits.y << 8) & 0xffff00u), bits.y >> 16);
     float3 p = mad(q, stepSize, origin.xyz);
     uint order = asuint(origin.w);
@@ -174,9 +169,10 @@ Transform bone(uint start, uint index, uint bias)
 {
     uint offset = (start + (index & 4095u)) * 48u;
     Transform m;
-    m.x = bones.Load<float4>(address(offset, bias));
-    m.y = bones.Load<float4>(address(offset + 16u, bias));
-    m.z = bones.Load<float4>(address(offset + 32u, bias));
+    uint at = address(offset, bias);
+    m.x = bones.Load<float4>(at);
+    m.y = bones.Load<float4>(at + 16u);
+    m.z = bones.Load<float4>(at + 32u);
     return m;
 }
 
@@ -335,35 +331,51 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     // Preserve first match for overlapping spans. Carry the winning start
     // through the loop instead of reading the range again.
     uint index = ~0u, vertex = 0;
+    uint2 where = 0;
     uint count = min(userData[1].w, 4096u);
     [loop] for (uint i = 0; i < count; ++i)
     {
         uint candidate = userData[1].z + i;
-        uint2 span = sections.Load2(address(candidate * 176u + 64u, sectionBias));
+        uint4 span = sections.Load4(address(candidate * 176u + 64u, sectionBias));
         if (span.x <= id && id < span.x + span.y)
         {
             index = candidate;
             vertex = id - span.x;
+            where = span.zw;
             break;
         }
     }
     if (index == ~0u) return;
 
-    uint record = index * 176u;
-    uint2 palette = sections.Load2(address(record + 56u, sectionBias));
-    uint view = min(sections.Load(address(record + 72u, sectionBias)) & 0x7ffffffu, 606782u);
-    uint outputIndex = id + (sections.Load(address(record + 76u, sectionBias)) & 0xffffffu);
+    // The record in whole rows behind one bound, which lies past the end of any buffer: no record is cut by it.
+    uint record = address(index * 176u, sectionBias);
+    uint4 row0 = sections.Load4(record), row1 = sections.Load4(record + 16u);
+    uint4 row2 = sections.Load4(record + 32u), row3 = sections.Load4(record + 48u);
+    float2 row6 = sections.Load<float2>(record + 96u);
+    uint3 row7 = sections.Load3(record + 116u);
+    uint2 pos = row0.xy, normals = row0.zw, tangents = row1.xy, joints = row1.zw, palette = row3.zw;
+    uint base = uint(asfloat(row7.x)), objectOffset = row7.z;
+    float rigid = row6.y;
+    uint view = min(where.x & 0x7ffffffu, 606782u);
+    uint outputIndex = id + (where.y & 0xffffffu);
     uint streamBias = viewBias.Load(view * 4u);
     ByteAddressBuffer stream = ResourceDescriptorHeap[NonUniformResourceIndex(view)];
-    uint2 pos = sections.Load2(address(record, sectionBias));
-    uint2 normals = sections.Load2(address(record + 8u, sectionBias));
-    uint2 tangents = sections.Load2(address(record + 16u, sectionBias));
-    float3 p = readPosition(stream, streamBias, vertex, pos);
-    Frame frame = readFrame(stream, streamBias, vertex, normals, tangents);
 
-    uint2 joints = sections.Load2(address(record + 24u, sectionBias));
-    uint base = uint(sections.Load<float>(address(record + 116u, sectionBias)));
-    float rigid = sections.Load<float>(address(record + 100u, sectionBias));
+    // Every read of the vertex starts here, and all are unpacked behind the bones: none waits for the work on another.
+    // (A packed position has two words. The third is not looked at.)
+    bool whole = pos.y == 12u, ownTangent = tangents.y != 0u;
+    uint3 placeBits = stream.Load3(address(vertex * pos.y + pos.x, streamBias));
+    uint frameBits = stream.Load(address(normals.x + vertex * normals.y, streamBias)), tangentBits = 0;
+    if (ownTangent)
+        tangentBits = stream.Load(address(tangents.x + vertex * tangents.y, streamBias));
+    float4 origin = 0;
+    float3 stepSize = 0;
+    if (!whole)
+    {
+        origin = stream.Load<float4>(96u + streamBias);
+        stepSize = stream.Load<float3>(112u + streamBias);
+    }
+
     Skin skin = (Skin)0;
     if (rigid > 0 || rigid < 0)
     {
@@ -379,13 +391,13 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     }
     else
     {
-        uint2 weights = sections.Load2(address(record + 32u, sectionBias));
+        uint2 weights = row2.xy;
         skin.first = indices(stream, view, streamBias, vertex, joints) + base;
         skin.w = float4(bytes(stream.Load(address(weights.x + vertex * weights.y, streamBias)))) * 0.003921569f;
-        uint2 extra = sections.Load2(address(record + 40u, sectionBias));
+        uint2 extra = row2.zw;
         if (extra.y)
         {
-            uint2 more = sections.Load2(address(record + 48u, sectionBias));
+            uint2 more = row3.xy;
             skin.second = indices(stream, view, streamBias, vertex, extra) + base;
             skin.extra = float4(bytes(stream.Load(address(more.x + vertex * more.y, streamBias)))) * 0.003921569f;
         }
@@ -394,7 +406,7 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     bool hasAux = (job.x & 2u) != 0;
     uint table = ~0u;
     if (hasAux)
-        table = uint(sections.Load<float>(address(record + 96u, sectionBias)));
+        table = uint(row6.x);
     if (table != ~0u)
     {
         // Only the low twelve bits address the palette. A zero weight
@@ -409,7 +421,8 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     }
 
     Transform current = blend(skin, palette.x, boneBias);
-    uint objectOffset = sections.Load(address(record + 124u, sectionBias));
+    float3 p = unpackPosition(placeBits, whole, origin, stepSize);
+    Frame frame = unpackFrame(frameBits, tangentBits, ownTangent);
     bool deforming = hasAux && base == 0u && table == ~0u && job.y != ~0u;
     if (deforming)
         p = deform(p, current, objectOffset, job.y, auxBias);
@@ -440,7 +453,7 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     // Only two-word output streams consume the previous-pose palette.
     if (stride >= 2u)
     {
-        float2 history = sections.Load<float2>(address(record + 168u, sectionBias));
+        float2 history = sections.Load<float2>(record + 168u);
         Transform prior = blend(skin, uint(history.y), boneBias);
         float3 previous = result;
         if (valid(prior))

@@ -69,7 +69,7 @@ engine did not understand `auto` and fell back to 8 with a warning.
 
 ## 4. BuildWatch audit
 
-Scope: the five areas BuildWatch raised for GTA VI LARP builds. Source inspection only tells
+Scope: the five areas BuildWatch raised for LARP builds. Source inspection only tells
 which paths *exist*; release builds now report each area every ~5 s so runs show which paths
 *executed* (`fdd591d`).
 

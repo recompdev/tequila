@@ -1410,6 +1410,63 @@ unsafe fn scan_sparse_qwords_avx2(gctx: *mut u8, cb: unsafe extern "system" fn(*
     }
 }
 
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_sparse_qwords_avx512(gctx: *mut u8, cb: unsafe extern "system" fn(*mut u8, usize)) {
+    use std::arch::x86_64::{__m512i, _mm512_cmpneq_epi64_mask, _mm512_loadu_si512, _mm512_or_si512, _mm512_setzero_si512};
+    // Exact byte range `[0xdb40 .. 0x12180)` = 17,984 bytes = 2,248 qwords.
+    // 17,984 = 70 * 256 + 64 (70 full 256B chunks + 1 final 64B chunk).
+    let zero = _mm512_setzero_si512();
+    let mut ptr = unsafe { gctx.add(0xdb40) as *mut usize };
+    let end256 = unsafe { gctx.add(0xdb40 + 70 * 256) as *mut usize };
+    while ptr < end256 {
+        let v0 = unsafe { _mm512_loadu_si512(ptr.cast::<__m512i>()) };
+        let v1 = unsafe { _mm512_loadu_si512(ptr.add(8).cast::<__m512i>()) };
+        let v2 = unsafe { _mm512_loadu_si512(ptr.add(16).cast::<__m512i>()) };
+        let v3 = unsafe { _mm512_loadu_si512(ptr.add(24).cast::<__m512i>()) };
+        let any = _mm512_or_si512(_mm512_or_si512(v0, v1), _mm512_or_si512(v2, v3));
+        if _mm512_cmpneq_epi64_mask(any, zero) != 0 {
+            for (idx, v) in [(0usize, v0), (8, v1), (16, v2), (24, v3)] {
+                let mut m = _mm512_cmpneq_epi64_mask(v, zero);
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let slot = unsafe { ptr.add(idx + lane) };
+                    let val = unsafe { slot.read_unaligned() };
+                    unsafe {
+                        cb(gctx, val);
+                        slot.write_unaligned(0);
+                    }
+                }
+            }
+        }
+        ptr = unsafe { ptr.add(32) };
+    }
+    let v = unsafe { _mm512_loadu_si512(ptr.cast::<__m512i>()) };
+    let mut m = _mm512_cmpneq_epi64_mask(v, zero);
+    while m != 0 {
+        let lane = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let slot = unsafe { ptr.add(lane) };
+        let val = unsafe { slot.read_unaligned() };
+        unsafe {
+            cb(gctx, val);
+            slot.write_unaligned(0);
+        }
+    }
+}
+
+unsafe extern "system" fn hook_scan_4da9ec0_avx512(gctx: *mut u8) {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: verified retail function addresses with these signatures.
+    let setup: unsafe extern "system" fn(*mut u8) = unsafe { std::mem::transmute(base + SCAN_4DA9EC0_SETUP_RVA) };
+    let cb: unsafe extern "system" fn(*mut u8, usize) = unsafe { std::mem::transmute(base + SCAN_4DA9EC0_CB_RVA) };
+    // SAFETY: the guest's context; AVX-512F was checked at install.
+    unsafe {
+        setup(gctx);
+        scan_sparse_qwords_avx512(gctx, cb);
+    }
+}
+
 unsafe extern "system" fn hook_scan_4da9ec0(gctx: *mut u8) {
     let base = BASE.load(Ordering::Acquire);
     // SAFETY: verified retail function addresses with these signatures.
@@ -1423,17 +1480,24 @@ unsafe extern "system" fn hook_scan_4da9ec0(gctx: *mut u8) {
 }
 
 fn install_fast_scan_4da9ec0(base: usize) {
-    if !std::arch::is_x86_feature_detected!("avx2") {
-        tracing::warn!("the engine: 0x4da9ec0 AVX2 scan skipped (no AVX2)");
+    let use_avx512 = std::arch::is_x86_feature_detected!("avx512f")
+        && on(std::env::var("LARP_PC_AVX512").ok().as_deref());
+    if !use_avx512 && !std::arch::is_x86_feature_detected!("avx2") {
+        tracing::warn!("the engine: 0x4da9ec0 sparse scan skipped (no AVX2 or AVX-512F)");
         return;
     }
     let target = base + SCAN_4DA9EC0_RVA;
     // SAFETY: mapped retail title image before any title thread runs.
     let body = unsafe { std::slice::from_raw_parts(target as *const u8, SCAN_4DA9EC0_FULL_BODY.len()) };
     if body != SCAN_4DA9EC0_FULL_BODY {
-        tracing::warn!("the engine: 0x4da9ec0 AVX2 scan skipped (full 129-byte body mismatch)");
+        tracing::warn!("the engine: 0x4da9ec0 sparse scan skipped (full 129-byte body mismatch)");
         return;
     }
+    let hook = if use_avx512 {
+        hook_scan_4da9ec0_avx512 as *const () as usize
+    } else {
+        hook_scan_4da9ec0 as *const () as usize
+    };
     // SAFETY: verified prologue of whole instructions with no RIP-relative
     // operand or branch; the title has not started.
     match unsafe {
@@ -1441,15 +1505,19 @@ fn install_fast_scan_4da9ec0(base: usize) {
             target,
             &SCAN_4DA9EC0_PROLOGUE,
             &[],
-            hook_scan_4da9ec0 as *const () as usize,
+            hook,
             &ORIG_SCAN_4DA9EC0,
         )
     } {
+        Ok(()) if use_avx512 => tracing::info!(
+            target = format_args!("{SCAN_4DA9EC0_RVA:#x}"),
+            "the engine: AVX-512F 256B sparse scan installed (LARP_FAST_SCAN_4DA9EC0=1)"
+        ),
         Ok(()) => tracing::info!(
             target = format_args!("{SCAN_4DA9EC0_RVA:#x}"),
             "the engine: AVX2 128B vptest sparse scan installed (LARP_FAST_SCAN_4DA9EC0=1)"
         ),
-        Err(e) => tracing::warn!("the engine: 0x4da9ec0 AVX2 scan skipped: {e}"),
+        Err(e) => tracing::warn!("the engine: 0x4da9ec0 sparse scan skipped: {e}"),
     }
 }
 
@@ -2226,7 +2294,7 @@ mod tests {
             SEEN.with(|s| s.borrow_mut().push((gctx as usize, val)));
         }
         let mut rng = 0x4da9_ec00_dead_beefu64;
-        for density in [0u64, 1, 3, 17, 255] {
+        for density in [0u64, 1, 3, 17, 128, 255] {
             let mut ctx = vec![0usize; 0x12200 / 8];
             let mut want = Vec::new();
             for slot in (0xdb40 / 8)..(0x12180 / 8) {
@@ -2239,6 +2307,8 @@ mod tests {
             // Sentinels just outside the scanned range stay untouched.
             ctx[0xdb40 / 8 - 1] = 0x1111;
             ctx[0x12180 / 8] = 0x2222;
+            let mut ctx_avx512 = ctx.clone();
+
             let gctx = ctx.as_mut_ptr().cast::<u8>();
             SEEN.with(|s| s.borrow_mut().clear());
             unsafe { scan_sparse_qwords_avx2(gctx, record) };
@@ -2249,6 +2319,77 @@ mod tests {
             assert_eq!(seen, want, "density {density}");
             assert!(ctx[(0xdb40 / 8)..(0x12180 / 8)].iter().all(|&v| v == 0));
             assert_eq!((ctx[0xdb40 / 8 - 1], ctx[0x12180 / 8]), (0x1111, 0x2222));
+
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                let gctx2 = ctx_avx512.as_mut_ptr().cast::<u8>();
+                SEEN.with(|s| s.borrow_mut().clear());
+                unsafe { scan_sparse_qwords_avx512(gctx2, record) };
+                let seen2: Vec<usize> = SEEN.with(|s| s.borrow().iter().map(|&(g, v)| {
+                    assert_eq!(g, gctx2 as usize);
+                    v
+                }).collect());
+                assert_eq!(seen2, want, "avx512 density {density}");
+                assert!(ctx_avx512[(0xdb40 / 8)..(0x12180 / 8)].iter().all(|&v| v == 0));
+                assert_eq!((ctx_avx512[0xdb40 / 8 - 1], ctx_avx512[0x12180 / 8]), (0x1111, 0x2222));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "AVX-512F vs AVX2 sparse scan benchmark; run with --release --ignored --nocapture"]
+    fn bench_sparse_scan_avx512_vs_avx2() {
+        if !(std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx2")) {
+            println!("AVX-512F or AVX2 unavailable");
+            return;
+        }
+        unsafe extern "system" fn sink(_gctx: *mut u8, val: usize) {
+            std::hint::black_box(val);
+        }
+        const ITERS: usize = 20_000;
+        for density in [0u64, 1, 3, 17, 255] {
+            let mut template = vec![0usize; 0x12200 / 8];
+            let mut rng = 0x4da9_ec00_dead_beefu64;
+            for slot in (0xdb40 / 8)..(0x12180 / 8) {
+                rng = rng.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                if density != 0 && (rng >> 56) < density {
+                    template[slot] = (rng | 1) as usize;
+                }
+            }
+            let mut ctx = vec![0usize; 0x12200 / 8];
+            let mut t_avx2 = Vec::with_capacity(9);
+            let mut t_avx512 = Vec::with_capacity(9);
+            for round in 0..9 {
+                let mut run = |is512: bool| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        if density != 0 {
+                            ctx[(0xdb40 / 8)..(0x12180 / 8)].copy_from_slice(&template[(0xdb40 / 8)..(0x12180 / 8)]);
+                        }
+                        unsafe {
+                            if is512 {
+                                scan_sparse_qwords_avx512(ctx.as_mut_ptr().cast(), sink);
+                            } else {
+                                scan_sparse_qwords_avx2(ctx.as_mut_ptr().cast(), sink);
+                            }
+                        }
+                    }
+                    start.elapsed().as_nanos() as f64 / ITERS as f64
+                };
+                if round % 2 == 0 {
+                    t_avx2.push(run(false));
+                    t_avx512.push(run(true));
+                } else {
+                    t_avx512.push(run(true));
+                    t_avx2.push(run(false));
+                }
+            }
+            t_avx2.sort_unstable_by(f64::total_cmp);
+            t_avx512.sort_unstable_by(f64::total_cmp);
+            let (a2, a5) = (t_avx2[4], t_avx512[4]);
+            println!(
+                "sparse_scan (density={density:3}/256): AVX2 {a2:.1} ns vs AVX-512F {a5:.1} ns [{:+.1}% speedup]",
+                (a2 / a5 - 1.0) * 100.0
+            );
         }
     }
 }

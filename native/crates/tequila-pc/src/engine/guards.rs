@@ -26,11 +26,56 @@ pub(super) fn install(base: usize) {
         let on = larp_loader::enable_script_guard(build, base);
         tracing::info!("a script's field of no object: {}", if on { "reads as zero" } else { "left to crash, not for this program" });
     }
+    // A query that resolves the player handle and reads `[rax+0x2b8]` without checking for NULL
+    // (can fire before the world spawns when a host runs script hooks on the first tick).
+    if build == crate::title::BUILD && !off("LARP_PED_FIELD_GUARD") {
+        // SAFETY: by contract, before the title starts; `change` verifies all 23 original bytes first.
+        match unsafe { super::change(base, PED_FIELD_AT, &PED_FIELD_HAS, &PED_FIELD_GETS, "a null-checked entity field read") } {
+            Ok(()) => tracing::info!("the engine: entity field guard at +{PED_FIELD_AT:#x} in place"),
+            Err(error) => tracing::warn!(%error, "the engine: skipping entity field guard"),
+        }
+    }
 }
+
+const PED_FIELD_AT: usize = 0x020F_36D9;
+const PED_FIELD_HAS: [u8; 23] = [
+    0x8B, 0x80, 0xB8, 0x02, 0x00, 0x00, // mov eax, [rax+2b8h]
+    0x48, 0x83, 0xC4, 0x30, // add rsp, 30h
+    0x5E, // pop rsi
+    0xC3, // ret
+    0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // padding
+];
+const PED_FIELD_GETS: [u8; 23] = [
+    0x48, 0x85, 0xC0, // test rax, rax
+    0x74, 0x06, // jz done (returns 0)
+    0x8B, 0x80, 0xB8, 0x02, 0x00, 0x00, // mov eax, [rax+2b8h]
+    0x48, 0x83, 0xC4, 0x30, // done: add rsp, 30h
+    0x5E, // pop rsi
+    0xC3, // ret
+    0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, // padding
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ped_field_patch_returns_zero_on_null_and_field_otherwise() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let mut code = vec![0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x89, 0xC8]; // push rsi; sub rsp, 30h; mov rax, rcx
+        code.extend(PED_FIELD_GETS);
+        let mut obj = vec![0u8; 0x2C0];
+        obj[0x2B8..0x2BC].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), code.len(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            page.cast::<u8>().copy_from_nonoverlapping(code.as_ptr(), code.len());
+            let f: extern "system" fn(*const u8) -> u32 = std::mem::transmute(page);
+            assert_eq!(f(std::ptr::null()), 0);
+            assert_eq!(f(obj.as_ptr()), 0x1234_5678);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn a_guard_is_on_unless_its_variable_is_nought() {

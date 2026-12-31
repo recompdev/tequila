@@ -147,10 +147,13 @@ pub(super) struct File {
     free: [Mutex<Vec<Handle>>; 2],
     ahead: super::ahead::Ahead,
     textures: OnceLock<&'static dgtex::View>,
+    /// What mods lay over its bytes ([`crate::mods::overlays`]).
+    pub(super) overlay: Option<crate::mods::overlays::Patches>,
     /// Where it is, for Windows; it ends with a nought.
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
     pub(super) name: Box<str>,
+    pub(super) storage_view: OnceLock<Option<usize>>,
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
@@ -168,6 +171,11 @@ impl Drop for Handle {
 }
 
 impl File {
+    /// Where it is, for Windows; it ends with a nought.
+    pub(super) fn host_path(&self) -> &[u16] {
+        &self.path
+    }
+
     /// `path` ends with a nought.
     pub(super) fn open(path: &[u16], name: &str) -> io::Result<File> {
         let handle = Self::opened(path, 0)?;
@@ -176,8 +184,10 @@ impl File {
             free: [Mutex::new(vec![handle]), Mutex::default()],
             ahead: Default::default(),
             textures: OnceLock::new(),
+            overlay: None,
             path: path.into(),
             name: name.to_lowercase().into(),
+            storage_view: OnceLock::new(),
             bytes,
             time,
         })
@@ -231,7 +241,20 @@ impl File {
         self.read_disk(at, out)
     }
 
-    fn read_disk(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
+    fn read_disk(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        self.read_stock(at, out)?;
+        self.lay_over(at, out);
+        Ok(())
+    }
+
+    /// Every read of the file's bytes ends here or in [`File::from_drive`].
+    fn lay_over(&self, at: u64, out: &mut [u8]) {
+        if let Some(ranges) = &self.overlay {
+            crate::mods::overlays::apply(ranges, at, out);
+        }
+    }
+
+    fn read_stock(&self, mut at: u64, mut out: &mut [u8]) -> io::Result<()> {
         let mut pauses = PAUSES.into_iter();
         while !out.is_empty() {
             match super::shield::disk(|| self.some(at, out)) {
@@ -314,7 +337,13 @@ impl File {
                 break;
             }
         }
-        if had < before + bytes { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(FromDrive { sectors, before, bytes }) }
+        if had < before + bytes {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if self.overlay.is_some() {
+            self.lay_over(at, &mut all[before..][..bytes]);
+        }
+        Ok(FromDrive { sectors, before, bytes })
     }
 
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
@@ -677,7 +706,8 @@ fn opened(path: *const c_char) -> *const GameFile {
         let wide:Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
         File::open(&wide, &p.to_string_lossy()).map_err(|why|tracing::warn!("mod content {path}: {why}")).ok()
     });
-    let file = match replacement.map_or_else(|| File::open(&there, &path), Ok) {
+    // (A mod's own copy of a file is read as it is: the patches name places in the stock one.)
+    let file = match replacement.map_or_else(|| File::open(&there, &path).map(|file| File { overlay: crate::mods::overlays::of(&path), ..file }), Ok) {
         Ok(file) => file,
         // (It asks for many that are not there, by names a part of the game may have.)
         Err(why) => {

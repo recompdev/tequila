@@ -17,7 +17,7 @@ pub(super) struct Canvas {
     texels: *mut u32,
     size: [usize; 2],
     /// The letters used so far: their height, whether they are bold.
-    fonts: Vec<(i32, bool, HFONT)>,
+    fonts: Vec<(i32, bool, bool, HFONT)>,
 }
 
 impl Canvas {
@@ -78,18 +78,75 @@ impl Canvas {
         }
     }
 
-    fn font(&mut self, height: i32, bold: bool) -> HFONT {
-        if let Some(&(.., font)) = self.fonts.iter().find(|f| (f.0, f.1) == (height, bold)) {
+    fn outline(&mut self, from: [f32; 2], to: [f32; 2], radius: f32, weight: f32, colour: Colour) {
+        let [r, g, b] = colour.map(u32::from);
+        let [left, top] = from.map(|p| p.round() as i32);
+        let [right, bottom] = to.map(|p| p.round() as i32);
+        let diameter = (2.0 * radius).round() as i32;
+        // SAFETY: the pen and brush are selected only for this call and restored before deleting the pen.
+        unsafe {
+            let pen = CreatePen(PS_SOLID, (weight.round() as i32).max(1), r | g << 8 | b << 16);
+            if pen.is_null() {
+                return;
+            }
+            let previous_pen = SelectObject(self.dc, pen);
+            let previous_brush = SelectObject(self.dc, GetStockObject(NULL_BRUSH));
+            RoundRect(self.dc, left, top, right, bottom, diameter, diameter);
+            SelectObject(self.dc, previous_brush);
+            SelectObject(self.dc, previous_pen);
+            DeleteObject(pen);
+        }
+    }
+
+    /// Paints an antialiased shape around its centre. Negative distance is inside.
+    fn shape(&mut self, centre: [f32; 2], reach: f32, colour: Colour, distance: impl Fn(f32, f32) -> f32) {
+        let [width, height] = self.size;
+        let [cx, cy] = centre;
+        let span = |c: f32, limit: usize| {
+            ((c - reach - 1.0).floor().max(0.0) as usize).min(limit)
+                ..((c + reach + 1.0).ceil().max(0.0) as usize).min(limit)
+        };
+        let columns = span(cx, width);
+        let texels = self.texels();
+        for y in span(cy, height) {
+            for x in columns.clone() {
+                let coverage = (0.5 - distance(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy)).clamp(0.0, 1.0);
+                let pixel = &mut texels[y * width + x];
+                let component = |i: usize, shift: u32| {
+                    let old = ((*pixel >> shift) & 255) as f32;
+                    (old + (f32::from(colour[i]) - old) * coverage).round() as u8
+                };
+                *pixel = texel([component(0, 16), component(1, 8), component(2, 0)]);
+            }
+        }
+    }
+
+    fn disc(&mut self, centre: [f32; 2], radius: f32, colour: Colour) {
+        self.shape(centre, radius, colour, |x, y| x.hypot(y) - radius);
+    }
+
+    fn cross(&mut self, centre: [f32; 2], reach: f32, weight: f32, colour: Colour) {
+        let half = weight / 2.0;
+        self.shape(centre, reach + half, colour, |x, y| {
+            // Fold onto one quadrant, then find the distance to the finite diagonal stroke.
+            let (x, y) = (x.abs(), y.abs());
+            let closest = ((x + y) / 2.0).min(reach);
+            (x - closest).hypot(y - closest) - half
+        });
+    }
+
+    fn font(&mut self, height: i32, bold: bool, condensed: bool) -> HFONT {
+        if let Some(&(.., font)) = self.fonts.iter().find(|f| (f.0, f.1, f.2) == (height, bold, condensed)) {
             return font;
         }
-        let name: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let name: Vec<u16> = if condensed { "Bahnschrift Condensed\0" } else { "Segoe UI\0" }.encode_utf16().collect();
         let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL } as i32;
         // SAFETY: a plain creation; the name ends with a nought.
         let font = unsafe {
             let (set, precision, clip) = (DEFAULT_CHARSET as u32, OUT_TT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32);
             CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0, set, precision, clip, ANTIALIASED_QUALITY as u32, u32::from(DEFAULT_PITCH), name.as_ptr())
         };
-        self.fonts.push((height, bold, font));
+        self.fonts.push((height, bold, condensed, font));
         font
     }
 
@@ -99,7 +156,7 @@ impl Canvas {
         if wide.is_empty() {
             return;
         }
-        let font = self.font((height.round() as i32).max(1), how.bold);
+        let font = self.font((height.round() as i32).max(1), how.bold, how.condensed);
         let mut room = RECT { left: from[0].round() as i32, top: from[1].round() as i32, right: to[0].round() as i32, bottom: to[1].round() as i32 };
         let side = match how.side {
             Side::Left => DT_LEFT,
@@ -142,7 +199,19 @@ fn texel([r, g, b]: Colour) -> u32 {
 
 /// The page with text `em` texels high: its size, and its texels as [`super::Pane`] has them.
 pub(super) fn paint(page: &Page, em: f32) -> Result<([u32; 2], Vec<u32>), String> {
-    let size = page.size.map(|n| (n * em).ceil().clamp(1.0, 8192.0) as usize);
+    raster(page, em, None)
+}
+
+/// A full-width, opaque banner without the floating panels' rounded border.
+pub(super) fn banner(page: &Page, em: f32, width: u32) -> Result<([u32; 2], Vec<u32>), String> {
+    raster(page, em, Some(width))
+}
+
+fn raster(page: &Page, em: f32, banner_width: Option<u32>) -> Result<([u32; 2], Vec<u32>), String> {
+    let mut size = page.size.map(|n| (n * em).ceil().clamp(1.0, 8192.0) as usize);
+    if let Some(width) = banner_width {
+        size[0] = width.clamp(1, 8192) as usize;
+    }
     let mut canvas = Canvas::new(size)?;
     canvas.texels().fill(texel(GROUND));
     let px = |at: [f32; 2]| at.map(|n| n * em);
@@ -150,6 +219,9 @@ pub(super) fn paint(page: &Page, em: f32) -> Result<([u32; 2], Vec<u32>), String
     for mark in &page.marks {
         match *mark {
             Mark::Box { at, size, colour } => canvas.fill(px(at), far(at, size), colour),
+            Mark::Outline { at, size, radius, colour } => canvas.outline(px(at), far(at, size), radius * em, 2.0 * em, colour),
+            Mark::Disc { centre, radius, colour } => canvas.disc(px(centre), radius * em, colour),
+            Mark::Cross { centre, reach, weight, colour } => canvas.cross(px(centre), reach * em, weight * em, colour),
             Mark::Columns { at, size, ref numbers, top, ref lines, colour } => {
                 let ([left, up], [right, down]) = (px(at), far(at, size));
                 let height = |n: f32| (n / top).clamp(0.0, 1.0) * (down - up);
@@ -174,8 +246,14 @@ pub(super) fn paint(page: &Page, em: f32) -> Result<([u32; 2], Vec<u32>), String
     let [width, height] = size;
     let round = (ROUND * em).min(width.min(height) as f32 / 2.0);
     let mut texels = canvas.texels().to_vec();
-    for (i, t) in texels.iter_mut().enumerate() {
-        *t = laid(*t, inside([i % width, i / width], size, round), page.covers);
+    if banner_width.is_some() {
+        for t in &mut texels {
+            *t |= 0xff00_0000;
+        }
+    } else {
+        for (i, t) in texels.iter_mut().enumerate() {
+            *t = laid(*t, inside([i % width, i / width], size, round), page.covers);
+        }
     }
     Ok((size.map(|n| n as u32), texels))
 }

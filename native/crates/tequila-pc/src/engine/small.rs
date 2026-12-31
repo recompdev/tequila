@@ -24,7 +24,9 @@ extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scal
     };
     // (What cannot be compared counts as reached, as in the engine's.)
     let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
-    3u32.saturating_sub(passed as u32).saturating_sub(COARSER.load(Relaxed))
+    let band = 3u32.saturating_sub(passed as u32);
+    let drop = COARSER.load(Relaxed).max(crate::render::pressure::band_drop(band));
+    band.saturating_sub(drop)
 }
 
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference

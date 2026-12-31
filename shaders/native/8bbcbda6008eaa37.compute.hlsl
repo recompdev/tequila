@@ -372,6 +372,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float v474 = v473 * v155;
         float v475 = v473 * v154;
         float v476 = v473 * v156;
+
+        // Sun angle and PCF tap ramp are fixed for this ray. The two ramp
+        // coefficients replace both direction vectors in the march.
+        float v1764 = mad(v476, -r_rs133_272.z, mad(v475, -r_rs133_272.x, v474 * -r_rs133_272.y));
+        float v1780 = cb128[178].y + -2.0f;
+        float v1782 = saturate(mad(-0.31830987f, mad(mad(v1764 * v1764, -0.698131f, -0.872664f), v1764, 1.5707964f), 1.0f));
+        float tapSlope = mad(-v1782, v1780, -1.0f);
+        float tapIntercept = mad(v1782, v1780, 2.0f);
+
         float v506 = cb128[160].x * cb128[160].x;
         float v510 = cb130[6].w * cb130[6].w;
         float v511 = 1.0f - v506;
@@ -446,6 +455,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float v659 = min(v654, max(0.01f, v423 - v632));
             float v660 = mad(v659, v452, v632);
             float v661 = min(v660, v423);
+
+            // The five volume fetches only need step depth. Let them overlap
+            // the sphere intersections and the near-ground correction.
+            float v713 = sqrt(cb128[128].w * v661);
+            float4 v718 = t20.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v722 = t12.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v727 = t18.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v731 = t22.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v735 = t19.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+
             float v1653 = v661 * v154;
             float v1654 = v661 * v155;
             float v1655 = v661 * v156;
@@ -476,13 +495,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 v710 = v669;
                 v711 = v668;
             }
-            float v713 = sqrt(cb128[128].w * v661);
-            float4 v718 = t20.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v722 = t12.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
             float v726 = mad(cb128[73].z, v709, mad(cb128[73].x, v710, cb128[73].y * v711));
-            float4 v727 = t18.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v731 = t22.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v735 = t19.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
             float v739 = -v726;
             float v740 = mad(v739, cb128[73].y, v711);
             float v741 = mad(v739, cb128[73].x, v710);
@@ -529,6 +542,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
                 else
                 {
+                    // All four coverage channels use the same remap.
+                    float4 density = cb128[149];
+                    float densityRange = density.w - density.z;
                     float v861 = saturate(32.0f * v682);
                     float v862 = v861 * v835.x;
                     float v863 = v861 * v835.y;
@@ -582,7 +598,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v1010 = mad(mad(cb128[190].x, v956, cb128[189].x * v953), mad(cb128[187].x - cb128[186].x, v995, cb128[186].x), mad(cb128[190].y, v957, cb128[189].y * v954) * mad(cb128[187].y - cb128[186].y, v995, cb128[186].y));
                         float v1016 = mad(cb128[190].w - cb128[189].w, v862, cb128[189].w) + mad(mad(cb128[190].z, v958, cb128[189].z * v955), mad(cb128[187].z - cb128[186].z, v995, cb128[186].z), v1010);
                         float v1018 = max(0.0f, (mad(cb128[187].w - cb128[186].w, v995, cb128[186].w) * saturate(cb128[188].x * v862)) * v1016);
-                        v1028 = max(0.0f, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v862 - v1018), cb128[149].y, cb128[149].x)), cb128[149].z) * v1018);
+                        v1028 = max(0.0f, mad(densityRange, saturate(mad(abs(v862 - v1018), density.y, density.x)), density.z) * v1018);
                     }
                     if (!(0.0f < v863))
                     {
@@ -594,7 +610,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v1080 = mad(mad(cb128[197].x, v956, cb128[196].x * v953), mad(cb128[194].x - cb128[193].x, v1065, cb128[193].x), mad(cb128[197].y, v957, cb128[196].y * v954) * mad(cb128[194].y - cb128[193].y, v1065, cb128[193].y));
                         float v1086 = mad(cb128[197].w - cb128[196].w, v863, cb128[196].w) + mad(mad(cb128[197].z, v958, cb128[196].z * v955), mad(cb128[194].z - cb128[193].z, v1065, cb128[193].z), v1080);
                         float v1088 = max(0.0f, (mad(cb128[194].w - cb128[193].w, v1065, cb128[193].w) * saturate(cb128[195].x * v863)) * v1086);
-                        v1098 = max(v1028, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v863 - v1088), cb128[149].y, cb128[149].x)), cb128[149].z) * v1088);
+                        v1098 = max(v1028, mad(densityRange, saturate(mad(abs(v863 - v1088), density.y, density.x)), density.z) * v1088);
                     }
                     if (!(0.0f < v864))
                     {
@@ -606,7 +622,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v1150 = mad(mad(cb128[204].x, v956, cb128[203].x * v953), mad(cb128[201].x - cb128[200].x, v1135, cb128[200].x), mad(cb128[204].y, v957, cb128[203].y * v954) * mad(cb128[201].y - cb128[200].y, v1135, cb128[200].y));
                         float v1156 = mad(cb128[204].w - cb128[203].w, v864, cb128[203].w) + mad(mad(cb128[204].z, v958, cb128[203].z * v955), mad(cb128[201].z - cb128[200].z, v1135, cb128[200].z), v1150);
                         float v1158 = max(0.0f, (mad(cb128[201].w - cb128[200].w, v1135, cb128[200].w) * saturate(cb128[202].x * v864)) * v1156);
-                        v1168 = max(v1098, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v864 - v1158), cb128[149].y, cb128[149].x)), cb128[149].z) * v1158);
+                        v1168 = max(v1098, mad(densityRange, saturate(mad(abs(v864 - v1158), density.y, density.x)), density.z) * v1158);
                     }
                     if (!(0.0f < v865))
                     {
@@ -618,7 +634,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v1221 = mad(mad(cb128[211].x, v956, cb128[210].x * v953), mad(cb128[208].x - cb128[207].x, v1205, cb128[207].x), mad(cb128[211].y, v957, cb128[210].y * v954) * mad(cb128[208].y - cb128[207].y, v1205, cb128[207].y));
                         float v1226 = mad(cb128[211].w - cb128[210].w, v865, cb128[210].w) + mad(mad(cb128[211].z, v958, cb128[210].z * v955), mad(cb128[208].z - cb128[207].z, v1205, cb128[207].z), v1221);
                         float v1228 = max(0.0f, (mad(cb128[208].w - cb128[207].w, v1205, cb128[207].w) * saturate(cb128[209].x * v865)) * v1226);
-                        v1239 = max(v1168, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v865 - v1228), cb128[149].y, cb128[149].x)), cb128[149].z) * v1228);
+                        v1239 = max(v1168, mad(densityRange, saturate(mad(abs(v865 - v1228), density.y, density.x)), density.z) * v1228);
                     }
                 }
                 float v1240 = saturate(v1239);
@@ -827,13 +843,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     // on t1 (comparison sampler s7), blending two cascades; the two inner loops walk the filter's taps.
                     bool r_check_cascade_z = asuint(cb129[28].y) != 0u;
                     float v1762 = 0.5f - (cb129[23].z + cb129[23].z);
-                    float v1764 = mad(v476, -r_rs133_272.z, mad(v475, -r_rs133_272.x, v474 * -r_rs133_272.y));
-                    float v1780 = cb128[178].y + -2.0f;
-                    float v1782 = saturate(mad(-0.31830987f, mad(mad(v1764 * v1764, -0.698131f, -0.872664f), v1764, 1.5707964f), 1.0f));
                     float v1800 = mad(cb129[2].x, v1655, mad(cb129[1].x, v1654, cb129[0].x * v1653));
                     float v1801 = mad(cb129[2].y, v1655, mad(cb129[1].y, v1654, cb129[0].y * v1653));
                     float v1802 = mad(cb129[2].z, v1655, mad(cb129[1].z, v1654, cb129[0].z * v1653));
-                    float v1805 = max(1.0f, round(mad(mad(-v1782, v1780, -1.0f), saturate(0.071428575f * (-16.0f + v632)), mad(v1782, v1780, 2.0f))));
+                    float v1805 = max(1.0f, round(mad(tapSlope, saturate(0.071428575f * (-16.0f + v632)), tapIntercept)));
                     float v1806 = mad(cb129[9].x, v1800, cb129[13].x);
                     float v1808 = mad(cb129[9].y, v1801, cb129[13].y);
                     float v1809 = mad(cb129[9].z, v1802, cb129[13].z);
@@ -940,6 +953,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         bool v2257 = (0.0f > v2143) || (1.0f < v2143);
                         if ((abs(select(v2257, v2252, select(v2129, v2121, select(v2128, v2094, select(v2127, v2067, v2031))))) <= 0.5f) && !v2257)
                         {
+                            // Both cascade paths need the same PCF endpoints. Start them
+                            // alongside the depth sample and still sum the far tap last.
+                            float v2287 = t1.SampleCmpLevelZero(s7, float2(v2145, v2149), v2143);
+                            float farTap = t1.SampleCmpLevelZero(s7, float2(v2255, v2256), v2254);
                             float4 v2270 = t5.SampleLevel(s6, float2(v1948, v1949), 0.0f);
                             if (v2270.x < v1945)
                             {
@@ -957,7 +974,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             float v2283 = -1.0f + v1805;
                             bool v2284 = 1.0f < v2283;
                             float v2294 = v2284 ? (1.0f / v2283) : 0.0f;
-                            float v2287 = t1.SampleCmpLevelZero(s7, float2(v2145, v2149), v2143);
                             if (v2122 == v2236)
                             {
                                 if (v2284)
@@ -1000,8 +1016,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 {
                                     v2495 = v2287;
                                 }
-                                float v2327 = t1.SampleCmpLevelZero(s7, float2(v2255, v2256), v2254);
-                                v2494 = asuint(v2327 + v2495);
+                                v2494 = asuint(farTap + v2495);
                                 v2496 = v1945;
                             }
                             else
@@ -1070,8 +1085,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                     v2486 = v2287;
                                     v2487 = v1945;
                                 }
-                                float v2488 = t1.SampleCmpLevelZero(s7, float2(v2255, v2256), v2254);
-                                v2494 = asuint(v2488 + v2486);
+                                v2494 = asuint(farTap + v2486);
                                 v2495 = v2486;
                                 v2496 = v2487;
                             }
@@ -1277,6 +1291,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 // at 500 * ((i + 0.5) / n)^2, through the same coverage map and profiles as the view march.
                 uint v2869 = asuint((int)max(4.0f, (8.0f * saturate(mad(-0.0002f, v660, 1.0f))) * sqrt(max(max(v644, v645), v646))));
                 float r_inv_lm_n = 1.0f / ((float)asint(v2869));
+                // All four profiles use the same remap at every light step.
+                float4 density = cb128[149];
+                float densityRange = density.w - density.z;
                 v2887 = 0u;
                 v2888 = 1.0f;
                 v2889 = 1.0f;
@@ -1320,7 +1337,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 float v3019 = mad(mad(cb128[190].y, v2973, cb128[189].y * v2974), mad(cb128[187].y - cb128[186].y, v3009, cb128[186].y), mad(cb128[190].w - cb128[189].w, v2967, cb128[189].w));
                                 float v3023 = (mad(cb128[187].w - cb128[186].w, v3009, cb128[186].w) * saturate(cb128[188].x * v2967)) * mad(mad(cb128[190].x, v2972, cb128[189].x * v2971), mad(cb128[187].x - cb128[186].x, v3009, cb128[186].x), v3019);
                                 float v3024 = max(0.0f, v3023);
-                                v3036 = max(0.0f, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(mad(-v3024, cb128[192].x, v2967)), cb128[149].y, cb128[149].x)), cb128[149].z) * (cb128[192].x * v3024));
+                                v3036 = max(0.0f, mad(densityRange, saturate(mad(abs(mad(-v3024, cb128[192].x, v2967)), density.y, density.x)), density.z) * (cb128[192].x * v3024));
                             }
                             if (!(0.0f < v2968))
                             {
@@ -1332,7 +1349,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 float v3081 = mad(mad(cb128[197].y, v2973, cb128[196].y * v2974), mad(cb128[194].y - cb128[193].y, v3071, cb128[193].y), mad(cb128[197].w - cb128[196].w, v2968, cb128[196].w));
                                 float v3085 = (mad(cb128[194].w - cb128[193].w, v3071, cb128[193].w) * saturate(cb128[195].x * v2968)) * mad(mad(cb128[197].x, v2972, cb128[196].x * v2971), mad(cb128[194].x - cb128[193].x, v3071, cb128[193].x), v3081);
                                 float v3086 = max(0.0f, v3085);
-                                v3098 = max(v3036, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(mad(-v3086, cb128[199].x, v2968)), cb128[149].y, cb128[149].x)), cb128[149].z) * (cb128[199].x * v3086));
+                                v3098 = max(v3036, mad(densityRange, saturate(mad(abs(mad(-v3086, cb128[199].x, v2968)), density.y, density.x)), density.z) * (cb128[199].x * v3086));
                             }
                             if (!(0.0f < v2969))
                             {
@@ -1344,7 +1361,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 float v3143 = mad(mad(cb128[204].y, v2973, cb128[203].y * v2974), mad(cb128[201].y - cb128[200].y, v3133, cb128[200].y), mad(cb128[204].w - cb128[203].w, v2969, cb128[203].w));
                                 float v3147 = (mad(cb128[201].w - cb128[200].w, v3133, cb128[200].w) * saturate(cb128[202].x * v2969)) * mad(mad(cb128[204].x, v2972, cb128[203].x * v2971), mad(cb128[201].x - cb128[200].x, v3133, cb128[200].x), v3143);
                                 float v3148 = max(0.0f, v3147);
-                                v3160 = max(v3098, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(mad(-v3148, cb128[206].x, v2969)), cb128[149].y, cb128[149].x)), cb128[149].z) * (cb128[206].x * v3148));
+                                v3160 = max(v3098, mad(densityRange, saturate(mad(abs(mad(-v3148, cb128[206].x, v2969)), density.y, density.x)), density.z) * (cb128[206].x * v3148));
                             }
                             if (!(0.0f < v2970))
                             {
@@ -1356,7 +1373,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 float v3206 = mad(mad(cb128[211].y, v2973, cb128[210].y * v2974), mad(cb128[208].y - cb128[207].y, v3196, cb128[207].y), mad(cb128[211].w - cb128[210].w, v2970, cb128[210].w));
                                 float v3209 = (mad(cb128[208].w - cb128[207].w, v3196, cb128[207].w) * saturate(cb128[209].x * v2970)) * mad(mad(cb128[211].x, v2972, cb128[210].x * v2971), mad(cb128[208].x - cb128[207].x, v3196, cb128[207].x), v3206);
                                 float v3210 = max(0.0f, v3209);
-                                v3223 = max(v3160, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(mad(-v3210, cb128[213].x, v2970)), cb128[149].y, cb128[149].x)), cb128[149].z) * (cb128[213].x * v3210));
+                                v3223 = max(v3160, mad(densityRange, saturate(mad(abs(mad(-v3210, cb128[213].x, v2970)), density.y, density.x)), density.z) * (cb128[213].x * v3210));
                             }
                             float v3224 = saturate(v3223);
                             if (0.0f < v3224)

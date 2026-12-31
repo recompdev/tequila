@@ -130,9 +130,11 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint triAt = ((((desc.x << 1) & 65536u) | (desc.y >> 16)) + tid) * 4 + idxHead;
     ByteAddressBuffer typeData = ResourceDescriptorHeap[types.slot];
     const uint mode = typeData.Load(min(types.base + type + 944, Limit));
+    // The triangle's word starts with the vertex's, not behind the branch: one wait less. Threads
+    // without a triangle read on within the view and use nothing of it.
+    const uint tri = word(mesh, triAt);
     SetMeshOutputCounts(nv, np);
     if (tid < np) {
-        const uint tri = word(mesh, triAt);
         const uint3 t = uint3(tri & 127, bits(tri, 7, 7), bits(tri, 14, 7));
         tris[tid] = all(t < nv) ? t : uint3(0, 0, 0);
     }

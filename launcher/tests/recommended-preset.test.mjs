@@ -113,3 +113,12 @@ test('recommendedPresetFor has no restriction at or above 11 GB', () => {
     assert.equal(recommendedPresetFor(gb * GiB, 'default', 'off'), null)
   }
 })
+
+test('Series S offers FSR Native AA only on supported Native outputs', () => {
+  for (const size of ['1920x1080', '2560x1440']) {
+    assert.ok(allowsNative('series-s', size, 'fsr', false, false, true))
+    assert.ok(allowsNative('series-s', size, 'default', false, false, true, true))
+    assert.ok(!allowsNative('series-s', size, 'fsr', false))
+  }
+  assert.ok(!allowsNative('series-s', '3840x2160', 'fsr', false, false, true))
+})

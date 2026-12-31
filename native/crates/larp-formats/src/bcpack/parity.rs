@@ -1,4 +1,3 @@
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 use super::*;
 use fast_bcpack::encode::{self, Fragment, Rng};
 
@@ -63,7 +62,7 @@ fn cache_identity_matches_the_reference() {
     );
     assert_eq!(IDENTITY, reference::IDENTITY);
     assert_eq!(old_bc7_reading(), reference::old_bc7_reading());
-    assert_eq!(fast_bcpack::VERSION, "0.2.0");
+    assert_eq!(fast_bcpack::VERSION, "0.2.1");
     assert!(Tables::builtin().is_ok());
 }
 
@@ -93,7 +92,7 @@ fn history_boundaries_fragmentation_and_padding() {
                 let bytes = blocks * mode.block_bytes();
                 let frag = [1, 7, 64, 1024][blocks % 4];
                 let (mut src, _) =
-                    encode::synthetic(mode, blocks as u64 * 17, blocks, frag, &pair.fast.base);
+                    encode::synthetic(mode, blocks as u64 * 17, blocks, frag, &pair.fast.0);
                 assert!(pair.check(bc, &src, bytes));
                 assert!(!pair.check(bc, &src[..src.len() - 1], bytes));
                 src.extend([0xff, 0, 0x10, 1, 0, 0xff, 0]);
@@ -110,7 +109,7 @@ fn every_cut_and_single_bit_flip_and_random_garbage() {
     for mode in MODES {
         let bc = mode.codec() / 4;
         let len = mode.block_bytes() * 3;
-        let (mut src, _) = encode::synthetic(mode, rng.next_u64(), 3, 17, &pair.fast.base);
+        let (mut src, _) = encode::synthetic(mode, rng.next_u64(), 3, 17, &pair.fast.0);
         for i in 0..src.len() {
             assert!(!pair.check(bc, &src[..i], len));
             for bit in 0..8 {
@@ -143,7 +142,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
             0
         } else {
             pair.fast
-                .base
+                .0
                 .bc7
                 .control
                 .iter()
@@ -163,7 +162,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
             let valid = if bc == 6 {
                 code & 31 < 14
             } else {
-                pair.fast.base.bc7.control[usize::from(code & 511)].is_some()
+                pair.fast.0.bc7.control[usize::from(code & 511)].is_some()
             };
             assert_eq!(pair.check(bc, &src, 48), valid, "control {code}");
         }
@@ -174,7 +173,7 @@ fn all_control_pairs_including_reserved_bits_and_invalid_prefixes() {
 fn large_bc7_exceeds_retained_scratch_then_decodes_a_small_request() {
     let pair = Pair::new(false);
     for blocks in [262_145, 7] {
-        let (src, _) = encode::synthetic(Mode::Bc7, 0xbca7, blocks, 1024, &pair.fast.base);
+        let (src, _) = encode::synthetic(Mode::Bc7, 0xbca7, blocks, 1024, &pair.fast.0);
         assert!(pair.check(7, &src, blocks * 16));
     }
 }
@@ -404,64 +403,4 @@ fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     })
-}
-
-#[test]
-fn streaming_decoder_matches_frozen_output_and_rejection_writes() {
-    for old in [false, true] {
-        let mut pair = Pair::new(old);
-        pair.fast.stream = Some(Box::new(stream::Tables::parse_with(BUILTIN, old).unwrap()));
-        pair.fast.stream_all = true;
-        for mode in MODES {
-            if old && mode != Mode::Bc7 {
-                continue;
-            }
-            let bc = mode.codec() / 4;
-            for blocks in [63, 64, 65, 128, 257, 4096] {
-                let len = blocks * mode.block_bytes();
-                let (src, _) = encode::synthetic(mode, 12345, blocks, 1024, &pair.fast.base);
-                // Also exercise the core directly, so a retry cannot mask a rejection.
-                let mut out = vec![0; len];
-                stream::decode(bc, &src, &mut out, pair.fast.stream.as_ref().unwrap()).unwrap();
-                let mut expected = vec![0; len];
-                reference::decode(bc, &src, &mut expected, &pair.original).unwrap();
-                assert_eq!(out, expected, "BC{bc} {blocks} blocks");
-                assert!(pair.check(bc, &src, len));
-                assert!(!pair.check(bc, &src[..src.len() - 1], len));
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "release benchmark"]
-fn compare_decoders() {
-    let pair = Pair::new(false);
-    let stream = stream::Tables::parse_with(BUILTIN, false).unwrap();
-    for mode in MODES {
-        let bc = mode.codec() / 4;
-        let blocks = 65536;
-        let (src, _) = encode::synthetic(mode, 12345, blocks, 1024, &pair.fast.base);
-        let mut dst = vec![0; blocks * mode.block_bytes()];
-        let mut base = dst.clone();
-        fast_bcpack::decode(bc, &src, &mut base, &pair.fast.base).unwrap();
-        assert!(decode_stream(bc, &src, &mut dst, &stream));
-        assert_eq!(base, dst);
-        let mut best = [std::time::Duration::MAX; 2];
-        for _ in 0..5 {
-            for (i, time) in best.iter_mut().enumerate() {
-                let start = std::time::Instant::now();
-                for _ in 0..10 {
-                    if i == 0 {
-                        fast_bcpack::decode(bc, &src, &mut dst, &pair.fast.base).unwrap();
-                    } else {
-                        assert!(decode_stream(bc, &src, &mut dst, &stream));
-                    }
-                    std::hint::black_box(&dst);
-                }
-                *time = (*time).min(start.elapsed());
-            }
-        }
-        eprintln!("BC{bc} fast-bcpack {:?}, streaming {:?}", best[0], best[1]);
-    }
 }

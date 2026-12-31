@@ -60,8 +60,8 @@ impl Answer {
     }
 }
 
-/// Path, `User-Agent` and `Range` of a request.
-type Asked = (String, String, Option<String>);
+/// Path, `User-Agent`, `Range` and `Accept` of a request.
+type Asked = (String, String, Option<String>, String);
 
 struct Server {
     url: String,
@@ -122,7 +122,7 @@ fn serve(
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut agent, mut range) = (String::new(), None);
+    let (mut agent, mut range, mut accept) = (String::new(), None, String::new());
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? <= 2 {
@@ -132,6 +132,7 @@ fn serve(
         match name.to_ascii_lowercase().as_str() {
             "user-agent" => agent = value.trim().to_owned(),
             "range" => range = Some(value.trim().to_owned()),
+            "accept" => accept = value.trim().to_owned(),
             _ => {}
         }
     }
@@ -145,7 +146,7 @@ fn serve(
         .as_deref()
         .and_then(|range| range.strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok())
         .filter(|_| answer.status == 200);
-    asked.lock().unwrap().push((path, agent, range));
+    asked.lock().unwrap().push((path, agent, range, accept));
     if let Some(from) = from {
         let from: usize = from;
         answer.status = 206;
@@ -193,6 +194,8 @@ impl Bench {
             sources: Sources {
                 path: tmp.path().join("marketplace-sources.json"),
                 cache: Cache::new(tmp.path().join("marketplace-cache")),
+                regional: String::new(),
+                in_region: false,
             },
             places: Places {
                 root,
@@ -417,10 +420,7 @@ fn a_source_is_added_kept_changed_and_removed() {
     assert_eq!((view.count, view.status, view.stale), (2, HealthStatus::Ok, false));
     assert!(!view.has_more);
     // Another start of the launcher finds it.
-    let again = Sources {
-        path: bench.sources.path.clone(),
-        cache: bench.sources.cache.clone(),
-    };
+    let again = bench.sources.clone();
     assert_eq!(again.views().unwrap(), std::slice::from_ref(&view));
     let twice = bench.try_add(&format!(" {url}#top ")).unwrap_err();
     assert!(twice.to_string().contains("there already"));
@@ -492,7 +492,7 @@ fn the_launcher_says_who_it_is_and_follows_robots_txt() {
     bench.add(&server.at("/a.json"));
     assert_eq!(server.asked("/robots.txt"), 1, "asked once an hour");
     let asked = server.asked.lock().unwrap();
-    assert!(asked.iter().all(|(_, agent, _)| agent.starts_with("TequilaLauncher/")));
+    assert!(asked.iter().all(|(_, agent, ..)| agent.starts_with("TequilaLauncher/")));
     drop(asked);
 
     // A site in trouble may have rules.
@@ -865,6 +865,23 @@ fn a_download_that_a_site_refuses_goes_to_the_browser() {
 }
 
 #[test]
+fn githubs_interface_is_asked_for_the_file_alone() {
+    let server = Server::start(&[("/api/assets/1", file(b"zip")), ("/camp.zip", file(b"zip"))]);
+    let http = Http::for_source(&server.url)
+        .unwrap()
+        .with_github_at(server.at("/api"));
+    for (path, accept) in [
+        ("/api/assets/1", "application/octet-stream"),
+        ("/camp.zip", "application/octet-stream, */*;q=0.8"),
+    ] {
+        http.open(&server.at(path), 0).unwrap();
+        let asked = server.asked.lock().unwrap();
+        let sent = asked.iter().find(|(own, ..)| own == path).unwrap();
+        assert_eq!(sent.3, accept, "{path}");
+    }
+}
+
+#[test]
 fn a_download_that_breaks_off_goes_on() {
     let bench = Bench::new();
     let content: Vec<u8> = (0..400_000u32).map(|n| (n * 7 % 251) as u8).collect();
@@ -882,7 +899,7 @@ fn a_download_that_breaks_off_goes_on() {
     let ranges: Vec<_> = asked
         .iter()
         .filter(|(path, ..)| path == "/camp.zip")
-        .map(|(_, _, range)| range.clone())
+        .map(|(_, _, range, _)| range.clone())
         .collect();
     assert_eq!(ranges.len(), 2);
     assert_eq!(ranges[0], None);
@@ -1096,7 +1113,7 @@ fn the_page_gets_the_names_it_reads() {
     let bench = Bench::new();
     bench.add(&server.at("/a.json"));
     let json = serde_json::to_value(bench.browse(BrowseQuery::default())).unwrap();
-    assert_eq!(keys(&json), "categories hasMore mods sources tags total");
+    assert_eq!(keys(&json), "categories hasDownloads hasMore mods sources tags total");
     let item = "adult author categories downloads fileSizeBytes key license pageUrl pictureOnPage pictures rating summary tags title updatedAt version";
     assert_eq!(keys(&json["mods"][0]), item);
     assert_eq!(
@@ -1155,5 +1172,233 @@ fn one_source_that_cannot_be_asked_leaves_the_other_updates() {
         assert_eq!(check.failed, [title]);
         let found: Vec<_> = check.updates.iter().map(|update| &update.key).collect();
         assert_eq!(found, [other]);
+    }
+}
+
+#[test]
+fn default_source_presets_decode_to_valid_https_urls() {
+    let urls = sources::default_source_urls();
+    assert_eq!(urls.len(), 2);
+    for raw in &urls {
+        let parsed = reqwest::Url::parse(raw).expect("preset must be a valid URL");
+        assert_eq!(parsed.scheme(), "https");
+        let host = parsed.host_str().expect("preset must have a host");
+        assert!(host.contains('.'));
+    }
+    assert_ne!(urls[0], urls[1]);
+}
+
+#[test]
+fn add_presets_adds_skips_duplicates_and_keeps_going_on_error() {
+    let bench = Bench::new();
+    let first = Server::start(&[("/mods", listing("1.0"))]);
+    let second = Server::start(&[("/mods/", listing("2.0"))]);
+    let broken = Server::start(&[("/broken", status(500, "down"))]);
+
+    let urls = vec![
+        first.at("/mods"),
+        broken.at("/broken"),
+        second.at("/mods/"),
+    ];
+    let report = bench.sources.add_presets(&urls, http_for).unwrap();
+    assert_eq!(report.added.len(), 2);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
+
+    // Repeating (even with/without trailing slash) skips already-added sources.
+    let repeat_urls = vec![
+        first.at("/mods/"),
+        second.at("/mods"),
+        broken.at("/broken"),
+    ];
+    let second_report = bench.sources.add_presets(&repeat_urls, http_for).unwrap();
+    assert!(second_report.added.is_empty());
+    assert_eq!(second_report.skipped, 2);
+    assert_eq!(second_report.errors.len(), 1);
+    assert_eq!(bench.sources.list().unwrap().len(), 2);
+}
+
+#[test]
+fn the_regional_source_is_one_for_chinese_alone() {
+    assert!(["zh-CN", "zh-TW"].into_iter().all(in_chinese));
+    assert!(!["", "auto", "zh", "en", "ja", "ko", "vi", "pt-BR"].into_iter().any(in_chinese));
+    let url = source_url(&sources::regional_source_url()).unwrap();
+    assert_eq!((url.scheme(), url.path().ends_with("/mods.json")), ("https", true));
+    assert!(!sources::default_source_urls().contains(&url.to_string()));
+}
+
+/// A launcher in Chinese or not, with the server's catalog as the regional one.
+fn in_language(bench: &Bench, server: &Server, chinese: bool) -> Sources {
+    let sources = Sources { regional: server.at("/r.json"), in_region: chinese, ..bench.sources.clone() };
+    sources.offer_regional().unwrap();
+    sources
+}
+
+#[test]
+fn the_regional_source_is_there_in_its_language_and_asked_in_no_other() {
+    let server = Server::start(&[("/r.json", json(TWO))]);
+    let bench = Bench::new();
+    assert!(in_language(&bench, &server, false).views().unwrap().is_empty());
+    assert!(!bench.sources.path.exists(), "in another language nothing is written");
+
+    let chinese = in_language(&bench, &server, true);
+    let views = chinese.views().unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views[0].config.enabled && views[0].stale && views[0].count == 0);
+    assert_eq!(server.asked("/r.json"), 0, "it is read as the others are, not when it is put in");
+    let id = views[0].config.id.clone();
+    assert_eq!(chinese.sync(&http_for(&server.at("/r.json")).unwrap(), &id, false).unwrap().count, 2);
+    let asked = server.asked("/r.json");
+    let key: ModKey = browse(&chinese, &BrowseQuery::default()).unwrap().mods[0].key.clone();
+
+    // In another language nothing leads to it, though it was read before.
+    let other = in_language(&bench, &server, false);
+    let all = browse(&other, &BrowseQuery::default()).unwrap();
+    assert!(all.mods.is_empty() && all.sources.is_empty());
+    assert!(other.get(&id).is_err());
+    assert!(other.sync(&http_for(&server.at("/r.json")).unwrap(), &id, false).is_err());
+    assert!(picture(&other, &|_| panic!("asked"), &format!("/{key}-t")).is_none());
+    assert_eq!(server.asked("/r.json"), asked);
+
+    // Back again it is the same one, with what it had, and no second one.
+    let back = in_language(&bench, &server, true).views().unwrap();
+    assert_eq!((back.len(), back[0].config.id.as_str(), back[0].count), (1, id.as_str(), 2));
+}
+
+#[test]
+fn updates_ask_the_regional_source_in_its_language_only() {
+    let bench = Bench::new();
+    let (made, hash) = bench.zip("made.zip", &[("scripts/camp.luau", b"v1")]);
+    let server = Server::start(&[
+        ("/r.json", json(&format!(r#"{{"mods":[{{"id":"camp","title":"Camp","version":"1.0","download_url":"/c.zip","sha256":"{hash}"}}]}}"#))),
+        ("/c.zip", file(&made)),
+    ]);
+    let mut bench = bench;
+    bench.sources = in_language(&bench, &server, true);
+    let own = bench.sources.views().unwrap().remove(0);
+    bench.sync(&own, false);
+    assert!(installer::entries(&bench.places).unwrap().is_empty(), "nothing is installed by itself");
+    assert_eq!(server.asked("/c.zip"), 0);
+    let key = bench.key("Camp");
+    bench.install(&key, Wish::default(), &|| ()).unwrap();
+    let other = in_language(&bench, &server, false);
+    let check = check_updates(&other, &|_| panic!("asked"), &bench.places).unwrap();
+    assert!(check.updates.is_empty() && check.failed.is_empty());
+    assert_eq!(installer::entries(&bench.places).unwrap().len(), 1, "what is installed stays");
+    assert!(check_updates(&bench.sources, &http_for, &bench.places).unwrap().failed.is_empty());
+}
+
+#[test]
+fn the_regional_source_stays_off_or_gone() {
+    let server = Server::start(&[("/r.json", json(TWO))]);
+    let bench = Bench::new();
+    let first = in_language(&bench, &server, true);
+    let id = first.views().unwrap()[0].config.id.clone();
+    first.set_enabled(&id, false).unwrap();
+    for chinese in [true, false, true] {
+        let now = in_language(&bench, &server, chinese).views().unwrap();
+        assert_eq!(now.len(), usize::from(chinese));
+        assert!(now.iter().all(|own| !own.config.enabled && !own.stale));
+    }
+    first.remove(&id).unwrap();
+    for chinese in [true, false, true] {
+        assert!(in_language(&bench, &server, chinese).views().unwrap().is_empty());
+    }
+    // The player may still add it, and then it is as any other.
+    bench.add(&server.at("/r.json"));
+    assert_eq!(in_language(&bench, &server, false).views().unwrap().len(), 1);
+}
+
+#[test]
+fn one_the_player_added_is_theirs_in_every_language() {
+    let page = r#"<link rel="alternate" type="application/json" href="/r.json"><main></main>"#;
+    let server = Server::start(&[("/r.json", json(TWO)), ("/", html(page)), ("/other.json", json(TWO))]);
+    // By its address or by the site's, before it would have been given.
+    for path in ["/r.json", "/"] {
+        let bench = Bench::new();
+        let own = bench.add(&server.at(path));
+        bench.add(&server.at("/other.json"));
+        for chinese in [true, false] {
+            let now = in_language(&bench, &server, chinese).views().unwrap();
+            assert_eq!(now.len(), 2);
+            assert_eq!(now[0].config, own.config);
+        }
+        // Removed in another language, it is not given afterwards.
+        in_language(&bench, &server, false).remove(&own.config.id).unwrap();
+        assert_eq!(in_language(&bench, &server, true).views().unwrap().len(), 1);
+
+        // Removed before it ever was in Chinese.
+        let bench = Bench::new();
+        let own = bench.add(&server.at(path));
+        in_language(&bench, &server, false).remove(&own.config.id).unwrap();
+        assert!(in_language(&bench, &server, true).views().unwrap().is_empty());
+    }
+    // Given first and added by hand afterwards, in Chinese and out of it.
+    for path in ["/r.json", "/"] {
+        let bench = Bench::new();
+        let chinese = in_language(&bench, &server, true);
+        let id = chinese.views().unwrap()[0].config.id.clone();
+        let wanted = Wanted { url: server.at(path), ..Wanted::default() };
+        let http = http_for(&wanted.url).unwrap();
+        assert!(chinese.add(&http, &wanted).unwrap_err().to_string().contains("there already"));
+        let own = in_language(&bench, &server, false).add(&http, &wanted).unwrap();
+        assert!(path == "/" || own.config.id == id, "what was installed from it stays its own");
+        for region in [false, true] {
+            assert_eq!(in_language(&bench, &server, region).views().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "asks the real regional source"]
+fn the_real_regional_source_is_read() {
+    let mut bench = Bench::new();
+    bench.sources.regional = sources::regional_source_url();
+    bench.sources.in_region = true;
+    bench.sources.offer_regional().unwrap();
+    let own = bench.sources.views().unwrap().remove(0);
+    let read = bench.sync(&own, false);
+    assert_eq!((read.status, read.message), (HealthStatus::Ok, None));
+    let index = bench.sources.cache.index(&own.config.id);
+    println!("{} mods", read.count);
+    assert!(read.count > 100);
+    assert!(index.mods.iter().all(|own| own.files.iter().all(|file| file.sha256.is_some())));
+    assert!(index.mods.iter().all(|own| own.files.iter().all(|file| matches!(file.delivery, Delivery::Page { .. }))));
+}
+
+#[test]
+fn the_most_downloaded_come_first_and_uncounted_ones_last() {
+    let server = Server::start(&[
+        ("/a.json", json(r#"{"mods":[{"id":1,"title":"None","updated_at":"2026-12-05"},{"id":2,"title":"Few","downloads":3},{"id":3,"title":"Many","downloads":40}]}"#)),
+        ("/b.json", json(r#"{"mods":[{"id":1,"title":"Zero","downloads":0}]}"#)),
+    ]);
+    let query = || BrowseQuery { sort: Sort::Downloads, ..BrowseQuery::default() };
+    let bench = Bench::new();
+    bench.add(&server.at("/b.json"));
+    assert!(!bench.browse(query()).has_downloads, "zeros alone say nothing");
+    bench.add(&server.at("/a.json"));
+    assert!(bench.browse(query()).has_downloads);
+    assert_eq!(bench.titles(query()), ["Many", "Few", "Zero", "None"]);
+}
+
+#[test]
+fn old_names_of_the_regional_source_give_way_and_chosen_ones_stay() {
+    let server = Server::start(&[("/r.json", json(TWO)), ("/other.json", json(TWO))]);
+    let long = concat!("Vre+ / G", "TA VI 中文玩家社区").to_string();
+    for (name, renamed) in [("Vre+", true), (long.as_str(), true), ("Vre+ / My 中文玩家社区", false), ("My mods", false)] {
+        let bench = Bench::new();
+        let own = in_language(&bench, &server, true);
+        let mut wanted = Wanted { url: server.at("/r.json"), name: name.into(), format: None };
+        let id = own.views().unwrap()[0].config.id.clone();
+        assert_eq!(own.views().unwrap()[0].config.name, sources::REGIONAL_NAME);
+        own.edit(&http_for(&wanted.url).unwrap(), &id, &wanted).unwrap();
+        // Another source of that name is the player's.
+        wanted.url = server.at("/other.json");
+        own.add(&http_for(&wanted.url).unwrap(), &wanted).unwrap();
+        assert_eq!(own.rename_regional().unwrap(), renamed);
+        assert!(!own.rename_regional().unwrap(), "once");
+        let names: Vec<String> = own.views().unwrap().into_iter().map(|own| own.config.name).collect();
+        assert_eq!(names, [if renamed { sources::REGIONAL_NAME } else { name }, name]);
     }
 }

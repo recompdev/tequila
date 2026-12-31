@@ -213,7 +213,7 @@ fn indirect_rays_of_successive_frames_add_up() {
                 };
                 let prepared = Prepared {
                     words: frame.words(),
-                    sun: [slot.upload.va; 6],
+                    sun: [slot.upload.va; 8],
                     bindless: [0; 4],
                     bounce,
                     reuse: None,

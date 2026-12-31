@@ -18,8 +18,9 @@ cbuffer Set : register(b0) {
     uint2 extent;
     /// The engine writes two targets, and not one.
     uint two;
-    /// The card counted the groups of the engine's dispatch: with none it wrote nothing, and there is nothing to do.
-    uint counted;
+    /// Bit 0: the card counted the groups of the engine's dispatch: with none it wrote nothing, and there is nothing to do.
+    /// Bit 1: the water layer, where a pixel filled from history (bit 29) keeps the engine's own result.
+    uint flags;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> owners : register(t1);
@@ -29,11 +30,14 @@ RWTexture2D<uint> second_lit : register(u1);
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (counted != 0u && any(engine_groups.Load3(0u) == 0u)) return;
+    bool counted = (flags & 1u) != 0u;
+    bool water = (flags & 2u) != 0u;
+    if (counted && any(engine_groups.Load3(0u) == 0u)) return;
     if (any(id.xy >= extent)) return;
 
     uint word = owners[id.xy];
-    if (word == 0xffffffffu) return;
+    bool filled = (word & (1u << 29u)) != 0u;
+    if (word == 0xffffffffu || (filled && water)) return;
 
     float3 color = samples[id.xy].rgb;
     // Only infinities and NaN are dropped: a daytime sky is brighter than 48 and has to stay lit.

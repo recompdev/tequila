@@ -69,7 +69,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// The game checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -490,7 +490,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the game's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -647,6 +647,40 @@ unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option
             }
         }
         None
+    }
+}
+
+/// The vehicle the player is in, and its handle.
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image; on the title's script thread.
+pub(crate) unsafe fn players_vehicle(base: usize) -> Option<(u64, u32)> {
+    // SAFETY: `.data` globals of the image, each pointer checked before it is read through.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let vehicle = vehicle_ped_is_in(base, player, ped_handle)? & !0x0f;
+        Some((vehicle, ((vehicle + 0x9c) as *const u32).read_unaligned()))
+    }
+}
+
+/// A component of the vehicle `handle` by the vehicles' table (`table`: its stride, map and pools), and its size.
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image.
+pub(crate) unsafe fn vehicle_component(base: usize, handle: u32, table: [usize; 3], comp_id: usize) -> Option<(u64, u64)> {
+    if (handle & 0x003e_0000) != 0x0004_0000 {
+        return None;
+    }
+    // SAFETY: `.data` globals of the image.
+    unsafe {
+        let stride = ((base + table[0]) as *const u32).read_unaligned() as usize;
+        let map = ((base + table[1]) as *const u64).read_unaligned();
+        let pools = ((base + table[2]) as *const u64).read_unaligned();
+        ecs_slot_with_size((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, comp_id)
     }
 }
 

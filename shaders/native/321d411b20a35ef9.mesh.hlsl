@@ -1,7 +1,11 @@
 // BINDS: 6243898db34608ec
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect 321d411b20a35ef9.mesh.hlsl -Fo 321d411b20a35ef9.mesh.dxil
 
-// Meshlet decoding, vegetation deformation and triangle export. Numbered values follow form 0.
+// Meshlet decoding, vegetation deformation and triangle export.
+//
+// What the wind does to a plant is the same for all of its vertices: the wind at two heights, the fade, the map and the noise of the
+// plant as a whole. The first lanes of a group work that out and hand it on through the memory of the group (airOf). The other lanes
+// begin with the layers of their own vertex (shiftOf).
 
 cbuffer CB0 : register(b0, space0) { uint4 root[5]; };
 SamplerState smp0 : register(s0, space0);
@@ -344,917 +348,571 @@ struct Vertex
     float2 uv : TEXCOORD1;
 };
 
+// A word of a table names a buffer: a place in the heap with a small shift, or a byte offset in the one that holds them all.
+uint slotOf(uint view) { return min(select(asint(view) < 0, 606783u, view & 0xfffffffu), 999999u); }
+uint baseOf(uint view) { return select(asint(view) < 0, view << 4u, (view >> 26u) & 12u); }
+uint constantsOf(uint view) { return select(asint(view) < 0, view << 4u, 0u); }
+
+// The title adds y, x, z here and x, y, z there. The order decides the last bit.
+float sumOf(float3 a, float3 b) { return mad(a.z, b.z, mad(a.x, b.x, a.y * b.y)); }
+float rowOf(float3 a, float3 b) { return mad(a.z, b.z, mad(a.y, b.y, a.x * b.x)); }
+float3 scaled(float3 v, float by) { return select(v == 0.0f, 0.0f, v * by); }
+
+// Byte offsets of the tables, the shifts of the bound views and the kind of the mesh.
+struct Tables { uint mesh, scene, stream, bits, kind; };
+
+// Where an instance stands, seen from the tile of the camera.
+struct Place { float4 x, y, z; uint word; float3 at, eye; float2 tile; };
+
+Place placeOf(uint instance, Tables t)
+{
+    Place p;
+    uint rowsView = descriptors.Load(t.mesh + 12u);
+    uint eyeView = descriptors.Load(t.mesh + 48u);
+    ByteAddressBuffer rows = ResourceDescriptorHeap[slotOf(rowsView)];
+    ByteAddressBuffer eyes = ResourceDescriptorHeap[slotOf(eyeView)];
+    uint at = (instance << 6u) + baseOf(rowsView);
+    p.x = rows.Load<float4>(min(at, 0x7fffffc0u));
+    p.y = rows.Load<float4>(min(at + 16u, 0x7fffffc0u));
+    p.z = rows.Load<float4>(min(at + 32u, 0x7fffffc0u));
+    p.word = rows.Load(min(at + 60u, 0x7fffffc0u));
+    float4 eye = eyes.Load<float4>(constantsOf(eyeView) + 208u);
+    p.eye = eye.xyz;
+    p.tile = float2(float(asint(asuint(eye.w) << 16u) >> 16), float(asint(eye.w) >> 16));
+    float2 whole = float2(trunc(0.03125f * p.x.w), trunc(0.03125f * p.y.w));
+    p.at = float3(mad(32.0f, whole.x - p.tile.x, mad(-32.0f, whole.x, p.x.w - eye.x)),
+                  mad(32.0f, whole.y - p.tile.y, mad(-32.0f, whole.y, p.y.w - eye.y)), p.z.w - eye.z);
+    return p;
+}
+
+// Numbers of 24 bits, each drawn from the one before.
+uint drawn(uint from, uint add) { return mad(0xc083c5u, from & 0xffffffu, add); }
+uint folded(uint a) { return (a >> 12u) ^ a; }
+
+struct Noise { float2 at, way; uint next; };
+
+Noise noiseOf(uint seed, float2 start)
+{
+    uint a = drawn(seed, 0x3c6ef35fu), b = drawn(a, 0x3c6ef35fu), c = drawn(b, a), d = folded(drawn(c, b));
+    uint e = drawn(d, folded(c)), f = drawn(e, d), first = folded(e) & 0xffffffu;
+    Noise n;
+    n.at = 5.9604645e-08f * (float2(float(first), float((0xffffffu & f) ^ (f >> 12u))) + start);
+    a = drawn(first, 0x3c6ef35fu);
+    b = drawn(a, 0x3c6ef35fu);
+    c = drawn(b, a);
+    d = folded(drawn(c, b));
+    e = drawn(d, folded(c));
+    f = drawn(e, d);
+    n.next = folded(e);
+    float2 way = float2(mad(1.1920929e-07f, float(0xffffffu & n.next), -1.0f),
+                        mad(1.1920929e-07f, float((0xffffffu & f) ^ (f >> 12u)), -1.0f));
+    float by = rsqrt(mad(way.x, way.x, way.y * way.y));
+    n.way = select(way == 0.0f, 0.0f, way * by);
+    return n;
+}
+
+// The noise at the slow and at the fast rate, mixed by the strength of the wind.
+float2 shaken(Noise n, uint rates, uint range, float strength, float phase, SamplerState state)
+{
+    float slow = (f16tof32(rates) * 0.01f) * phase, fast = (f16tof32(rates >> 16u) * 0.01f) * phase;
+    float2 a = tex2.SampleLevel(state, float2(mad(slow, n.way.x, n.at.x), mad(slow, n.way.y, n.at.y)), 0.0f).xy;
+    float2 b = tex2.SampleLevel(state, float2(mad(fast, n.way.x, n.at.x), mad(fast, n.way.y, n.at.y)), 0.0f).xy;
+    float least = f16tof32(range);
+    float size = mad(strength, f16tof32(range >> 16u) - least, least);
+    return mad((b - a) * 2.0f, strength, mad(a, 2.0f, -1.0f)) * size;
+}
+
+// How far the speed is between the two ends of a ramp.
+float rampOf(float speed, uint ramp)
+{
+    float from = f16tof32(ramp), over = speed - from;
+    return saturate(select(over == 0.0f, 0.0f, over * rcp(f16tof32(ramp >> 16u) - from)));
+}
+
+// How a layer that bends along its axes a and b moves what stands on it at this height.
+struct Turn { float3 shift, across; float2 slope; };
+
+Turn turnOf(float3 a, float3 b, float2 bend, float height, uint head)
+{
+    float4 curve = asfloat(windProfiles[(head >> 8u) & 7u]);
+    float h2 = height * height;
+    float rise = mad(h2, curve.w, curve.z) * height;
+    float2 slope = select(rise == 0.0f, 0.0f, rise * rcp(max(0.0001f, f16tof32(head >> 16u)))) * bend;
+    float2 away = mad(curve.y, h2 * h2, h2 * curve.x) * bend;
+    float2 square = mad(slope, slope, 1.0f), by = rsqrt(square);
+    float2 sink = select(0.001f < abs(slope), select(away == 0.0f, 0.0f, away * rcp(slope)) * (-1.0f + sqrt(square)), 0.0f);
+    Turn t;
+    t.slope = slope;
+    t.across = mad(b.zxy, a.yzx, -(b.yzx * a.zxy));
+    float3 first = mad(sink.x, t.across, -(away.x * a));
+    float3 second = -mad(sink.y, t.across, -(away.y * b));
+    t.shift = mad(second, by.y, -scaled(first, by.x));
+    return t;
+}
+
+// What the wind does to an instance: the same for all of its vertices.
+struct Air
+{
+    float4 wind;    // At the height of the layers: its way along the axes of the instance, and its speed.
+    float2 bend;    // Of the plant as a whole.
+    float fade;     // How much of the layers is left at this distance. Below one the plant bends as a whole too.
+    float open;     // How much of the first layer the map lets through.
+    uint3 seeds;
+    bool meets;     // The mesh is one that the wind moves, and so
+    bool blows;     // is this instance.
+};
+
+struct Layers { uint slot, base, last; };
+
+Layers layersOf(Tables t)
+{
+    uint view = descriptors.Load(t.mesh);
+    Layers l;
+    l.slot = slotOf(view);
+    l.base = baseOf(view);
+    ByteAddressBuffer data = ResourceDescriptorHeap[l.slot];
+    l.last = (max(byteSize(data), l.base) - l.base) / 80u + 0xffffffffu;
+    return l;
+}
+
+float clockOf(Tables t)
+{
+    uint view = descriptors.Load(t.scene + 220u);
+    ByteAddressBuffer clock = ResourceDescriptorHeap[slotOf(view)];
+    return clock.Load<float>(1544u + baseOf(view)) * 0.15915494f;
+}
+
+// The last record stands for the plant as a whole. Its words are clamped one by one, as the title does.
+struct Plant { float3 a, b, pivot, span; uint head; };
+
+float3 clamped3(ByteAddressBuffer data, uint base, uint at)
+{
+    uint limit = 0x7fffffc0u - base;
+    return float3(data.Load<float>(min(at, limit) + base), data.Load<float>(min(at + 4u, limit) + base), data.Load<float>(min(at + 8u, limit) + base));
+}
+
+Plant plantOf(Layers l)
+{
+    ByteAddressBuffer data = ResourceDescriptorHeap[l.slot];
+    uint at = l.last * 80u, limit = 0x7fffffc0u - l.base;
+    Plant p;
+    p.a = clamped3(data, l.base, at + 32u);
+    p.b = clamped3(data, l.base, at + 44u);
+    p.pivot = float3(data.Load<float2>(min(at + 56u, limit) + l.base), data.Load<float>(min(at + 64u, limit) + l.base));
+    p.span = float3(data.Load<float2>(min(at + 68u, limit) + l.base), data.Load<float>(min(at + 76u, limit) + l.base));
+    p.head = data.Load(min(at, limit) + l.base);
+    return p;
+}
+
+float mapOf(float2 at, Tables t, SamplerState state)
+{
+    uint view = descriptors.Load(t.scene + 296u);
+    ByteAddressBuffer map = ResourceDescriptorHeap[slotOf(view)];
+    uint base = baseOf(view);
+    float2 p = 0.001953125f * (at - map.Load<float2>(base));
+    if (!(all(0.0f <= p) && all(2.0f > p)))
+        return 0.0f;
+    float2 f = frac(p);
+    f = select(f >= 1.0f, 0.99999994f, f);
+    uint tile = map.Load(min(8u + (((uint(p.y) << 1u) + uint(p.x)) << 2u), 0x7fffffc0u - base) + base);
+    Texture2D<float4> field = ResourceDescriptorHeap[NonUniformResourceIndex(min(tile & 0x7ffffffu, 606782u))];
+    return field.SampleLevel(state, float2(f.x, 1.0f - f.y), 0.0f).y;
+}
+
+// Two turns: the wind at the height of the layers, and the wind at the tip with what it does to the plant.
+Air airOf(uint instanceIndex, uint turn, uint last, Tables t)
+{
+    Air air = (Air)0;
+    uint infoView = descriptors.Load(t.mesh + 8u), listView = descriptors.Load(t.mesh + 28u);
+    uint constantsView = descriptors.Load(t.mesh + 44u), kindsView = descriptors.Load(t.scene + 100u);
+    ByteAddressBuffer info = ResourceDescriptorHeap[slotOf(infoView)];
+    ByteAddressBuffer list = ResourceDescriptorHeap[slotOf(listView)];
+    ByteAddressBuffer constants = ResourceDescriptorHeap[slotOf(constantsView)];
+    ByteAddressBuffer kinds = ResourceDescriptorHeap[slotOf(kindsView)];
+    uint kind = t.kind * 76u, kindsBase = baseOf(kindsView);
+    float still = info.Load<float>(baseOf(infoView));
+    uint3 own = info.Load3(baseOf(infoView) + 36u);
+    float off = constants.Load<float>(constantsOf(constantsView) + 420u);
+    uint flags = kinds.Load(min((kind + 72u) + kindsBase, 0x7fffffc0u));
+    air.meets = !or(or(off < 0.0f, abs(still) > 0.0f), (1u & flags) == 1u);
+    if (!air.meets)
+        return air;
+    uint instance = 65535u & list.Load(min(instanceIndex << 2u, 0x7fffffc0u - baseOf(listView)) + baseOf(listView));
+    Place p = placeOf(instance, t);
+    air.blows = !and(own.x != 0u, abs(0.003921569f * float((p.word >> 16u) & 255u)) > 0.0f);
+    if (!air.blows)
+        return air;
+
+    uint seed = asuint(0.003921569f * float(p.word >> 24u));
+    if (own.x == 0u)
+    {
+        uint a = 0x3c6ef35fu + asuint(int(10.0f * p.y.w)) * 0x915f77f5u;
+        uint b = 0x3c6ef35fu + asuint(int(10.0f * p.z.w)) * 0x915f77f5u;
+        uint c = ((a * b) + asuint(int(10.0f * p.x.w)) * 0x915f77f5u) + 0x3c6ef35fu;
+        uint d = c * b + a, e = c * d + b;
+        seed = (1u & own.y) == 1u ? own.z : ((c >> 16u) ^ c) + ((d >> 16u) ^ d) * ((e >> 16u) ^ e);
+    }
+    {
+        uint a = drawn(seed, 0x3c6ef35fu), a24 = a & 0xffffffu;
+        uint b = drawn(a, 0x3c6ef35fu), c = drawn(mad(a24, 0xc083c5u, 0x4cdf5a75u), 0x3c6ef35fu), c24 = c & 0xffffffu;
+        uint d = mad(b & 0xffffffu, c24, a), d24 = d & 0xffffffu;
+        uint e = mad(d24, c24, b), f = folded(mad(d24, e & 0xffffffu, c)), f24 = f & 0xffffffu;
+        e = folded(e);
+        air.seeds.x = mad(e, f24, folded(d)) & 0xffffffu;
+        air.seeds.y = mad(air.seeds.x, f24, e) & 0xffffffu;
+        air.seeds.z = asuint(5.9604645e-08f * float(0xffffffu & mad(air.seeds.x, air.seeds.y, f)));
+    }
+
+    SamplerState mapSampler = SamplerDescriptorHeap[65u];
+    uint rangeView = descriptors.Load(t.scene + 200u), streamView = descriptors.Load(t.stream);
+    uint eyeView = descriptors.Load(t.mesh + 48u), fromView = descriptors.Load(t.mesh + 20u);
+    ByteAddressBuffer ranges = ResourceDescriptorHeap[slotOf(rangeView)];
+    ByteAddressBuffer stream = ResourceDescriptorHeap[slotOf(streamView)];
+    ByteAddressBuffer eyes = ResourceDescriptorHeap[slotOf(eyeView)];
+    ByteAddressBuffer froms = ResourceDescriptorHeap[slotOf(fromView)];
+    float range = ranges.Load<float>(2032u + baseOf(rangeView)) * kinds.Load<float>(min((kind + 52u) + kindsBase, 0x7fffffc0u));
+    float3 eye = eyes.Load<float3>(constantsOf(eyeView) + 192u);
+    float3 from = p.at - froms.Load<float3>(84u + baseOf(fromView));
+    air.open = 1.0f - mapOf(p.at.xy - eye.xy, t, mapSampler);
+    air.fade = 1.0f;
+    if (!(0.0f >= range))
+    {
+        float over = -(sqrt(sumOf(from, from)) - range);
+        float left = over * kinds.Load<float>(min((kind + 60u) + kindsBase, 0x7fffffc0u)) + 1.0f;
+        air.fade = 1.0f - tex3.SampleLevel(mapSampler, saturate(left), 0.0f).z;
+    }
+
+    Layers l = layersOf(t);
+    ByteAddressBuffer layers = ResourceDescriptorHeap[l.slot];
+    uint lastOffset = l.last * 80u, limit = 0x7fffffc0u - l.base;
+    uint windOffset = (t.bits & 3u) << 2u;
+    float blendScale = windData.Load<float>(92u + windOffset) * stream.Load<float>(constantsOf(streamView) + 72u);
+    uint windFlags = windData.Load(140u + windOffset);
+    float force = windData.Load<float>(280u + windOffset);
+    float height = f16tof32(layers.Load(min(lastOffset, limit) + l.base) >> 16u);
+    float3 size = float3(sumOf(p.x.xyz, p.x.xyz), sumOf(p.y.xyz, p.y.xyz), sumOf(p.z.xyz, p.z.xyz)), by = rsqrt(size);
+
+    [loop] for (; turn <= last; ++turn)
+    {
+        const bool tip = turn != 0u;
+        if (tip && !(1.0f > air.fade))
+            break;
+        float3 at = mad(tip ? height : height * 0.8f, p.z.xyz, p.at) - eye;
+        float3 wind = force * sampleWind(at, blendScale, windFlags, t.bits, t.scene, SamplerDescriptorHeap[64u], SamplerDescriptorHeap[66u]);
+        float3 along = float3(rowOf(p.x.xyz, wind), rowOf(p.y.xyz, wind), rowOf(p.z.xyz, wind));
+        along = select(0.0f < size, select(along == 0.0f, 0.0f, by * along), 0.0f);
+        float square = rowOf(along, along), speed = sqrt(square);
+        along = select(0.0001f < speed, scaled(along, rsqrt(square)), 0.0f);
+        if (!tip)
+            air.wind = float4(along, speed);
+        else
+        {
+            uint4 values = layerParams(layers, l.base, lastOffset);
+            Plant plant = plantOf(l);
+            float strength = f16tof32(values.x >> 16u) * rampOf(speed, values.y);
+            float follow = layers.Load<float>(min(lastOffset + 28u, limit) + l.base) * strength;
+            Noise n = noiseOf(l.last + air.seeds.z, float2(air.seeds.xy));
+            float2 noise = shaken(n, values.z, values.w, strength, clockOf(t), SamplerDescriptorHeap[67u]);
+            air.bend = mad(float2(sumOf(plant.a, along), sumOf(plant.b, along)), follow, noise);
+        }
+    }
+    return air;
+}
+
+// What the first lanes hand on to their group: the counts, the last record with the clock, and what the wind does to up to sixteen
+// instances. Two lanes take the two turns of one of them, so 32 lanes do, a whole wave on NVIDIA. More would take from the room that
+// a card has for the outputs of its groups. In groups of more instances each lane works for its own vertex.
+static const uint PLACES = 16u;
+groupshared uint2 sharedCounts;
+groupshared float4 sharedPlant[4];
+groupshared float4 sharedWind[PLACES];
+groupshared float4 sharedBend[PLACES];
+groupshared uint4 sharedSeeds[PLACES];
+
+struct Axes { float3 x, y, z; };
+
+// The axes that a layer hands on to those that stand on it.
+Axes nextOf(float3 a, float3 b, Turn turn)
+{
+    float3 c0 = mad(turn.across, -turn.slope.x, a), c1 = mad(turn.across, -turn.slope.y, b);
+    float3 c2 = mad(turn.slope.y, b, mad(turn.slope.x, a, turn.across));
+    c0 = scaled(c0, rsqrt(sumOf(c0, c0)));
+    c1 = scaled(c1, rsqrt(sumOf(c1, c1)));
+    c2 = scaled(c2, rsqrt(sumOf(c2, c2)));
+    Axes n = { float3(c0.x, c1.x, c2.x), float3(c0.y, c1.y, c2.y), float3(c0.z, c1.z, c2.z) };
+    return n;
+}
+
+float3 turnedBy(float3 v, Axes axes) { return float3(rowOf(v, axes.x), rowOf(v, axes.y), rowOf(v, axes.z)); }
+
+// The shift of a vertex: by its layer and those which that one stands on, and by the plant as a whole.
+float3 shiftOf(float3 local, uint id, Air air, Tables t)
+{
+    SamplerState curves = SamplerDescriptorHeap[65u], noises = SamplerDescriptorHeap[67u];
+    uint view = descriptors.Load(t.mesh);
+    ByteAddressBuffer layers = ResourceDescriptorHeap[slotOf(view)];
+    const uint base = baseOf(view), record = id * 80u, limit = 0x7fffffc0u - base;
+    const float2 start = float2(air.seeds.xy);
+    const float phase = sharedPlant[0].w;
+    float3 pivot = layers.Load<float3>(min(record + 56u, limit) + base);
+    float3 span = layers.Load<float3>(min(record + 68u, limit) + base);
+    uint head = layers.Load(min(record, limit) + base);
+    uint2 below = layers.Load2(min(record + 4u, limit) + base);
+    uint4 values = layerParams(layers, base, record);
+    const uint count = head & 255u;
+    float3 d = local - pivot;
+    const float height = saturate(mad(d.z, span.z, mad(d.x, span.x, d.y * span.y)));
+
+    float3 shift = 0.0f;
+    Axes axes = { float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1) };
+    uint seed = air.seeds.z, chain = below.x;
+    [loop] for (uint i = 0u; i < count; ++i)
+    {
+        const uint name = 255u & chain, at = name * 80u;
+        uint4 one = layers.Load4(at + base);
+        uint4 two = layers.Load4((at + 16u) + base);
+        float3 a = turnedBy(layers.Load<float3>((at + 32u) + base), axes);
+        float3 b = turnedBy(layers.Load<float3>((at + 44u) + base), axes);
+        float up = f16tof32(values.x);
+        if (i + 1u < count)
+        {
+            chain = i + 1u == 4u ? below.y : chain >> 8u;
+            up = f16tof32(layers.Load(((255u & chain) * 80u + 12u) + base));
+        }
+        Noise n = noiseOf(seed + name, start);
+        seed = n.next;
+        float strength = (f16tof32(one.w >> 16u) * air.fade) * tex3.SampleLevel(curves, rampOf(air.wind.w, two.x), 0.0f).x;
+        float2 noise = shaken(n, two.y, two.z, strength, phase, noises);
+        float2 bend = mad(float2(sumOf(a, air.wind.xyz), sumOf(b, air.wind.xyz)), strength * asfloat(two.w), noise);
+        Turn turn = turnOf(a, b, bend, up, one.x);
+        shift = mad(turn.shift, i == 0u ? air.open : 1.0f, shift);
+        axes = nextOf(a, b, turn);
+    }
+    {
+        float follow = layers.Load<float>(min(record + 28u, limit) + base);
+        float3 a = turnedBy(layers.Load<float3>(min(record + 32u, limit) + base), axes);
+        float3 b = turnedBy(layers.Load<float3>(min(record + 44u, limit) + base), axes);
+        Noise n = noiseOf(seed + id, start);
+        float strength = (f16tof32(values.x >> 16u) * air.fade) * tex3.SampleLevel(curves, rampOf(air.wind.w, values.y), 0.0f).x;
+        float2 noise = shaken(n, values.z, values.w, strength, phase, noises);
+        float2 bend = mad(float2(sumOf(a, air.wind.xyz), sumOf(b, air.wind.xyz)), strength * follow, noise);
+        shift = mad(turnOf(a, b, bend, height, head).shift, count == 0u ? air.open : 1.0f, shift);
+    }
+    if (1.0f > air.fade)
+    {
+        const float4 a = sharedPlant[0], b = sharedPlant[1], from = sharedPlant[2], to = sharedPlant[3];
+        d = local - from.xyz;
+        float whole = saturate(mad(d.z, to.z, mad(to.x, d.x, to.y * d.y)));
+        float3 bent = turnOf(a.xyz, b.xyz, air.bend, whole, asuint(b.w)).shift;
+        shift = mad(shift - bent, air.fade, bent);
+    }
+    return shift;
+}
+
+uint instanceIndexOf(uint meshlet, uint count)
+{
+    // Preserve the two unconditional corrections for the degenerate zero count.
+    return count == 0u ? max(meshlet, 1u) + 1u : meshlet / max(count, 1u);
+}
+
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID,
           out vertices Vertex verts[128], out indices uint3 tris[128])
 {
-    uint4 rootData = root[4u];
-    uint4 tables = root[(2u + rootData.y)];
-    uint groupIndex = group.x & 0x1ffffffu;
-    uint4 draw = root[(3u + rootData.y)];
-    uint groupShift = draw.y >> 29u;
-    uint meshTable = (tables.y >> 5u) << 2u;
-    uint3 meshViews = descriptors.Load3((meshTable + 8u));
-    bool v25 = asint(meshViews.z) < 0;
-    ByteAddressBuffer meshData = ResourceDescriptorHeap[min(select(v25, 606783u, (meshViews.z & 0xfffffffu)), 999999u)];
-    uint meshBase = select(v25, (meshViews.z << 4u), ((meshViews.z >> 26u) & 12u));
+    uint rootOffset = root[4u].y;
+    uint4 tables = root[2u + rootOffset];
+    uint4 draw = root[3u + rootOffset];
+    uint groupIndex = group.x & 0x1ffffffu, groupShift = draw.y >> 29u;
+    Tables t;
+    t.mesh = (tables.y >> 5u) << 2u;
+    t.scene = (tables.x >> 5u) << 2u;
+    t.stream = (tables.z >> 5u) << 2u;
+    t.bits = root[4u + rootOffset].z;
+    uint3 meshViews = descriptors.Load3(t.mesh + 8u);
+    uint thingsView = descriptors.Load(t.scene + 356u);
+    ByteAddressBuffer meshData = ResourceDescriptorHeap[slotOf(meshViews.z)];
+    ByteAddressBuffer info = ResourceDescriptorHeap[slotOf(meshViews.x)];
+    ByteAddressBuffer things = ResourceDescriptorHeap[slotOf(thingsView)];
+    uint meshBase = baseOf(meshViews.z), thingsBase = baseOf(thingsView);
     uint2 meshHeader = meshData.Load2(meshBase);
-    bool packedInstance = asint(meshViews.x) < 0;
-    ByteAddressBuffer instanceData = ResourceDescriptorHeap[min(select(packedInstance, 606783u, (meshViews.x & 0xfffffffu)), 999999u)];
-    uint instanceBase = select(packedInstance, (meshViews.x << 4u), ((meshViews.x >> 26u) & 12u));
-    uint v49 = instanceData.Load((20u + instanceBase));
-    bool singleGroup = groupShift == 0u;
-    uint v55 = tables.x >> 5u;
-    uint v58 = descriptors.Load(((v55 << 2u) + 356u));
-    bool v60 = asint(v58) < 0;
-    ByteAddressBuffer v66 = ResourceDescriptorHeap[min(select(v60, 606783u, (v58 & 0xfffffffu)), 999999u)];
-    uint v69 = select(v60, (v58 << 4u), ((v58 >> 26u) & 12u));
-    uint v73 = v66.Load((min(((v49 * 48u) + 36u), (0x7fffffc0u - v69)) + v69));
-    SamplerState mapSampler = SamplerDescriptorHeap[65u];
-    uint4 streamFlags = root[(4u + rootData.y)];
-    SamplerState volumeSampler = SamplerDescriptorHeap[64u];
-    SamplerState windSampler = SamplerDescriptorHeap[66u];
-    SamplerState profileSampler = SamplerDescriptorHeap[67u];
+    uint thing = info.Load(20u + baseOf(meshViews.x));
+    t.kind = things.Load(min(thing * 48u + 36u, 0x7fffffc0u - thingsBase) + thingsBase) & 65535u;
+    const bool singleGroup = groupShift == 0u;
+    const uint meshletCount = meshHeader.x & 0x1ffffu;
 
-    uint firstMeshlet, meshlet, vertexBatch, primitiveBatch;
-    if (singleGroup)
-    {
-        firstMeshlet = groupIndex;
-        meshlet = groupIndex;
-        vertexBatch = 0u;
-        primitiveBatch = 0u;
-    }
-    else
+    uint firstMeshlet = groupIndex, vertexBatch = 0u, primitiveBatch = 0u, places = 1u;
+    if (!singleGroup)
     {
         // Each seven-bit count encodes 1..128. Use integer quotients for both batches.
-        uint v118 = groupIndex << groupShift;
-        uint v135 = meshData.Load((12u + meshBase));
-        uint vertexGroup = tid / ((v135 & 127u) + 1u);
-        uint primitiveGroup = tid / (((v135 >> 7u) & 127u) + 1u);
-        firstMeshlet = v118;
-        meshlet = v118 + vertexGroup;
-        vertexBatch = vertexGroup;
-        primitiveBatch = primitiveGroup;
+        uint counts = meshData.Load(12u + meshBase);
+        firstMeshlet = groupIndex << groupShift;
+        vertexBatch = tid / ((counts & 127u) + 1u);
+        primitiveBatch = tid / (((counts >> 7u) & 127u) + 1u);
+        uint batchEnd = 0u;
+        if ((draw.y & 0x8000000u) != 0u)
+        {
+            uint endsView = descriptors.Load(t.scene + 344u);
+            ByteAddressBuffer ends = ResourceDescriptorHeap[slotOf(endsView)];
+            batchEnd = ends.Load(min(((draw.y << 2u) & 0x1ffffffcu) + baseOf(endsView), 0x7fffffc0u)) >> 15u;
+        }
+        places = min(firstMeshlet + (1u << groupShift), batchEnd) - firstMeshlet;
     }
-    uint meshletCount = meshHeader.x & 0x1ffffu;
-    uint v191 = v73 & 65535u;
-
-    // Preserve the two unconditional corrections for the degenerate zero count.
-    uint instanceIndex = meshletCount == 0u ? max(meshlet, 1u) + 1u : meshlet / max(meshletCount, 1u);
-    uint localMeshlet = meshlet - instanceIndex * meshletCount;
-
-    uint batchEnd;
-    if (((draw.y & 0x8000000u) == 0u) || singleGroup)
-    {
-        batchEnd = 0u;
-    }
-    else
-    {
-        uint v223 = descriptors.Load(((v55 << 2u) + 344u));
-        bool v225 = asint(v223) < 0;
-        ByteAddressBuffer v231 = ResourceDescriptorHeap[min(select(v225, 606783u, (v223 & 0xfffffffu)), 999999u)];
-        uint v236 = min((((draw.y << 2u) & 0x1ffffffcu) + select(v225, (v223 << 4u), ((v223 >> 26u) & 12u))), 0x7fffffc0u);
-        uint v237 = v231.Load(v236);
-        batchEnd = v237 >> 15u;
-    }
-    uint2 meshRecord = meshData.Load2((min((12u + (localMeshlet << 4u)), (0x7fffffc0u - meshBase)) + meshBase));
+    const uint meshlet = firstMeshlet + vertexBatch;
+    const uint instanceIndex = instanceIndexOf(meshlet, meshletCount);
+    const uint localMeshlet = meshlet - instanceIndex * meshletCount;
+    uint2 meshRecord = meshData.Load2(min(12u + (localMeshlet << 4u), 0x7fffffc0u - meshBase) + meshBase);
     uint triangleBase = ((meshHeader.x << 4u) & 0x1ffff0u) | 12u;
-    uint v276 = 127u & meshRecord.x;
     uint vertexStart = ((meshRecord.x << 2u) & 0x10000u) | (65535u & meshRecord.y);
-    uint verticesPerMeshlet = 1u + v276;
+    uint verticesPerMeshlet = 1u + (127u & meshRecord.x);
     uint trianglesPerMeshlet = 1u + ((meshRecord.x >> 7u) & 127u);
     uint indexBase = (vertexStart << 1u) + (triangleBase + (meshHeader.y << 2u));
 
-    uint vertexBase, triangleCount, localTriangle, batchPrimitive, vertexCount;
-    uint localVertex;
-    if (singleGroup)
+    uint vertexBase = 0u, triangleCount = trianglesPerMeshlet, localTriangle = tid, fallbackTriangle = 127u & meshRecord.x;
+    uint vertexCount = verticesPerMeshlet, localVertex = tid;
+    if (!singleGroup)
     {
-        vertexBase = 0u;
-        triangleCount = trianglesPerMeshlet;
-        localTriangle = tid;
-        batchPrimitive = v276;
-        vertexCount = verticesPerMeshlet;
-        localVertex = tid;
-    }
-    else
-    {
-        uint v288 = firstMeshlet + (1u << groupShift);
-        uint v291 = select((v288 < batchEnd), v288, batchEnd) - firstMeshlet;
-        uint v293 = trianglesPerMeshlet * primitiveBatch;
+        fallbackTriangle = trianglesPerMeshlet * primitiveBatch;
         vertexBase = verticesPerMeshlet * primitiveBatch;
-        triangleCount = v291 * trianglesPerMeshlet;
-        localTriangle = tid - v293;
-        batchPrimitive = v293;
-        vertexCount = v291 * verticesPerMeshlet;
-        localVertex = tid - (verticesPerMeshlet * vertexBatch);
+        triangleCount = places * trianglesPerMeshlet;
+        localTriangle = tid - fallbackTriangle;
+        vertexCount = places * verticesPerMeshlet;
+        localVertex = tid - verticesPerMeshlet * vertexBatch;
     }
-    uint waveVertices = WaveReadLaneFirst(vertexCount);
-    uint waveTriangles = WaveReadLaneFirst(triangleCount);
+    uint indexAt = (localVertex << 1u) + indexBase;
+    uint pair = meshData.Load(min((0x7ffffffcu & indexAt) + meshBase, 0x7fffffc0u));
+    uint word = meshData.Load(min(((localTriangle + (((meshRecord.x << 1u) & 0x10000u) | (meshRecord.y >> 16u))) << 2u) + triangleBase, 0x7fffffc0u - meshBase) + meshBase);
+    uint2 attributes = vertexData.Load2(0u);
+    uint uvFormat = vertexData.Load(12u);
+    uint3 formats = vertexData.Load3(24u);
+    float4 bias = vertexData.Load<float4>(96u);
+    float4 scale = vertexData.Load<float4>(112u);
+    // Where a mesh has several pieces, their sizes do not say which of these places have a vertex.
+    // Keep select() and and() below: with ?: and && the compiler threads the branches on "shares" through one another, and NVIDIA's
+    // driver 621.14 then loses the counts in the lanes that work for the group.
+    const bool shares = or(singleGroup, and(meshletCount == 1u, places <= PLACES));
+    const uint slot = tid >> 1u, turn = tid & 1u;
+    Air air = (Air)0;
+    if (select(shares, slot < places, tid < vertexCount))
+        air = airOf(instanceIndexOf(firstMeshlet + select(shares, slot, vertexBatch), meshletCount), select(shares, turn, 0u), select(shares, turn, 1u), t);
+    if (tid == 0u)
+    {
+        // One lane speaks for all: pieces of several sizes in a group must not leave its waves at odds over the counts.
+        sharedCounts = uint2(vertexCount, triangleCount);
+        if (air.meets)
+        {
+            Plant plant = plantOf(layersOf(t));
+            sharedPlant[0] = float4(plant.a, clockOf(t));
+            sharedPlant[1] = float4(plant.b, asfloat(plant.head));
+            sharedPlant[2] = float4(plant.pivot, 0.0f);
+            sharedPlant[3] = float4(plant.span, 0.0f);
+        }
+    }
+    if (and(shares, slot < places))
+    {
+        if (turn == 0u)
+        {
+            sharedWind[slot] = air.wind;
+            sharedSeeds[slot] = uint4(air.seeds, air.blows ? 1u : 0u);
+        }
+        else
+            sharedBend[slot] = float4(air.bend, air.fade, air.open);
+    }
+    GroupMemoryBarrierWithGroupSync();
 
     Vertex vertex = (Vertex)0;
     vertex.uv = asfloat(uint2(primitiveBatch, vertexStart));
-    uint fallbackTriangle = batchPrimitive;
     if (tid < vertexCount)
     {
         // Fetch and decode the active vertex stream.
-        uint2 attributes = vertexData.Load2(0u);
-        uint v312 = (localVertex << 1u) + indexBase;
-        uint v333 = meshData.Load(min(((0x7ffffffcu & v312) + meshBase), 0x7fffffc0u));
-        float4 bias = vertexData.Load<float4>(96u);
-        float4 scale = vertexData.Load<float4>(112u);
         uint swizzle = asuint(bias.w);
-        uint vertexIndex = select((1u == ((v312 >> 1u) & 1u)), (v333 >> 16u), (65535u & v333));
+        uint vertexIndex = select(1u == ((indexAt >> 1u) & 1u), pair >> 16u, 65535u & pair);
         uint2 positionBits = vertexData.Load2(streamAddress(attributes.x, vertexIndex));
+        uint packedWeights = vertexData.Load(streamAddress(formats.x, vertexIndex));
+        uint layerWord = vertexData.Load(streamAddress(attributes.y, vertexIndex));
         uint3 quantized = uint3(positionBits.x >> 8u, (positionBits.x & 255u) | ((positionBits.y << 8u) & 0xffff00u), positionBits.y >> 16u);
         float3 decoded = mad(float3(quantized), scale.xyz, bias.xyz);
         float3 local = swizzle == 0u ? decoded.zyx : (swizzle == 1u ? decoded.yzx : decoded.xyz);
-
-        uint3 formats = vertexData.Load3(24u);
-        uint packedWeights = vertexData.Load(streamAddress(formats.x, vertexIndex));
-        float4 weights = unpackWeights(packedWeights);
+        float layerValue = (attributes.y & 15u) == 6u ? unpackWeights(layerWord).x : asfloat(layerWord);
+        uint layerID = uint(mad(255.0f, layerValue, 0.5f));
+        uint2 lists = descriptors.Load2(t.mesh + 24u);
+        ByteAddressBuffer list = ResourceDescriptorHeap[slotOf(lists.y)];
+        uint listed = list.Load(min(instanceIndex << 2u, 0x7fffffc0u - baseOf(lists.y)) + baseOf(lists.y));
+        uint instance = 65535u & listed;
         uint jointAddress = streamAddress(formats.z, vertexIndex);
         uint4 joints;
         if ((formats.z & 15u) == 5u)
             joints = (vertexData.Load(jointAddress) >> uint4(0, 8, 16, 24)) & 255u;
         else
             joints = vertexData.Load4(jointAddress);
+        uint usualView = descriptors.Load(t.mesh + 4u), bonesView = descriptors.Load(t.scene + 20u);
+        ByteAddressBuffer firsts = ResourceDescriptorHeap[slotOf(lists.x)];
+        ByteAddressBuffer usuals = ResourceDescriptorHeap[slotOf(usualView)];
+        ByteAddressBuffer bones = ResourceDescriptorHeap[slotOf(bonesView)];
+        uint first = firsts.Load(min((instance << 2u) + baseOf(lists.x), 0x7fffffc0u));
+        uint usual = usuals.Load(48u + baseOf(usualView));
+        float3 skinned = skinPosition(bones, baseOf(bonesView), select(0xffffffffu == first, usual, first), joints, unpackWeights(packedWeights), local);
+        float3 shift = 0.0f;
+        if (shares)
+            air.blows = sharedSeeds[vertexBatch].w != 0u;
+        if (air.blows)
+        {
+            if (shares)
+            {
+                const float4 bend = sharedBend[vertexBatch];
+                air.wind = sharedWind[vertexBatch];
+                air.seeds = sharedSeeds[vertexBatch].xyz;
+                air.bend = bend.xy;
+                air.fade = bend.z;
+                air.open = bend.w;
+            }
+            shift = shiftOf(local, layerID, air, t);
+        }
+        float3 moved = skinned + shift;
 
-        uint layerWord = vertexData.Load(streamAddress(attributes.y, vertexIndex));
-        float layerValue = (attributes.y & 15u) == 6u ? unpackWeights(layerWord).x : asfloat(layerWord);
-        uint uvFormat = vertexData.Load(12u);
         uint uvAddress = streamAddress(uvFormat, vertexIndex);
-        uint2 uvBits;
         if ((uvFormat & 15u) == 2u)
-            uvBits = vertexData.Load2(uvAddress);
+            vertex.uv = asfloat(vertexData.Load2(uvAddress));
         else
-            uvBits = unpackUV(vertexData.Load(uvAddress), scale.w);
-
-        uint2 v528 = descriptors.Load2((meshTable + 24u));
-        bool v532 = asint(v528.y) < 0;
-        uint v536 = select(v532, (v528.y << 4u), ((v528.y >> 26u) & 12u));
-        ByteAddressBuffer v541 = ResourceDescriptorHeap[min(select(v532, 606783u, (v528.y & 0xfffffffu)), 999999u)];
-        uint v543 = v541.Load((min((instanceIndex << 2u), (0x7fffffc0u - v536)) + v536));
-        uint instance = 65535u & v543;
-        uint v546 = instance << 6u;
-        uint3 v548 = descriptors.Load3((meshTable + 4u));
-        bool v552 = asint(v548.z) < 0;
-        uint v556 = select(v552, (v548.z << 4u), ((v548.z >> 26u) & 12u));
-        ByteAddressBuffer v560 = ResourceDescriptorHeap[min(select(v552, 606783u, (v548.z & 0xfffffffu)), 999999u)];
-        float4 basisX = v560.Load<float4>(min((v546 + v556), 0x7fffffc0u));
-        bool v571 = asint(v528.x) < 0;
-        ByteAddressBuffer v579 = ResourceDescriptorHeap[min(select(v571, 606783u, (v528.x & 0xfffffffu)), 999999u)];
-        uint v581 = v579.Load(min(((instance << 2u) + select(v571, (v528.x << 4u), ((v528.x >> 26u) & 12u))), 0x7fffffc0u));
-        float4 basisY = v560.Load<float4>(min(((v546 + 16u) + v556), 0x7fffffc0u));
-        bool v592 = asint(v548.x) < 0;
-        ByteAddressBuffer v598 = ResourceDescriptorHeap[min(select(v592, 606783u, (v548.x & 0xfffffffu)), 999999u)];
-        uint v603 = v598.Load((48u + select(v592, (v548.x << 4u), ((v548.x >> 26u) & 12u))));
-        float v608 = trunc((0.03125f * basisX.w));
-        uint firstBone = select((0xffffffffu == v581), v603, v581);
-        float4 basisZ = v560.Load<float4>(min(((v546 + 32u) + v556), 0x7fffffc0u));
-        uint v621 = v560.Load(min(((v546 + 60u) + v556), 0x7fffffc0u));
-        uint v624 = descriptors.Load((meshTable + 48u));
-        bool v626 = asint(v624) < 0;
-        uint v630 = select(v626, (v624 << 4u), 0u);
-        ByteAddressBuffer v633 = ResourceDescriptorHeap[min(select(v626, 606783u, (v624 & 0xfffffffu)), 999999u)];
-        float4 v635 = v633.Load<float4>((v630 + 208u));
-        uint v640 = asuint(v635.w);
-        float v641 = trunc((0.03125f * basisY.w));
-        uint sceneTable = v55 << 2u;
-        uint v647 = descriptors.Load((sceneTable + 20u));
-        bool v651 = asint(v647) < 0;
-        uint boneBase = select(v651, (v647 << 4u), ((v647 >> 26u) & 12u));
-        ByteAddressBuffer boneData = ResourceDescriptorHeap[min(select(v651, 606783u, (v647 & 0xfffffffu)), 999999u)];
-        float v686 = float(asint(asuint(asint(v640) >> 16u)));
-        float v687 = float(asint(asuint(asint(v640 << 16u) >> 16u)));
-        float v692 = mad(32.0f, (v641 - v686), mad(-32.0f, v641, (basisY.w - v635.y)));
-        float v693 = mad(32.0f, (v608 - v687), mad(-32.0f, v608, (basisX.w - v635.x)));
-        uint v694 = (v621 >> 16u) & 255u;
-        float v697 = basisZ.w - v635.z;
-        uint v699 = asuint((0.003921569f * float((v621 >> 24u))));
-        float3 skinned = skinPosition(boneData, boneBase, firstBone, joints, weights, local);
-        uint v867 = instanceData.Load((36u + instanceBase));
-        uint layerID = uint(mad(255.0f, layerValue, 0.5f));
-
-        uint v936;
-        if (v867 == 0u)
-        {
-            uint2 v902 = instanceData.Load2((40u + instanceBase));
-            if ((1u & v902.x) == 1u)
-            {
-                v936 = v902.y;
-            }
-            else
-            {
-                uint v917 = 0x3c6ef35fu + (asuint(int((10.0f * basisY.w))) * 0x915f77f5u);
-                uint v918 = 0x3c6ef35fu + (asuint(int((10.0f * basisZ.w))) * 0x915f77f5u);
-                uint v921 = ((v917 * v918) + (asuint(int((10.0f * basisX.w))) * 0x915f77f5u)) + 0x3c6ef35fu;
-                uint v923 = (v921 * v918) + v917;
-                uint v927 = (v921 * v923) + v918;
-                v936 = ((v921 >> 16u) ^ v921) + (((v923 >> 16u) ^ v923) * ((v927 >> 16u) ^ v927));
-            }
-        }
-        else
-        {
-            v936 = v699;
-        }
-        uint v937 = v191 * 76u;
-        uint v942 = descriptors.Load((meshTable + 44u));
-        bool v944 = asint(v942) < 0;
-        ByteAddressBuffer v951 = ResourceDescriptorHeap[min(select(v944, 606783u, (v942 & 0xfffffffu)), 999999u)];
-        float v953 = v951.Load<float>((select(v944, (v942 << 4u), 0u) + 420u));
-        uint v956 = descriptors.Load((sceneTable + 100u));
-        bool v958 = asint(v956) < 0;
-        ByteAddressBuffer v964 = ResourceDescriptorHeap[min(select(v958, 606783u, (v956 & 0xfffffffu)), 999999u)];
-        uint v967 = select(v958, (v956 << 4u), ((v956 >> 26u) & 12u));
-        float v970 = v964.Load<float>(min(((v937 + 52u) + v967), 0x7fffffc0u));
-        uint v973 = descriptors.Load((sceneTable + 200u));
-        bool v975 = asint(v973) < 0;
-        ByteAddressBuffer v981 = ResourceDescriptorHeap[min(select(v975, 606783u, (v973 & 0xfffffffu)), 999999u)];
-        float v986 = v981.Load<float>((2032u + select(v975, (v973 << 4u), ((v973 >> 26u) & 12u))));
-        float v989 = v986 * v970;
-
-        uint v1013;
-        if (v953 < 0.0f)
-        {
-            v1013 = 0xffffffffu;
-        }
-        else
-        {
-            float v1006 = instanceData.Load<float>(instanceBase);
-            v1013 = select((abs(v1006) > 0.0f), 0xffffffffu, 0u);
-        }
-
-        uint v1033;
-        if (((v867 != 0u) && (abs((0.003921569f * float(v694))) > 0.0f)) || (0xffffffffu == v1013))
-        {
-            v1033 = 0xffffffffu;
-        }
-        else
-        {
-            uint v1026 = v964.Load(min(((v937 + 72u) + v967), 0x7fffffc0u));
-            v1033 = select(((1u & v1026) == 1u), 0xffffffffu, 0u);
-        }
-
-        float v4517, v4518, v4519;
-        if (0xffffffffu == v1033)
-        {
-            v4517 = 0.0f;
-            v4518 = 0.0f;
-            v4519 = 0.0f;
-        }
-        else
-        {
-            // Deform the vertex using the selected texture and wind fields.
-            float3 v1037 = v633.Load<float3>((v630 + 192u));
-            uint v1042 = descriptors.Load((sceneTable + 296u));
-            bool v1044 = asint(v1042) < 0;
-            ByteAddressBuffer v1050 = ResourceDescriptorHeap[min(select(v1044, 606783u, (v1042 & 0xfffffffu)), 999999u)];
-            uint v1053 = select(v1044, (v1042 << 4u), ((v1042 >> 26u) & 12u));
-            float2 v1054 = v1050.Load<float2>(v1053);
-            float v1061 = 0.001953125f * ((v693 - v1037.x) - v1054.x);
-            float v1062 = 0.001953125f * ((v692 - v1037.y) - v1054.y);
-
-            float v1098;
-            if ((0.0f <= v1062) && (0.0f <= v1061))
-            {
-                if ((2.0f > v1062) && (2.0f > v1061))
-                {
-                    float v1075 = frac(v1061);
-                    float v1081 = frac(v1062);
-                    float v1083 = select((v1081 >= 1.0f), 0.99999994f, v1081);
-                    uint v1086 = min((8u + (((uint(v1062) << 1u) + uint(v1061)) << 2u)), (0x7fffffc0u - v1053));
-                    uint v1088 = v1050.Load((v1086 + v1053));
-                    Texture2D<float4> v1094 = ResourceDescriptorHeap[NonUniformResourceIndex(min((v1088 & 0x7ffffffu), 606782u))];
-                    float4 v1095 = v1094.SampleLevel(mapSampler, float2(select((v1075 >= 1.0f), 0.99999994f, v1075), (1.0f - v1083)), 0.0f);
-                    v1098 = v1095.y;
-                }
-                else
-                {
-                    v1098 = 0.0f;
-                }
-            }
-            else
-            {
-                v1098 = 0.0f;
-            }
-            uint v1103 = descriptors.Load((meshTable + 20u));
-            bool v1105 = asint(v1103) < 0;
-            ByteAddressBuffer v1111 = ResourceDescriptorHeap[min(select(v1105, 606783u, (v1103 & 0xfffffffu)), 999999u)];
-            float3 v1116 = v1111.Load<float3>((84u + select(v1105, (v1103 << 4u), ((v1103 >> 26u) & 12u))));
-            float v1120 = v697 - v1116.z;
-            float v1121 = v692 - v1116.y;
-            float v1122 = v693 - v1116.x;
-
-            float v1143;
-            if (0.0f >= v989)
-            {
-                v1143 = 1.0f;
-            }
-            else
-            {
-                float v1128 = v964.Load<float>(min(((v937 + 60u) + v967), 0x7fffffc0u));
-                float v1136 = ((-(sqrt(mad(v1120, v1120, mad(v1122, v1122, (v1121 * v1121)))) - v989)) * v1128) + 1.0f;
-                float4 v1138 = tex3.SampleLevel(mapSampler, saturate(v1136), 0.0f);
-                v1143 = 1.0f - v1138.z;
-            }
-            uint layerView = descriptors.Load(meshTable);
-            bool packedLayers = asint(layerView) < 0;
-            ByteAddressBuffer layers = ResourceDescriptorHeap[min(select(packedLayers, 606783u, (layerView & 0xfffffffu)), 999999u)];
-            uint layerBytes = byteSize(layers);
-            uint layerBase = select(packedLayers, layerView << 4u, (layerView >> 26u) & 12u);
-            uint lastLayer = ((max(layerBytes, layerBase) - layerBase) / 80u) + 0xffffffffu;
-            uint lastOffset = lastLayer * 80u;
-            uint lastFlags = layers.Load((min(lastOffset, (0x7fffffc0u - layerBase)) + layerBase));
-            uint v1186 = descriptors.Load(((tables.z >> 5u) << 2u));
-            bool v1188 = asint(v1186) < 0;
-            ByteAddressBuffer v1195 = ResourceDescriptorHeap[min(select(v1188, 606783u, (v1186 & 0xfffffffu)), 999999u)];
-            float v1197 = v1195.Load<float>((select(v1188, (v1186 << 4u), 0u) + 72u));
-            uint windOffset = (streamFlags.z & 3u) << 2u;
-            float blendScale = windData.Load<float>(92u + windOffset) * v1197;
-            float layerHeight = f16tof32(lastFlags >> 16u);
-            uint windFlags = windData.Load(140u + windOffset);
-            float3 translation = float3(v693, v692, v697);
-
-            // Both heights use the same read-only instance flag. The v1013 test
-            // above has already excluded instances with abs(flag) > 0.
-            float3 lowerPoint = mad(layerHeight * 0.8f, basisZ.xyz, translation) - v1037;
-            float3 lowerWind = sampleWind(lowerPoint, blendScale, windFlags, streamFlags.z,
-                                          sceneTable, volumeSampler, windSampler);
-
-            uint v2202 = mad((v936 & 0xffffffu), 0xc083c5u, 0x3c6ef35fu);
-            uint v2206 = v2202 & 0xffffffu;
-            uint v2208 = mad(0xc083c5u, v2206, 0x3c6ef35fu);
-            uint v2213 = mad(0xc083c5u, (mad(v2206, 0xc083c5u, 0x4cdf5a75u) & 0xffffffu), 0x3c6ef35fu);
-            float v2214 = mad(basisX.z, basisX.z, mad(basisX.x, basisX.x, (basisX.y * basisX.y)));
-            float v2215 = mad(basisY.z, basisY.z, mad(basisY.x, basisY.x, (basisY.y * basisY.y)));
-            float v2216 = mad(basisZ.z, basisZ.z, mad(basisZ.x, basisZ.x, (basisZ.y * basisZ.y)));
-            uint v2218 = v2213 & 0xffffffu;
-            uint v2219 = mad((v2208 & 0xffffffu), v2218, v2202);
-            float v2221 = windData.Load<float>((280u + windOffset));
-            uint recordOffset = layerID * 80u;
-            uint layerLimit = 0x7fffffc0u - layerBase;
-            float3 v2242 = layers.Load<float3>((min((recordOffset + 56u), layerLimit) + layerBase));
-            float3 v2249 = layers.Load<float3>((min((recordOffset + 68u), layerLimit) + layerBase));
-            uint layerFlags = layers.Load((min(recordOffset, layerLimit) + layerBase));
-            uint v2259 = min((recordOffset + 44u), layerLimit) + layerBase;
-            uint4 layerValues = layerParams(layers, layerBase, recordOffset);
-            uint v2282 = min((recordOffset + 28u), layerLimit) + layerBase;
-            uint v2285 = min((recordOffset + 32u), layerLimit) + layerBase;
-            uint v2286 = v2219 & 0xffffffu;
-            uint v2287 = mad(v2286, v2218, v2208);
-            float v2289 = rsqrt(v2214);
-            bool v2290 = 0.0f < v2214;
-            bool v2291 = 0.0f < v2215;
-            uint v2293 = mad(v2286, (v2287 & 0xffffffu), v2213);
-            float v2295 = rsqrt(v2215);
-            float v2297 = v2221 * lowerWind.x;
-            uint v2299 = (v2287 >> 12u) ^ v2287;
-            float v2300 = v2221 * lowerWind.z;
-            float v2301 = rsqrt(v2216);
-            bool v2302 = 0.0f < v2216;
-            uint v2303 = (v2293 >> 12u) ^ v2293;
-            float v2304 = v2221 * lowerWind.y;
-            uint v2308 = v2303 & 0xffffffu;
-            uint v2313 = mad(v2299, v2308, ((v2219 >> 12u) ^ v2219)) & 0xffffffu;
-            float v2315 = mad(basisX.z, v2300, mad(basisX.y, v2304, (v2297 * basisX.x)));
-            float v2316 = mad(basisY.z, v2300, mad(basisY.y, v2304, (v2297 * basisY.x)));
-            float v2317 = mad(basisZ.z, v2300, mad(basisZ.y, v2304, (v2297 * basisZ.x)));
-            uint v2318 = mad(v2313, v2308, v2299) & 0xffffffu;
-            float v2320 = float(v2313);
-            float v2322 = float(v2318);
-            float v2325 = select((v2315 == 0.0f), 0.0f, (v2289 * v2315));
-            float v2328 = select((v2316 == 0.0f), 0.0f, (v2295 * v2316));
-            float v2336 = select((v2317 == 0.0f), 0.0f, (v2301 * v2317));
-            uint layerCount = layerFlags & 255u;
-            bool noLayers = layerCount == 0u;
-            float v2339 = 1.0f - v1098;
-            float v2340 = mad((local.x - v2242.x), v2249.x, ((local.y - v2242.y) * v2249.y));
-            uint v2342 = asuint((5.9604645e-08f * float((0xffffffu & mad(v2313, v2318, v2303)))));
-            float v2344 = saturate(mad((local.z - v2242.z), v2249.z, v2340));
-
-            float v2828, v2829, v2830, v2831, v2832;
-            float v2833, v2834, v2835, v2836, v2837;
-            float v2838, v2839, v2840, v2841, v2842;
-            float v2843;
-            uint v2844;
-            if (noLayers)
-            {
-                float v2810 = select(v2290, v2325, 0.0f);
-                float v2812 = select(v2291, v2328, 0.0f);
-                float v2814 = select(v2302, v2336, 0.0f);
-                float v2815 = mad(v2814, v2814, mad(v2812, v2812, (v2810 * v2810)));
-                float v2816 = rsqrt(v2815);
-                v2828 = 0.0f;
-                v2829 = 0.0f;
-                v2830 = 0.0f;
-                v2831 = sqrt(v2815);
-                v2832 = select((v2814 == 0.0f), 0.0f, (v2814 * v2816));
-                v2833 = select((v2812 == 0.0f), 0.0f, (v2812 * v2816));
-                v2834 = select((v2810 == 0.0f), 0.0f, (v2810 * v2816));
-                v2835 = 0.0f;
-                v2836 = 1.0f;
-                v2837 = 0.0f;
-                v2838 = 1.0f;
-                v2839 = 1.0f;
-                v2840 = 0.0f;
-                v2841 = 0.0f;
-                v2842 = 0.0f;
-                v2843 = 0.0f;
-                v2844 = v2342;
-            }
-            else
-            {
-                float v2346 = select(v2290, v2325, 0.0f);
-                float v2348 = f16tof32(layerValues.x);
-                float v2349 = select(v2291, v2328, 0.0f);
-                float v2351 = select(v2302, v2336, 0.0f);
-                float v2352 = mad(v2351, v2351, mad(v2349, v2349, (v2346 * v2346)));
-                float v2353 = rsqrt(v2352);
-                uint2 v2372 = layers.Load2((min((recordOffset + 4u), (0x7fffffc0u - layerBase)) + layerBase));
-                float v2375 = sqrt(v2352);
-                float v2378 = select((v2351 == 0.0f), 0.0f, (v2351 * v2353));
-                float v2381 = select((v2349 == 0.0f), 0.0f, (v2349 * v2353));
-                float v2384 = select((v2346 == 0.0f), 0.0f, (v2346 * v2353));
-                bool v2385 = 0.0001f < v2375;
-                uint layerIndex = 0u;
-                float v2389 = 0.0f;
-                float v2390 = 0.0f;
-                float v2391 = 0.0f;
-                uint v2392 = v2372.x;
-                float v2393 = 0.0f;
-                float v2394 = 1.0f;
-                float v2395 = 0.0f;
-                float v2396 = 1.0f;
-                float v2397 = 1.0f;
-                float v2398 = 0.0f;
-                float v2399 = 0.0f;
-                float v2400 = 0.0f;
-                float v2401 = 0.0f;
-                uint v2402 = v2342;
-
-                uint v2598;
-                float v2739, v2742, v2748, v2776, v2785;
-                float v2788, v2791, v2794, v2797, v2799;
-                float v2800, v2801;
-                [loop] while (true)
-                {
-                    // The nonzero byte count terminates this loop before iteration 256.
-                    uint v2403 = 255u & v2392;
-                    uint nextLayer = layerIndex + 1u;
-                    uint v2405 = v2403 * 80u;
-                    uint4 v2421 = layers.Load4((v2405 + layerBase));
-                    float4 v2426 = layers.Load<float4>(((v2405 + 16u) + layerBase));
-                    uint v2428 = asuint(v2426.x);
-                    uint v2430 = asuint(v2426.y);
-                    uint v2432 = asuint(v2426.z);
-                    float3 v2436 = layers.Load<float3>(((v2405 + 32u) + layerBase));
-                    float3 v2442 = layers.Load<float3>(((v2405 + 44u) + layerBase));
-
-                    uint v2475;
-                    float v2476;
-                    if (nextLayer < layerCount)
-                    {
-                        uint v2452 = select((nextLayer == 4u), v2372.y, (v2392 >> 8u));
-                        uint v2471 = layers.Load(((((255u & v2452) * 80u) + 12u) + layerBase));
-                        v2475 = v2452;
-                        v2476 = f16tof32(v2471);
-                    }
-                    else
-                    {
-                        v2475 = v2392;
-                        v2476 = v2348;
-                    }
-                    float v2481 = f16tof32(v2428);
-                    float v2483 = v2375 - v2481;
-                    uint v2485 = mad(0xc083c5u, ((v2402 + v2403) & 0xffffffu), 0x3c6ef35fu);
-                    uint v2493 = mad(0xc083c5u, (v2485 & 0xffffffu), 0x3c6ef35fu);
-                    uint v2497 = mad(0xc083c5u, (v2493 & 0xffffffu), v2485);
-                    float v2500 = select((v2483 == 0.0f), 0.0f, (v2483 * rcp((f16tof32((v2428 >> 16u)) - v2481))));
-                    uint v2506 = mad(0xc083c5u, (v2497 & 0xffffffu), v2493);
-                    float4 curve = asfloat(windProfiles[(v2421.x >> 8u) & 7u]);
-                    uint v2513 = descriptors.Load((sceneTable + 220u));
-                    bool v2515 = asint(v2513) < 0;
-                    ByteAddressBuffer v2521 = ResourceDescriptorHeap[min(select(v2515, 606783u, (v2513 & 0xfffffffu)), 999999u)];
-                    float v2526 = v2521.Load<float>((1544u + select(v2515, (v2513 << 4u), ((v2513 >> 26u) & 12u))));
-                    uint v2533 = (v2506 >> 12u) ^ v2506;
-                    float4 v2535 = tex3.SampleLevel(mapSampler, saturate(v2500), 0.0f);
-                    uint v2539 = mad(0xc083c5u, (v2533 & 0xffffffu), ((v2497 >> 12u) ^ v2497));
-                    uint v2545 = mad(0xc083c5u, (v2539 & 0xffffffu), v2533);
-                    float v2550 = v2526 * 0.15915494f;
-                    float v2554 = mad(v2436.z, v2399, mad(v2436.y, v2397, (v2436.x * v2401)));
-                    float v2555 = (f16tof32(v2430) * 0.01f) * v2550;
-                    float v2556 = (f16tof32((v2430 >> 16u)) * 0.01f) * v2550;
-                    uint v2557 = ((v2539 >> 12u) ^ v2539) & 0xffffffu;
-                    uint v2558 = mad(0xc083c5u, v2557, 0x3c6ef35fu);
-                    float v2561 = v2476 * v2476;
-                    uint v2563 = mad(0xc083c5u, (v2558 & 0xffffffu), 0x3c6ef35fu);
-                    float v2568 = f16tof32(v2432);
-                    float v2570 = mad(v2436.z, v2395, mad(v2436.y, v2398, (v2436.x * v2394)));
-                    uint v2572 = mad(0xc083c5u, (v2563 & 0xffffffu), v2558);
-                    float v2575 = mad(v2442.z, v2396, mad(v2442.y, v2400, (v2442.x * v2393)));
-                    float v2576 = mad(v2442.z, v2399, mad(v2442.y, v2397, (v2442.x * v2401)));
-                    uint v2578 = mad(0xc083c5u, (v2572 & 0xffffffu), v2563);
-                    float v2580 = 5.9604645e-08f * (float(v2557) + v2320);
-                    float v2581 = 5.9604645e-08f * (float(((0xffffffu & v2545) ^ (v2545 >> 12u))) + v2322);
-                    float v2582 = mad(v2436.z, v2396, mad(v2436.y, v2400, (v2436.x * v2393)));
-                    float v2585 = mad(v2442.z, v2395, mad(v2442.y, v2398, (v2442.x * v2394)));
-                    uint v2588 = (v2578 >> 12u) ^ v2578;
-                    uint v2592 = mad(0xc083c5u, (v2588 & 0xffffffu), ((v2572 >> 12u) ^ v2572));
-                    uint v2594 = mad(0xc083c5u, (v2592 & 0xffffffu), v2588);
-                    v2598 = (v2592 >> 12u) ^ v2592;
-                    float v2603 = mad(1.1920929e-07f, float(((0xffffffu & v2594) ^ (v2594 >> 12u))), -1.0f);
-                    float v2604 = mad(1.1920929e-07f, float((0xffffffu & v2598)), -1.0f);
-                    float v2607 = rsqrt(mad(v2604, v2604, (v2603 * v2603)));
-                    float v2610 = select((v2604 == 0.0f), 0.0f, (v2604 * v2607));
-                    float v2613 = select((v2603 == 0.0f), 0.0f, (v2603 * v2607));
-                    float4 v2618 = tex2.SampleLevel(profileSampler, float2(mad(v2555, v2610, v2580), mad(v2555, v2613, v2581)), 0.0f);
-                    float4 v2621 = tex2.SampleLevel(profileSampler, float2(mad(v2556, v2610, v2580), mad(v2556, v2613, v2581)), 0.0f);
-                    float v2639 = select(v2385, v2381, 0.0f);
-                    float v2642 = select(v2385, v2384, 0.0f);
-                    float v2645 = select(v2385, v2378, 0.0f);
-                    float v2648 = (f16tof32((v2421.w >> 16u)) * v1143) * v2535.x;
-                    float v2649 = mad(v2648, (f16tof32((v2432 >> 16u)) - v2568), v2568);
-                    float v2650 = v2648 * v2426.w;
-                    float v2663 = mad(v2561, curve.w, curve.z) * v2476;
-                    float v2664 = mad(((v2621.x - v2618.x) * 2.0f), v2648, mad(v2618.x, 2.0f, -1.0f)) * v2649;
-                    float v2665 = mad(((v2621.y - v2618.y) * 2.0f), v2648, mad(v2618.y, 2.0f, -1.0f)) * v2649;
-                    float v2667 = v2561 * curve.x;
-                    float v2670 = select((v2663 == 0.0f), 0.0f, (v2663 * rcp(max(0.0001f, f16tof32((v2421.x >> 16u))))));
-                    float v2671 = mad(mad(v2582, v2645, mad(v2570, v2642, (v2554 * v2639))), v2650, v2664);
-                    float v2672 = mad(mad(v2575, v2645, mad(v2585, v2642, (v2576 * v2639))), v2650, v2665);
-                    float v2674 = mad(curve.y, (v2561 * v2561), v2667);
-                    float v2676 = mad(v2585, v2582, (-(v2575 * v2570)));
-                    float v2678 = mad(v2575, v2554, (-(v2576 * v2582)));
-                    float v2679 = v2670 * v2671;
-                    float v2680 = v2670 * v2672;
-                    float v2681 = v2674 * v2671;
-                    float v2683 = mad(v2576, v2570, (-(v2585 * v2554)));
-                    float v2684 = v2674 * v2672;
-                    float v2685 = -v2679;
-                    float v2686 = mad(v2676, v2685, v2554);
-                    float v2687 = mad(v2679, v2679, 1.0f);
-                    float v2689 = mad(v2680, v2680, 1.0f);
-                    float v2691 = mad(v2678, v2685, v2570);
-                    float v2695 = rsqrt(v2687);
-                    float v2697 = mad(v2683, v2685, v2582);
-                    float v2699 = -v2680;
-                    float v2700 = mad(v2676, v2699, v2576);
-                    float v2703 = mad(v2678, v2699, v2585);
-                    float v2704 = mad(v2683, v2699, v2575);
-                    float v2707 = mad(v2680, v2585, mad(v2679, v2570, v2678));
-                    float v2710 = mad(v2680, v2575, mad(v2679, v2582, v2683));
-                    float v2711 = rsqrt(v2689);
-                    float v2715 = mad(v2680, v2576, mad(v2679, v2554, v2676));
-                    float v2725 = rsqrt(mad(v2697, v2697, mad(v2691, v2691, (v2686 * v2686))));
-                    bool v2728 = 0.001f < abs(v2679);
-                    bool v2733 = 0.001f < abs(v2680);
-                    v2739 = select((v2686 == 0.0f), 0.0f, (v2725 * v2686));
-                    v2742 = select((v2697 == 0.0f), 0.0f, (v2725 * v2697));
-                    float v2743 = select(v2728, (select((v2681 == 0.0f), 0.0f, (v2681 * rcp(v2679))) * (-1.0f + sqrt(v2687))), 0.0f);
-                    float v2745 = mad(v2743, v2676, (-(v2681 * v2554)));
-                    v2748 = select((v2691 == 0.0f), 0.0f, (v2725 * v2691));
-                    float v2750 = mad(v2743, v2678, (-(v2681 * v2570)));
-                    float v2752 = mad(v2743, v2683, (-(v2681 * v2582)));
-                    float v2753 = rsqrt(mad(v2704, v2704, mad(v2703, v2703, (v2700 * v2700))));
-                    float v2754 = select(v2733, (select((v2684 == 0.0f), 0.0f, (v2684 * rcp(v2680))) * (-1.0f + sqrt(v2689))), 0.0f);
-                    float v2764 = rsqrt(mad(v2710, v2710, mad(v2707, v2707, (v2715 * v2715))));
-                    float v2771 = -mad(v2754, v2678, (-(v2684 * v2585)));
-                    v2776 = select((v2703 == 0.0f), 0.0f, (v2753 * v2703));
-                    float v2777 = -mad(v2754, v2676, (-(v2684 * v2576)));
-                    float v2780 = -mad(v2754, v2683, (-(v2684 * v2575)));
-                    v2785 = select((v2700 == 0.0f), 0.0f, (v2753 * v2700));
-                    v2788 = select((v2704 == 0.0f), 0.0f, (v2753 * v2704));
-                    v2791 = select((v2707 == 0.0f), 0.0f, (v2764 * v2707));
-                    v2794 = select((v2715 == 0.0f), 0.0f, (v2764 * v2715));
-                    v2797 = select((v2710 == 0.0f), 0.0f, (v2764 * v2710));
-                    float v2798 = select((layerIndex == 0u), v2339, 1.0f);
-                    v2799 = mad(mad(v2771, v2711, (-select((v2750 == 0.0f), 0.0f, (v2750 * v2695)))), v2798, v2391);
-                    v2800 = mad(mad(v2777, v2711, (-select((v2745 == 0.0f), 0.0f, (v2745 * v2695)))), v2798, v2390);
-                    v2801 = mad(mad(v2780, v2711, (-select((v2752 == 0.0f), 0.0f, (v2752 * v2695)))), v2798, v2389);
-                    if (nextLayer == layerCount) break;
-                    layerIndex = nextLayer;
-                    v2389 = v2801;
-                    v2390 = v2800;
-                    v2391 = v2799;
-                    v2392 = v2475;
-                    v2393 = v2742;
-                    v2394 = v2748;
-                    v2395 = v2791;
-                    v2396 = v2797;
-                    v2397 = v2785;
-                    v2398 = v2776;
-                    v2399 = v2794;
-                    v2400 = v2788;
-                    v2401 = v2739;
-                    v2402 = v2598;
-                }
-                v2828 = v2801;
-                v2829 = v2800;
-                v2830 = v2799;
-                v2831 = v2375;
-                v2832 = v2378;
-                v2833 = v2381;
-                v2834 = v2384;
-                v2835 = v2742;
-                v2836 = v2748;
-                v2837 = v2791;
-                v2838 = v2797;
-                v2839 = v2785;
-                v2840 = v2776;
-                v2841 = v2794;
-                v2842 = v2788;
-                v2843 = v2739;
-                v2844 = v2598;
-            }
-            float3 v2845 = layers.Load<float3>(v2259);
-            float v2849 = layers.Load<float>(v2282);
-            float3 v2851 = layers.Load<float3>(v2285);
-            float v2856 = f16tof32(layerValues.y);
-            float v2857 = v2831 - v2856;
-            uint v2859 = mad(0xc083c5u, ((v2844 + layerID) & 0xffffffu), 0x3c6ef35fu);
-            uint v2861 = mad(0xc083c5u, (v2859 & 0xffffffu), 0x3c6ef35fu);
-            uint v2863 = mad(0xc083c5u, (v2861 & 0xffffffu), v2859);
-            uint v2865 = mad(0xc083c5u, (v2863 & 0xffffffu), v2861);
-            uint v2869 = (v2865 >> 12u) ^ v2865;
-            uint v2871 = mad(0xc083c5u, (v2869 & 0xffffffu), ((v2863 >> 12u) ^ v2863));
-            uint v2875 = mad(0xc083c5u, (v2871 & 0xffffffu), v2869);
-            uint v2878 = ((v2871 >> 12u) ^ v2871) & 0xffffffu;
-            uint v2879 = mad(0xc083c5u, v2878, 0x3c6ef35fu);
-            uint v2881 = mad(0xc083c5u, (v2879 & 0xffffffu), 0x3c6ef35fu);
-            uint v2883 = mad(0xc083c5u, (v2881 & 0xffffffu), v2879);
-            uint v2885 = mad(0xc083c5u, (v2883 & 0xffffffu), v2881);
-            uint v2889 = (v2885 >> 12u) ^ v2885;
-            uint v2893 = descriptors.Load((sceneTable + 220u));
-            bool v2895 = asint(v2893) < 0;
-            ByteAddressBuffer v2901 = ResourceDescriptorHeap[min(select(v2895, 606783u, (v2893 & 0xfffffffu)), 999999u)];
-            float v2906 = v2901.Load<float>((1544u + select(v2895, (v2893 << 4u), ((v2893 >> 26u) & 12u))));
-            uint v2909 = mad(0xc083c5u, (v2889 & 0xffffffu), ((v2883 >> 12u) ^ v2883));
-            uint v2910 = v2909 & 0xffffffu;
-            uint v2911 = mad(0xc083c5u, v2910, v2889);
-            float v2921 = mad(1.1920929e-07f, float((v2910 ^ (v2909 >> 12u))), -1.0f);
-            float v2923 = v2906 * 0.15915494f;
-            float v2924 = mad(1.1920929e-07f, float(((0xffffffu & v2911) ^ (v2911 >> 12u))), -1.0f);
-            float v2936 = rsqrt(mad(v2921, v2921, (v2924 * v2924)));
-            float v2941 = select((v2924 == 0.0f), 0.0f, (v2924 * v2936));
-            float v2944 = select((v2921 == 0.0f), 0.0f, (v2921 * v2936));
-            float v2947 = select((v2857 == 0.0f), 0.0f, (v2857 * rcp((f16tof32((layerValues.y >> 16u)) - v2856))));
-            float4 v2949 = tex3.SampleLevel(mapSampler, saturate(v2947), 0.0f);
-            float v2956 = (f16tof32(layerValues.z) * 0.01f) * v2923;
-            float v2957 = (f16tof32((layerValues.z >> 16u)) * 0.01f) * v2923;
-            float v2958 = 5.9604645e-08f * (float(v2878) + v2320);
-            float v2959 = 5.9604645e-08f * (float(((0xffffffu & v2875) ^ (v2875 >> 12u))) + v2322);
-            float v2960 = (f16tof32((layerValues.x >> 16u)) * v1143) * v2949.x;
-            float4 v2965 = tex2.SampleLevel(profileSampler, float2(mad(v2956, v2944, v2958), mad(v2956, v2941, v2959)), 0.0f);
-            float4 v2970 = tex2.SampleLevel(profileSampler, float2(mad(v2957, v2944, v2958), mad(v2957, v2941, v2959)), 0.0f);
-            bool v2979 = 0.0001f < v2831;
-            float v2989 = mad(v2851.z, v2838, mad(v2851.y, v2842, (v2835 * v2851.x)));
-            float v2990 = mad(v2845.z, v2838, mad(v2845.y, v2842, (v2835 * v2845.x)));
-            float v2991 = mad(v2851.z, v2837, mad(v2851.y, v2840, (v2836 * v2851.x)));
-            float4 mainCurve = asfloat(windProfiles[(layerFlags >> 8u) & 7u]);
-            float v2993 = mad(v2851.z, v2841, mad(v2851.y, v2839, (v2843 * v2851.x)));
-            float v2996 = v2960 * v2849;
-            float v2999 = select(v2979, v2833, 0.0f);
-            float v3000 = mad(v2845.z, v2837, mad(v2845.y, v2840, (v2836 * v2845.x)));
-            float v3001 = mad(v2845.z, v2841, mad(v2845.y, v2839, (v2843 * v2845.x)));
-            float v3002 = select(v2979, v2832, 0.0f);
-            float v3005 = mad(v2990, v2993, (-(v3001 * v2989)));
-            float v3008 = mad(v3000, v2989, (-(v2990 * v2991)));
-            float v3011 = mad(v3001, v2991, (-(v3000 * v2993)));
-            float v3014 = f16tof32(layerValues.w);
-            float v3016 = mad(v2960, (f16tof32((layerValues.w >> 16u)) - v3014), v3014);
-            float v3017 = select(v2979, v2834, 0.0f);
-            float v3024 = mad(v2989, v3002, mad(v2991, v3017, (v2993 * v2999)));
-            float v3025 = mad(v2990, v3002, mad(v3000, v3017, (v3001 * v2999)));
-            float v3026 = mad(v3024, v2996, (mad(((v2970.x - v2965.x) * 2.0f), v2960, mad(v2965.x, 2.0f, -1.0f)) * v3016));
-            float v3027 = mad(v3025, v2996, (mad(((v2970.y - v2965.y) * 2.0f), v2960, mad(v2965.y, 2.0f, -1.0f)) * v3016));
-            float v3043 = v2344 * v2344;
-            float v3046 = v3043 * mainCurve.x;
-            float v3048 = mad(mainCurve.y, (v3043 * v3043), v3046);
-            float v3053 = v3048 * v3026;
-            float v3054 = v3048 * v3027;
-            float v3055 = mad(v3043, mainCurve.w, mainCurve.z) * v2344;
-            float v3059 = select((v3055 == 0.0f), 0.0f, (v3055 * rcp(max(0.0001f, f16tof32((layerFlags >> 16u))))));
-            float v3060 = v3059 * v3026;
-            float v3061 = v3059 * v3027;
-            float v3062 = mad(v3060, v3060, 1.0f);
-            float v3063 = mad(v3061, v3061, 1.0f);
-            float v3070 = rsqrt(v3062);
-            float v3078 = rsqrt(v3063);
-            float v3080 = -1.0f + sqrt(v3062);
-            float v3083 = -1.0f + sqrt(v3063);
-            float v3086 = select((0.001f < abs(v3060)), (select((v3053 == 0.0f), 0.0f, (v3053 * rcp(v3060))) * v3080), 0.0f);
-            float v3088 = mad(v3086, v3005, (-(v3053 * v2991)));
-            float v3091 = select((0.001f < abs(v3061)), (select((v3054 == 0.0f), 0.0f, (v3054 * rcp(v3061))) * v3083), 0.0f);
-            float v3095 = mad(v3086, v3008, (-(v3053 * v2993)));
-            float v3097 = mad(v3086, v3011, (-(v3053 * v2989)));
-            float v3113 = -mad(v3091, v3008, (-(v3054 * v3001)));
-            float v3116 = -mad(v3091, v3005, (-(v3054 * v3000)));
-            float v3119 = -mad(v3091, v3011, (-(v3054 * v2990)));
-            float v3122 = select(noLayers, v2339, 1.0f);
-            float v3123 = mad(mad(v3113, v3078, (-select((v3095 == 0.0f), 0.0f, (v3095 * v3070)))), v3122, v2829);
-            float v3124 = mad(mad(v3116, v3078, (-select((v3088 == 0.0f), 0.0f, (v3088 * v3070)))), v3122, v2830);
-            float v3125 = mad(mad(v3119, v3078, (-select((v3097 == 0.0f), 0.0f, (v3097 * v3070)))), v3122, v2828);
-            if (1.0f > v1143)
-            {
-                // Evaluate the second deformation path with its own field samples.
-                float3 upperPoint = mad(layerHeight, basisZ.xyz, translation) - v1037;
-                float3 upperWind = sampleWind(upperPoint, blendScale, windFlags, streamFlags.z,
-                                              sceneTable, volumeSampler, windSampler);
-                float v4122 = v2221 * upperWind.x;
-                float v4123 = v2221 * upperWind.y;
-                uint v4125 = mad(0xc083c5u, ((lastLayer + v2342) & 0xffffffu), 0x3c6ef35fu);
-                float v4126 = v2221 * upperWind.z;
-                uint v4129 = mad(0xc083c5u, (v4125 & 0xffffffu), 0x3c6ef35fu);
-                uint v4132 = mad(0xc083c5u, (v4129 & 0xffffffu), v4125);
-                float v4133 = mad(basisX.z, v4126, mad(basisX.y, v4123, (v4122 * basisX.x)));
-                uint v4135 = mad(0xc083c5u, (v4132 & 0xffffffu), v4129);
-                float v4139 = select((v4133 == 0.0f), 0.0f, (v2289 * v4133));
-                uint v4142 = (v4135 >> 12u) ^ v4135;
-                uint v4144 = mad(0xc083c5u, (v4142 & 0xffffffu), ((v4132 >> 12u) ^ v4132));
-                uint v4147 = mad(0xc083c5u, (v4144 & 0xffffffu), v4142);
-                uint v4149 = ((v4144 >> 12u) ^ v4144) & 0xffffffu;
-                uint v4150 = mad(0xc083c5u, v4149, 0x3c6ef35fu);
-                uint v4152 = mad(0xc083c5u, (v4150 & 0xffffffu), 0x3c6ef35fu);
-                float v4154 = float(v4149);
-                uint v4169 = 0x7fffffc0u - layerBase;
-                uint4 finalValues = layerParams(layers, layerBase, lastOffset);
-                uint v4189 = lastOffset + 28u;
-                uint v4191 = min(v4189, v4169) + layerBase;
-                uint v4193 = min(v4169, (~layerBase));
-
-                float v4243, v4244, v4245, v4246, v4247;
-                float v4248, v4249;
-                if ((v4193 >= 27u) && (v4189 <= (v4193 - 27u)))
-                {
-                    float4 v4232 = layers.Load<float4>(v4191);
-                    float3 v4238 = layers.Load<float3>((v4191 + 16u));
-                    v4243 = v4232.x;
-                    v4244 = v4232.y;
-                    v4245 = v4232.z;
-                    v4246 = v4232.w;
-                    v4247 = v4238.x;
-                    v4248 = v4238.y;
-                    v4249 = v4238.z;
-                }
-                else
-                {
-                    float v4199 = layers.Load<float>(v4191);
-                    float v4204 = layers.Load<float>((min((v4189 + 4u), v4169) + layerBase));
-                    float v4209 = layers.Load<float>((min((v4189 + 8u), v4169) + layerBase));
-                    float v4214 = layers.Load<float>((min((v4189 + 12u), v4169) + layerBase));
-                    float v4219 = layers.Load<float>((min((v4189 + 16u), v4169) + layerBase));
-                    float v4224 = layers.Load<float>((min((v4189 + 20u), v4169) + layerBase));
-                    float v4229 = layers.Load<float>((min((v4189 + 24u), v4169) + layerBase));
-                    v4243 = v4199;
-                    v4244 = v4204;
-                    v4245 = v4209;
-                    v4246 = v4214;
-                    v4247 = v4219;
-                    v4248 = v4224;
-                    v4249 = v4229;
-                }
-                uint v4251 = mad(0xc083c5u, (v4152 & 0xffffffu), v4150);
-                uint v4254 = mad(0xc083c5u, (v4251 & 0xffffffu), v4152);
-                uint v4260 = (v4254 >> 12u) ^ v4254;
-                uint v4264 = mad(0xc083c5u, (v4260 & 0xffffffu), ((v4251 >> 12u) ^ v4251));
-                float v4265 = mad(basisY.z, v4126, mad(basisY.y, v4123, (v4122 * basisY.x)));
-                float v4266 = mad(basisZ.z, v4126, mad(basisZ.y, v4123, (v4122 * basisZ.x)));
-                uint v4267 = v4264 & 0xffffffu;
-                uint v4268 = mad(0xc083c5u, v4267, v4260);
-                float v4278 = f16tof32(finalValues.y);
-                float2 v4286 = layers.Load<float2>((min((lastOffset + 56u), v4169) + layerBase));
-                float v4292 = layers.Load<float>((min((lastOffset + 64u), v4169) + layerBase));
-                float v4294 = select(v2290, v4139, 0.0f);
-                float v4299 = select(v2291, select((v4265 == 0.0f), 0.0f, (v2295 * v4265)), 0.0f);
-                float2 v4304 = layers.Load<float2>((min((lastOffset + 68u), v4169) + layerBase));
-                float v4310 = layers.Load<float>((min((lastOffset + 76u), v4169) + layerBase));
-                float v4312 = mad(1.1920929e-07f, float(((0xffffffu & v4268) ^ (v4268 >> 12u))), -1.0f);
-                float v4315 = select(v2302, select((v4266 == 0.0f), 0.0f, (v2301 * v4266)), 0.0f);
-                float v4316 = mad(v4315, v4315, mad(v4299, v4299, (v4294 * v4294)));
-                float v4317 = mad(1.1920929e-07f, float((v4267 ^ (v4264 >> 12u))), -1.0f);
-                float v4320 = sqrt(v4316);
-                float v4329 = rsqrt(mad(v4317, v4317, (v4312 * v4312)));
-                float v4331 = v4320 - v4278;
-                float v4336 = rsqrt(v4316);
-                float v4340 = select((v4331 == 0.0f), 0.0f, (v4331 * rcp((f16tof32((finalValues.y >> 16u)) - v4278))));
-                float v4342 = (f16tof32((finalValues.z >> 16u)) * 0.01f) * v2923;
-                float v4343 = (f16tof32(finalValues.z) * 0.01f) * v2923;
-                float v4344 = 5.9604645e-08f * (float(((0xffffffu & v4147) ^ (v4147 >> 12u))) + v2322);
-                float v4347 = select((v4312 == 0.0f), 0.0f, (v4312 * v4329));
-                float v4348 = 5.9604645e-08f * (v4154 + v2320);
-                float v4351 = select((v4317 == 0.0f), 0.0f, (v4317 * v4329));
-                float v4353 = saturate(mad((local.z - v4292), v4310, mad(v4304.x, (local.x - v4286.x), (v4304.y * (local.y - v4286.y)))));
-                float v4356 = f16tof32((finalValues.x >> 16u)) * saturate(v4340);
-                float4 v4361 = tex2.SampleLevel(profileSampler, float2(mad(v4343, v4351, v4348), mad(v4343, v4347, v4344)), 0.0f);
-                float4 v4366 = tex2.SampleLevel(profileSampler, float2(mad(v4342, v4351, v4348), mad(v4342, v4347, v4344)), 0.0f);
-                bool v4370 = 0.0001f < v4320;
-                float4 endCurve = asfloat(windProfiles[(lastFlags >> 8u) & 7u]);
-                float v4400 = f16tof32(finalValues.w);
-                float v4403 = v4353 * v4353;
-                float v4405 = select(v4370, select((v4299 == 0.0f), 0.0f, (v4299 * v4336)), 0.0f);
-                float v4410 = mad(v4356, (f16tof32((finalValues.w >> 16u)) - v4400), v4400);
-                float v4411 = select(v4370, select((v4294 == 0.0f), 0.0f, (v4294 * v4336)), 0.0f);
-                float v4415 = v4243 * v4356;
-                float v4421 = select(v4370, select((v4315 == 0.0f), 0.0f, (v4315 * v4336)), 0.0f);
-                float v4422 = mad(v4246, v4421, mad(v4244, v4411, (v4245 * v4405)));
-                float v4425 = mad(v4403, endCurve.w, endCurve.z) * v4353;
-                float v4426 = mad(((v4366.y - v4361.y) * 2.0f), v4356, mad(v4361.y, 2.0f, -1.0f)) * v4410;
-                float v4427 = mad(v4422, v4415, (mad(((v4366.x - v4361.x) * 2.0f), v4356, mad(v4361.x, 2.0f, -1.0f)) * v4410));
-                float v4429 = endCurve.x * v4403;
-                float v4432 = select((v4425 == 0.0f), 0.0f, (v4425 * rcp(max(0.0001f, layerHeight))));
-                float v4433 = mad(mad(v4249, v4421, mad(v4247, v4411, (v4248 * v4405))), v4415, v4426);
-                float v4436 = mad(endCurve.y, (v4403 * v4403), v4429);
-                float v4438 = v4432 * v4427;
-                float v4439 = v4432 * v4433;
-                float v4441 = v4436 * v4427;
-                float v4442 = v4436 * v4433;
-                float v4443 = mad(v4438, v4438, 1.0f);
-                float v4445 = mad(v4439, v4439, 1.0f);
-                float v4449 = mad(v4249, v4245, (-(v4248 * v4246)));
-                float v4451 = mad(v4247, v4246, (-(v4249 * v4244)));
-                float v4454 = mad(v4248, v4244, (-(v4247 * v4245)));
-                float v4464 = -1.0f + sqrt(v4443);
-                float v4467 = rsqrt(v4443);
-                bool v4473 = 0.001f < abs(v4439);
-                float v4475 = rsqrt(v4445);
-                float v4477 = select((0.001f < abs(v4438)), (select((v4441 == 0.0f), 0.0f, (v4441 * rcp(v4438))) * v4464), 0.0f);
-                float v4479 = mad(v4477, v4454, (-(v4246 * v4441)));
-                float v4481 = mad(v4477, v4449, (-(v4244 * v4441)));
-                float v4483 = mad(v4477, v4451, (-(v4245 * v4441)));
-                float v4487 = select(v4473, (select((v4442 == 0.0f), 0.0f, (v4442 * rcp(v4439))) * (-1.0f + sqrt(v4445))), 0.0f);
-                float v4500 = -mad(v4487, v4454, (-(v4249 * v4442)));
-                float v4502 = mad(v4500, v4475, (-select((v4479 == 0.0f), 0.0f, (v4479 * v4467))));
-                float v4503 = -mad(v4487, v4451, (-(v4248 * v4442)));
-                float v4505 = mad(v4503, v4475, (-select((v4483 == 0.0f), 0.0f, (v4483 * v4467))));
-                float v4506 = -mad(v4487, v4449, (-(v4247 * v4442)));
-                float v4508 = mad(v4506, v4475, (-select((v4481 == 0.0f), 0.0f, (v4481 * v4467))));
-                v4517 = mad((v3125 - v4502), v1143, v4502);
-                v4518 = mad((v3123 - v4505), v1143, v4505);
-                v4519 = mad((v3124 - v4508), v1143, v4508);
-            }
-            else
-            {
-                v4517 = v3125;
-                v4518 = v3123;
-                v4519 = v3124;
-            }
-        }
-        float v4521 = skinned.y + v4518;
-        float v4522 = skinned.z + v4517;
-        uint4 auxViews = descriptors.Load4((meshTable + 32u));
-        bool v4531 = asint(auxViews.x) < 0;
-        ByteAddressBuffer v4539 = ResourceDescriptorHeap[min(select(v4531, 606783u, (auxViews.x & 0xfffffffu)), 999999u)];
-        uint v4540 = v4539.Load((((instance >> 5u) << 2u) + select(v4531, (auxViews.x << 4u), ((auxViews.x >> 26u) & 12u))));
-        float v4542 = skinned.x + v4519;
-        bool v4544 = asint(auxViews.w) < 0;
-        uint projectionBase = select(v4544, (auxViews.w << 4u), 0u);
-        ByteAddressBuffer projection = ResourceDescriptorHeap[min(select(v4544, 606783u, (auxViews.w & 0xfffffffu)), 999999u)];
-        float3 origin = projection.Load<float3>((projectionBase + 400u));
-        float4 clipX = projection.Load<float4>((projectionBase + 464u));
-        float4 clipY = projection.Load<float4>((projectionBase + 480u));
-        float4 clipZ = projection.Load<float4>((projectionBase + 496u));
-        float4 clipW = projection.Load<float4>((projectionBase + 512u));
-        float v4587 = mad(v4522, basisZ.x, mad(v4521, basisY.x, (v4542 * basisX.x))) + v693;
-        float v4588 = mad(v4522, basisZ.y, mad(v4521, basisY.y, (v4542 * basisX.y))) + v692;
-        float v4593 = trunc((0.03125f * origin.x));
-        float v4601 = trunc((0.03125f * origin.y));
-        float relativeX = mad(-32.0f, (v4593 - v687), mad(32.0f, v4593, ((v635.x + v4587) - origin.x)));
-        float relativeY = mad(-32.0f, (v4601 - v686), mad(32.0f, v4601, ((v635.y + v4588) - origin.y)));
-        float relativeZ = (mad(v4522, basisZ.z, mad(v4521, basisY.z, (v4542 * basisX.z))) + v697) - (origin.z - v635.z);
-        uint hideVertex = v4540 & (1u << (v543 & 31u));
+            vertex.uv = asfloat(unpackUV(vertexData.Load(uvAddress), scale.w));
+        Place p = placeOf(instance, t);
+        uint hiddenView = descriptors.Load(t.mesh + 32u), projectionView = descriptors.Load(t.mesh + 44u);
+        ByteAddressBuffer hidden = ResourceDescriptorHeap[slotOf(hiddenView)];
+        ByteAddressBuffer projection = ResourceDescriptorHeap[slotOf(projectionView)];
+        uint projectionBase = constantsOf(projectionView);
+        uint hideVertex = hidden.Load(((instance >> 5u) << 2u) + baseOf(hiddenView)) & (1u << (listed & 31u));
+        float3 origin = projection.Load<float3>(projectionBase + 400u);
+        float4 clipX = projection.Load<float4>(projectionBase + 464u);
+        float4 clipY = projection.Load<float4>(projectionBase + 480u);
+        float4 clipZ = projection.Load<float4>(projectionBase + 496u);
+        float4 clipW = projection.Load<float4>(projectionBase + 512u);
+        float3 world = mad(moved.z, p.z.xyz, mad(moved.y, p.y.xyz, moved.x * p.x.xyz)) + p.at;
+        float2 whole = trunc(0.03125f * origin.xy);
+        float2 seen = mad(-32.0f, whole - p.tile, mad(32.0f, whole, (p.eye.xy + world.xy) - origin.xy));
+        vertex.tex0 = float3(seen, world.z - (origin.z - p.eye.z));
+        float4 clip = clipW + mad(clipZ, vertex.tex0.z, mad(clipY, vertex.tex0.y, clipX * vertex.tex0.x));
         fallbackTriangle = hideVertex;
-        vertex.uv = asfloat(uvBits);
-        vertex.tex0 = float3(relativeX, relativeY, relativeZ);
-        float4 clip = clipW + mad(clipZ, relativeZ, mad(clipY, relativeY, clipX * relativeX));
         vertex.position = hideVertex != 0u ? float4(0, 0, 0, 1) : clip;
     }
 
-    uint packedTriangle;
+    uint packedTriangle = fallbackTriangle;
     if (tid < triangleCount)
     {
         // Read three packed seven-bit indices and add the batch vertex offset.
-        uint v4667 = min((((localTriangle + (((meshRecord.x << 1u) & 0x10000u) | (meshRecord.y >> 16u))) << 2u) + triangleBase), (0x7fffffc0u - meshBase));
-        uint v4672 = meshData.Load((v4667 + meshBase));
-        uint v4682 = ((127u & v4672) + vertexBase) | ((((v4672 >> 7u) & 127u) + vertexBase) << 10u);
-        packedTriangle = v4682 | ((((v4672 >> 14u) & 127u) + vertexBase) << 20u);
-    }
-    else
-    {
-        packedTriangle = fallbackTriangle;
+        packedTriangle = (((127u & word) + vertexBase) | ((((word >> 7u) & 127u) + vertexBase) << 10u)) | ((((word >> 14u) & 127u) + vertexBase) << 20u);
     }
 
-    // The count test already bounds both outputs to 128. A malformed batch
-    // emits one degenerate primitive, as in the original count fallback.
-    bool invalid = (waveVertices - 1u >= 128u) || (waveTriangles - 1u >= 128u);
-    uint numVertices = invalid ? 1u : waveVertices;
-    uint numTriangles = invalid ? 1u : waveTriangles;
+    // A malformed batch emits one degenerate primitive, as in the original count fallback.
+    const uint2 counts = sharedCounts;
+    bool invalid = any(counts - 1u >= 128u);
+    uint numVertices = invalid ? 1u : counts.x;
+    uint numTriangles = invalid ? 1u : counts.y;
     SetMeshOutputCounts(numVertices, numTriangles);
     if (tid < numTriangles)
     {
-        uint3 indices = (packedTriangle >> uint3(0, 10, 20)) & 1023u;
-        bool reject = invalid || asint(packedTriangle) < 0 || any(indices >= numVertices);
-        tris[tid] = reject ? uint3(0, 0, 0) : indices;
+        uint3 corners = (packedTriangle >> uint3(0, 10, 20)) & 1023u;
+        bool reject = invalid || asint(packedTriangle) < 0 || any(corners >= numVertices);
+        tris[tid] = reject ? uint3(0, 0, 0) : corners;
     }
     if (!invalid && tid < numVertices)
         verts[tid] = vertex;

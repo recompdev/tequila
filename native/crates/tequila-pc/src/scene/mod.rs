@@ -33,12 +33,22 @@
 //! the `ready` and `wait` steps right before it. `LARP_SCENE_RESETTLE=0`: it
 //! ends in its time all the same, and only one that is still going on begins
 //! again, by itself.
+//!
+//! `benchmark NAME` as a scene's first step makes it a benchmark: a stop (a `go`
+//! and what follows it) that fails is recorded and the next one runs, and
+//! `summary.json` says what came of each (`report.rs`;
+//! `docs/FLICKER_BENCHMARK.md`). A `measure` in which no frame was shown fails.
+//!
+//! A benchmark is not taken over: touches (a drifting stick, a nudged mouse) are
+//! ignored by the scene, which neither lets go nor begins anything again. Escape
+//! in the title's window cancels it, and the summary says `cancelled`.
 
 pub mod bench;
 mod camera;
 mod go;
 mod hold;
 mod natives;
+mod report;
 mod world;
 
 use std::path::{Path, PathBuf};
@@ -48,6 +58,7 @@ use std::time::Duration;
 
 use camera::Pose;
 use go::{CAMERA_M, Go, Height, Stop};
+pub(crate) use go::MIDDLE as PLAYER_MIDDLE;
 use hold::Hold;
 use world::{World, camera_away};
 
@@ -64,6 +75,12 @@ const AFTER_TICKS: u32 = 500;
 const THEIRS: Duration = Duration::from_secs(10);
 /// A title they have played does not end by itself before this long after it.
 const STAYS: Duration = Duration::from_secs(60);
+/// A save that does not end in this long loses a `freeze`.
+const SAVING_MOST_MS: u128 = 60_000;
+/// A benchmark whose player ped is gone this long is over.
+const GONE_MOST_MS: u128 = 120_000;
+/// A benchmark's summary, in the shots folder.
+const SUMMARY: &str = "summary.json";
 
 #[derive(Debug, Clone, PartialEq)]
 enum Step {
@@ -77,6 +94,13 @@ enum Step {
     Measure(String, u128),
     /// The benchmark goes on by what it measured. (No word of a scene's file.)
     Decide,
+    /// The scene is a benchmark of this name.
+    Benchmark(String),
+    /// The highest wanted level there may be.
+    Wanted(u32),
+    Invincible(bool),
+    /// The camera moves from where the last `camera` put it to there, over the next measure.
+    Glide(Pose),
     Freeze(bool),
     Empty(bool),
     HidePlayer(bool),
@@ -112,6 +136,8 @@ const KEYS: [(&str, u8); 15] = [
 enum End {
     Done,
     Lost(String),
+    /// The player pressed Escape during a benchmark.
+    Cancelled,
 }
 
 /// Where in the run a line of the log is, for reading it against the title's.
@@ -144,6 +170,14 @@ fn latest(times: &[f32], ms: f32) -> Vec<f32> {
         long <= ms
     });
     times[times.len() - n.count()..].to_vec()
+}
+
+/// A weather step's word as the title knows it: a name, or the hash itself (`0x54a69840`).
+fn weather_hash(word: &str) -> Option<u32> {
+    match word.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => Some(joaat(word)),
+    }
 }
 
 fn number(s: &str, what: &str) -> Result<f32, String> {
@@ -203,8 +237,37 @@ fn step(words: &[&str]) -> Result<Step, String> {
             if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(format!("weather `{name}` is not a name"));
             }
-            Ok(Step::Weather(name.to_ascii_lowercase()))
+            let name = name.to_ascii_lowercase();
+            if weather_hash(&name).is_none() {
+                return Err(format!("weather `{name}` is not a 32-bit hash"));
+            }
+            Ok(Step::Weather(name))
         }
+        "benchmark" => {
+            let name = one("NAME")?;
+            if !word_name(name) {
+                return Err(format!("benchmark `{name}`: a name is letters, digits, `_`, `-` and `.`, not first"));
+            }
+            Ok(Step::Benchmark(name.into()))
+        }
+        "wanted" => {
+            let level = one("0 to 5")?;
+            level.parse().ok().filter(|level| *level <= 5).map(Step::Wanted).ok_or_else(|| format!("wanted `{level}`: want 0 to 5"))
+        }
+        "invincible" => match rest {
+            [] | ["on"] => Ok(Step::Invincible(true)),
+            ["off"] => Ok(Step::Invincible(false)),
+            _ => Err("`invincible` takes nothing, on or off".into()),
+        },
+        "glide" => match rest {
+            [x, y, z, pitch, heading, fov @ ..] if fov.len() <= 1 => Ok(Step::Glide(Pose {
+                at: [number(x, "x")?, number(y, "y")?, number(z, "z")?],
+                pitch: number(pitch, "pitch")?,
+                heading: number(heading, "heading")?,
+                fov: fov.first().map_or(Ok(50.0), |f| number(f, "field of view"))?,
+            })),
+            _ => Err("`glide` takes X Y Z PITCH HEADING [FIELD-OF-VIEW]".into()),
+        },
         "wait" => {
             let seconds = number(one("SECONDS")?, "seconds")?;
             if !(0.0..=3600.0).contains(&seconds) {
@@ -276,29 +339,51 @@ fn step(words: &[&str]) -> Result<Step, String> {
             [key, value @ ..] if !value.is_empty() => Ok(Step::Set((*key).into(), value.join(" "))),
             _ => Err("`set` takes KEY VALUE, as in settings.ini".into()),
         },
-        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wait, ready, shot, measure, camera, freeze, empty, player, key or set")),
+        _ => Err(format!("`{verb}` is not a step: go, clock, weather, wanted, invincible, wait, ready, shot, measure, camera, glide, freeze, empty, player, key, set or benchmark")),
     }
 }
 
 fn parse(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     let mut names = std::collections::HashSet::new();
+    let mut stops = std::collections::HashSet::new();
+    let mut camera = false;
     for (n, line) in text.lines().enumerate() {
-        let words: Vec<&str> = line.split('#').next().unwrap_or_default().split_whitespace().collect();
-        if words.is_empty() {
-            continue;
+        // (A `view:` line of the log is steps with `|` between them.)
+        let line = line.split('#').next().unwrap_or_default().trim_start();
+        for part in line.strip_prefix("view:").unwrap_or(line).split('|') {
+            let words: Vec<&str> = part.split_whitespace().collect();
+            if words.is_empty() {
+                continue;
+            }
+            let at = |e: String| format!("line {}: {e}", n + 1);
+            let step = step(&words).map_err(at)?;
+            if let Step::Shot(name) = &step
+                && !names.insert(name.clone())
+            {
+                return Err(at(format!("a second shot named `{name}`")));
+            }
+            match &step {
+                Step::Benchmark(_) if !steps.is_empty() => return Err(at("`benchmark` is the first step".into())),
+                Step::Go(stop) => {
+                    camera = false;
+                    // (A benchmark tells its stops apart by name.)
+                    if matches!(steps.first(), Some(Step::Benchmark(_))) && !stops.insert(stop.name.clone()) {
+                        return Err(at(format!("a second stop named `{}`", stop.name)));
+                    }
+                }
+                Step::Camera(from) => camera = from.is_some(),
+                Step::Glide(_) if !camera => return Err(at("`glide` wants a `camera` before it, since the last `go`".into())),
+                _ => {}
+            }
+            steps.push(step);
         }
-        let at = |e: String| format!("line {}: {e}", n + 1);
-        let step = step(&words).map_err(at)?;
-        if let Step::Shot(name) = &step
-            && !names.insert(name.clone())
-        {
-            return Err(at(format!("a second shot named `{name}`")));
-        }
-        steps.push(step);
     }
     if steps.is_empty() {
         return Err("no steps".into());
+    }
+    if matches!(steps.first(), Some(Step::Benchmark(_))) && stops.is_empty() {
+        return Err("a benchmark wants a `go`".into());
     }
     Ok(steps)
 }
@@ -331,7 +416,8 @@ enum Doing {
     Next,
     Go(Box<Go>),
     Wait { until_ms: u128 },
-    Measure { name: String, ms: u128, until_ms: u128 },
+    /// `shown`: the frames there had been when it began; `glide`: the camera's way meanwhile.
+    Measure { name: String, ms: u128, until_ms: u128, shown: u64, unfocused: bool, glide: Option<(Pose, Pose)> },
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
@@ -357,28 +443,81 @@ struct Scene {
     returns: bool,
     /// How long ago the player last touched the controls.
     touched: fn() -> Option<Duration>,
-    /// They have them.
+    /// They have them. (Never in a benchmark.)
     theirs: bool,
+    /// Escape was pressed in the title's window: it cancels a benchmark, which then does not end under their hands.
+    escape: fn() -> bool,
+    cancelled: bool,
     /// A measure they touched is thrown away and begins again, with what settles the world before it.
     resettles: bool,
     bench: Option<bench::Bench>,
+    report: Option<report::Report>,
+    /// Where the last `camera` has the pictures from, and where the next measure's glide takes it.
+    camera: Option<Pose>,
+    glide: Option<Pose>,
+    /// Since when a `freeze` has waited for a save, and since when the player ped has been gone.
+    saving_ms: Option<u128>,
+    gone_ms: Option<u128>,
+    /// How many frames the window has shown, how long the last took, and whether it is in front.
+    shown: fn() -> u64,
+    frame_times: fn() -> Vec<f32>,
+    focused: fn() -> bool,
+}
+
+/// The camera's pose so far along the way (0 to 1) from one to another. Degrees go as written: 0 to 360 is a whole turn.
+fn between(from: Pose, to: Pose, along: f32) -> Pose {
+    let mix = |a: f32, b: f32| a + (b - a) * along;
+    Pose {
+        at: std::array::from_fn(|i| mix(from.at[i], to.at[i])),
+        pitch: mix(from.pitch, to.pitch),
+        heading: mix(from.heading, to.heading),
+        fov: mix(from.fov, to.fov),
+    }
 }
 
 impl Scene {
     fn new(steps: Vec<Step>, shots: &Path, pictures: Box<dyn Pictures>, ms: fn() -> u128, touched: fn() -> Option<Duration>) -> Self {
         let shots = shots.to_path_buf();
-        Scene { steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None, strayed: false, returns: false, touched, theirs: false, resettles: true, bench: None }
+        let report = match steps.first() {
+            Some(Step::Benchmark(name)) => {
+                let stops = steps.iter().filter_map(|step| if let Step::Go(stop) = step { Some(stop.name.clone()) } else { None });
+                Some(report::Report::new(name.clone(), stops, shots.join(SUMMARY)))
+            }
+            _ => None,
+        };
+        Scene {
+            steps, next: 0, doing: Doing::World(0), ready: 0, shots, pictures, ms, hold: Hold::default(), went: false, place: None, clock: None,
+            strayed: false, returns: false, touched, theirs: false, escape: escape_pressed, cancelled: false, resettles: true, bench: None, report, camera: None, glide: None, saving_ms: None,
+            gone_ms: None, shown: crate::render::frames::so_far, frame_times: crate::render::frames::last_minute, focused: crate::render::frames::in_front,
+        }
     }
 
-    /// The scene is over, and nobody plays.
+    /// A benchmark's stop that failed is left, and the next `go` is next. False: the run is lost as a whole.
+    fn skips(&mut self, why: &str, frame: u32) -> bool {
+        if !self.report.as_mut().is_some_and(|report| report.fails(why)) {
+            return false;
+        }
+        tracing::error!("scene: stop failed: {why}; on with the next, {}", stamp(frame));
+        let on = self.steps.iter().skip(self.next).position(|step| matches!(step, Step::Go(_)));
+        self.next = on.map_or(self.steps.len(), |on| self.next + on);
+        self.doing = Doing::Next;
+        (self.camera, self.glide, self.saving_ms) = (None, None, None);
+        self.hold.set_camera(None);
+        self.hold.set_frozen(false);
+        true
+    }
+
+    /// The scene is over, and nobody plays. (A benchmark that was not cancelled ignores touches to its end.)
     fn may_end(&self) -> bool {
-        matches!(self.doing, Doing::Done) && (self.touched)().is_none_or(|ago| ago >= STAYS)
+        matches!(self.doing, Doing::Done) && (self.report.is_some() && !self.cancelled || (self.touched)().is_none_or(|ago| ago >= STAYS))
     }
 
     /// One script tick. Gives how the scene ended, once, on the tick it ends.
     fn tick(&mut self, frame: u32, ped_exists: bool, world: &dyn World) -> Option<End> {
         // (The scripts that start tests read these two lines: a game that is played in is not closed.)
-        let theirs = (self.touched)().is_some_and(|ago| ago < THEIRS);
+        let theirs = self.report.is_none() && (self.touched)().is_some_and(|ago| ago < THEIRS);
+        // (Asked at every tick, so that a press from before the world is not kept for later.)
+        let escape = (self.escape)();
         if theirs != self.theirs {
             tracing::info!("scene: the player {} the controls, {}", if theirs { "takes" } else { "has left" }, stamp(frame));
             self.theirs = theirs;
@@ -387,13 +526,25 @@ impl Scene {
         if matches!(self.doing, Doing::Done) {
             return None;
         }
+        if escape && self.report.is_some() && !matches!(self.doing, Doing::World(0)) {
+            tracing::info!("scene: the benchmark is cancelled by Escape, {}", stamp(frame));
+            self.cancelled = true;
+            return Some(self.ends(End::Cancelled, world));
+        }
         if !ped_exists {
             if self.ready >= READY_TICKS {
                 tracing::info!("scene: the player ped is gone, {}; waiting for it again", stamp(frame));
             }
             self.ready = 0;
+            if self.report.is_some() && !matches!(self.doing, Doing::World(_)) {
+                let now = (self.ms)();
+                if now.saturating_sub(*self.gone_ms.get_or_insert(now)) >= GONE_MOST_MS {
+                    return Some(self.ends(End::Lost(format!("the player ped was gone for {} s", GONE_MOST_MS / 1000)), world));
+                }
+            }
             return None;
         }
+        self.gone_ms = None;
         self.ready = self.ready.saturating_add(1);
         if self.ready == 1 && matches!(self.doing, Doing::World(0)) {
             tracing::info!("scene: player present, checking for {READY_TICKS} ticks, {}", stamp(frame));
@@ -406,14 +557,34 @@ impl Scene {
         }
         self.come_back(frame, world);
         self.hold.set_theirs(theirs || self.returns);
-        let held = self.hold.tick(world);
-        let end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
-        if end.is_some() {
-            self.hold.release(world);
-            let at = world.coords(world.player());
-            tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
-            self.doing = Doing::Done;
+        if theirs && let Some(report) = &mut self.report {
+            report.taken_over();
         }
+        self.hold.set_may_clear(!matches!(self.doing, Doing::Go(_)));
+        let held = self.hold.tick(world);
+        let mut end = held.map_or_else(|why| Some(End::Lost(why)), |()| self.step(frame, world));
+        if let Some(End::Lost(why)) = &end
+            && self.skips(why, frame)
+        {
+            end = None;
+        }
+        let end = self.ends(end?, world);
+        let at = world.coords(world.player());
+        tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
+        Some(end)
+    }
+
+    /// The scene is over: the world is let go and the summary written.
+    fn ends(&mut self, end: End, world: &dyn World) -> End {
+        self.hold.release(world);
+        if let Some(report) = &mut self.report {
+            match &end {
+                End::Done => report.ends(None),
+                End::Lost(why) => report.ends(Some(why)),
+                End::Cancelled => report.cancels(),
+            }
+        }
+        self.doing = Doing::Done;
         end
     }
 
@@ -446,7 +617,7 @@ impl Scene {
 
     /// The step under way is a measure or settles the world for one: the first of the steps that do, and the measure's name.
     fn spoilt(&self) -> Option<(usize, &str)> {
-        let settles = |step: &Step| matches!(step, Step::Wait(_) | Step::Ready(_));
+        let settles = |step: &Step| matches!(step, Step::Wait(_) | Step::Ready(_) | Step::Glide(_));
         let at = self.next.checked_sub(1).filter(|_| self.resettles)?;
         let Step::Measure(name, _) = self.steps.get(at..)?.iter().find(|step| !settles(step))? else { return None };
         Some((at - self.steps[..at].iter().rev().take_while(|step| settles(step)).count(), name))
@@ -475,10 +646,34 @@ impl Scene {
                         Step::Go(stop) => {
                             // (A `go` waits for the title's camera to come along.)
                             self.hold.set_camera(None);
+                            (self.camera, self.glide) = (None, None);
+                            if let Some(report) = &mut self.report {
+                                report.begins();
+                            }
                             self.place = Some(stop.clone());
                             self.doing = Doing::Go(Box::new(Go::new(stop, self.ms)));
                         }
-                        Step::Camera(from) => self.hold.set_camera(from),
+                        Step::Camera(from) => {
+                            self.camera = from;
+                            self.hold.set_camera(from);
+                        }
+                        Step::Glide(to) => self.glide = Some(to),
+                        // (Read when the scene is made.)
+                        Step::Benchmark(_) => {}
+                        Step::Wanted(level) => {
+                            world.max_wanted_level(level as i32);
+                            if let Some(report) = &mut self.report {
+                                report.conditions.wanted = level;
+                            }
+                            tracing::info!("scene: wanted level at most {level}, {}", stamp(frame));
+                        }
+                        Step::Invincible(on) => {
+                            world.invincible(world.player(), on);
+                            if let Some(report) = &mut self.report {
+                                report.conditions.invincible = on;
+                            }
+                            tracing::info!("scene: invincible {on}, {}", stamp(frame));
+                        }
                         Step::Key(vk, times) => (0..times).for_each(|_| crate::system::window::press(vk)),
                         Step::Set(key, value) => {
                             if let Err(why) = crate::settings::try_out(&key, &value) {
@@ -488,15 +683,24 @@ impl Scene {
                         Step::Clock(h, m) => {
                             world.set_clock(h, m);
                             self.clock = Some((h, m));
+                            if let Some(report) = &mut self.report {
+                                report.conditions.clock = Some((h, m));
+                            }
                             let (nh, nm) = world.clock();
                             tracing::info!("scene: clock set to {h:02}:{m:02}, reads {nh:02}:{nm:02}, {}", stamp(frame));
                         }
                         Step::Weather(name) => {
-                            world.set_weather(joaat(&name));
+                            world.set_weather(weather_hash(&name).unwrap_or_default());
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
+                            if let Some(report) = &mut self.report {
+                                report.conditions.weather = Some(name);
+                            }
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
-                        Step::Measure(name, ms) => self.doing = Doing::Measure { name, ms, until_ms: now + ms },
+                        Step::Measure(name, ms) => {
+                            let glide = self.camera.zip(self.glide.take());
+                            self.doing = Doing::Measure { name, ms, until_ms: now + ms, shown: (self.shown)(), unfocused: false, glide };
+                        }
                         Step::Decide => match self.bench.as_mut().map_or(Ok(Vec::new()), bench::Bench::decide) {
                             Ok(more) => self.steps.extend(more),
                             Err(why) => return Some(End::Lost(why)),
@@ -505,9 +709,14 @@ impl Scene {
                         // (A save that time stands still in does not come to its end, and the title says so in front of everything.)
                         Step::Freeze(true) if world.saving() => {
                             self.next -= 1;
+                            if now.saturating_sub(*self.saving_ms.get_or_insert(now)) >= SAVING_MOST_MS {
+                                self.saving_ms = None;
+                                return Some(End::Lost(format!("freeze: still saving after {} s", SAVING_MOST_MS / 1000)));
+                            }
                             return None;
                         }
                         Step::Freeze(on) => {
+                            self.saving_ms = None;
                             self.hold.set_frozen(on);
                             tracing::info!("scene: freeze {on}, {}", stamp(frame));
                         }
@@ -531,7 +740,15 @@ impl Scene {
                             let path = self.shots.join(format!("{name}.png"));
                             tracing::info!("scene: shot {name} asked for {}, {}", path.display(), stamp(frame));
                             self.pictures.ask(&path);
-                            crate::render::contact_sheet(&path.with_extension(""));
+                            // (A benchmark's folder of shots is compared with another's: the contact sheets go in one beside them.)
+                            if self.report.is_some() {
+                                let sheets = self.shots.join("sheets");
+                                if std::fs::create_dir_all(&sheets).is_ok() {
+                                    crate::render::contact_sheet(&sheets.join(&name));
+                                }
+                            } else {
+                                crate::render::contact_sheet(&path.with_extension(""));
+                            }
                             self.doing = Doing::Shot { name, path, since_ms: now };
                         }
                     }
@@ -556,14 +773,31 @@ impl Scene {
                     }
                     self.doing = Doing::Next;
                 }
-                Doing::Measure { name, ms, until_ms } => {
+                Doing::Measure { name, ms, until_ms, shown, unfocused, glide } => {
+                    let now = (self.ms)();
+                    *unfocused |= !(self.focused)();
+                    if let Some((from, to)) = *glide
+                        && !self.theirs
+                    {
+                        let along = 1.0 - until_ms.saturating_sub(now) as f32 / (*ms).max(1) as f32;
+                        self.hold.set_camera(Some(between(from, to, along)));
+                    }
                     // (Under their hands it does not end: [`Self::come_back`] begins it again.)
-                    if (self.ms)() < *until_ms || self.resettles && self.theirs {
+                    if now < *until_ms || self.resettles && self.theirs {
                         return None;
                     }
-                    let times = latest(&crate::render::frames::last_minute(), *ms as f32);
+                    // Only frames shown during the measure count: with a window that presents nothing, the times of before are still there.
+                    let new = (self.shown)().saturating_sub(*shown);
+                    let mut times = latest(&(self.frame_times)(), *ms as f32);
+                    times.drain(..times.len().saturating_sub(usize::try_from(new).unwrap_or(usize::MAX)));
+                    if times.is_empty() {
+                        return Some(End::Lost(format!("measure {name}: no present progress, no frame was shown in {ms} ms")));
+                    }
                     let long: f32 = times.iter().sum();
                     tracing::info!("scene: measure {name}: {} frames in {long:.0} ms, {:.1} a second, {}", times.len(), 1000.0 * times.len() as f32 / long.max(1.0), stamp(frame));
+                    if let Some(report) = &mut self.report {
+                        report.measured(report::Measured { name: name.clone(), times: times.clone(), unfocused: *unfocused });
+                    }
                     if let Some(bench) = &mut self.bench {
                         bench.takes(name, times);
                     }
@@ -584,6 +818,9 @@ impl Scene {
                 Doing::Shot { name, path, since_ms } => match self.pictures.answer(path) {
                     Some(Ok(())) => {
                         tracing::info!("scene: shot {name} written to {}, {}", path.display(), stamp(frame));
+                        if let Some(report) = &mut self.report {
+                            report.shot(format!("{name}.png"));
+                        }
                         self.doing = Doing::Next;
                     }
                     Some(Err(why)) => return Some(End::Lost(format!("shot {name}: {why}"))),
@@ -610,6 +847,7 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         match scene.tick(frame, ped_exists, world) {
             Some(End::Done) => tracing::info!("scene: finished"),
             Some(End::Lost(why)) => tracing::error!("scene: lost: {why}"),
+            Some(End::Cancelled) => tracing::info!("scene: cancelled"),
             None => {}
         }
         scene.may_end()
@@ -622,6 +860,15 @@ fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
         tracing::info!("scene: the title ends (LARP_SCENE_END=quit)");
         crate::system::end("the scene has ended");
     }
+}
+
+/// Escape is down, or went down since the last asking, with the title's window in front. (A scene's own `key escape` is a window message and
+/// does not count.)
+fn escape_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    // SAFETY: a plain query.
+    let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE)) };
+    state != 0 && crate::render::frames::in_front()
 }
 
 /// The scene file, read (at most 1 MiB) and parsed.
@@ -700,6 +947,13 @@ pub fn install(base: usize, info: &larp_pe::ImageInfo, fallback: &Path) {
         if quits(end) { "the title ends" } else { "the run goes on" }
     );
     let mut scene = Scene::new(steps, &shots, Box::new(Screen), process_ms, tequila_input::untouched_for);
+    if let Some(report) = &mut scene.report {
+        report.scene = std::fs::read_to_string(&file).unwrap_or_default();
+        let settings = fallback.parent().and_then(|data| std::fs::read_to_string(data.join("settings.ini")).ok()).unwrap_or_default();
+        report.settings = settings.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with(['#', ';'])).map(str::to_owned).collect();
+        // (A summary of an earlier run is not to pass for this one's.)
+        report.write();
+    }
     scene.bench = bench;
     scene.resettles = !std::env::var("LARP_SCENE_RESETTLE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
     *SCENE.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
@@ -717,6 +971,9 @@ mod tests {
         static NOW_MS: Cell<u128> = const { Cell::new(0) };
         /// When the player last touched the controls.
         static TOUCH_MS: Cell<Option<u128>> = const { Cell::new(None) };
+        static ESCAPE: Cell<bool> = const { Cell::new(false) };
+        /// Since when the window has shown nothing.
+        static STALL_MS: Cell<Option<u128>> = const { Cell::new(None) };
     }
 
     fn now() -> u128 {
@@ -762,7 +1019,22 @@ mod tests {
         TOUCH_MS.with(|c| c.set(None));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let camera = Camera { take, fails, waited: 0, pending: None, asked: asked.clone() };
-        (Scene::new(parse(text).unwrap(), Path::new("/shots"), Box::new(camera), now, touched), asked)
+        STALL_MS.with(|c| c.set(None));
+        ESCAPE.with(|c| c.set(false));
+        let mut scene = Scene::new(parse(text).unwrap(), Path::new("/shots"), Box::new(camera), now, touched);
+        (scene.shown, scene.frame_times, scene.focused) = (presented, frame_times, || true);
+        scene.escape = || ESCAPE.with(Cell::get);
+        (scene, asked)
+    }
+
+    /// The window shows a frame every 10 ms, until it stalls.
+    fn presented() -> u64 {
+        let at = STALL_MS.with(Cell::get).map_or(now(), |stall| stall.min(now()));
+        (at / 10) as u64
+    }
+
+    fn frame_times() -> Vec<f32> {
+        vec![10.0; presented() as usize]
     }
 
     /// Ticks at 100 ms a frame until the scene ends. Gives the end, the steps the world saw and the shots asked, in order.
@@ -1200,6 +1472,244 @@ mod tests {
         assert_eq!(shots_folder(None, os("logs/run.log"), &temp), Path::new("logs"));
         assert_eq!(shots_folder(None, os("run.log"), &temp), temp.join("scenes"), "a bare file name has no folder");
         assert_eq!(shots_folder(None, None, &temp), temp.join("scenes"));
+    }
+
+    /// A benchmark in a folder of its own: how it ended, the summary it wrote and what the world was asked.
+    fn benchmark(name: &str, text: &str, prepare: impl Fn(&mut Scene, &Fake)) -> (End, serde_json::Value, Vec<String>, Vec<String>) {
+        let folder = std::env::temp_dir().join(format!("tequila-scene-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut scene, _) = scene(text, 1, false);
+        let Some(Step::Benchmark(said)) = scene.steps.first().cloned() else { panic!("no benchmark: {text}") };
+        let stops: Vec<_> = scene.steps.iter().filter_map(|step| if let Step::Go(stop) = step { Some(stop.name.clone()) } else { None }).collect();
+        scene.shots = folder.clone();
+        scene.report = Some(report::Report::new(said, stops.into_iter(), folder.join(SUMMARY)));
+        let world = Fake::default();
+        for frame in 0..20_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            prepare(&mut scene, &world);
+            if let Some(end) = scene.tick(frame, true, &world) {
+                let summary = serde_json::from_slice(&std::fs::read(folder.join(SUMMARY)).unwrap()).unwrap();
+                std::fs::remove_dir_all(&folder).unwrap();
+                return (end, summary, world.did.take(), world.player_asks.take());
+            }
+        }
+        panic!("the scene never ended");
+    }
+
+    fn statuses(summary: &serde_json::Value) -> Vec<&str> {
+        summary["stops"].as_array().unwrap().iter().map(|stop| stop["status"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_conditions_of_a_benchmark_are_read_and_bad_ones_refused() {
+        assert_eq!(
+            parse("benchmark flicker\nwanted 0\ninvincible on\ninvincible off\ngo a 1 2 3\ncamera 1 2 3 0 0\nglide 4 5 6 -5 360 60").unwrap()[..4],
+            [Step::Benchmark("flicker".into()), Step::Wanted(0), Step::Invincible(true), Step::Invincible(false)]
+        );
+        for (text, line) in [
+            ("wanted 6", 1),
+            ("wanted", 1),
+            ("invincible yes", 1),
+            ("benchmark a/b", 1),
+            ("clock 1:00\nbenchmark late", 2),
+            ("benchmark twice\ngo a 1 2 3\ngo a 4 5 6", 3),
+            ("go a 1 2 3\nglide 1 2 3 0 0", 2),
+            ("camera 1 2 3 0 0\ngo a 1 2 3\nglide 1 2 3 0 0", 3),
+            ("glide 1 2 3", 1),
+        ] {
+            let why = parse(text).expect_err(text);
+            assert!(why.starts_with(&format!("line {line}:")), "{text:?}: {why}");
+        }
+        assert!(parse("benchmark empty\nwait 1").is_err());
+        // Without `benchmark` two stops of a name stay allowed.
+        assert!(parse("go a 1 2 3\ngo a 1 2 3").is_ok());
+    }
+
+    #[test]
+    fn a_benchmark_sums_up_each_stop_and_what_was_asked() {
+        let text = "benchmark ok\nwanted 2\ninvincible off\nclock 12:00\nweather am_sunny\ngo a 10 20 3\nshot a1\nwait 1\nshot a2\nmeasure still 2\n\
+                    go b 30 40 3\nclock 22:30\ncamera 0 0 0 0 0\nglide 10 0 0 0 360\nmeasure pan 4";
+        let (end, summary, did, asked) = benchmark("ok", text, |_, _| {});
+        assert_eq!(end, End::Done);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("completed"), vec!["passed", "passed"]));
+        let [a, b] = &summary["stops"].as_array().unwrap()[..] else { panic!("{summary}") };
+        assert_eq!(a["shots"], serde_json::json!(["a1.png", "a2.png"]));
+        assert_eq!((a["clock"].as_str(), a["weather"].as_str(), a["wanted"].as_u64()), (Some("12:00"), Some("am_sunny"), Some(2)));
+        assert_eq!(b["clock"].as_str(), Some("22:30"));
+        assert_eq!((a["measures"][0]["frames"].as_u64(), a["measures"][0]["fps"].as_f64(), a["measures"][0]["p99_ms"].as_f64()), (Some(200), Some(100.0), Some(10.0)));
+        assert_eq!(a["measures"][0]["unfocused"], false);
+        assert_eq!(asked[..2], ["wanted 0", "wanted 2"], "the scene's own none first, then what it says");
+        assert!(asked.contains(&"invincible false".to_owned()), "{asked:?}");
+        // The camera went from the first pose towards the second while it measured.
+        let along: Vec<f32> = did.iter().filter_map(|d| d.strip_prefix("from ")?.split(' ').next()?.parse().ok()).collect();
+        assert!(along.first() == Some(&0.0) && along.iter().any(|&x| x > 4.0 && x < 6.0) && along.last().is_some_and(|&x| x > 9.5), "{along:?}");
+    }
+
+    #[test]
+    fn a_measure_without_frames_fails_its_stop_and_the_next_one_runs() {
+        let text = "benchmark stalled\ngo a 10 20 3\nmeasure dead 2\nshot never\ngo b 30 40 3\nshot b1\nmeasure alive 2";
+        // The window stops presenting before the first measure, and goes on again at the second stop. (The times of the frames of before are still there.)
+        let (end, summary, ..) = benchmark("stalled", text, |_, world| {
+            let x = world.at.get()[0];
+            STALL_MS.with(|c| c.set((x == 10.0).then(|| c.get().unwrap_or_else(now))));
+        });
+        assert_eq!(end, End::Done);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("failed"), vec!["failed", "passed"]));
+        let a = &summary["stops"][0];
+        assert!(a["error"].as_str().unwrap().contains("no present progress"), "{a}");
+        assert_eq!((a["shots"].clone(), a["measures"].clone()), (serde_json::json!([]), serde_json::json!([])), "the rest of the stop is left out");
+        assert_eq!(summary["stops"][1]["shots"], serde_json::json!(["b1.png"]));
+    }
+
+    #[test]
+    fn a_measure_without_frames_loses_a_plain_scene() {
+        let (mut scene, _) = scene("measure dead 2\nclock 6:00", 1, false);
+        let world = Fake::default();
+        STALL_MS.with(|c| c.set(Some(0)));
+        let end = (0..10_000).find_map(|frame| {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            scene.tick(frame, true, &world)
+        });
+        assert!(matches!(&end, Some(End::Lost(why)) if why.starts_with("measure dead: no present progress")), "{end:?}");
+    }
+
+    #[test]
+    fn a_benchmark_goes_on_past_a_failed_stop_and_lets_its_holds_go() {
+        let text = "benchmark past\ngo a 10 20 3\nfreeze on\ncamera 1 2 3 0 0\nwait 1\nset no_such_thing 1\nshot a1\ngo b 30 40 3\nshot b1";
+        let (end, summary, did, _) = benchmark("past", text, |_, _| {});
+        assert_eq!(end, End::Done);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("failed"), vec!["failed", "passed"]));
+        assert!(summary["stops"][0]["error"].as_str().unwrap().contains("no_such_thing"), "{summary}");
+        let go = did.iter().position(|d| d == "go 30 40").unwrap();
+        assert!(did[..go].contains(&"scale 1".to_owned()) && did[..go].contains(&"title cameras".to_owned()), "{did:?}");
+    }
+
+    #[test]
+    fn a_benchmark_that_fails_before_its_first_stop_or_waits_for_ever_for_a_save_says_so() {
+        let (end, summary, ..) = benchmark("early", "benchmark early\nset no_such_thing 1\ngo a 1 2 3\nshot a", |_, _| {});
+        assert!(matches!(end, End::Lost(_)), "{end:?}");
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("failed"), vec!["not_run"]));
+        let (end, summary, ..) = benchmark("saving", "benchmark saving\ngo a 1 2 3\nfreeze on\ngo b 4 5 6\nwait 1", |_, world| world.saves.set(true));
+        assert_eq!((end, statuses(&summary)), (End::Done, vec!["failed", "passed"]));
+        assert!(summary["stops"][0]["error"].as_str().unwrap().contains("still saving"), "{summary}");
+    }
+
+    #[test]
+    fn a_benchmark_whose_player_is_gone_for_good_ends() {
+        let folder = std::env::temp_dir().join(format!("tequila-scene-{}-gone", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (mut scene, _) = scene("go a 1 2 3\nwait 3600", 1, false);
+        scene.report = Some(report::Report::new("gone".into(), ["a".to_owned()].into_iter(), folder.join(SUMMARY)));
+        let world = Fake::default();
+        while !matches!(scene.doing, Doing::Wait { .. }) {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            assert_eq!(scene.tick(1, true, &world), None);
+        }
+        let end = (0..2_000).find_map(|frame| {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            scene.tick(frame, false, &world)
+        });
+        assert!(matches!(&end, Some(End::Lost(why)) if why.contains("gone")), "{end:?}");
+        let summary: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join(SUMMARY)).unwrap()).unwrap();
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("failed"), vec!["failed"]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The stick drifts: a touch at every tick.
+    fn drifts() {
+        TOUCH_MS.with(|c| c.set(Some(now())));
+    }
+
+    #[test]
+    fn a_benchmark_ignores_touches_and_runs_straight_through() {
+        let text = "benchmark drift\ngo a 10 20 3\nfreeze on\nwait 1\nshot a1\nmeasure still 2\ngo b 30 40 3\nshot b1\nmeasure other 2";
+        let quiet = benchmark("quiet", text, |_, _| {});
+        let (end, summary, did, _) = benchmark("drift", text, |scene, _| {
+            drifts();
+            assert!(!scene.theirs && !scene.strayed);
+        });
+        assert_eq!(end, End::Done);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("completed"), vec!["passed", "passed"]));
+        assert_eq!(did, quiet.2, "the world is asked the same as with nobody there: held, and no way back");
+        assert!(summary["stops"].as_array().unwrap().iter().all(|stop| stop["player_took_over"] == false), "{summary}");
+    }
+
+    #[test]
+    fn a_plain_scene_still_yields_to_touches_and_ignores_escape() {
+        let (mut scene, _) = scene("go a 10 20 3\nmeasure still 2", 1, false);
+        let world = Fake::default();
+        ESCAPE.with(|c| c.set(true));
+        for frame in 0..2_000 {
+            NOW_MS.with(|c| c.set(c.get() + 100));
+            drifts();
+            assert_eq!(scene.tick(frame, true, &world), None, "a measure does not end under their hands");
+        }
+        assert!(scene.theirs && scene.strayed && !scene.may_end());
+    }
+
+    #[test]
+    fn escape_cancels_a_benchmark_and_the_summary_says_so() {
+        let text = "benchmark stop\ngo a 10 20 3\nfreeze on\nwait 1\nwait 3600\ngo b 30 40 3";
+        let (end, summary, did, _) = benchmark("cancel", text, |scene, _| {
+            drifts();
+            // (In the second wait: the freeze has been applied by then.)
+            ESCAPE.with(|c| c.set(scene.next == 5));
+        });
+        assert_eq!(end, End::Cancelled);
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("cancelled"), vec!["cancelled", "not_run"]));
+        assert!(did.contains(&"scale 1".to_owned()), "the freeze is let go: {did:?}");
+    }
+
+    #[test]
+    fn a_summary_that_is_not_finished_says_incomplete() {
+        let mut report = report::Report::new("half".into(), ["a".to_owned(), "b".to_owned()].into_iter(), PathBuf::from("unwritten/summary.json"));
+        report.begins();
+        let summary = report.json();
+        assert_eq!((summary["outcome"].as_str(), statuses(&summary)), (Some("incomplete"), vec!["running", "not_run"]));
+    }
+
+    #[test]
+    fn the_flicker_benchmark_parses_and_holds_its_contract() {
+        let steps = parse(include_str!("../../../../docs/scenes/flicker-test.txt")).unwrap();
+        assert!(matches!(&steps[0], Step::Benchmark(name) if name == "flicker-test"), "{steps:?}");
+        for want in [Step::Wanted(0), Step::Invincible(true), Step::Clock(12, 0), Step::Weather("am_sunny".into()), Step::Freeze(true), Step::Freeze(false)] {
+            assert!(steps.contains(&want), "{want:?} is not in {steps:?}");
+        }
+        let count = |is: fn(&Step) -> bool| steps.iter().filter(|s| is(s)).count();
+        assert_eq!(count(|s| matches!(s, Step::Go(_))), 2);
+        assert_eq!(count(|s| matches!(s, Step::Shot(_))), 6);
+        assert_eq!(count(|s| matches!(s, Step::Measure(..))), 2);
+        assert_eq!(count(|s| matches!(s, Step::Glide(_))), 2);
+        // It runs to its end with every stop passed.
+        let text = include_str!("../../../../docs/scenes/flicker-test.txt");
+        let (end, summary, ..) = benchmark("flicker", text, |_, _| {});
+        assert_eq!((end, summary["outcome"].as_str(), statuses(&summary)), (End::Done, Some("completed"), vec!["passed", "passed"]), "{summary}");
+    }
+
+    #[test]
+    fn a_view_line_of_the_log_is_pasted_as_it_is() {
+        use crate::engine::view_log::{Sample, View, line};
+        let at = Sample { feet: [1.0, -2.0, 3.0], camera: [4.0, 5.0, 6.0], pitch: -7.0, heading: 90.0, clock: (6, 5), weather: 0 };
+        let view = View { at, fov: 45.0, weather: 0x54A6_9840, next: 0x614A_1F91 };
+        let steps = parse(&line(&view)).unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Go(Stop { name: "repro".into(), x: 1.0, y: -2.0, z: Height::Feet(3.0), heading: None }),
+                Step::Camera(Some(Pose { at: [4.0, 5.0, 6.0], pitch: -7.0, heading: 90.0, fov: 45.0 })),
+                Step::Clock(6, 5),
+                Step::Weather("0x54a69840".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_weather_is_a_name_or_its_hash() {
+        assert_eq!(weather_hash("sunny"), Some(0x614A_1F91));
+        assert_eq!(weather_hash("0x614a1f91"), Some(0x614A_1F91));
+        assert_eq!(parse("weather 0X614A1F91").unwrap(), [Step::Weather("0x614a1f91".into())]);
+        assert!(parse("weather 0x").is_err());
+        assert!(parse("weather 0x100000000").is_err());
     }
 
     #[test]

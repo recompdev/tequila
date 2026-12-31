@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "1"
 blake3.workspace = true
 tequila-input.workspace = true
 tequila-overlay.workspace = true
@@ -19,6 +20,7 @@ larp-game.workspace = true
 larp-loader.workspace = true
 larp-modman.workspace = true
 larp-pe.workspace = true
+larp-wide.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
@@ -48,6 +50,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -55,6 +58,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { workspace = true, features = [
+    "Devices_Display_Core",
+    "Foundation_Numerics",
+    "Graphics",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",

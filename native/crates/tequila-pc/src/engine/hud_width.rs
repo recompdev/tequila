@@ -48,8 +48,9 @@ const ARRANGE: usize = 0xB4_6740;
 /// Where [`MEASURE`] and [`ARRANGE`] are; written before the engine runs.
 static ENGINE_MEASURE: AtomicUsize = AtomicUsize::new(0);
 static ENGINE_ARRANGE: AtomicUsize = AtomicUsize::new(0);
-/// The bits of the part of the picture's width that the player's zone takes; the engine's threads write it.
+/// The bits of the player's zone across, which the engine's threads write, and of the part of the picture's width that it is a part of.
 static ZONE: AtomicU32 = AtomicU32::new(1f32.to_bits());
+static OF: AtomicU32 = AtomicU32::new(1f32.to_bits());
 
 /// The part of the picture's width that an interface of 16:9 takes. None: the engine's own slider goes as far already.
 fn part(width: u32, height: u32) -> Option<f32> {
@@ -146,9 +147,36 @@ fn zone_stub(load: &[u8], to: usize) -> Vec<u8> {
     code
 }
 
-/// The part of the picture's width that the player's safe zone takes, as far as this module lets it be narrower than the engine does (else 1).
+/// The part of the picture's width that the player's safe zone takes, as far as this module or [`super::wide_interface`] has it narrower than the
+/// engine does (else 1).
 pub(crate) fn zone() -> f32 {
-    f32::from_bits(ZONE.load(Relaxed))
+    f32::from_bits(ZONE.load(Relaxed)) * f32::from_bits(OF.load(Relaxed))
+}
+
+/// The interface stands in the 16:9 middle of a picture of this size, and the player's zone is a part of that ([`super::wide_interface`]): the slider
+/// has nothing more to give, and only where it is is listened to, for [`zone`].
+///
+/// # Safety
+/// As [`install`].
+pub unsafe fn in_the_middle(base: usize, width: u32, height: u32) {
+    // SAFETY: by contract; the stubs do what stood there, whose bytes are compared.
+    let listens = unsafe { listen(base) };
+    match listens {
+        Ok(()) => OF.store((16.0 / 9.0 * height as f32 / width as f32).min(1.0).to_bits(), Relaxed),
+        Err(why) => tracing::warn!("{why}; the radar's size (hud_scale) is not for where it is now"),
+    }
+}
+
+/// Has [`ZONE`] told at [`MADE`] and [`CHANGED`].
+///
+/// # Safety
+/// As [`install`].
+unsafe fn listen(base: usize) -> Result<(), String> {
+    for (at, load) in [(MADE.0, &MADE.1[..]), (CHANGED.0, &CHANGED.1[..])] {
+        // SAFETY: by contract.
+        unsafe { larp_loader::call_stub(base + at, load, &zone_stub(load, ZONE.as_ptr() as usize)) }.map_err(|e| format!("the engine: its safe zone: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Lets the interface be as narrow as 16:9 on a picture of this size, which it covers. The game goes on without that if its code is another.
@@ -162,6 +190,16 @@ pub unsafe fn install(base: usize, width: u32, height: u32) {
         Ok(()) => tracing::info!("the engine: the interface may be {:.0} of {width} wide (Settings > Display > Safe Zone)", f64::from(least) * f64::from(width)),
         Err(why) => tracing::warn!("{why}; the interface stays as wide as the game allows"),
     }
+}
+
+/// Whether the player's zone is listened to in a program that is mapped at `base`.
+///
+/// # Safety
+/// It is one of this build.
+#[cfg(test)]
+pub(super) unsafe fn is_in(base: usize) -> bool {
+    // SAFETY: by contract.
+    [MADE.0, CHANGED.0].iter().all(|at| unsafe { *((base + at) as *const u8) } == 0xe8)
 }
 
 /// # Safety
@@ -193,8 +231,7 @@ unsafe fn put(base: usize, least: f32) -> Result<(), String> {
         }
         larp_loader::patch(base + ARRANGES.0, &ARRANGES.1, &go(arrange as *const () as usize)).map_err(said)?;
         larp_loader::call_stub(base + LAYS_OUT.0, &LAYS_OUT.1, &frame_stub()).map_err(said)?;
-        larp_loader::call_stub(base + MADE.0, &MADE.1, &zone_stub(&MADE.1, ZONE.as_ptr() as usize)).map_err(said)?;
-        larp_loader::call_stub(base + CHANGED.0, &CHANGED.1, &zone_stub(&CHANGED.1, ZONE.as_ptr() as usize)).map_err(said)?;
+        listen(base)?;
         if least < FRAME_LEAST {
             let refuses = base + REFUSES.0;
             let ours = larp_loader::near_data(refuses, 4).map_err(said)?;
@@ -219,6 +256,7 @@ mod tests {
         assert_eq!(part(5120, 1440), Some(0.5));
         assert_eq!(part(3440, 1440), Some(2560.0 / 3440.0));
         assert_eq!(part(3840, 1080), Some(0.5));
+        assert_eq!(part(3840, 1200), Some(5.0 / 9.0), "32:10");
         assert_eq!(part(2560, 1440), None);
         assert_eq!(part(2560, 1600), None, "16:10");
     }

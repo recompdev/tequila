@@ -30,8 +30,8 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const LIMITS: Limits = Limits {
-    files: 4000,
-    bytes: 2 * 1024 * 1024 * 1024,
+    files: 20_000,
+    bytes: 16 * 1024 * 1024 * 1024,
 };
 
 pub(crate) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
@@ -53,6 +53,15 @@ const DOCUMENT_NAMES: &[&str] = &[
     "change-log",
     "change_log",
     "credits",
+];
+/// Lists of checksums that releases ship to verify a download. Exact names:
+/// they are never part of a mod, and two mods' lists would collide.
+const CHECKSUM_LISTS: &[&str] = &[
+    "sha1sums",
+    "sha256sums",
+    "sha512sums",
+    "md5sums",
+    "checksums",
 ];
 
 /// What an install did, or with `conflicts`, what it would replace.
@@ -587,6 +596,112 @@ pub(crate) fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// A junction needs no administrator rights, unlike a symlink.
+#[cfg(all(test, windows))]
+pub(crate) fn junction(link: &Path, target: &Path) {
+    fs::create_dir_all(target).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "no junction at {}", link.display());
+}
+
+/// Whether `root/name` is a `mods`, `plugins` or `scripts` folder that the
+/// player keeps elsewhere and linked in, such as to share it with another
+/// launcher. Such a link may be followed; one into the game folder may not.
+pub(crate) fn linked_content_folder(root: &Path, name: &str) -> Result<bool> {
+    let folder = root.join(name);
+    if !["mods", "plugins", "scripts"]
+        .iter()
+        .any(|content| same(content, name))
+        || !folder
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Ok(false);
+    }
+    let real = fs::canonicalize(&folder)
+        .with_context(|| format!("{} is a link that leads nowhere", folder.display()))?;
+    ensure!(
+        real.is_dir() && larp_modman::game_folder_of(&real).is_none(),
+        "{} must lead to a folder outside the game folder",
+        folder.display()
+    );
+    Ok(true)
+}
+
+/// `target` from the installation folder, through a linked content folder.
+pub(crate) fn installed_target(root: &Path, rel: &str) -> Result<PathBuf> {
+    if let Some((folder, rest)) = rel.split_once('/')
+        && linked_content_folder(root, folder)?
+    {
+        return target(&root.join(folder), rest);
+    }
+    target(root, rel)
+}
+
+/// VISE loads its plugins from `plugins\`, so as on the Mods page an `.asi` it would load that
+/// lies in `mods\` itself goes there, with the settings named after it.
+pub(crate) fn send_to_plugins(items: &mut [Item]) -> Result<()> {
+    move_to_plugins(items, |_, file| Ok(super::pe::vise_plugin(file)?))
+}
+
+/// An `.asi` follows the copy that `plugins\` has, or had from this mod (`owned`; it may be
+/// switched off now), so that there is only ever one. With VISE installed, ViceHook plugins go
+/// there too; without it ViceHook reads them from `mods\`.
+pub(crate) fn follow_plugins(root: &Path, items: &[Item], owned: &[&str]) -> Result<Vec<Item>> {
+    let mut items = items.to_vec();
+    let vise = [root.to_owned(), root.join("native")]
+        .iter()
+        .any(|dir| dir.join("vise_core.dll").is_file());
+    move_to_plugins(&mut items, |name, file| {
+        let there = format!("plugins/{name}");
+        if root.join("plugins").join(name).is_file() || owned.iter().any(|path| same(path, &there)) {
+            return Ok(true);
+        }
+        Ok(vise
+            && super::pe::inspect(file)?
+                .is_ok_and(|needs| needs.iter().any(|dll| same(dll, "vicehook.dll"))))
+    })?;
+    let mut seen = HashSet::new();
+    for item in &items {
+        ensure!(seen.insert(item.rel.to_lowercase()), "The mod holds {} twice", item.rel);
+    }
+    Ok(items)
+}
+
+fn move_to_plugins(
+    items: &mut [Item],
+    is_plugin: impl Fn(&str, &Path) -> Result<bool>,
+) -> Result<()> {
+    let loose = |rel: &str| {
+        let name = rel.strip_prefix("mods/")?;
+        (!name.contains('/')).then(|| name.to_owned())
+    };
+    let stem = |name: &str| name.rsplit_once('.').map(|(stem, _)| stem.to_lowercase());
+    let mut plugins = HashSet::new();
+    for item in items.iter() {
+        if let Some(name) = loose(&item.rel)
+            && has_extension(&name, &["asi"])
+            && is_plugin(&name, &item.from).with_context(|| format!("{name} could not be read"))?
+        {
+            plugins.extend(stem(&name));
+        }
+    }
+    for item in items {
+        if let Some(name) = loose(&item.rel)
+            && has_extension(&name, &["asi", "ini", "json", "toml"])
+            && stem(&name).is_some_and(|stem| plugins.contains(&stem))
+        {
+            item.rel = format!("plugins/{name}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
     let parent = target.parent().context("No folder to copy into")?;
     let missing: Vec<PathBuf> = parent
@@ -740,9 +855,11 @@ pub(crate) fn is_reserved(name: &str) -> bool {
 
 pub(crate) fn is_document(file: &str) -> bool {
     let stem = stem(file).to_ascii_lowercase();
+    let text = !file.contains('.') || has_extension(file, &["txt"]);
     has_extension(file, DOCUMENTS)
-        || (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
-            && (!file.contains('.') || has_extension(file, &["txt"])))
+        || (text
+            && (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
+                || CHECKSUM_LISTS.contains(&stem.as_str())))
 }
 
 /// Files that Windows and macOS leave in folders and archives.

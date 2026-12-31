@@ -142,6 +142,9 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// `LARP_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
+/// Depth of field is one of them, and can also be had in cutscenes alone.
+const DEPTH_OF_FIELD: &[(&str, &str)] = &[("0", "menu.choice.off"), ("cutscenes", "look.start.depth_of_field.cutscenes"), ("1", "menu.choice.on")];
+
 /// The row of the outputs, of which [`values`] says how many there are.
 const OUTPUTS: &str = "audio_device";
 /// The one Windows names, then the outputs by their places (`crate::settings::sound`).
@@ -401,6 +404,7 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DLSS_PRESET"),
     },
     Start { key: "hdr", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "HDR10"), ("2", "RenoDX HDR")], first: Some("LARP_HDR") },
+    Start { key: "dolby_vision", store: Store::Menu, values: &[("off", "menu.choice.off"), ("auto", "menu.choice.auto"), ("on", "menu.choice.on")], first: Some("LARP_DOLBY_VISION") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
     // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
@@ -694,7 +698,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "screen_gradient", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_SCREEN_GRADIENT") },
     Start { key: "screen_overlay", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_SCREEN_OVERLAY") },
     Start { key: "lens_flare", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_LENS_FLARE") },
-    Start { key: "depth_of_field", store: Store::Menu, values: EFFECT, first: Some("LARP_NO_DOF") },
+    Start { key: "depth_of_field", store: Store::Menu, values: DEPTH_OF_FIELD, first: Some("LARP_NO_DOF") },
     // Shown by default, unlike the rows above: off (`LARP_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },

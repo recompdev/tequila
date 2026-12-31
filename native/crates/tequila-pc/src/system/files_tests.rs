@@ -353,3 +353,32 @@ fn independent_reads_reuse_synchronous_handles_and_keep_their_offsets() {
     assert_eq!(file.free[0].lock().unwrap().len(), 1);
     assert!(file.free[1].lock().unwrap().is_empty());
 }
+
+/// Both ways of reading a file give what a mod lays over it, and what is kept of those bytes is told apart from the stock ones.
+#[test]
+fn a_patched_file_is_read_patched() {
+    let folder = Folder::new("overlay");
+    let stock = bytes(20_000, 7);
+    let path = folder.0.join("levels.rpf");
+    std::fs::write(&path, &stock).unwrap();
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let plain = File::open(&wide, "g:\\levels.rpf").unwrap();
+    let mut file = File::open(&wide, "g:\\levels.rpf").unwrap();
+    let range = |offset: u64, n: usize| larp_modman::lcp1::Range { file: "levels.rpf".into(), offset, old: [0; 32], new: [1; 32], bytes: vec![0xAB; n].into() };
+    file.overlay = Some(vec![range(4090, 10), range(9000, 3)].into());
+    let mut patched = stock.clone();
+    patched[4090..4100].fill(0xAB);
+    patched[9000..9003].fill(0xAB);
+    for (at, n) in [(0, 20_000), (4095, 2), (4000, 100), (4096, 5000), (10_000, 100)] {
+        let mut out = vec![0; n];
+        file.read(at, &mut out).unwrap();
+        assert_eq!(out, patched[at as usize..][..n], "{at} {n}");
+        assert_eq!(*file.from_drive(at, n).unwrap(), patched[at as usize..][..n], "drive {at} {n}");
+        plain.read(at, &mut out).unwrap();
+        assert_eq!(out, stock[at as usize..][..n]);
+    }
+    let key = |file: &File, at| crate::system::store::Key::new(file, at, 16, 32, 1);
+    assert!(key(&file, 4096) != key(&plain, 4096));
+    assert!(key(&file, 0) == key(&plain, 0));
+    assert_eq!(std::fs::read(&path).unwrap(), stock);
+}

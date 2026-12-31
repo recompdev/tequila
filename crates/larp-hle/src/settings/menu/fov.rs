@@ -1,5 +1,5 @@
-//! The HDR & FX page's first-person slider. Preview changes through the
-//! camera's live value, saving only on confirmation or mouse release.
+//! The Camera & World page's sliders for the two angles, first person and
+//! third person. Preview changes through the camera's live value, saving only on confirmation or mouse release.
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -11,6 +11,11 @@ use super::{
 };
 use super::{change, mnk, overlay, pick, span};
 use crate::settings::{Opt, RUN_OUTPUT, ours};
+use larp_game::settings::Target;
+
+pub(super) fn is(target: Target) -> bool {
+    matches!(target, Target::FirstPersonFov | Target::ThirdPersonFov)
+}
 
 const START: u16 = VALUE_AT;
 const END: u16 = WHEN_AT - 3;
@@ -64,6 +69,10 @@ impl Slider {
             held: true,
             dragging: false,
         }
+    }
+
+    pub(super) fn is_of(&self, option: usize) -> bool {
+        self.option == option
     }
 }
 
@@ -189,9 +198,9 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::menu::{HDR_FX_PAGE, Menu, act_on, close, show};
+    use crate::settings::menu::{CAMERA_WORLD_PAGE, Menu, act_on, close, show};
     use crate::settings::{file, first_person_fov, parse};
-    use larp_game::settings::{SETTINGS, Target};
+    use larp_game::settings::SETTINGS;
 
     #[test]
     fn fov_previews_cancel_save_and_reset_without_changing_camera_mode() {
@@ -215,7 +224,7 @@ mod tests {
             }],
             menu: Menu {
                 open: true,
-                page: HDR_FX_PAGE,
+                page: CAMERA_WORLD_PAGE,
                 ..Menu::default()
             },
             manager: None,

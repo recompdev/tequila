@@ -11,9 +11,9 @@
 //   (559d9f0184e15fe3.compute.views); the title memory by address (t254, u253) that only they
 //   read is not bound;
 // - group-shared bytes 2036-2051, which only the walk wrote, are set at the start.
-// And two group barriers (single-wave LDS sync, the native fix of larp-more-better v0.6.3,
+// And a group barrier (single-wave LDS sync, the native fix of larp-more-better v0.6.3,
 // GPL-3.0-or-later: a compute group of one wave waits at the merge point after group-shared
-// writes, so that later reads see them), both marked where they are. The group is one wave, and
+// writes, so that later reads see them), marked where it is. The group is one wave, and
 // the console's wave runs both arms of every branch before the code after their join, so there
 // a lane's group-shared read sees every lane's write made before it. A host wave need not: on
 // NVIDIA the lanes of a warp may leave a branch's join one by one, and a lane's group-shared
@@ -22,6 +22,9 @@
 // wrote it, and the fill read the neighbours' f16 depths (bytes 2052-2179, each lane's own
 // written in the trace's arm) before their lanes wrote them: whole 8 x 8 tiles took the other
 // path, as blocks in the shadow mask.
+// And two fixes of Fidelity's (808squigg, GPL-3.0-or-later): every lane writes its pair of depths in one store before
+// that barrier, an untraced one as +infinity, and the byte of a filled pixel goes to that pixel, where
+// the console's index is its traced partner's.
 // Keep the translated lane classification and LDS layout. Contiguous camera, tile and light fields
 // use vector loads, and the ray-region gate tests the whole host wave.
 
@@ -1420,6 +1423,8 @@ void comp_main()
     uint _5110;
     uint _5111;
     uint _5112;
+    // Change: a pixel that is not traced is at the tile border's distance, +infinity as an f16.
+    uint tracedDepth = 0x7C00u;
     if (_1351 || _1352)
     {
         _5109 = _1357;
@@ -1863,18 +1868,17 @@ void comp_main()
         uint _5069 = (_5059 == 0u) ? 0u : ((_5046 & 8388607u) | 8388608u);
         uint _5070 = _5069 >> _5063;
         uint _5071 = _5063 - 1u;
-        uint _5097 = ((_94 + (_241 << 3u)) << 1u) + 2052u;
-        uint _5099 = _5097 >> 2u;
-        uint _5102 = (_5097 & 3u) << 3u;
-        uint _5107;
-        InterlockedAnd(_67[_5099], ~(65535u << _5102), _5107);
-        uint _5108;
-        InterlockedOr(_67[_5099], (((_5032 & 4294901760u) | (((_5046 > 2139095040u) ? (((_5046 >> 13u) & 1023u) | 32256u) : ((_5046 < 947912704u) ? (_5070 + (((_5069 >> _5071) & 1u) & (uint((_5069 & ((1u << _5071) - 1u)) != 0u) | (_5070 & 1u)))) : ((_5046 == 2139095040u) ? 31744u : ((_5053 >= 31744u) ? 31744u : _5053)))) | ((_5043 >> 16u) & 32768u))) & 65535u) << _5102, _5108);
+        tracedDepth = (((_5032 & 4294901760u) | (((_5046 > 2139095040u) ? (((_5046 >> 13u) & 1023u) | 32256u) : ((_5046 < 947912704u) ? (_5070 + (((_5069 >> _5071) & 1u) & (uint((_5069 & ((1u << _5071) - 1u)) != 0u) | (_5070 & 1u)))) : ((_5046 == 2139095040u) ? 31744u : ((_5053 >= 31744u) ? 31744u : _5053)))) | ((_5043 >> 16u) & 32768u))) & 65535u);
         _5109 = _1382;
         _5110 = _5033;
         _5111 = _5034;
         _5112 = asuint(clamp(_1423, 0.0f, 1.0f));
     }
+    // Change: a dword holds two rows of one column, of which the checkerboard traces one, so one lane
+    // owns it. It writes both halves here, before the barrier below: its own depth, and 0 for its
+    // partner, as the console clears it in the fill.
+    uint _5097 = ((_94 + (_241 << 3u)) << 1u) + 2052u;
+    _67[_5097 >> 2u] = tracedDepth << ((_5097 & 3u) << 3u);
     float _5114 = _426 - _612;
     float _5115 = _420 - _614;
     uint _5120 = (((_120 + 5696u) >> 5u) << 2u);
@@ -2164,18 +2168,6 @@ void comp_main()
         uint _5827 = uint((uint64_t(_5803) * uint64_t(_5735)) >> 32ull);
         uint _5828 = 1u + _5801;
         uint _5841 = (_94 + _5820) << 1u;
-        uint _5845 = _5841 + 2052u;
-        uint _5846 = _5845 >> 2u;
-        uint _5849 = (_5845 & 3u) << 3u;
-        uint _5853;
-        InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
-        uint _5854;
-        InterlockedOr(_67[_5846], 0u << _5849, _5854);
-        // Change: each lane clears its partner pixel's depth (the other checkerboard half), and
-        // the reads below take the clears of the lanes of the next and previous rows: every lane's
-        // clear before any lane reads. (_5692 is _67[0] read after the barrier above, the same
-        // in every lane, so every lane of the group reaches this barrier.)
-        GroupMemoryBarrierWithGroupSync();
         uint _5856 = _5841 + 2050u;
         uint _5867 = ((((7u < _5802) ? 7u : _5802) | _5820) << 1u) + 2052u;
         uint _5875 = _5841 + 2036u;
@@ -2239,7 +2231,8 @@ void comp_main()
             }
             else
             {
-                heap_rwtex2d(min(_47.Load(_5710), 999999u))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5997, 0.5f))).xxxx;
+                // Change: this atlas has a byte per pixel, and the filled one is the other column of its pair.
+                heap_rwtex2d(min(_47.Load(_5710), 999999u))[uint2(_5952 ^ 1u, _5935)] = asfloat(uint(mad(255.0f, _5997, 0.5f))).xxxx;
                 _6138 = (255u < _67[0u]) ? 4294967295u : 0u;
             }
             if (4294967295u == _6138)

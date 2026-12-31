@@ -387,6 +387,7 @@
   background:
     var(--note) padding-box,
     var(--fill-rows) padding-box,
+    radial-gradient(440px circle at var(--lx) var(--ly), var(--sheet-glow), transparent 72%) border-box,
     linear-gradient(var(--sheet-edge), var(--sheet-edge)) border-box;
   box-shadow: inset 3px 0 0 var(--accent), var(--sheet-rim);
   -webkit-backdrop-filter: var(--blur);
@@ -411,6 +412,7 @@
   border-radius: var(--rad-l);
   background:
     var(--body) padding-box,
+    radial-gradient(440px circle at var(--lx) var(--ly), var(--sheet-glow), transparent 72%) border-box,
     linear-gradient(var(--sheet-edge), var(--sheet-edge)) border-box;
   box-shadow: var(--sheet-rim);
   -webkit-backdrop-filter: var(--blur);
@@ -633,21 +635,12 @@
 
 /* Play page Mod Manager strip — matches Quick Settings Liquid Glass sheet */
 .v-play-strip {
-  --body: var(--fill-rows);
   width: 100%;
   display: flex;
   align-items: center;
   gap: 10px 16px;
   flex-wrap: wrap;
-  padding: 13px 20px;
-  border: 1px solid transparent;
-  border-radius: var(--rad-l);
-  background:
-    var(--body) padding-box,
-    linear-gradient(var(--sheet-edge), var(--sheet-edge)) border-box;
-  box-shadow: var(--sheet-rim);
-  -webkit-backdrop-filter: var(--blur);
-  backdrop-filter: var(--blur);
+  padding: 14px 20px;
   color: var(--fg);
   font: 500 13.5px/1.4 var(--font-sans);
   text-align: left;
@@ -662,6 +655,7 @@
 }
 
 .v-play-strip > span:first-child svg {
+  flex: none;
   width: 16px;
   height: 16px;
   color: var(--accent-ink);
@@ -681,39 +675,47 @@
   background: var(--track);
   box-shadow: inset 0 0 0 1px var(--line);
   color: var(--text-2);
-  font: 550 12.5px/1.35 var(--font-sans);
+  font: 600 12px/1.35 var(--font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
-.v-play-strip > span:last-child {
+.v-play-strip #play-mod-state:empty {
+  display: none;
+}
+
+.v-play-strip-action {
   margin-left: auto;
   gap: 6px;
-  color: var(--accent-ink);
+  color: var(--text-2);
   font: 650 13px/1.3 var(--font-sans);
   transition: color var(--t-fast);
 }
 
-.v-play-strip > span:last-child svg {
+.v-play-strip-action svg {
   width: 14px;
   height: 14px;
-  transform: rotate(-90deg);
   transition: transform var(--t-fast) var(--ease-out);
 }
 
 .v-play-strip:hover,
 .v-play-strip:focus-visible {
   background:
+    var(--crest) 0 0 / 100% 1.5px no-repeat border-box,
     linear-gradient(var(--row-hi), var(--row-hi)) padding-box,
     var(--body) padding-box,
+    radial-gradient(440px circle at var(--lx) var(--ly), var(--sheet-glow), transparent 72%) border-box,
     linear-gradient(color-mix(in srgb, var(--accent) 44%, var(--sheet-edge)), color-mix(in srgb, var(--accent) 44%, var(--sheet-edge))) border-box;
   box-shadow: var(--sheet-rim), 0 8px 24px -14px color-mix(in srgb, var(--accent) 36%, transparent);
 }
 
-.v-play-strip:hover > span:last-child {
-  color: var(--fg);
+.v-play-strip:hover .v-play-strip-action,
+.v-play-strip:focus-visible .v-play-strip-action {
+  color: var(--accent-ink);
 }
 
-.v-play-strip:hover > span:last-child svg {
-  transform: translateX(2px) rotate(-90deg);
+.v-play-strip:hover .v-play-strip-action svg,
+.v-play-strip:focus-visible .v-play-strip-action svg {
+  transform: translateX(2px);
 }
 
 @media (max-width: 1080px) {
@@ -756,7 +758,142 @@
   .v-line,
   .v-nav button::after,
   .v-play-strip,
-  .v-play-strip > span:last-child svg {
+  .v-play-strip-action svg {
     transition: none;
   }
+}
+
+/* Review before an install */
+.v-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid transparent;
+  border-radius: var(--rad-l);
+  background:
+    var(--fill-rows) padding-box,
+    radial-gradient(440px circle at var(--lx) var(--ly), var(--sheet-glow), transparent 72%) border-box,
+    linear-gradient(var(--sheet-edge), var(--sheet-edge)) border-box;
+  box-shadow: var(--sheet-rim);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+}
+
+.v-preview :is(h3, h4, p) {
+  margin: 0;
+}
+
+.v-preview-package {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.v-files {
+  max-height: 220px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.v-files li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+
+.v-preview-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Compatibility warnings under the row they belong to */
+.v-warnings {
+  grid-column: 1 / -1;
+  flex-basis: 100%;
+}
+
+.v-warnings summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.v-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.v-warning p {
+  margin: 0;
+}
+
+/* Settings of a package, under its row */
+.v-ini {
+  grid-column: 1 / -1;
+  flex-basis: 100%;
+  max-height: 420px;
+  margin-top: 6px;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--rad-m);
+  background: color-mix(in srgb, var(--track) 72%, transparent);
+}
+.v-ini-file { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.v-ini-file:first-child { padding-top: 0; }
+.v-ini-file + .v-ini-file { margin-top: 10px; border-top: 1px solid var(--line); }
+.v-ini-file > code { color: var(--fg); font: 600 12.5px/1.4 var(--font-mono); }
+.v-ini-file h4 {
+  margin: 6px 0 0;
+  color: color-mix(in srgb, var(--fg) 72%, transparent);
+  font: 800 10.5px/1.45 var(--font-display);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.v-ini-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.v-ini-row span:first-child { color: var(--text-2); overflow-wrap: anywhere; }
+.v-ini-row input[type="text"] { width: min(280px, 55%); }
+
+/* The line for players who read Chinese (community.js). */
+.mods-community {
+  margin: 12px 0 0;
+  color: var(--fg-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.mods-community-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.mods-community-link:hover,
+.mods-community-link:focus-visible {
+  color: var(--accent);
+}
+
+.mods-community small {
+  margin-left: 8px;
+  opacity: 0.75;
 }

@@ -4,11 +4,13 @@
 //! - it has changed the code while it loaded: [`Before`] compares the program with what it was;
 //! - it will look for it later, from a thread of its own: then its file holds an address of that code, or the bytes it knows it by ([`touches`]).
 //!
+//! VISE loads its plugins later, but where they lie is known, so they and its own files are looked through too ([`Before::vise`]).
+//!
 //! Where neither can be told (a file that cannot be read or that unpacks itself, a host that loads further plugins, a client of ViceHook's that loads only
 //! once ours are in) the answer is yes, as it was for every mod before. It is a heuristic: a mod that makes up an address as it runs is not seen.
 //! `LARP_MODS_KEEP_JOB_HOOKS=0` is for that one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where the game's program wants to be mapped; mods made from a disassembly have such addresses.
 const IMAGE_BASE: u64 = 0x1_4000_0000;
@@ -82,6 +84,24 @@ impl Before {
         first_changed(&self.code, &read(self.base))
     }
 
+    /// Why ours have to go for VISE, whose files lie in `dirs`, and for what it loads; empty: they need not.
+    pub(super) fn vise(&self, dirs: &[PathBuf]) -> Vec<String> {
+        if !dirs.iter().any(|dir| dir.join("vise_core.dll").is_file()) {
+            return vec!["VISE loads plugins of its own, and its files were not found".into()];
+        }
+        let mut why = Vec::new();
+        let mut files = Vec::new();
+        for dir in dirs {
+            if !plugins_are_beside(&dir.join("vise.ini")) {
+                why.push("VISE loads plugins from another folder".into());
+            }
+            files.extend(libraries(dir, 0, &mut why).into_iter().filter(|path| vises_own(path)));
+            files.extend(libraries(&dir.join("plugins"), PLUGIN_FOLDERS, &mut why));
+        }
+        why.extend(files.iter().filter_map(|path| self.look(path)));
+        why
+    }
+
     /// Why ours have to go for the mod at `path`; `None`: it has nothing to do with them.
     pub(super) fn clash(&self, path: &Path) -> Option<String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -94,6 +114,12 @@ impl Before {
         if name.eq_ignore_ascii_case("sixm_host.dll") && path.with_file_name("sixm-mods").exists() {
             return Some(format!("{name} loads what is in sixm-mods"));
         }
+        self.look(path)
+    }
+
+    /// As [`Self::clash`], by what is in the file alone.
+    fn look(&self, path: &Path) -> Option<String> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let file = match std::fs::metadata(path) {
             Ok(data) if data.len() > TOO_LARGE => return Some(format!("{name} is too large to look through")),
             Ok(_) => std::fs::read(path),
@@ -104,6 +130,68 @@ impl Before {
             Err(why) => Some(format!("{name} could not be read ({why})")),
         }
     }
+}
+
+/// The DLL that Windows loads for the game and that starts VISE.
+pub(super) const VISE_PROXY: &str = "xinput1_4.dll";
+/// A plugin may bring libraries along, in folders of its own: so deep they are looked for.
+const PLUGIN_FOLDERS: usize = 8;
+
+/// Whether every [`VISE_PROXY`] in `dirs` is VISE's, and there is one.
+pub(super) fn vise_starts_from(dirs: &[PathBuf]) -> bool {
+    let mut proxies = dirs.iter().map(|dir| dir.join(VISE_PROXY)).filter(|path| path.is_file()).peekable();
+    proxies.peek().is_some()
+        && proxies.all(|path| {
+            std::fs::metadata(&path).is_ok_and(|data| data.len() <= TOO_LARGE)
+                && std::fs::read(&path).is_ok_and(|file| memchr::memmem::find(&file, b"vise_core_bootstrap\0").is_some())
+        })
+}
+
+/// Whether `path` is a library that comes with VISE and lies beside its core.
+fn vises_own(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    ["vise_core.dll", "vicehook.dll", VISE_PROXY].contains(&name.as_str()) || (name.starts_with("vise_") && name.ends_with("_hook.dll"))
+}
+
+/// Whether VISE with these settings loads its plugins from `plugins` beside it, as it does without any.
+fn plugins_are_beside(settings: &Path) -> bool {
+    let text = match std::fs::read(settings) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(why) => return why.kind() == std::io::ErrorKind::NotFound,
+    };
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("plugins_dir"))
+        .all(|(_, dir)| dir.trim().trim_matches(['"', '\'']).trim_end_matches(['/', '\\']).eq_ignore_ascii_case("plugins"))
+}
+
+/// The DLLs and ASIs in `dir` and so many `folders` deep in it, but for disabled ones. What cannot be listed is added to `why`.
+fn libraries(dir: &Path, folders: usize, why: &mut Vec<String>) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(dir).and_then(Iterator::collect::<Result<Vec<_>, _>>) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                why.push(format!("{} could not be listed ({error})", dir.display()));
+            }
+            return Vec::new();
+        }
+    };
+    let mut found = Vec::new();
+    for path in entries.into_iter().map(|entry| entry.path()) {
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".disabled")) {
+                continue;
+            }
+            if folders > 1 {
+                found.extend(libraries(&path, folders - 1, why));
+            } else if folders == 1 {
+                why.push(format!("{} is too deep to look through", path.display()));
+            }
+        } else if super::has_ext(&path, "dll") || super::has_ext(&path, "asi") {
+            found.push(path);
+        }
+    }
+    found
 }
 
 fn read(base: usize) -> Vec<Vec<u8>> {
@@ -286,6 +374,73 @@ mod tests {
         assert!(scans.unwrap().contains("mods folder"));
         assert_eq!([renamed, pad, controls, alone], [None, None, None, None]);
         assert!(with_mods.unwrap().contains("sixm-mods"));
+    }
+
+    /// What is said of a VISE with these files; its core is there too.
+    fn vise_with(test: &str, files: &[(&str, &[u8])]) -> Vec<String> {
+        let folder = std::env::temp_dir().join(format!("tequila-job-vise-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let core = dll(CODE, 0x200, b"core");
+        for (name, bytes) in [("vise_core.dll", &core[..])].iter().chain(files) {
+            let path = folder.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let why = Before { base: 0, code: code() }.vise(std::slice::from_ref(&folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+        why
+    }
+
+    fn harmless() -> Vec<u8> {
+        dll(CODE, 0x200, b"menu")
+    }
+
+    fn jobs() -> Vec<u8> {
+        dll(CODE, 0x200, &0x4DA_4240u32.to_le_bytes())
+    }
+
+    #[test]
+    fn vise_with_harmless_plugins_is_no_clash() {
+        let plain = harmless();
+        let why = vise_with("plain", &[("ViceHook.dll", &plain), ("xinput1_4.dll", &plain), ("plugins/vise-menu.asi", &plain), ("vise.ini", b"[vise]\nplugins_dir = plugins\n")]);
+        assert_eq!(why, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_plugin_of_vise_that_knows_the_jobs_is_a_clash() {
+        let why = vise_with("plugin", &[("plugins/Jobs.ASI", &jobs())]);
+        assert!(why.len() == 1 && why[0].starts_with("Jobs.ASI knows"), "{why:?}");
+    }
+
+    #[test]
+    fn a_library_a_plugin_of_vise_brings_along_is_looked_through() {
+        let why = vise_with("deep", &[("plugins/modmee.asi", &harmless()), ("plugins/modmee_core/core.dll", &jobs())]);
+        assert!(why.len() == 1 && why[0].starts_with("core.dll knows"), "{why:?}");
+    }
+
+    #[test]
+    fn vises_own_libraries_are_looked_through() {
+        for name in ["ViceHook.dll", "vise_kelvaroq_hook.dll"] {
+            let why = vise_with("own", &[(name, &jobs())]);
+            assert!(why.len() == 1 && why[0].starts_with(&format!("{name} knows")), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn a_disabled_plugin_of_vise_is_no_clash() {
+        assert_eq!(vise_with("disabled", &[("plugins/.disabled/jobs.asi", &jobs())]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn vise_with_plugins_elsewhere_is_a_clash() {
+        let why = vise_with("elsewhere", &[("vise.ini", b"[vise]\r\nPlugins_Dir = 'D:/other'\r\n")]);
+        assert!(why.len() == 1 && why[0].contains("another folder"), "{why:?}");
+    }
+
+    #[test]
+    fn vise_whose_files_are_not_found_is_a_clash() {
+        let why = Before { base: 0, code: code() }.vise(&[]);
+        assert!(why.len() == 1 && why[0].contains("not found"), "{why:?}");
     }
 
     #[test]

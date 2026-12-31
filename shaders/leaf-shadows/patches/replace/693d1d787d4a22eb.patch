@@ -1,0 +1,25 @@
+--- a/shaders/replace/693d1d787d4a22eb.compute.hlsl
++++ b/shaders/replace/693d1d787d4a22eb.compute.hlsl
+@@ -197,4 +197,4 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
+     {
+-        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace());
+-        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _68);
++        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT());
++        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _67);
+     }
+@@ -219,2 +219,3 @@ void comp_main()
+ {
++    sun_leaf_tables = asuint(_62_m0[1u].x);
+     uint4 _92 = asuint(_62_m0[1u]);
+@@ -778,2 +779,3 @@ void comp_main()
+                         float _1892 = asfloat(_1873);
++                        sun_leaf_width(_1892);
+                         float _1893 = (-0.0f) - _1892;
+@@ -7855,2 +7857,3 @@ if (rq.Proceed())
+                         float _33267 = asfloat(_33251);
++                        sun_leaf_width(_33267);
+                         float _33268 = (-0.0f) - _33267;
+@@ -14734,2 +14737,3 @@ if (rq.Proceed())
+                     float _64394 = asfloat(_64378);
++                    sun_leaf_width(_64394);
+                     float _64395 = (-0.0f) - _64394;

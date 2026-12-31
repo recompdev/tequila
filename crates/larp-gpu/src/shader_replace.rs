@@ -450,9 +450,17 @@ impl File {
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
 
-// The same shadow for tiles with coloured casters, as long a program. The drivers
-// above have not compiled it yet, so its translation runs on those hosts.
-const SHADOW_ALPHA: ReplacementKey = (ReplacementHash(0xab54_55fc_6abb_804f), "compute");
+// The other three that draw the edge of the sun's shadow by tiles, as long
+// programs. Their translations run on the hosts above. The drivers' compiler
+// does not get through 922e1d0ee1e19a85 and be6ce5d849d51127: it was still at
+// both after 17 minutes, until the memory was gone, so the shaders were never
+// prepared (RTX 5060 Laptop with 616.92, RTX 5070 Ti with 616.56).
+// ab5455fc6abb804f, for tiles with coloured casters, is held back with them.
+const SHADOW_TRANSLATED: [ReplacementHash; 3] = [
+    ReplacementHash(0xab54_55fc_6abb_804f),
+    ReplacementHash(0x922e_1d0e_e1e1_9a85),
+    ReplacementHash(0xbe6c_e5d8_49d5_1127),
+];
 
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
@@ -892,7 +900,7 @@ impl Replacements {
         ) {
             return None;
         }
-        if key == SHADOW_ALPHA && use_od {
+        if use_od && key.1 == "compute" && SHADOW_TRANSLATED.contains(&key.0) {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -1270,8 +1278,40 @@ fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Re
     // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
     // runs and no pipeline, root signature or warm-manifest digest changes.
     let mode = crate::raw_shadows::mode();
+    if bundled && crate::leaf_shadows::asked() {
+        let stand = with_leaves(&mut files);
+        tracing::info!("the sun's shadows of leaves are the PS5 Pro's in {stand} programs (LARP_PRO_LEAF_SHADOWS)");
+    }
     let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
     Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+}
+
+/// Puts the programs of [`crate::leaf_shadows`] in the place of the folder's, with all that is declared beside those. One that the folder has not, or
+/// that binds anything else there, is left. How many there are.
+fn with_leaves(files: &mut HashMap<ReplacementKey, File>) -> usize {
+    let mut stand = 0;
+    for (hash, code) in crate::leaf_shadows::LEAVES {
+        let Some(file) = files.get_mut(&(ReplacementHash(hash), "compute")) else { continue };
+        match load_bytes(&file.path, code.to_vec(), true) {
+            Ok((_, new)) if same_bindings(&new.bindings, &file.bindings) => {
+                file.bytes = new.bytes;
+                file.digest_set = false;
+                stand += 1;
+            }
+            Ok(_) => tracing::warn!(file = %file.path.display(), "it binds other things than its version for leaves, and stays"),
+            Err(why) => tracing::warn!("the version of {hash:016x} for leaves: {why}"),
+        }
+    }
+    stand
+}
+
+fn same_bindings(a: &[Binding], b: &[Binding]) -> bool {
+    let list = |of: &[Binding]| {
+        let mut all: Vec<_> = of.iter().map(|b| (b.kind, b.space, b.lower, b.upper, b.resource_kind)).collect();
+        all.sort_unstable();
+        all
+    };
+    list(a) == list(b)
 }
 
 /// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
@@ -2329,6 +2369,34 @@ mod tests {
     use std::sync::OnceLock;
 
     #[test]
+    fn leaves_take_the_place_of_those_that_bind_the_same() {
+        let leaves = crate::leaf_shadows::LEAVES;
+        let read = |hash: u64, code: &[u8]| super::load_bytes(&std::path::PathBuf::from(format!("{hash:016x}.compute.dxil")), code.to_vec(), true).unwrap();
+        // The folder as the build makes it, where it is there: every one stands, and what is declared beside them stays.
+        let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
+        if built.join("1250dc0656b3c091.compute.dxil").is_file() {
+            let mut files = super::read(&built, true).unwrap().files;
+            let before: std::collections::HashMap<_, _> = files.iter().map(|(k, f)| (*k, (f.bytes.clone(), f.views.len(), f.interface.is_some()))).collect();
+            assert_eq!(super::with_leaves(&mut files), leaves.len());
+            for (key, file) in &files {
+                let (bytes, views, interface) = &before[key];
+                let leaf = leaves.iter().find(|l| key.1 == "compute" && l.0 == key.0.0);
+                assert_eq!(file.bytes, leaf.map_or(&bytes[..], |l| l.1));
+                assert_eq!((file.views.len(), file.interface.is_some()), (*views, *interface));
+                assert!(leaf.is_none() || *bytes != file.bytes);
+            }
+        }
+        // Another program under one of the names, which binds other things, stays; and none is added.
+        let (hash, other) = (leaves[0].0, leaves[1].1);
+        let (_, mut file) = read(hash, other);
+        file.bindings.pop();
+        let mut files = std::collections::HashMap::from([((ReplacementHash(hash), "compute"), file)]);
+        assert_eq!(super::with_leaves(&mut files), 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files.values().next().unwrap().bytes, other);
+    }
+
+    #[test]
     fn wave7_compute_is_nvidia_only() {
         use super::{WAVE7_NVIDIA, host_allows};
         assert!(host_allows(WAVE7_NVIDIA, true, 32));
@@ -3119,10 +3187,13 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
-        let mut alpha = folder(1, None);
-        alpha.files.insert(super::SHADOW_ALPHA, file(5));
-        assert_eq!(alpha.active(super::SHADOW_ALPHA, false).unwrap().bytes, [5]);
-        assert!(alpha.active(super::SHADOW_ALPHA, true).is_none());
+        for edge in [0xab54_55fc_6abb_804f, 0x922e_1d0e_e1e1_9a85, 0xbe6c_e5d8_49d5_1127].map(|hash| (ReplacementHash(hash), "compute")) {
+            let mut translated = folder(1, None);
+            translated.files.insert(edge, file(5));
+            assert_eq!(translated.active(edge, false).unwrap().bytes, [5]);
+            assert!(translated.active(edge, true).is_none(), "{:016x}", edge.0.0);
+            assert_eq!(translated.identity(true), folder(1, None).identity(true));
+        }
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);

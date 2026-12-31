@@ -78,10 +78,10 @@ fn the_variable_goes_before_the_setting_and_the_other_only_takes_it_back() {
 }
 
 #[test]
-fn every_program_has_its_form_and_one_two() {
+fn every_program_has_its_form_and_material_stays_usual() {
     let all = forms();
-    assert_eq!(all.len(), 6);
-    assert_eq!(all.iter().filter(|(hash, _)| *hash == MATERIAL).map(|(_, form)| *form).collect::<Vec<_>>(), [REFLECTIONS, TITLES]);
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|&(hash, form)| hash != 0xf0c9_1b4d_2578_f5bf && form == REFLECTIONS));
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn the_card_takes_every_form() {
     while !there() && began.elapsed().as_secs() < 120 {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(there() && programs.second(OPAQUE, TITLES).is_none());
+    assert!(there() && programs.second(OPAQUE, 82).is_none());
 }
 
 #[test]
@@ -352,8 +352,8 @@ fn how_rough_a_surface_may_be_for_raw_rays() {
         let (rough, why) = rough_from(Some(wrong));
         assert!(rough == ROUGH && why.is_some_and(|why| why.contains("LARP_RR_RAW_ROUGH")), "{wrong}");
     }
-    // (What it is for lies below it.)
-    assert!(ROUGH > 0.0 && ROUGH < 1.0);
+    // Opt-in by default so Max Ray Tracing does not leave rough surfaces un-denoised.
+    assert_eq!(ROUGH, 1.0);
 }
 
 #[test]
@@ -366,8 +366,8 @@ fn how_many_alike_a_pixel_needs_for_raw_rays() {
         let (alike, why) = alike_from(Some(wrong));
         assert!(alike == ALIKE && why.is_some_and(|why| why.contains("LARP_RR_RAW_ALIKE")), "{wrong}");
     }
-    // (The edge of a wall keeps its raw rays.)
-    assert!(ALIKE > 0 && ALIKE < 45);
+    // Opt-in by default so thin/rough surfaces are not left un-denoised.
+    assert_eq!(ALIKE, 0);
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn rough_surfaces_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (rough, right_kept) in [(ROUGH, true), (0.9, false), (1.0, false)] {
+    for (rough, right_kept) in [(0.35, true), (0.9, false), (1.0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
@@ -433,7 +433,7 @@ fn small_things_keep_the_engines_own() {
     }
     let frame = buffer(&gpu, &frame);
     let rays = all_of(&gpu, size, WORDS, &RAY.to_le_bytes());
-    for (alike, thin_kept) in [(ALIKE, true), (0, false)] {
+    for (alike, thin_kept) in [(20, true), (0, false)] {
         let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
         let what = Energy {
             reads: [(&samples, HDR), (&rays, WORDS), (&surfaces, DXGI_FORMAT_R8G8B8A8_UNORM)],
@@ -463,26 +463,29 @@ fn small_things_keep_the_engines_own() {
 fn a_layer_is_written_where_it_has_samples() {
     let Some(gpu) = Gpu::get() else { return };
     make_passes(&gpu.device).unwrap();
-    let size = [4, 1];
+    let size = [5, 1];
     let texel = |v: [u16; 3]| [v[0], v[1], v[2], 0].map(u16::to_le_bytes).concat();
-    // One, one that is nobody's, one that is no number, and one again.
-    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3]].map(texel);
+    // One, one that is nobody's, one that is no number, one again, and one filled from history.
+    let colours = [[0x3c00; 3], [0x3c00; 3], [0x7e00, 0x3c00, 0x3c00], [0x3c00; 3], [0x3c00; 3]].map(texel);
     let samples = tex(&gpu, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &colours.each_ref().map(|c| &c[..]));
-    let owners = [RAY, NONE, RAY, 0].map(u32::to_le_bytes);
+    let owners = [RAY, NONE, RAY, 0, FILLED].map(u32::to_le_bytes);
     let owners = tex(&gpu, size, WORDS, &owners.each_ref().map(|c| &c[..]));
     let nothing = buffer(&gpu, &[0; 16]);
-    for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
-        let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
-        let counted = groups.map(|g| counts(&gpu, g));
-        let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
-        let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
-        gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing)).unwrap());
-        for t in &outputs {
-            let got = words(&gpu, t, size);
-            if writes {
-                assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3]), (ONE, UNTOUCHED, 0, ONE));
-            } else {
-                assert_eq!(got, [UNTOUCHED; 4]);
+    for water in [false, true] {
+        for (groups, writes) in [(None, true), (Some([1, 1, 1]), true), (Some([1, 0, 1]), false)] {
+            let outputs = [0, 1].map(|_| all_of(&gpu, size, WORDS, &UNTOUCHED.to_le_bytes()));
+            let counted = groups.map(|g| counts(&gpu, g));
+            let [a, b] = [0, 1].map(|i: usize| (&outputs[i], WORDS));
+            let reads = [(&samples, DXGI_FORMAT_R16G16B16A16_FLOAT), (&owners, WORDS)];
+            gpu.run(|list| layer(&gpu.device, list, reads, [a, b], size, counted.as_ref().map(va), va(&nothing), water).unwrap());
+            for t in &outputs {
+                let got = words(&gpu, t, size);
+                if writes {
+                    let filled = if water { UNTOUCHED } else { ONE };
+                    assert_eq!((got[0], got[1], got[2] & 0x7ff_ffff, got[3], got[4]), (ONE, UNTOUCHED, 0, ONE, filled), "water={water}");
+                } else {
+                    assert_eq!(got, [UNTOUCHED; 5]);
+                }
             }
         }
     }

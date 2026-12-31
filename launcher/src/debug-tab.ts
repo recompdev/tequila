@@ -5,6 +5,7 @@
 
 import { invoke } from '@tauri-apps/api/core'
 import { icons, type LaunchOptions } from './controls'
+import { t } from './i18n'
 
 interface Variable {
   name: string
@@ -92,7 +93,7 @@ export function createDebugTab(host: Host) {
     if (!box || !list) return
     const words = query.toLowerCase().replace(/=.*$/, '').trim().split(/\s+/).filter(Boolean)
     const found = list.filter(v => {
-      const hay = `${v.name} ${v.about ?? ''} ${ENGINES[v.in]}`.toLowerCase()
+      const hay = `${v.name} ${v.about ?? ''} ${ENGINES[v.in]} ${t(ENGINES[v.in])}`.toLowerCase()
       return words.every(word => hay.includes(word))
     })
     // What has the words in its name goes first.
@@ -104,15 +105,15 @@ export function createDebugTab(host: Host) {
           <div class="debug-var-info">
             <div class="debug-var-head">
               <code>${v.name}</code>
-              <span class="debug-engine" data-engine="${v.in}">${ENGINES[v.in]}</span>
+              <span class="debug-engine" data-engine="${v.in}">${esc(t(ENGINES[v.in]))}</span>
             </div>
-            <p class="setting-desc">${esc(v.about ?? 'No description in the source.')}</p>
+            <p class="setting-desc">${esc(v.about ?? t('No description in the source.'))}</p>
           </div>
-          <button type="button" class="btn sm" data-action="debug-add" data-debug-name="${v.name}" aria-label="Add ${v.name}">Add</button>
+          <button type="button" class="btn sm" data-action="debug-add" data-debug-name="${v.name}" aria-label="${esc(t('Add {0}', v.name))}">${esc(t('Add'))}</button>
         </div>`,
     )
     const more = found.length - rows.length
-    box.innerHTML = rows.join('') + (more > 0 ? `<p class="debug-more">${more} more: search to find them.</p>` : '') || '<div class="empty-state">No variable matches.</div>'
+    box.innerHTML = rows.join('') + (more > 0 ? `<p class="debug-more">${esc(t('{0} more: search to find them.', more))}</p>` : '') || `<div class="empty-state">${esc(t('No variable matches.'))}</div>`
   }
 
   async function check(): Promise<void> {

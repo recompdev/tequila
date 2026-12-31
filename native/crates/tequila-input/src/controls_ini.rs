@@ -1,12 +1,12 @@
 //! The keys a player set in Darner (`controls.ini`), taken over the first time there is no `bindings.ini` here: each of its lines that says something
-//! this side has too, in its words. Its key for a screenshot has no line here and is asked for as it stands, and what has no line in `bindings.ini` at all
-//! (vibration, how hard keys press the triggers, a pad's own buttons) is kept in Darner's file ([`keep`]).
+//! this side has too, in its words. Its key for a screenshot is asked for as it stands, unless `bindings.ini` has a `Screenshot` line, and what has no line
+//! in `bindings.ini` at all (vibration, how hard keys press the triggers, a pad's own buttons) is kept in Darner's file ([`keep`]).
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use larp_core::text::read as text_of;
 
-use super::mnk::{key, rewrite, with_lines};
+use super::mnk::{self, key, rewrite, with_lines};
 
 /// The first of these that is there: the file named, the one beside Darner (whose folder has the game's program in one of its own), the one with
 /// the settings.
@@ -32,13 +32,20 @@ pub(crate) fn all() -> HashMap<String, String> {
     file().map_or_else(HashMap::new, |(_, text)| lines(&text))
 }
 
-/// One line of Darner's file, by its name in small letters.
+/// One line of Darner's file, by its name in small letters. For `screenshot`, the line of `bindings.ini` comes first.
 pub fn kept(name: &str) -> Option<String> {
-    all().remove(name)
+    let own = (name == "screenshot").then(|| screenshot_line(&mnk::bindings_text())).flatten();
+    own.filter(|value| keys(value).is_some()).or_else(|| all().remove(name))
 }
 
-/// Puts these lines into Darner's file, where they are now or at its end; every other line stays as it is.
+/// Puts these lines into Darner's file, where they are now or at its end; every other line stays as it is. (A screenshot key goes into `bindings.ini`
+/// instead if that has a line for it, which would count before Darner's.)
 pub fn keep(these: &[(&str, &str)]) -> Result<PathBuf, String> {
+    if let [("screenshot", value)] = these
+        && screenshot_line(&mnk::bindings_text()).is_some()
+    {
+        return mnk::set_screenshot_line(value);
+    }
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let first = || std::env::var_os("LARP_DATA_DIR").map(|data| (PathBuf::from(data).join("7952987A").join("controls.ini"), String::new()));
@@ -116,23 +123,41 @@ pub(crate) fn first_bindings(usual: &str) -> String {
     text
 }
 
-static SCREENSHOT: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+static SCREENSHOT: std::sync::Mutex<Option<(u64, Vec<u8>)>> = std::sync::Mutex::new(None);
 
-/// The keys for a screenshot: Darner's, F12 without a line. (Read once, and after [`screenshot_keys_changed`].)
+/// The keys for a screenshot: those of `bindings.ini`, without a line there Darner's, F12 without either. (Read again after `bindings.ini` has been,
+/// and after [`screenshot_keys_changed`].)
 pub fn screenshot_keys() -> Vec<u8> {
-    let mut keys = SCREENSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    keys.get_or_insert_with(|| screenshot_in(&file().map(|(_, text)| text).unwrap_or_default())).clone()
+    let now = mnk::config_rev();
+    let mut cache = SCREENSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read_at, keys)) = &*cache
+        && *read_at == now
+    {
+        return keys.clone();
+    }
+    let keys = screenshot_in(&mnk::bindings_text(), &file().map(|(_, text)| text).unwrap_or_default());
+    *cache = Some((now, keys.clone()));
+    keys
 }
 
-/// The line for them in Darner's file is another.
+/// The line for them in one of the files is another.
 pub fn screenshot_keys_changed() {
     *SCREENSHOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-fn screenshot_in(darner: &str) -> Vec<u8> {
+/// What the `Screenshot` line of a `bindings.ini` says, if it has one; the last counts, and none in another tool's `[section]`.
+fn screenshot_line(bindings: &str) -> Option<String> {
+    let own = bindings.trim_start_matches('\u{FEFF}').lines().map(str::trim).take_while(|line| !line.starts_with('['));
+    let said = own.filter_map(|line| line.split(['#', ';']).next()?.split_once('='));
+    let value = said.filter(|(name, _)| name.trim().eq_ignore_ascii_case("Screenshot")).last()?.1.trim();
+    Some(if mnk::is_unbound(value) { "none" } else { value }.to_owned())
+}
+
+fn screenshot_in(bindings: &str, darner: &str) -> Vec<u8> {
     const F12: u8 = 0x7b;
-    let said = lines(darner);
-    let known = said.get("screenshot").or_else(|| said.get("screen_shot")).and_then(|value| keys(value));
+    let (own, said) = (screenshot_line(bindings), lines(darner));
+    let darners = || said.get("screenshot").or_else(|| said.get("screen_shot")).and_then(|value| keys(value));
+    let known = own.as_deref().and_then(keys).or_else(darners);
     known.map_or_else(|| vec![F12], |names| names.into_iter().filter_map(key).collect())
 }
 
@@ -178,9 +203,22 @@ mod tests {
     }
 
     #[test]
-    fn the_key_for_a_screenshot_is_darners() {
-        assert_eq!(screenshot_in(""), [0x7b]);
-        assert_eq!(screenshot_in("screenshot = F9, Num5"), [0x78, 0x65]);
-        assert!(screenshot_in("screenshot = none").is_empty());
+    fn the_key_for_a_screenshot_is_darners_without_a_line_in_bindings() {
+        for bindings in ["", USUAL, "# Screenshot = F2\n", "[Mod]\nScreenshot = F2\n", "Screenshot = nonsense\n"] {
+            assert_eq!(screenshot_in(bindings, ""), [0x7b], "{bindings}");
+            assert_eq!(screenshot_in(bindings, "screenshot = F9, Num5"), [0x78, 0x65], "{bindings}");
+            assert!(screenshot_in(bindings, "screenshot = none").is_empty(), "{bindings}");
+        }
+    }
+
+    #[test]
+    fn the_screenshot_line_of_bindings_comes_first() {
+        for darner in ["", "screenshot = F9", "screenshot = none"] {
+            assert_eq!(screenshot_in("\u{FEFF}screenshot = F2, Home ; mine\r\n", darner), [0x71, 0x24]);
+            assert_eq!(screenshot_in("Screenshot = F2\nScreenshot = F4\n", darner), [0x73], "the last counts");
+            for off in ["none", "off", "unbound", ""] {
+                assert!(screenshot_in(&format!("Screenshot = {off}\n"), darner).is_empty(), "{off}");
+            }
+        }
     }
 }

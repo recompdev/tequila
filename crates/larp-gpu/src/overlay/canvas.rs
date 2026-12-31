@@ -1516,6 +1516,7 @@ impl Canvas {
     }
 
     /// Word-wraps `text` into at most `max_lines` lines fitting within `max_w` px.
+    /// Falls back to character-level breaking for long space-less tokens (such as CJK).
     pub(crate) fn wrap_text(
         style: FontStyle,
         size_px: f32,
@@ -1535,16 +1536,50 @@ impl Canvas {
                 format!("{current} {word}")
             };
             let (cw, _) = Self::measure_text(style, size_px, &candidate);
-            if cw <= max_w || current.is_empty() {
+            if cw <= max_w {
                 current = candidate;
-            } else {
+                continue;
+            }
+            if !current.is_empty() {
                 lines.push(current);
                 if lines.len() == max_lines {
                     let last = lines.last_mut().expect("just pushed");
                     *last = truncate_with_ellipsis(style, size_px, &format!("{last} ..."), max_w);
                     return lines;
                 }
+                current = String::new();
+            }
+            let (ww, _) = Self::measure_text(style, size_px, word);
+            if ww <= max_w {
                 current = word.to_owned();
+                continue;
+            }
+            // Break long space-less words (e.g. Chinese/Japanese sentences) by Unicode scalar.
+            let mut rest = word;
+            while !rest.is_empty() {
+                let (rw, _) = Self::measure_text(style, size_px, rest);
+                if rw <= max_w {
+                    current = rest.to_owned();
+                    break;
+                }
+                if lines.len() + 1 == max_lines {
+                    lines.push(truncate_with_ellipsis(style, size_px, rest, max_w));
+                    return lines;
+                }
+                let mut take = 0usize;
+                for (byte_idx, ch) in rest.char_indices() {
+                    let next = byte_idx + ch.len_utf8();
+                    let (pw, _) = Self::measure_text(style, size_px, &rest[..next]);
+                    if pw > max_w && take > 0 {
+                        break;
+                    }
+                    take = next;
+                    if pw > max_w {
+                        break;
+                    }
+                }
+                lines.push(rest[..take].to_owned());
+                rest = &rest[take..];
             }
         }
         if !current.is_empty() {

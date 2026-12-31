@@ -54,7 +54,7 @@ pub fn set_plant_shadows_enabled(on: bool) {
 }
 
 pub fn sun_needs_every_plant() -> bool {
-    plant_shadows_enabled() && switches::pt_sun_enabled()
+    plant_shadows_enabled() && switches::pt_sun_plant_shadows_enabled()
 }
 
 pub fn note_filled_scene(scene: FilledScene) {

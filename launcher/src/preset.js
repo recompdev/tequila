@@ -25,13 +25,15 @@ export function isUpscalerActive(upscaler, upscalerMode = '') {
 }
 
 // Adapted from VK v0.9.2, GPL-3.0-or-later.
-/** Outputs Series S can draw natively, with DLSS (`WHOLE` in the native version's upscaler.rs, `native_allowed` in the classic dlss.rs). */
+/** Outputs Series S can draw with DLAA or the Native renderer’s FSR Native AA (`WHOLE` in the native version's upscaler.rs, `native_allowed` in the classic dlss.rs). */
 const SERIES_S_NATIVE = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
 /** Whether Native / DLAA is drawn as such. Where it is not, the game draws Quality and the saved choice stays. */
-export function allowsNative(console, resolution, upscaler, nvidia, ultrawide = false) {
+export function allowsNative(console, resolution, upscaler, nvidia, ultrawide = false, nativeRenderer = false, amd = false) {
   if (console !== 'series-s') return true
-  return nvidia && (upscaler === 'dlss' || upscaler === 'default') && !ultrawide &&
+  const dlaa = nvidia && (upscaler === 'dlss' || upscaler === 'default')
+  const fsr = nativeRenderer && (upscaler === 'fsr' || (upscaler === 'default' && amd))
+  return (dlaa || fsr) && !ultrawide &&
     (resolution === 'default' || SERIES_S_NATIVE.has(resolution))
 }
 

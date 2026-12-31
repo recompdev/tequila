@@ -96,6 +96,8 @@ float4 main(Input input) : SV_Target0
 
         // A group interpolates between three adjacent control points.
         // The third point is present even when the count ends mid-group.
+        // The fade is 0 in the corners of the picture, where no group adds anything.
+        [branch] if (weight != 0.0f)
         [loop] for (uint i = 0u; ; i += 3u) {
             uint rgb = view.base + ((i + 3u) << 4u);
             uint tap = view.base + ((i + 97u) << 4u);
@@ -126,14 +128,16 @@ float4 main(Input input) : SV_Target0
                                          : mad(rgb1.xyz - rgb0.xyz, t, rgb0.xyz);
                     float4 pointData = second ? mad(t, p2 - p1, p1) : mad(t, p1 - p0, p0);
                     float2 sampleUV = mad(pointData.x, axis, 0.5f) + pointData.zw;
-                    float3 coarse = source.SampleLevel(sourceSampler, sampleUV, 5.0f).xyz;
-                    if (any(coarse > 0.0f)) {
+                    // The mask hangs on the place alone, so look at it before both reads: where it is 0
+                    // the tap adds 0. (An infinite texel there made the pixel NaN. Now it is not read.)
+                    float2 delta = pointData.zw + pointData.x * axis;
+                    float distance = sqrt(mad(delta.y, delta.y, delta.x * delta.x));
+                    float mask = saturate(mad(-mad(distance, 2.0f, -falloff.x), falloff.y, 1.0f));
+                    [branch] if (mask != 0.0f)
+                    if (any(source.SampleLevel(sourceSampler, sampleUV, 5.0f).xyz > 0.0f)) {
                         float scale = asfloat(0x3e124925u) * pointData.y;
                         float noise = mad(scale, amplitude, amplitude) * mad(jitter(sampleUV), 2.0f, -1.0f);
                         float3 value = source.SampleLevel(sourceSampler, mad(texel, noise, sampleUV), pointData.y).xyz;
-                        float2 delta = pointData.zw + pointData.x * axis;
-                        float distance = sqrt(mad(delta.y, delta.y, delta.x * delta.x));
-                        float mask = saturate(mad(-mad(distance, 2.0f, -falloff.x), falloff.y, 1.0f));
                         groupSum = mad((value * tint) * mask, weight, groupSum);
                     }
                     if ((steps <= stepIndex + 1.0f) | (stepIndex >= 127.0f)) break;
@@ -164,6 +168,8 @@ float4 main(Input input) : SV_Target0
         float weight = fade == 0.0f ? 0.0f : invCount * fade;
         float2 stepUV = data.Load<float2>(view.base + 24u) * dir;
         float bias = (-0.5f + b) * (-0.5f + a);
+        // As above: 0 in the middle of the picture where the title sets the full strength.
+        [branch] if (weight != 0.0f)
         [loop] for (uint i = 0u; ; ++i) {
             uint pair = view.base + ((2u * i + 161u) << 4u);
             float4 color = tapRow(data, view.base + ((i + 67u) << 4u));

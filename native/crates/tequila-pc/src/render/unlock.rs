@@ -38,7 +38,23 @@ fn unlocker(value: Option<String>) -> Option<PathBuf> {
 
 /// Whether the library is wanted on a card that is not NVIDIA's too.
 pub(super) fn xemfg_wanted() -> bool {
-    var("LARP_XEMFG").as_deref() == Some("1")
+    !optiscaler_xefg_active() && var("LARP_XEMFG").as_deref() == Some("1")
+}
+
+/// Whether the player's library makes the pictures, with Intel's XeSS ("XeMFG standalone"). Asked several times a frame.
+pub(super) fn xemfg_makes() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    loaded() && !INT8_MAKES.load(Relaxed) && *WANTED.get_or_init(xemfg_wanted)
+}
+
+/// Whether OptiScaler v10 + `dlssg-to-xefg` Multi-Frame Generation is active for this launch.
+/// While true, MFG-Unlocker is strictly suppressed so the two frame-gen layers never conflict.
+pub(super) fn optiscaler_xefg_active() -> bool {
+    var("LARP_OPTISCALER_XEFG").as_deref() == Some("1")
+}
+
+fn optiscaler_allows_unlocker(optiscaler_xefg: bool) -> bool {
+    !optiscaler_xefg
 }
 
 /// The two modes of the package (DLSS's and Ray Reconstruction's) for one of the option's.
@@ -60,8 +76,12 @@ pub(super) fn int8_wanted() -> bool {
 }
 
 /// Whether the package makes the pictures between two as well. It and an unlocker do not bear each other, so it does where both are asked for, and
-/// where its engine of Intel's is; `LARP_DLSS_INT8_FG` says otherwise.
+/// where its engine of Intel's is; `LARP_DLSS_INT8_FG` says otherwise. When OptiScaler + `dlssg-to-xefg` is active, frame generation stays off in
+/// `dlssg_sm86.dll` so the two frame-gen hooks never collide.
 fn int8_makes() -> bool {
+    if optiscaler_xefg_active() {
+        return false;
+    }
     makes(var("LARP_DLSS_INT8_FG").as_deref(), unlocker(var("LARP_MFG_UNLOCKER")).is_some() || int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref()))
 }
 
@@ -107,13 +127,14 @@ fn load_int8(modes: [&str; 2]) -> Result<PathBuf, String> {
     }
     // Without its kernels that engine refuses every picture.
     let kernels = folder.join(r"dlssg_sm86\xefg\xefg_kernels.dll");
-    let asked = int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref());
+    let fg_on = int8_makes();
+    let asked = fg_on && int8_xess(var("LARP_DLSS_INT8_FG_ENGINE").as_deref());
     let xess = asked && kernels.is_file();
     if asked {
         tracing::info!("DLSS INT8: frame generation by {}", if xess { "XeSS" } else { "DLSS: install the package again for its XeSS engine" });
     }
     let ini = folder.join("dlssg_sm86.ini");
-    std::fs::write(&ini, int8_ini(modes, int8_makes(), xess)).map_err(|e| format!("{}: {e}", ini.display()))?;
+    std::fs::write(&ini, int8_ini(modes, fg_on, xess)).map_err(|e| format!("{}: {e}", ini.display()))?;
     load(&library)
 }
 
@@ -150,11 +171,11 @@ impl Theirs {
 
     /// Those that are loaded, and those Windows would load from `program`, the folder of this program, as soon as somebody asks for one of its own by
     /// that name. That may be the driver, behind us: so they are loaded here.
-    fn look(program: Option<&Path>) -> Theirs {
+    fn look(program: Option<&Path>, allow_unlocker: bool) -> Theirs {
         let mut theirs = Theirs::default();
         let loaded = modules();
         for (library, has) in &loaded {
-            theirs.is(library, has[0], has[1]);
+            theirs.is(library, allow_unlocker && has[0], has[1]);
         }
         for file in program.into_iter().flat_map(|folder| PROXIES.map(|name| folder.join(name))) {
             let known = |(library, _): &(PathBuf, [bool; 2])| library.as_os_str().eq_ignore_ascii_case(file.as_os_str());
@@ -163,9 +184,12 @@ impl Theirs {
             }
             let Ok(bytes) = std::fs::read(&file) else { continue };
             let [unlocker, package] = [UNLOCKER_HAS, PACKAGE_HAS].map(|name| names(&bytes, name));
-            if unlocker || package {
+            if unlocker && !allow_unlocker {
+                tracing::info!("MFG Unlocker ({}): not loaded because OptiScaler + dlssg-to-xefg MFG is active", file.display());
+            }
+            if (allow_unlocker && unlocker) || package {
                 match load(&file) {
-                    Ok(_) => theirs.is(&file, unlocker, package),
+                    Ok(_) => theirs.is(&file, allow_unlocker && unlocker, package),
                     Err(why) => tracing::warn!("the player's own frame generation: not loaded: {why}"),
                 }
             }
@@ -232,6 +256,13 @@ fn metering(ini: &str) -> Option<&str> {
     of_section.filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim().eq_ignore_ascii_case("Rtx30FlipMetering")).map(|(_, value)| value.trim())
 }
 
+fn json_u32(json: &str, key: &str) -> Option<u32> {
+    let quoted = format!("\"{key}\"");
+    let after = json[json.find(&quoted)? + quoted.len()..].trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// How many times the frames the unlocker makes whatever the game asks for, by its `RTXMFG-Universal.json`. `None`: it follows the game.
 fn held_at(json: &str) -> Option<u32> {
     let after = |key: &str| Some(json[json.find(key)? + key.len()..].trim_start().strip_prefix(':')?.trim_start());
@@ -239,8 +270,39 @@ fn held_at(json: &str) -> Option<u32> {
     if after("\"followGame\"").is_some_and(|v| v.starts_with("true") || v.starts_with('1')) {
         return None;
     }
-    let digits: String = after("\"multiplier\"")?.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    json_u32(json, "multiplier")
+}
+
+/// Diagnostic status for XeMFG standalone: whether `xemfgStandalone=1` is set in `RTXMFG-Universal.json` and where
+/// Intel's `libxess_fg.dll` + `libxell.dll` pair sits. Returns `(ready, message)`.
+fn xemfg_status(program: &Path, unlocker: &Path) -> (bool, String) {
+    let pair = |dir: &Path| dir.join("libxess_fg.dll").is_file() && dir.join("libxell.dll").is_file();
+    let pair_dir = [unlocker.with_file_name("RTXMFG-XeSS"), unlocker.parent().unwrap_or(program).to_owned(), program.to_owned()]
+        .into_iter()
+        .find(|dir| pair(dir));
+    let configs = [program.to_owned(), program.join(FOLDER)];
+    let config = configs
+        .iter()
+        .find_map(|dir| std::fs::read(dir.join(CONTROL)).ok().map(|b| (dir.join(CONTROL), String::from_utf8_lossy(&b).into_owned())));
+    let switched_on = config.as_ref().is_some_and(|(_, text)| json_u32(text, "xemfgStandalone") == Some(1));
+    let has_multiplier = config.as_ref().is_some_and(|(_, text)| json_u32(text, "multiplier").is_some());
+    match (switched_on && has_multiplier, pair_dir) {
+        (true, Some(dir)) => (true, format!("XeMFG standalone is on (xemfgStandalone=1); Intel XeSS FG pair in {}", dir.display())),
+        (false, _) => (
+            false,
+            format!(
+                "XeMFG standalone requested (LARP_XEMFG=1), but {CONTROL} in {} has no xemfgStandalone=1 with multiplier",
+                program.join(FOLDER).display()
+            ),
+        ),
+        (true, None) => (
+            false,
+            format!(
+                "XeMFG standalone is on, but libxess_fg.dll and libxell.dll were not found together in {}",
+                unlocker.with_file_name("RTXMFG-XeSS").display()
+            ),
+        ),
+    }
 }
 
 /// What decides on an RTX 20 or 30 whether there is more than 2x, for the log: `program` is the folder of the program. What lies beside the program goes
@@ -308,15 +370,26 @@ pub(super) fn before_the_device() {
     if let (Some(value), None) = (&int8, modes) {
         tracing::warn!("DLSS INT8: LARP_DLSS_INT8 has no mode {value:?}");
     }
+    let optiscaler_xefg = optiscaler_xefg_active();
+    if optiscaler_xefg {
+        let mult = var("LARP_OPTISCALER_XEFG_MULT").unwrap_or_else(|| "auto".into());
+        tracing::info!("OptiScaler + dlssg-to-xefg MFG is active ({mult}x); MFG-Unlocker is suppressed for this launch");
+    }
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
-    let theirs = if var("LARP_FG_THEIRS").as_deref() == Some("0") { Theirs::default() } else { Theirs::look(program.as_deref()) };
+    let allow_unlocker = optiscaler_allows_unlocker(optiscaler_xefg);
+    let theirs = if var("LARP_FG_THEIRS").as_deref() == Some("0") { Theirs::default() } else { Theirs::look(program.as_deref(), allow_unlocker) };
     let [free, room] = theirs.leave(int8_makes());
-    if theirs.unlocker && theirs.package == Some(true) {
+    if allow_unlocker && theirs.unlocker && theirs.package == Some(true) {
         tracing::warn!("MFG Unlocker and DLSS INT8 are both here by the player's own hand: they do not bear each other. Remove one of them");
     }
-    UNLOCKER.store(theirs.unlocker, Relaxed);
+    UNLOCKER.store(allow_unlocker && theirs.unlocker, Relaxed);
     INT8_MAKES.store(theirs.package == Some(true), Relaxed);
-    let named = unlocker(var("LARP_MFG_UNLOCKER"));
+    let named = unlocker(var("LARP_MFG_UNLOCKER")).filter(|_| {
+        if !allow_unlocker {
+            tracing::info!("MFG Unlocker: suppressed because OptiScaler + dlssg-to-xefg MFG is active");
+        }
+        allow_unlocker
+    });
     let kept_out = [named.is_some() && !free, modes.is_some() && !room];
     if kept_out.contains(&true) {
         tracing::info!("the launcher's {} not loaded beside it (LARP_FG_THEIRS=0: all the same)", match kept_out {
@@ -335,7 +408,16 @@ pub(super) fn before_the_device() {
                     UNLOCKER.store(true, Relaxed);
                     tracing::info!("MFG Unlocker: loaded ({})", path.display());
                     if let Some(program) = &program {
-                        tracing::info!("MFG Unlocker: {}", settings_in(program));
+                        if xemfg_wanted() {
+                            let (ok, message) = xemfg_status(program, &path);
+                            if ok {
+                                tracing::info!("MFG Unlocker: {message}");
+                            } else {
+                                tracing::warn!("MFG Unlocker: {message}");
+                            }
+                        } else {
+                            tracing::info!("MFG Unlocker: {}", settings_in(program));
+                        }
                     }
                 }
                 Err(why) => tracing::warn!("MFG Unlocker: not loaded: {why}"),
@@ -367,6 +449,11 @@ fn most_with(helped: bool, said: Option<&str>, most: u32) -> u32 {
 /// Whether pictures beyond what the card is offered, or all of them, are somebody else's work: `each` to a frame.
 pub(super) fn at_work(each: u32, offered: u32) -> bool {
     INT8_MAKES.load(Relaxed) || UNLOCKER.load(Relaxed) && each > offered
+}
+
+/// Whether the INT8 proxy makes them all.
+pub(super) fn proxy() -> bool {
+    INT8_MAKES.load(Relaxed)
 }
 
 #[cfg(test)]
@@ -469,8 +556,8 @@ mod tests {
         std::fs::write(folder.join("version.dll"), b"MZ another mod").unwrap();
         // (One that is of the package but is broken: Windows does not load it either.)
         std::fs::write(folder.join("winmm.dll"), b"MZ DlssgProxy_Name\0").unwrap();
-        assert_eq!(Theirs::look(Some(&folder)), Theirs::default());
-        assert_eq!(Theirs::look(None), Theirs::default());
+        assert_eq!(Theirs::look(Some(&folder), true), Theirs::default());
+        assert_eq!(Theirs::look(None, true), Theirs::default());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -480,11 +567,11 @@ mod tests {
     fn the_real_files_are_known_before_and_after_they_are_loaded() {
         let folder = PathBuf::from(std::env::var_os("TEQUILA_THEIRS").expect("a folder"));
         let package = std::env::var("TEQUILA_THEIRS_IS").as_deref() != Ok("unlocker");
-        assert_eq!(Theirs::look(None), Theirs::default());
+        assert_eq!(Theirs::look(None, true), Theirs::default());
         let expected = Theirs { unlocker: !package, package: package.then_some(true) };
-        assert_eq!(Theirs::look(Some(&folder)), expected);
-        assert_eq!(Theirs::look(None), expected, "as one the mods loader brought");
-        assert_eq!(Theirs::look(Some(&folder)), expected);
+        assert_eq!(Theirs::look(Some(&folder), true), expected);
+        assert_eq!(Theirs::look(None, true), expected, "as one the mods loader brought");
+        assert_eq!(Theirs::look(Some(&folder), true), expected);
     }
 
     #[test]
@@ -537,5 +624,35 @@ mod tests {
         for otherwise in [false, true] {
             assert_eq!((makes(None, otherwise), makes(Some("1"), otherwise), makes(Some("0"), otherwise)), (otherwise, true, false));
         }
+    }
+
+    #[test]
+    fn xemfg_status_reports_missing_pair_and_config() {
+        let base = std::env::temp_dir().join(format!("tequila-xemfg-{}", std::process::id()));
+        let program = base.join("native");
+        let own = program.join(FOLDER);
+        let unlocker = base.join("mfg").join("MFGUnlocker.dll");
+        let pair = unlocker.with_file_name("RTXMFG-XeSS");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(unlocker.parent().unwrap()).unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0);
+        std::fs::write(own.join(CONTROL), r#"{"xemfgStandalone":1}"#).unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0, "missing multiplier");
+        std::fs::write(own.join(CONTROL), r#"{"multiplier":2,"xemfgStandalone":1}"#).unwrap();
+        let (ok, msg) = xemfg_status(&program, &unlocker);
+        assert!(!ok && msg.contains("RTXMFG-XeSS"), "{msg}");
+        std::fs::create_dir_all(&pair).unwrap();
+        std::fs::write(pair.join("libxess_fg.dll"), b"fg").unwrap();
+        assert!(!xemfg_status(&program, &unlocker).0, "half a pair");
+        std::fs::write(pair.join("libxell.dll"), b"xell").unwrap();
+        let (ok, msg) = xemfg_status(&program, &unlocker);
+        assert!(ok && msg.contains("xemfgStandalone=1"), "{msg}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn optiscaler_xefg_suppresses_mfg_unlocker() {
+        assert!(optiscaler_allows_unlocker(false));
+        assert!(!optiscaler_allows_unlocker(true));
     }
 }

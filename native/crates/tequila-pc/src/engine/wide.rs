@@ -5,6 +5,7 @@
 //! Tequila's `crates/larp-ultrawide` has them; that crate stands beside a program for the console and looks for the game in memory. Here the game is
 //! ours: they go in once, in the order of the start, and all of them or none. That form is `engine/wide.rs` of LarpSandwich Native by MochaMishu
 //! (GPL-3.0-or-later), which also leaves out what is for other programs' changes and has the camera's angle right at 32:9.
+//! Its fix for the stretched pages ("LOAD SAVED GAME?") is not here: [`super::wide_interface`] has those with all else that is made for 16:9.
 //!
 //! As in the classic version: a `resolution` the engine does not list gets them whatever else is said, and `LARP_ULTRAWIDE=1` takes the size and more
 //! from `ultrawide\uw-options.ini` ([`options`]). `LARP_ULTRAWIDE=0`: none of them, and the interface keeps 16:9 in the middle ([`super::shapes`]).
@@ -365,30 +366,6 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), read: Read) -> Option<
     Some(p)
 }
 
-/// "LOAD SAVED GAME?" and its like are full-screen 3840x2160 canvases set to stretch, so on a wider screen the text
-/// was drawn stretched. Where the layout fetches such a canvas's design size (+0x12a5002, rbx its owner, rdi the
-/// viewport size), first widen the design to the viewport's aspect: the stretch is then uniform and the band still
-/// spans the screen. Any other fit mode, design size, or a screen no wider than 16:9 is left as it was.
-const FIT_HOOK: usize = 0x12a5002;
-const FIT_CAVE: usize = 0x5F40A00; // zero-filled .text tail, before MENU_CAVE
-const DESIGN_GETTER: usize = 0x7bcd50;
-
-fn fit_cave() -> Vec<u8> {
-    let mut a = Asm { at: FIT_CAVE, c: vec![], labels: vec![], fix: vec![] };
-    a.b("488b83e8000000").b("4885c0").j("0f84", "out") // mov rax, [rbx+0xe8]; test rax, rax
-        .b("83781c01").j("0f85", "out") // cmp dword [rax+0x1c], 1: stretch
-        .b("80b95501000000").j("0f84", "out") // cmp byte [rcx+0x155], 0: has its own design size
-        .b("48b8").d(3840f32.to_bits()).d(2160f32.to_bits()) // mov rax, (3840.0, 2160.0)
-        .b("48398198000000").j("0f85", "out") // cmp [rcx+0x98], rax
-        .b("837f0400").j("0f84", "out") // cmp dword [rdi+4], 0
-        .b("c5fa10819c000000c5fa5907c5fa5e4704") // xmm0 = design.h * view.w / view.h
-        .b("c5fa5f8198000000c5fa118198000000") // design.w = max(xmm0, design.w)
-        .l("out").b("e9").to(DESIGN_GETTER);
-    a.resolve();
-    assert!(a.c.len() <= SHOWALL_CAVE - FIT_CAVE);
-    a.c
-}
-
 /// Loading screen art: Scaleform movies of the loading screens (2560x1440 stage) are set to NoBorder (scale mode 3),
 /// which zooms the stage until it covers the viewport, so on a wider screen the top and bottom of the art are cut off.
 /// Where MovieImpl's view update reads the scale mode (+0x13cc16f `mov eax, [rsi+0xf0]`, the jump table over 0..3
@@ -400,7 +377,7 @@ fn fit_cave() -> Vec<u8> {
 const VIEW_UPDATE: usize = 0x13CC090;
 const VIEW_ENTRY: &str = "565755534881ecc8000000";
 const SCALE_MODE_READ: usize = 0x13CC16F;
-const SHOWALL_CAVE: usize = FIT_CAVE + 0x6E; // right after FIT_CAVE's code (0x6e bytes), up to MENU_CAVE
+const SHOWALL_CAVE: usize = 0x5F40A6E; // zero-filled .text tail, before MENU_CAVE
 
 fn showall_cave() -> (Vec<u8>, usize) {
     let mut a = Asm { at: SHOWALL_CAVE, c: vec![], labels: vec![], fix: vec![] };
@@ -443,10 +420,6 @@ fn memory_only(o: &Options, hud_at: Option<usize>) -> Vec<Patch> {
     // the pause map's cursor ring and blips took the 4K layout while the rest of its UI took the scaled one.
     let menu_k = hud_k(o).filter(|k| *k > 1.001);
     let mut p = vec![];
-    let cave = fit_cave();
-    p.push((FIT_CAVE, vec![0; cave.len()], cave));
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
     if !o.loading_fill {
         p.extend(loading_art());
     }
@@ -786,9 +759,10 @@ fn offsets(v: &[usize]) -> String {
 mod tests {
     use super::*;
 
-    const SIZES: [(u32, u32); 20] = [
+    const SIZES: [(u32, u32); 21] = [
         (1280, 800), (1280, 960), (1440, 900), (1440, 1080), (1600, 900), (1600, 1200), (1680, 1050), (1920, 800), (1920, 1200), (2160, 1440),
-        (2560, 1080), (2560, 1600), (2880, 1800), (2880, 1920), (3440, 1440), (3840, 1080), (3840, 1600), (3840, 2400), (5120, 1440), (5120, 2160),
+        (2560, 1080), (2560, 1600), (2880, 1800), (2880, 1920), (3440, 1440), (3840, 1080), (3840, 1200), (3840, 1600), (3840, 2400), (5120, 1440),
+        (5120, 2160),
     ];
 
     fn of(w: u32, h: u32) -> Options {
@@ -845,6 +819,11 @@ mod tests {
                 let ui = put(laid.base, o).unwrap_or_else(|why| panic!("{w}x{h}: {why}"));
                 super::super::finish(laid.base, &laid.info);
                 println!("{w}x{h}: the interface {ui:?}");
+                let wide = larp_wide::wide((w, h));
+                let parts = super::super::wide_interface::put(laid.base, (w, h), ui, i % 2 == 0);
+                assert_eq!(!parts.is_empty(), wide);
+                parts.iter().for_each(|(part, done)| assert_eq!(done, &Ok(()), "{w}x{h}: {part}"));
+                assert_eq!(super::super::hud_width::is_in(laid.base), wide, "{w}x{h}");
                 // A second time nothing is as expected, and nothing is touched.
                 assert!(put(laid.base, of(w, h)).is_err());
             }

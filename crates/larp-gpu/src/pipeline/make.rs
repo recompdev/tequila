@@ -483,6 +483,8 @@ pub(crate) struct Pending {
     made: Slot<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// Its graphics state's text in short ([`state_of`]).
+    state: u64,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// Enqueue a creation skipped by selective startup at most once.
@@ -538,8 +540,9 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
-        let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
-        Pending::with_key(key, shaders, graphics)
+        let text = graphics.as_deref().map(GraphicsState::describe).unwrap_or_default();
+        let key = key_with(shaders.iter().map(|s| (s.stage, s.hash.as_str())), &text);
+        Pending { state: state_of(&text), ..Pending::with_key(key, shaders, graphics) }
     }
 
     /// [`Pending::new`], with `graphics` read from `stream` and nothing else
@@ -553,7 +556,12 @@ impl Pending {
         let (Some(state), Some(stream)) = (&graphics, stream) else { return Pending::new(shaders, graphics) };
         let text = super::repeats::text(stream, || state.describe());
         let key = key_with(shaders.iter().map(|s| (s.stage, s.hash.as_str())), &text);
-        Pending::with_key(key, shaders, graphics)
+        Pending { state: state_of(&text), ..Pending::with_key(key, shaders, graphics) }
+    }
+
+    /// The group it is of, and its shaders ([`super::kin`]).
+    pub(super) fn family(&self) -> (u64, u64) {
+        family(self.shaders.iter().map(|s| (s.stage, s.hash.as_str())), self.state)
     }
 
     fn with_key(key: String, shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
@@ -587,6 +595,7 @@ impl Pending {
             preload_tier: AtomicU8::new(tier),
             made: Slot::new(),
             key,
+            state: 0,
             asked: AtomicU64::new(u64::MAX),
             drain_queued: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
@@ -619,6 +628,7 @@ impl Pending {
             preload_tier: AtomicU8::new(TIER_NONE),
             made: Slot::new(),
             key: quad_key(&base.key),
+            state: base.state,
             asked: AtomicU64::new(u64::MAX),
             drain_queued: AtomicBool::new(false),
             warmed: AtomicBool::new(false),
@@ -912,7 +922,7 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(super) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
@@ -1024,6 +1034,52 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// A graphics state's text ([`GraphicsState::describe`]) in short.
+pub(super) fn state_of(text: &str) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(text.as_bytes());
+    h.finish()
+}
+
+/// Which pipelines are of a group: those with this state and shaders of the same stages. And a name for its shaders.
+pub(super) fn family<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: u64) -> (u64, u64) {
+    use std::hash::Hasher as _;
+    let (mut group, mut programs) = (std::hash::DefaultHasher::new(), std::hash::DefaultHasher::new());
+    group.write_u64(state);
+    for (stage, hash) in shaders {
+        group.write(stage.as_bytes());
+        programs.write(stage.as_bytes());
+        programs.write(hash.as_bytes());
+    }
+    (group.finish(), programs.finish())
+}
+
+/// An earlier run drew with it.
+pub(super) fn drew_before(p: &Pending) -> bool {
+    prior_draws().contains(p.key())
+}
+
+/// Has a pipeline made that is only likely to be drawn with ([`super::kin`]): behind all that draws wait for, from its blob, never
+/// compiled, and only with memory to spare. Whether it was queued now.
+pub(super) fn guess(p: &Arc<Pending>) -> bool {
+    if p.base.is_some()
+        || p.computes()
+        || p.made.get().is_some()
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        || !p.blob_on_disk()
+        || !prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
+    {
+        return false;
+    }
+    p.preload_tier.store(TIER_PREDICTED, Ordering::Relaxed);
+    // (It was made for its blob and released at the start. Now it is to stay.)
+    p.warmed.store(false, Ordering::Relaxed);
+    queue(p);
+    true
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -1280,6 +1336,7 @@ fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 if !p.computes() {
                     super::created::note_drawn(&p.key, p.base.as_ref().map(|base| base.key.as_str()));
+                    super::kin::drawn(p.base.as_ref().unwrap_or(p));
                 }
             }
         }
@@ -1293,6 +1350,7 @@ fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
             super::created::note_drawn(&p.key, p.base.as_ref().map(|base| base.key.as_str()));
+            super::kin::drawn(p.base.as_ref().unwrap_or(p));
         }
     }
     if ask_again(first, workers(), p.queue_state.load(Ordering::Relaxed)) {
@@ -1414,7 +1472,7 @@ fn in_play(bulk: bool, presented: u64) -> bool {
     !bulk && presented >= IN_PLAY_AFTER_PRESENTS
 }
 
-fn in_play_now() -> bool {
+pub(super) fn in_play_now() -> bool {
     in_play(bulk_building(), crate::queue::presented())
 }
 
@@ -2509,6 +2567,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    super::kin::created(&p);
     // `LARP_PRELOAD_GBUFFER` (opt-in): exact states measured stalling first draws.
     let reported = geometry::reported(&p);
     if !p.computes() && (prior_draws().contains(p.key()) || reported || geometry::first_visit(&p)) {
@@ -3316,6 +3375,8 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
                 spans: Vec::new(),
             },
         ],
+        tabs: Vec::new(),
+        active_tab: 0,
     };
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {

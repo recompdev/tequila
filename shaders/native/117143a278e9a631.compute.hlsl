@@ -346,21 +346,23 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float4 screen = ao[1];
     uint2 flags = asuint(ao[2].xz);
     uint2 coord = uint2(sizes.xy * (screen.zw * float2(pixel)));
+    // The pair's depth and the tile's mask go out with the pixel's own depth.
+    const bool masked = all(tile[157].zw != 0);
+    uint covered = 0;
+    [branch] if (masked) covered = tileMask.Load(int3(coord >> 4, 0)).x;
+    uint2 pair = pixel ^ uint2(1, 0);
+    uint pairX = uint(sizes.x * (screen.z * float(pair.x)));
     float d = abs(depth.Load(int3(coord, 0)).x);
+    float pairD = abs(depth.Load(int3(pairX, coord.y, 0)).x);
     precise float z = product(scale, 1.0f / (bias - d));
     bool active = d != 0;
-    if (active & all(tile[157].zw != 0))
-        active = tileMask.Load(int3(coord >> 4, 0)).x == 0;
+    if (masked) active = active && covered == 0;
 
-    uint2 pair = pixel ^ uint2(1, 0);
     precise float pairZ = 0;
     precise float3 n = 0;
     [branch]
     if (active)
     {
-        // Issue paired depth alongside the normal and noise fetches.
-        uint pairX = uint(sizes.x * (screen.z * float(pair.x)));
-        float pairD = abs(depth.Load(int3(pairX, coord.y, 0)).x);
         pairZ = product(scale, 1.0f / (bias - pairD));
         n = bentNormal(pixel, screen.zw, flags.y, scale, bias, z);
     }

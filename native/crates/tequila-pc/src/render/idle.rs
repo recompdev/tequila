@@ -33,13 +33,18 @@ pub(super) fn rests() -> bool {
 }
 
 /// [`rests`] as it was found last.
-pub(super) fn resting() -> bool {
+pub(crate) fn resting() -> bool {
     RESTS.load(Relaxed)
 }
 
 /// Somebody touches a pad, a key or the mouse. (Asked while it waits: at so few frames a second a press may be over before the next one.)
 pub(super) fn stirs() -> bool {
-    RESTS.load(Relaxed) && tequila_input::stirs()
+    RESTS.load(Relaxed) && (tequila_input::stirs() || touched_since(AFTER.load(Relaxed), tequila_input::untouched_for()))
+}
+
+/// Something was touched after the rest began: a mouse that moved or whose wheel turned holds nothing down.
+fn touched_since(after: u64, untouched: Option<Duration>) -> bool {
+    !would_rest(after, untouched, || true)
 }
 
 #[cfg(test)]
@@ -54,5 +59,13 @@ mod tests {
         // (Nothing touched yet: nobody has paused it either.)
         assert!(!would_rest(60, None, || true));
         assert!(!would_rest(0, after(9999), || unreachable!()));
+    }
+
+    #[test]
+    fn a_touch_ends_the_wait_it_falls_into() {
+        assert!(!touched_since(60, Some(Duration::from_secs(61))));
+        assert!(touched_since(60, Some(Duration::from_millis(8))));
+        // (Switched off meanwhile.)
+        assert!(touched_since(0, Some(Duration::from_secs(61))));
     }
 }

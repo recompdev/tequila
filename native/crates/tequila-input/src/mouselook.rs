@@ -35,6 +35,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// Static `.bss` flags byte updated each frame at `+0x073D2B0` from `*CPhotoModeMgr == 2` (bit 5).
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -280,7 +283,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
-    // Check if GTA VI's own `look_pull` disabled camera look on this block:
+    // Check if the game's own `look_pull` disabled camera look on this block:
     // `0x140a050a6` zeroes heading/pitch when `[block + 0x34c] == 0`, and
     // `0x140e4e51a`/`0x140e4e52c` multiply heading/pitch by `[block + 0x20..+0x28]`
     // and `[block + 0x30..+0x38]`. When disabled, never inject 1:1 mouse deltas
@@ -322,7 +325,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
         if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
     };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    // (Through a scope the title may leave them at 1.)
+    let (sx, sy) = (crate::scopelook::scale(zoom(0x30)), crate::scopelook::scale(zoom(0x34)));
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let (dx, dy) = take_delta(block as usize, now_ms);
     if let Some(told) = crate::aim::told() {
@@ -1201,6 +1205,19 @@ pub fn radial_wheel_active() -> bool {
     }
 }
 
+fn photo_mode_flag(byte: u8) -> bool {
+    byte & PHOTO_MODE_BIT != 0
+}
+
+/// Whether the title's Photo Mode is currently active (`*CPhotoModeMgr == 2`, bit 5 of `+0x0A02CF1C`).
+///
+/// # Safety
+/// `base` is the mapped retail title image.
+pub(crate) unsafe fn photo_mode(base: usize) -> bool {
+    // SAFETY: static `.bss` byte in the mapped image; zero pointer chasing.
+    unsafe { photo_mode_flag(((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile()) }
+}
+
 /// The title is paused, by its own flags or its pause menu, or shows its map, with somebody playing.
 ///
 /// # Safety
@@ -1500,6 +1517,11 @@ pub fn map_active() -> bool {
             recent,
         )
     }
+}
+
+/// The camera of the title's map while it is open and updating, else 0.
+pub(crate) fn live_map_camera() -> usize {
+    if map_active() { LIVE_MAP_CAM.load(Ordering::Acquire) } else { 0 }
 }
 
 fn forget_map() {
@@ -2560,6 +2582,16 @@ mod tests {
         assert!(!lock.record(us + 3_000, ms, false));
         let (us, ms) = tick(6);
         assert!(!lock.record(us, ms, true));
+    }
+
+    #[test]
+    fn photo_mode_flag_checks_only_bit_five() {
+        use super::photo_mode_flag;
+        assert!(!photo_mode_flag(0x00));
+        assert!(!photo_mode_flag(0x1F));
+        assert!(photo_mode_flag(0x20));
+        assert!(!photo_mode_flag(0xDF));
+        assert!(photo_mode_flag(0xFF));
     }
 
     #[test]

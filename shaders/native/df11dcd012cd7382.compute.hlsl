@@ -412,33 +412,22 @@ float2 unpack_mask2(uint bits, uint format)
     return float2(codes) * scale;
 }
 
-float4 filter_mask4(Texture2D<float4> tex, float2 uv, float4 centre, float4 value, float factor)
+// Taps are the centre, top, left, right and bottom. Only the centre is read
+// when the factor is zero.
+float4 filter_mask4(float4 taps[5], float4 value, float factor)
 {
-    if (factor == 0.0f)
-        return centre;
-    float4 top    = tex.SampleLevel(s1, uv, 0, int2(0, -1));
-    float4 left   = tex.SampleLevel(s1, uv, 0, int2(-1, 0));
-    float4 right  = tex.SampleLevel(s1, uv, 0, int2(1, 0));
-    float4 bottom = tex.SampleLevel(s1, uv, 0, int2(0, 1));
-    float4 low  = min(min(min(min(centre, top), left), right), bottom);
-    float4 high = max(max(max(max(centre, top), left), right), bottom);
+    float4 low  = min(min(min(min(taps[0], taps[1]), taps[2]), taps[3]), taps[4]);
+    float4 high = max(max(max(max(taps[0], taps[1]), taps[2]), taps[3]), taps[4]);
     // Both bounds reduce the same five samples, so they cannot cross.
     // The packed value is finite even if every sample is NaN.
-    return mad(factor, min(max(value, low), high) - centre, centre);
+    return factor == 0.0f ? taps[0] : mad(factor, min(max(value, low), high) - taps[0], taps[0]);
 }
 
-float2 filter_mask2(Texture2D<float4> tex, float2 uv, float2 centre, float2 value, float factor)
+float2 filter_mask2(float2 taps[5], float2 value, float factor)
 {
-    if (factor == 0.0f)
-        return centre;
-    float2 top    = tex.SampleLevel(s1, uv, 0, int2(0, -1)).xy;
-    float2 left   = tex.SampleLevel(s1, uv, 0, int2(-1, 0)).xy;
-    float2 right  = tex.SampleLevel(s1, uv, 0, int2(1, 0)).xy;
-    float2 bottom = tex.SampleLevel(s1, uv, 0, int2(0, 1)).xy;
-    float2 low  = min(min(min(min(centre, top), left), right), bottom);
-    float2 high = max(max(max(max(centre, top), left), right), bottom);
-    float2 med = min(max(value, low), high);
-    return mad(factor, med - centre, centre);
+    float2 low  = min(min(min(min(taps[0], taps[1]), taps[2]), taps[3]), taps[4]);
+    float2 high = max(max(max(max(taps[0], taps[1]), taps[2]), taps[3]), taps[4]);
+    return factor == 0.0f ? taps[0] : mad(factor, min(max(value, low), high) - taps[0], taps[0]);
 }
 
 float pack_rgb9e5(float3 rgb)
@@ -481,14 +470,26 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
     float2 centreMotion = motion(src);
     float tone = mad(tp.y, toneSample, tp.z);
+
+    // These places are known already. Start the reads before the preload so
+    // that its own reads and the barrier cover their latency.
+    uint material = materialFlags.Load(int3(src, 0)).y;
+    float4 g = edgeTex.GatherRed(s0, uv);
+    uint filterFlag = asuint(params[6].x);
+    bool useMasks = asuint(params[4].z) != 0u;
+    bool need4 = (filterFlag != 0u) | (params[5].y != 0.0f);
+    bool need2 = (filterFlag != 0u) | (params[5].z != 0.0f);
+    uint flags = 0u;
+    [branch]
+    if (useMasks & (need4 | need2))
+        flags = maskFlags.Load(int3(src, 0)).y;
+
     float centre = preload(index, lane, origin, gains.x, tone, useLight);
 
     GroupMemoryBarrierWithGroupSync();
 
     uint start = PITCH * lane.x + lane.y;
 
-    uint material = materialFlags.Load(int3(src, 0)).y;
-    float4 g = edgeTex.GatherRed(s0, uv);
     float edge = saturate(10.0f * max(max(max(g.x, g.y), g.z), g.w));
 
     float best;
@@ -546,7 +547,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 
     float3 mean, sigma;
     float4 filtered = neighbourhood(start, params[6].w, mean, sigma);
-    uint filterFlag = asuint(params[6].x);
 
     float4 bp = params[9];
     float limitBase = mad(bg, bp.y - bp.x, bp.x);
@@ -572,36 +572,59 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         historyOut[pixel] = float4(output, flickNext);
 
     // Keep the mask addresses, bits and decode constants out of the
-    // reprojection and neighbourhood live sets. The mask inputs are SRVs.
+    // reprojection and neighbourhood live sets. Only the flags cross them.
+    // The mask inputs are SRVs.
     float4 mp4 = params[4];
     float4 mp5 = params[5];
-    bool useMasks = asuint(mp4.z) != 0u;
     float4 mask4 = 0.0f;
     float2 mask2 = 0.0f;
     [branch]
     if (useMasks)
     {
-        bool need4 = (filterFlag != 0u) | (mp5.y != 0.0f);
-        bool need2 = (filterFlag != 0u) | (mp5.z != 0.0f);
         uint bits4 = 0u, bits2 = 0u;
         [branch]
         if (need4 | need2)
         {
-            uint flags = maskFlags.Load(int3(src, 0)).y;
             int3 p = int3(int2(sourceSize.xy * ((flags & 128u) ? uv : prev)), 0);
             [branch] if (need4)
                 bits4 = packedMask4.Load(p).x;
             [branch] if (need2)
                 bits2 = packedMask2.Load(p).x;
         }
+
+        // The taps do not depend on the packed masks. Issue them all before
+        // the first use of either.
+        float4 taps4[5] = { mask4, mask4, mask4, mask4, mask4 };
+        float2 taps2[5] = { mask2, mask2, mask2, mask2, mask2 };
+        [branch]
+        if (filterFlag == 0u)
+        {
+            taps4[0] = currentMask4.SampleLevel(s1, uv, 0);
+            taps2[0] = currentMask2.SampleLevel(s1, uv, 0).xy;
+            [branch]
+            if (mp5.y != 0.0f)
+            {
+                taps4[1] = currentMask4.SampleLevel(s1, uv, 0, int2(0, -1));
+                taps4[2] = currentMask4.SampleLevel(s1, uv, 0, int2(-1, 0));
+                taps4[3] = currentMask4.SampleLevel(s1, uv, 0, int2(1, 0));
+                taps4[4] = currentMask4.SampleLevel(s1, uv, 0, int2(0, 1));
+            }
+            [branch]
+            if (mp5.z != 0.0f)
+            {
+                taps2[1] = currentMask2.SampleLevel(s1, uv, 0, int2(0, -1)).xy;
+                taps2[2] = currentMask2.SampleLevel(s1, uv, 0, int2(-1, 0)).xy;
+                taps2[3] = currentMask2.SampleLevel(s1, uv, 0, int2(1, 0)).xy;
+                taps2[4] = currentMask2.SampleLevel(s1, uv, 0, int2(0, 1)).xy;
+            }
+        }
+
         mask4 = unpack_mask(bits4, asuint(mp4.w));
         float2 aux = unpack_mask2(bits2, asuint(mp5.x));
         if (filterFlag == 0u)
         {
-            float4 centre4 = currentMask4.SampleLevel(s1, uv, 0);
-            float2 centre2 = currentMask2.SampleLevel(s1, uv, 0).xy;
-            mask4 = filter_mask4(currentMask4, uv, centre4, mask4, mp5.y);
-            mask2 = filter_mask2(currentMask2, uv, centre2, aux, mp5.z);
+            mask4 = filter_mask4(taps4, mask4, mp5.y);
+            mask2 = filter_mask2(taps2, aux, mp5.z);
         }
         else
         {

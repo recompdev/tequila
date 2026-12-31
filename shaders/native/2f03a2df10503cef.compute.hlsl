@@ -59,22 +59,24 @@ float3 normalizeSafe(float3 v)
     return float3(v.x * inv, mad(v.y, inv, -0.0), v.z * inv);
 }
 
+// For the cascades behind the first, whose rows main reads.
 float3 cascadePosition(ByteAddressBuffer scene, uint base, uint level, float3 p)
 {
     // Only the indexed cascade reads have the raw-address clamp in form 0.
     uint limit = 0x7fffffc0u - base;
-    uint xy = level == 0 ? 1200u : min(1200u + 16u * level, limit);
-    uint z = level == 0 ? 1292u : min(1292u + 16u * level, limit);
+    uint xy = min(1200u + 16u * level, limit);
+    uint z = min(1292u + 16u * level, limit);
     float4 transform = asfloat(scene.Load4(base + xy));
     float zScale = asfloat(scene.Load(base + z));
     return mad(float3(transform.ww, zScale), p, transform.xyz);
 }
 
-void markVoxels(ByteAddressBuffer scene, uint base, float3 p, float3 ray)
+void markVoxels(ByteAddressBuffer scene, uint base, float3 p, float3 ray,
+                uint word, uint2 size, uint count, float4 near, float nearScale)
 {
     uint level = 0;
-    float3 q = cascadePosition(scene, base, 0, p);
-    uint last = min(scene.Load(base + 1836) - 1u, 4095u);
+    float3 q = mad(float3(near.ww, nearScale), p, near.xyz);
+    uint last = min(count - 1u, 4095u);
     [loop] while (any(abs(q) > 1) && level < last)
     {
         ++level;
@@ -82,8 +84,7 @@ void markVoxels(ByteAddressBuffer scene, uint base, float3 p, float3 ray)
     }
     if (!any(abs(q) > 1))
     {
-        RWBuffer<float4> voxels = ResourceDescriptorHeap[slot(tables.Load(table0 + 676))];
-        uint2 size = scene.Load2(base + 1032);
+        RWBuffer<float4> voxels = ResourceDescriptorHeap[slot(word)];
         float3 dim = float3(size.xxy);
         float3 uvw = mad(q, 0.5, 0.5);
         int3 cell = int3(mad(dim, uvw, -0.5));
@@ -317,6 +318,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float3 r0 = asfloat(camera.Load3(cam + 16));
     float3 r1 = asfloat(camera.Load3(cam + 28));
     float3 r2 = asfloat(camera.Load3(cam + 40));
+    // What markVoxels needs in any case goes out with the camera's rows. There each of these
+    // waits on its own. Further up they hold registers over the gathers, and nothing is won.
+    uint voxelWord = tables.Load(table0 + 676);
+    uint2 voxelSize = scene.Load2(base + 1032);
+    uint cascades = scene.Load(base + 1836);
+    float4 nearRow = asfloat(scene.Load4(base + 1200));
+    float nearScale = asfloat(scene.Load(base + 1292));
     float2 ndc = mad(uv, float2(2, -2), float2(-1, 1));
     float3 ray = mad(float3(r0.x, r1.x, r2.x), ndc.x,
                      mad(ndc.y, float3(r0.y, r1.y, r2.y), float3(r0.z, r1.z, r2.z)));
@@ -371,5 +379,5 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     }
 
     // Keep the voxel traversal after the tile work so the gathered values are dead.
-    markVoxels(scene, base, pos, ray);
+    markVoxels(scene, base, pos, ray, voxelWord, voxelSize, cascades, nearRow, nearScale);
 }

@@ -5,7 +5,7 @@ use tequila_overlay::overlay::{self, Band, Panel, Row, Span, Tone};
 
 #[test]
 fn nothing_is_painted_unless_a_panel_shows_and_has_changed() {
-    let panel = |text: &str| Panel { columns: 12, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.into(), tone: Tone::Value }] }] };
+    let panel = |text: &str| Panel { columns: 12, rows: vec![Row { band: Band::Plain, spans: vec![Span { column: 0, text: text.into(), tone: Tone::Value }] }], tabs: Vec::new(), active_tab: 0 };
     let lay = || overlay::lay([1920, 1080]);
     assert!(!overlay::any_visible() && lay().is_empty());
     overlay::show(panel("60 fps"));

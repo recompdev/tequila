@@ -4,6 +4,7 @@
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
 mod compat;
+pub(crate) mod ini;
 pub(crate) mod library;
 pub(crate) mod install;
 pub(crate) mod pe;
@@ -129,9 +130,14 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
             position: entry.position,
         })
         .collect();
+    let compatibility = compat::scan(&dir);
+    let mut library = library::overview(&dir);
+    if let Some(root) = dir.parent() {
+        library.attribute(root, &compatibility.warnings);
+    }
     Ok(ModList {
-        compatibility: compat::scan(&dir),
-        library: library::overview(&dir),
+        compatibility,
+        library,
         all_off: larp_modman::is_all_off(&dir),
         env_off: larp_modman::env_off(),
         game_folder: larp_modman::game_folder_of(&dir),
@@ -313,7 +319,7 @@ pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModLi
 }
 
 #[tauri::command(async)]
-pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool)->Reply<InstallReport>{
+pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool, replace_owned:Option<bool>)->Reply<InstallReport>{
  reply((||{
  let _operation=state.operations.try_lock().map_err(|_|anyhow::anyhow!("Another launcher operation is in progress"))?;
  ensure!(!state.runner.busy() && !crate::native::running(),"Close the game before changing mods");
@@ -321,9 +327,31 @@ pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, o
   install::check_writable(dir)?;
   let root=dir.parent().context("No installation")?;
   library::recover(root)?;
-  if op=="add" { library::add(root,&sources,overwrite,None) }
+  if op=="add" { library::add_with_replace(root,&sources,overwrite,None,replace_owned.unwrap_or(false),Some(&config.paths.game_dir)) }
   else { Ok(install::Outcome{notes:library::action(root,&op,&id,&value)?,..Default::default()}) }
  })?;
  Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
  })())
+}
+
+#[tauri::command(async)]
+pub fn read_mod_settings(config: Config, id: String) -> Reply<Vec<library::IniFile>> {
+    reply(
+        exclusive(&config, |dir| {
+            library::read_settings(dir.parent().context("No installation")?, &id)
+        })
+        .map(|(files, _)| files),
+    )
+}
+
+/// What installing would do, before anything is changed.
+#[tauri::command(async)]
+pub fn preview_mods(config: Config, sources: Vec<PathBuf>) -> Reply<library::Preview> {
+    reply(
+        exclusive(&config, |dir| {
+            install::check_writable(dir)?;
+            library::preview_for(dir.parent().context("No installation")?, &sources, Some(&config.paths.game_dir))
+        })
+        .map(|(preview, _)| preview),
+    )
 }

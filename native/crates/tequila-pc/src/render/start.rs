@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+
 use super::ahead::{Drawn, OFTEN, Wanted, often_split};
 use super::broken::Broken;
 use super::card;
@@ -29,7 +31,7 @@ use super::prepare;
 use super::programs::Programs;
 use super::raw;
 use super::raw_shadows;
-use super::recorder::Renderer;
+use super::recorder::{Renderer, ScratchSweep};
 use super::sampler_places::{self, Held};
 use super::screen::{Asked, Screen};
 use super::space::Space;
@@ -127,12 +129,20 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
     // The sampler check can already load a cached compute pipeline.
     let off = driver::configure_cache(device, windows_cache);
     let open = || {
-        let all = Compiled::open(folder, compiled::card(device)?)?;
+        let head = compiled::card(device)?;
+        let all = Compiled::open(folder, head).or_else(|why| {
+            let read = Compiled::open_to_read(folder, head).map_err(|_| why.clone())?;
+            tracing::warn!(why, "PC renderer: another program is at the compiled pipelines: the {} there are used, and new ones are not kept in this run", read.len());
+            Ok::<_, String>(read)
+        })?;
         Ok::<_, String>((sampler_places::hold(device, queue, folder)?, all))
     };
     let mut anew = false;
     let compiled = open().and_then(|(held, all)| {
         let Held::Rebuild(why) = held else { return Ok(all) };
+        if !all.keeps() {
+            return Err(format!("{why}; the compiled pipelines are read-only because another program holds them"));
+        }
         tracing::warn!(why, "PC renderer: the kept pipelines are compiled anew");
         anew = true;
         drop(all);
@@ -143,7 +153,10 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         }
     });
     let compiled = compiled
-        .inspect(|_| tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display()))
+        .inspect(|all| {
+            let are = if all.keeps() { "kept" } else { "read" };
+            tracing::info!(off, "PC renderer: compiled pipelines are {are} in {}; the driver's own cache", folder.display());
+        })
         .map_err(say)
         .ok();
     match Drawn::open(folder) {
@@ -161,6 +174,17 @@ pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Bro
     broken.say();
     super::theirs::crashed_on(&broken);
     Some(broken)
+}
+
+/// Whether targets and depth rest in the graphics queue's own layout ([`Textures::on_one_queue`]): with AMD's cards, which gain by it (no other maker's
+/// is known to), or as `LARP_PC_RENDER_NEAR` has it; never with a second queue.
+fn rest_near(one_queue: bool, amds: bool, asked: Option<&str>) -> bool {
+    one_queue
+        && match asked.map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => amds,
+        }
 }
 
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
@@ -185,18 +209,35 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .with_profiles(&places.programs));
     let mapped = Instant::now();
     super::theirs::says(&pack);
+    super::hdr::use_pack(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| super::pipelines::roomier(kept_here(), super::pipelines::memory_here()));
     let preload = Preload::asked(most);
     let most = preload.stays(most);
     let evicts = std::env::var("LARP_COLD_PSO_EVICT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?.at_most(most).drawn_stay(!evicts).without(broken(&device, folder.as_deref()));
+    let keep_graphics = super::pipelines::keep_graphics_asked();
+    if keep_graphics {
+        let total_gib = super::pipelines::memory_here() >> 30;
+        if total_gib > 0 && total_gib < 48 {
+            tracing::warn!(total_gib, "PC renderer: LARP_KEEP_GRAPHICS_PIPELINES=1 on <48 GiB RAM may increase memory pressure");
+        } else {
+            tracing::info!(total_gib, "PC renderer: keeping all warmed graphics pipelines resident (LARP_KEEP_GRAPHICS_PIPELINES=1)");
+        }
+    }
+    let pipelines = Pipelines::with(&device, pack.clone(), pipeline_threads(), compiled)?
+        .at_most(most)
+        .drawn_stay(!evicts)
+        .keep_graphics(keep_graphics)
+        .compute_stays(super::pipelines::compute_stays_asked())
+        .without(broken(&device, folder.as_deref()));
     let workers = Instant::now();
     let space = Arc::new(Space::new(&device)?);
     // SAFETY: the image and its tracker globals stay mapped for the renderer's lifetime.
     let engine = unsafe { Engine::at(base) };
-    let textures = Arc::new(unsafe { Textures::with_trackers(&device, engine.trackers) }?);
+    let near = rest_near(crate::engine::threads::expanded(), card::radeon().is_some(), std::env::var("LARP_PC_RENDER_NEAR").ok().as_deref());
+    tracing::info!("PC renderer: targets and depth rest in {}", if near { "the graphics queue's own layout" } else { "COMMON" });
+    let textures = Arc::new(unsafe { Textures::with_trackers(&device, engine.trackers) }?.on_one_queue(near));
     let tables = Arc::new(space.near(TABLES)?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
@@ -204,7 +245,18 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
     // starts, and draws into atlases when something appears.
     let wait = if std::env::var("LARP_PC_RENDER_WAIT").is_ok_and(|v| v.trim() == "0") { Duration::ZERO } else { WAIT };
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let wait_budget = super::programs::pipeline_wait_budget();
+    if !wait.is_zero() {
+        match wait_budget {
+            Some(budget) => tracing::info!(
+                budget_ms = budget.as_millis() as u64,
+                "PC renderer: in-world graphics pipelines wait up to {} ms per frame before deferring (LARP_PIPELINE_WAIT_MS=0 blocks as before)",
+                budget.as_millis()
+            ),
+            None => tracing::info!("PC renderer: LARP_PIPELINE_WAIT_MS=0: draws block until their pipeline is ready"),
+        }
+    }
+    let programs = Programs::new(pipelines, Box::new(device::described), wait).with_wait_budget(wait_budget).noted_in(drawn);
     let seconds = if raw::armed() { raw::forms() } else { Vec::new() };
     let programs = programs.with_seconds(&[seconds, raw_shadows::wanted(), super::recorder::prove::asked(&pack)].concat());
     super::clock::start(&device);
@@ -247,6 +299,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     tracing::info!(prepared, check_ms = ms(checked - began), cache_ms = ms(opened - checked), pack_ms = ms(mapped - opened),
         pipelines_ms = ms(workers - mapped), memory_views_ms = ms(viewed - workers), device_renderer_ms = ms(viewed.elapsed()),
         "loading: renderer setup on startup thread");
+    super::rays_warm::start(&device, &r.rays);
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
@@ -284,6 +337,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let turns = move || {
             let (mut driver_last, mut driver_threads) = (None, Default::default());
             let mut standing = Standing::asked(std::env::var("LARP_STALL_STACKS").ok().as_deref());
+            let mut scratch = ScratchSweep::default();
             let (mut stall, mut paging) = (slow::Stall::asked(Instant::now()), slow::Paging::new(Instant::now()));
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
@@ -320,6 +374,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
+                r.sweep_scratch(&mut scratch, turn);
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
@@ -344,6 +399,22 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             })
         };
         thread("pc-alive".into(), Box::new(turns))?;
+    }
+    if super::kin::wanted() {
+        let (r, lists) = (r.clone(), descriptions.iter().map(|l| l.path.clone()).collect::<Vec<_>>());
+        let before = before.clone();
+        let follow = move || {
+            // SAFETY: a plain call on the thread itself.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            r.programs.follow(|| {
+                let began = Instant::now();
+                let kin = super::kin::Listed::of(lists.iter().map(|l| l.as_path()), &before);
+                drop((lists, before));
+                tracing::info!(ms = began.elapsed().as_millis() as u64, "pc-kin: what stands beside what is known (LARP_SHADER_KIN=0: no guesses in play)");
+                kin
+            });
+        };
+        thread("pc-kin".into(), Box::new(follow))?;
     }
     // Nothing more is made ahead.
     let over = Arc::new(AtomicBool::new(false));
@@ -402,6 +473,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-ahead".into(), Box::new(ahead))?;
     }
     super::looks::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
+    super::busy::start().map_err(|e| format!("PC renderer: a thread: {e}"))?;
     if prepared {
         preload.wait(&r.programs, &over);
     }
@@ -417,8 +489,19 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if let Some((_, why)) = super::pt::suspended() {
         crate::panels::notice("Path Tracing is not running", why);
     }
-    unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
+    install_watched(
+        &r,
+        |renderer| unsafe { hooks::install(base, renderer.clone(), lists, screen, made) },
+        |renderer| super::rr::watch(renderer),
+    ).map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
+    Ok(())
+}
+
+/// Complete installation before binding the renderer's queues to the retirement monitor.
+pub(super) fn install_watched<T>(renderer: &T, install: impl FnOnce(&T) -> Result<(), String>, watch: impl FnOnce(&T)) -> Result<(), String> {
+    install(renderer)?;
+    watch(renderer);
     Ok(())
 }
 
@@ -440,6 +523,13 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targets_rest_near_with_amds_cards_and_never_beside_a_second_queue() {
+        assert_eq!([true, false].map(|amds| rest_near(true, amds, None)), [true, false]);
+        assert_eq!([("0", true), ("1", false), (" 1 ", false), ("what", true)].map(|(asked, amds)| rest_near(true, amds, Some(asked))), [false, true, true, true]);
+        assert!(![None, Some("1")].iter().any(|&asked| rest_near(false, true, asked)));
+    }
 
     #[test]
     fn the_driver_is_asked_last_about_a_game_that_stands_still() {

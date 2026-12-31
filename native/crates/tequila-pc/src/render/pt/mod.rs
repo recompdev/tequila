@@ -16,6 +16,7 @@ pub mod radiance_cache;
 pub mod reservoir;
 mod reuse;
 pub mod scene;
+mod slot_table;
 pub mod sun;
 mod switches;
 pub use radiance_cache::{pt_radiance_cache_enabled, set_pt_radiance_cache_enabled};

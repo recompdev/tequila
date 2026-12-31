@@ -63,6 +63,10 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
     int2 hc = clamp(int2(floor(uv * float2(hit_size))), int2(0, 0), hit_max);
     float zc = has_depth ? larp_linear_depth(depth_tex[id], inverted, near_plane, far_plane) : 0.0;
     float eps = zc > 0.0 ? max(zc * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN) : 1e9;
+    // The scene's texel over one of the snapshot goes by column and by row: ten divisions, not one for each tap.
+    int2 over[5];
+    [unroll] for (int n = 0; n < 5; ++n)
+        over[n] = clamp(int2(((2u * uint2(clamp(hc + n - 2, int2(0, 0), hit_max)) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
     float inv_sum = 0.0;
     float w_sum = 0.0;
     [unroll] for (int dy = -2; dy <= 2; ++dy)
@@ -77,7 +81,7 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
             float w = (dx == 0 && dy == 0) ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
             if (has_depth && zc > 0.0 && (dx != 0 || dy != 0))
             {
-                int2 dq = clamp(int2(((2u * uint2(q) + 1u) * size - 1u) / (2u * hit_size)), int2(0, 0), full_max);
+                int2 dq = int2(over[dx + 2].x, over[dy + 2].y);
                 float zq = larp_linear_depth(depth_tex.Load(int3(dq, 0)), inverted, near_plane, far_plane);
                 if (zq <= 0.0 || abs(zq - zc) > eps)
                     continue;
@@ -94,7 +98,10 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
 
 // `larp_hit_distance` of a scene with two texels to one of the snapshot each way (keep the two alike).
 // The texels it reads around the pixels of an 8x8 group are 8x8 in all: each thread reads one for the group.
-groupshared float2 larp_taps[64]; // the hit distance (0: does not count) and the linear depth there
+// MOTION keeps its own texels in the same memory: no dispatch does both. A group's memory counts against how many groups
+// run at once even in modes that never touch it. An RTX 4080 slows down from 2 KB on, and this is 1732 bytes.
+groupshared uint2 tile[144]; // larp_tap: the hit distance (0: does not count) and the linear depth there. MOTION: load_motion
+groupshared float tile_z[144];
 groupshared uint larp_glossy; // whether a pixel of the group takes them
 
 float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, uint2 hit_size,
@@ -124,7 +131,7 @@ float larp_hit_shared(uint2 at, float zc, float rough, bool has_depth)
     {
         [unroll] for (int dx = -2; dx <= 2; ++dx)
         {
-            float2 tap = larp_taps[(hc.y + dy) * 8 + hc.x + dx];
+            float2 tap = asfloat(tile[(hc.y + dy) * 8 + hc.x + dx]);
             bool centre = dx == 0 && dy == 0;
             float w = centre ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
             bool other = !centre && edges && (tap.y <= 0.0 || abs(tap.y - zc) > eps);
@@ -335,24 +342,29 @@ bool project(float3 ray, float k, float2 ndc, out float2 pixels) {
 
 // One 12x12 tile supplies all 64 overlapping 5x5 footprints. Negative Z marks water.
 // Out-of-range Texture2D loads return zero, including the halo of a partial group.
-groupshared float4 motion_normals[144];
-groupshared float2 motion_depths[144];
-
-void load_motion(uint2 group, uint index) {
-    [loop] for (uint i = index; i < 144; i += 64) {
-        uint2 q = group * 8 + uint2(i % 12, i / 12) - 2;
-        float4 nr = normals_in[q];
-        float d = hit_in[q];
-        float z = 0.0;
-        [branch] if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
-            bool wet;
-            z = surface_z(q, wet);
-            z = z > 0.0 && isfinite(z) ? (wet ? -z : z) : 0.0;
-        }
-        motion_normals[i] = nr;
-        motion_depths[i] = float2(z, d);
+// Normals and distances come from FP16 textures, so packing them as such again loses nothing.
+float4 load_motion(uint2 group, uint i, out float2 tap) {
+    uint2 q = group * 8 + uint2(i % 12, i / 12) - 2;
+    float4 nr = normals_in[q];
+    float d = hit_in[q];
+    float z = 0.0;
+    [branch] if (d > 0.0 && isfinite(d) && nr.a < 0.65 && dot(nr.xyz, nr.xyz) >= 0.5) {
+        bool wet;
+        z = surface_z(q, wet);
+        z = z > 0.0 && isfinite(z) ? (wet ? -z : z) : 0.0;
     }
-    GroupMemoryBarrierWithGroupSync();
+    tile[i] = f32tof16(nr.xy) | f32tof16(float2(nr.z, d)) << 16;
+    tile_z[i] = z;
+    tap = float2(z, d);
+    return nr;
+}
+
+// Where the `i`th of the 80 texels around the group's own 64 is in the tile: two rows, two columns at either side, two rows.
+uint halo(uint i) {
+    if (i < 24) return i;
+    if (i >= 56) return i + 64;
+    i -= 24;
+    return 24 + i / 4 * 12 + (i & 3) + (i & 2) * 4;
 }
 
 // Opaque near-TLAS hits only. Water has a separate trace, and a neighbour's
@@ -378,39 +390,58 @@ float3 object_motion(uint2 p, float3 ray, float z, float d, float3 normal) {
     return mul(to_view, reflect(shift, normal));
 }
 
-float2 reflected(uint2 p, uint2 at) {
+struct Mirror {
+    float2 surface; // the title's vector
+    float2 ndc;
+    float3 ray;
+    float fallback;
+};
+
+// Whether the pixel gets motion of its own. If not, `surface` is the answer.
+bool mirrors(uint2 p, float4 nr, float z, out Mirror m) {
+    m = (Mirror)0;
     float2 surface = albedo_in[p].xy;
-    if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return 0.0;
-    int center = (at.y + 2) * 12 + at.x + 2;
-    float4 nr = motion_normals[center];
-    float2 tap = motion_depths[center];
-    float z = abs(tap.x);
-    float d = tap.y;
-    bool wet = tap.x < 0.0;
-    if (z == 0.0 || (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u) return surface;
-    float2 ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
-    float3 ray = float3(ndc / float2(scale_x, scale_y), -1.0);
-    float fallback = saturate((nr.a - 0.45) / 0.20);
+    if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return false;
+    m.surface = surface;
+    bool wet = z < 0.0;
+    z = abs(z);
+    if (z == 0.0 || (flags & (wet ? WATER_RAYS : SCENE_RAYS)) == 0u) return false;
+    m.ndc = (float2(p) + 0.5) / float2(width, height) * float2(2, -2) + float2(-1, 1);
+    m.ray = float3(m.ndc / float2(scale_x, scale_y), -1.0);
+    m.fallback = saturate((nr.a - 0.45) / 0.20);
     // A moving reflector or glass needs the title vector. On water that vector describes the ground.
     if (!wet) {
         float2 rigid;
-        if (transparency_in[p] > 0.1 || !project(ray, rcp(z), ndc, rigid)) return surface;
-        fallback = max(fallback, smoothstep(0.75, 1.25, length(rigid - surface * pixel_scale)));
-        if (fallback >= 1.0) return surface;
+        if (transparency_in[p] > 0.1 || !project(m.ray, rcp(z), m.ndc, rigid)) return false;
+        m.fallback = max(m.fallback, smoothstep(0.75, 1.25, length(rigid - surface * pixel_scale)));
+        if (m.fallback >= 1.0) return false;
     }
+    return true;
+}
+
+float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, Mirror m) {
+    int center = (at.y + 2) * 12 + at.x + 2;
+    float2 surface = m.surface;
+    float2 ndc = m.ndc;
+    float3 ray = m.ray;
+    float z = abs(tap.x);
+    float d = tap.y;
+    bool wet = tap.x < 0.0;
     // Average inverse virtual depth only over the same surface. Sky translates by zero.
     float inv_length = rsqrt(dot(ray, ray));
     float sum = d >= MISS ? 0.0 : rcp(z + d * inv_length);
     float count = 1.0;
-    [loop] for (int y = -2; y <= 2; ++y) {
-        [loop] for (int x = -2; x <= 2; ++x) {
+    [unroll] for (int y = -2; y <= 2; ++y) {
+        [unroll] for (int x = -2; x <= 2; ++x) {
             if (x == 0 && y == 0) continue;
             int i = center + y * 12 + x;
-            float2 other = motion_depths[i];
-            if (abs(other.x - tap.x) <= 0.02 * z && dot(nr.xyz, motion_normals[i].xyz) >= 0.95) {
-                float other_d = other.y;
-                sum += other_d >= MISS ? 0.0 : rcp(z + other_d * inv_length);
-                count += 1.0;
+            [branch] if (abs(tile_z[i] - tap.x) <= 0.02 * z) {
+                uint2 other = tile[i];
+                if (dot(nr.xyz, float3(f16tof32(other), f16tof32(other.x >> 16))) >= 0.95) {
+                    float other_d = f16tof32(other.y >> 16);
+                    sum += other_d >= MISS ? 0.0 : rcp(z + other_d * inv_length);
+                    count += 1.0;
+                }
             }
         }
     }
@@ -421,7 +452,7 @@ float2 reflected(uint2 p, uint2 at) {
     }
     if (!project(ray, k, ndc, pixels)) return surface;
     float2 mv = pixels / pixel_scale;
-    return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, fallback) : surface;
+    return all(isfinite(mv)) && all(abs(mv) <= MISS) ? lerp(mv, surface, m.fallback) : surface;
 }
 
 // Return linear roughness for the hit filter and bias mask. Sky returns 2.
@@ -503,9 +534,27 @@ float convert(uint3 id, out bool wet) {
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
     [branch] if ((flags & MOTION) != 0u) {
-        load_motion(group.xy, index);
-        if (id.x < width && id.y < height)
-            albedo_out[id.xy] = float4(reflected(id.xy, at.xy), 0, 0);
+        // The group's own texels first. Sky, matte and moving surfaces keep the title's vector:
+        // a group of nothing else does not read the 80 texels around it.
+        if (index == 0u) larp_glossy = 0u;
+        float2 tap;
+        float4 nr = load_motion(group.xy, (at.y + 2) * 12 + at.x + 2, tap);
+        Mirror m;
+        bool inside = id.x < width && id.y < height;
+        bool own = mirrors(id.xy, nr, tap.x, m) && inside;
+        GroupMemoryBarrierWithGroupSync();
+        if (own) InterlockedOr(larp_glossy, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (larp_glossy != 0u) {
+            [loop] for (uint i = index; i < 80; i += 64) {
+                float2 unused;
+                load_motion(group.xy, halo(i), unused);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float2 motion = m.surface;
+        [branch] if (own) motion = reflected(id.xy, at.xy, nr, tap, m);
+        if (inside) albedo_out[id.xy] = float4(motion, 0, 0);
         return;
     }
     [branch] if ((flags & (KEEP_WATER | KEEP_RAYS)) != 0u) {
@@ -543,8 +592,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
         }
         GroupMemoryBarrierWithGroupSync();
         [branch] if (larp_glossy != 0u) {
-            larp_taps[index] = larp_tap(hit_in, depth_in, int2(group.xy * 4u + at.xy) - 2, uint2(hit_width, hit_height),
-                has_depth, inverted, near_plane, far_plane);
+            tile[index] = asuint(larp_tap(hit_in, depth_in, int2(group.xy * 4u + at.xy) - 2, uint2(hit_width, hit_height),
+                has_depth, inverted, near_plane, far_plane));
         }
         GroupMemoryBarrierWithGroupSync();
         float zc = 0.0;

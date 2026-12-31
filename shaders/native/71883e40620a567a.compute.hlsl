@@ -1,6 +1,9 @@
 // Temporal reflection resolve. Four groups cover a 16x16 tile from the input list.
 // Group lanes are consecutive 2x2 quads. Only lane zero can append a tile.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 71883e40620a567a.compute.dxil shaders/native/71883e40620a567a.compute.hlsl
+#ifndef LARP_PC_7188_TILE
+#define LARP_PC_7188_TILE 1
+#endif
 #ifndef LARP_PC_7188_STAGING
 #define LARP_PC_7188_STAGING 1
 #endif
@@ -467,7 +470,13 @@ ResolveResult resolvePixel(uint2 pixel, float2 uv, int2 low, int center,
             float variability = mad(0.9f, old - result.variability, result.variability);
 
             float inner = mad(trust, 1.0f, 1.0f);
+#if LARP_PC_7188_TILE
+            // Trust is in [0, 1]. Scaling the rounded sum by two is
+            // exact, so mad(trust, 2, 2) - inner is just inner.
+            float width = inner;
+#else
             float width = mad(trust, 2.0f, 2.0f) - inner;
+#endif
             float excess = mad(-inner, sigma.x, abs(history.x - mean.x));
             float accept = saturate(product(-excess, 1.0f / product(width, sigma.x)) + 1.0f);
             float fraction = select(present, 1.0f - 1.0f / float(count), 0.98f);
@@ -506,6 +515,11 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     pixel += uint2((groupIndex << 3) & 8u, (groupIndex << 2) & 8u);
     pixel += uint2(((lane >> 1) & 6u) | (lane & 1u), ((lane >> 3) & 6u) | ((lane >> 1) & 1u));
 
+#if LARP_PC_7188_TILE
+    // Overlap the independent mask fetch with staging. All lanes
+    // still participate in both barriers and the quad vote.
+    uint flags = mask[pixel].y;
+#endif
     if (lane == 0)
         filterTile = 0;
     uint stepSize = uint(round(product(screen.x, widthReciprocal(sampleSize.x))));
@@ -526,9 +540,19 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [loop]
     for (uint i = lane; i < count; i += 64u)
     {
+#if LARP_PC_7188_TILE
+        // With pitch 24, each 8x4 stripe writes 32 distinct banks.
+        // Fill the left 8 columns first, then the right 4 at full size.
+        // Keep the 16x12 fallback in its original lane order.
+        uint index = (i & 7u) + 16u * (i >> 3);
+        if (i >= 96u)
+            index = 8u + (i & 3u) + 16u * ((i - 96u) >> 2);
+        stageSample(medium ? index : i, origin, stepSize, gains.x, tone);
+#else
         // Map the compact row-major index back to stageSample's pitch 16.
         uint gap = small ? (i & ~7u) : (medium ? 4u * (i / 12u) : 0u);
         stageSample(i + gap, origin, stepSize, gains.x, tone);
+#endif
     }
 #else
     [loop]
@@ -537,7 +561,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 #endif
     GroupMemoryBarrierWithGroupSync();
 
+#if !LARP_PC_7188_TILE
     uint flags = mask[pixel].y;
+#endif
     bool eligible = (flags != 0u) & ((flags & 4u) == 0u);
     bool valid = eligible & all(int2(pixel) < int2(screen.xy));
     uint active = uint(valid);

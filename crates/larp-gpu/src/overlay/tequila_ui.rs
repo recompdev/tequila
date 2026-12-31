@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use super::tequila_perf::draw_text;
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::theme::{GlassTheme, blend, glass_theme, metrics, rgba};
-use super::{Band, Panel, Place, Row, Span, Tone};
+use super::{Band, MenuStyle, Panel, Place, Row, Span, Tone};
 
 /// Embedded high-DPI chrome Tequila script logo (`320×156` premultiplied RGBA,
 /// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
@@ -50,7 +50,7 @@ fn tequila_logo_pixels() -> &'static [[u8; 4]] {
 
 /// Logical design size of the floating Tequila F10 menu shell (before outer
 /// drop-shadow padding and resolution scaling).
-pub(crate) const SHELL_W: f32 = 1260.0;
+pub(crate) const SHELL_W: f32 = 1320.0;
 pub(crate) const SHELL_H: f32 = 760.0;
 const SHADOW_PAD: f32 = 24.0;
 const VISIBLE_ROWS: usize = 14;
@@ -226,37 +226,45 @@ pub(crate) fn is_f10(panel: &Panel) -> bool {
     panel.columns >= 70
         && panel.rows.first().is_some_and(|r| {
             r.band == Band::Title
-                && r.spans.len() >= 2
-                && r.spans[0].text.eq_ignore_ascii_case("Settings")
+                && (!panel.tabs.is_empty() || r.spans.len() >= 2)
+                && r.spans
+                    .first()
+                    .is_some_and(|s| s.text.eq_ignore_ascii_case("Settings"))
         })
         && panel.rows.iter().filter(|r| r.band == Band::Rule).count() >= 2
 }
 
 impl MenuModel {
-    /// Parses a live [`Panel`] from `larp_hle::settings::menu` into a structured
-    /// [`MenuModel`] enriched with `telemetry`.
+    /// Parses a live [`Panel`] from `larp_hle::settings::menu` or native
+    /// `tequila-pc` into a structured [`MenuModel`] enriched with `telemetry`.
     pub(crate) fn from_panel(panel: &Panel, telemetry: TelemetrySnapshot) -> Option<Self> {
         if !is_f10(panel) {
             return None;
         }
-        // Row 0: Title bar with tabs.
-        let mut tabs = Vec::new();
-        let mut active_tab = 0usize;
-        for span in panel.rows[0].spans.iter().skip(1) {
-            let trimmed = span.text.trim();
-            let is_active =
-                (trimmed.starts_with('[') && trimmed.ends_with(']')) || span.tone == Tone::Value;
-            let name = trimmed
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(trimmed)
-                .trim()
-                .to_owned();
-            if is_active {
-                active_tab = tabs.len();
+        // Prefer structured tabs on Panel when supplied (no 76-col title-bar truncation).
+        let (tabs, active_tab) = if !panel.tabs.is_empty() {
+            (panel.tabs.clone(), panel.active_tab.min(panel.tabs.len() - 1))
+        } else {
+            // Legacy fallback: parse Row 0 spans.
+            let mut parsed = Vec::new();
+            let mut active = 0usize;
+            for span in panel.rows[0].spans.iter().skip(1) {
+                let trimmed = span.text.trim();
+                let is_active = (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    || span.tone == Tone::Value;
+                let name = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed)
+                    .trim()
+                    .to_owned();
+                if is_active {
+                    active = parsed.len();
+                }
+                parsed.push(name);
             }
-            tabs.push(name);
-        }
+            (parsed, active)
+        };
         if tabs.is_empty() {
             return None;
         }
@@ -500,51 +508,62 @@ fn classify_row_control(val_text: &str, val_tone: Tone, when_text: &str) -> RowC
 }
 
 fn parse_hints(raw: &str) -> Vec<HintItem> {
+    let tr = super::tr;
     let lower = raw.to_ascii_lowercase();
     if lower.contains("mouse1") || lower.contains("delete clear") {
         return vec![
-            HintItem { key: "Key / Mouse".into(), action: "Bind".into() },
-            HintItem { key: "Del".into(), action: "Clear".into() },
-            HintItem { key: "Esc".into(), action: "Cancel".into() },
+            HintItem { key: tr("menu.f10.key.key_mouse", "Key / Mouse").into(), action: tr("menu.f10.hint.bind", "Bind").into() },
+            HintItem { key: "Del".into(), action: tr("menu.f10.hint.clear", "Clear").into() },
+            HintItem { key: "Esc".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
         ];
     }
     if lower.contains("down reset") {
         return vec![
-            HintItem { key: "Left/Right".into(), action: "Adjust".into() },
-            HintItem { key: "Down".into(), action: "Reset".into() },
-            HintItem { key: "Enter / A".into(), action: "Save".into() },
-            HintItem { key: "Esc / B".into(), action: "Cancel".into() },
+            HintItem { key: "Left/Right".into(), action: tr("menu.f10.hint.adjust", "Adjust").into() },
+            HintItem { key: "Down".into(), action: tr("menu.f10.hint.reset", "Reset").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.save", "Save").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
         ];
     }
     if lower.contains("preview") && lower.contains("cancel") {
         return vec![
             HintItem {
                 key: "Left/Right".into(),
-                action: "Preview".into(),
+                action: tr("menu.f10.hint.preview", "Preview").into(),
             },
             HintItem {
                 key: "Enter / A".into(),
-                action: "Keep".into(),
+                action: tr("menu.f10.hint.keep", "Keep").into(),
             },
             HintItem {
                 key: "Esc / B".into(),
-                action: "Cancel".into(),
+                action: tr("menu.f10.hint.cancel", "Cancel").into(),
             },
         ];
     }
     if lower.contains("choose") && lower.contains("cancel") {
         return vec![
-            HintItem { key: "Left/Right".into(), action: "Choose".into() },
-            HintItem { key: "Enter / A".into(), action: "Apply".into() },
-            HintItem { key: "Esc / B".into(), action: "Cancel".into() },
+            HintItem { key: "Left/Right".into(), action: tr("menu.f10.hint.choose", "Choose").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.apply", "Apply").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.cancel", "Cancel").into() },
+        ];
+    }
+    // The page "Mods" of Tequila Native: nothing there is changed.
+    if lower.contains("filter/refresh") {
+        return vec![
+            HintItem { key: "Arrows / D-Pad".into(), action: tr("menu.f10.hint.navigate", "Navigate").into() },
+            HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
+            HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.filter_refresh", "Filter / Refresh").into() },
+            HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
+            HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
         ];
     }
     vec![
-        HintItem { key: "Arrows / D-Pad".into(), action: "Navigate".into() },
-        HintItem { key: "L/R / LB·RB".into(), action: "Tab".into() },
-        HintItem { key: "Enter / A".into(), action: "Toggle / Edit".into() },
-        HintItem { key: "Esc / B".into(), action: "Close".into() },
-        HintItem { key: "F10".into(), action: "Hide".into() },
+        HintItem { key: "Arrows / D-Pad".into(), action: tr("menu.f10.hint.navigate", "Navigate").into() },
+        HintItem { key: "L/R / LB·RB".into(), action: tr("menu.f10.hint.tab", "Tab").into() },
+        HintItem { key: "Enter / A".into(), action: tr("menu.f10.hint.toggle_edit", "Toggle / Edit").into() },
+        HintItem { key: "Esc / B".into(), action: tr("menu.f10.hint.close", "Close").into() },
+        HintItem { key: "F10".into(), action: tr("menu.f10.hint.hide", "Hide").into() },
     ]
 }
 
@@ -603,13 +622,24 @@ pub(crate) struct MenuLayout {
 }
 
 impl MenuLayout {
-    /// Computes responsive layout scaling for output `(out_w, out_h)`.
-    /// Returns `None` only for impossibly tiny outputs (< 640x360).
+    /// Computes responsive layout scaling for output `(out_w, out_h)` using the
+    /// default Tequila style.
     pub(crate) fn compute(model: &MenuModel, out_w: u32, out_h: u32) -> Option<Self> {
+        Self::compute_for_style(model, out_w, out_h, MenuStyle::Tequila)
+    }
+
+    /// Computes responsive layout scaling for output `(out_w, out_h)` and `style`.
+    /// Returns `None` only for impossibly tiny outputs (< 640x360).
+    pub(crate) fn compute_for_style(
+        model: &MenuModel,
+        out_w: u32,
+        out_h: u32,
+        style: MenuStyle,
+    ) -> Option<Self> {
         if out_w < 640 || out_h < 360 {
             return None;
         }
-        // Target clean studio proportions at 1080p (1260x760), scaling smoothly
+        // Target clean studio proportions at 1080p (1320x760), scaling smoothly
         // up to 4K and gracefully down to 720p with zero clipping on ultrawide.
         let natural = (out_h as f32 / 1080.0).min(out_w as f32 / 1600.0);
         let max_fit_w = (out_w as f32 * 0.94) / (SHELL_W + 2.0 * SHADOW_PAD);
@@ -632,24 +662,29 @@ impl MenuLayout {
 
         let s = |v: f32| v * scale;
         let shell = Rect::new(pad, pad, sw, sh);
-        let header_h = s(68.0);
+        let header_h = if style == MenuStyle::Game { s(62.0) } else { s(68.0) };
         let header = Rect::new(shell.x, shell.y, shell.w, header_h);
         let footer_h = s(46.0);
         let footer = Rect::new(shell.x, shell.bottom() - footer_h, shell.w, footer_h);
 
         let mx = s(22.0);
-        let ribbon_y = header.bottom() + s(10.0);
-        let ribbon_h = s(36.0);
+        let ribbon_y = header.bottom() + s(8.0);
+        let ribbon_h = if style == MenuStyle::Game { s(30.0) } else { s(34.0) };
         let ribbon = Rect::new(shell.x + mx, ribbon_y, shell.w - 2.0 * mx, ribbon_h);
 
-        let body_y = ribbon.bottom() + s(12.0);
+        let body_y = ribbon.bottom() + s(10.0);
         let body_bottom = footer.y - s(12.0);
         let body_h = (body_bottom - body_y).max(s(200.0));
-        let col_gap = s(16.0);
+        let col_gap = s(14.0);
         let body_w = shell.w - 2.0 * mx;
-        let left_w = (body_w * 0.655).round();
-        let right_w = body_w - left_w - col_gap;
-        let left_card = Rect::new(shell.x + mx, body_y, left_w, body_h);
+
+        // 3-column layout: Left category rail | Center settings card | Right inspector column.
+        let rail_w = s(196.0).round();
+        let tab_rail = Rect::new(shell.x + mx, body_y, rail_w, body_h);
+        let remaining_w = (body_w - rail_w - 2.0 * col_gap).max(s(400.0));
+        let left_w = (remaining_w * 0.655).round();
+        let right_w = remaining_w - left_w;
+        let left_card = Rect::new(tab_rail.right() + col_gap, body_y, left_w, body_h);
 
         let right_x = left_card.right() + col_gap;
         let card_gap = s(12.0);
@@ -670,46 +705,39 @@ impl MenuLayout {
             status_h,
         );
 
-        // Centered tab pill bar inside header.
-        let tab_font = s(13.5);
-        let tab_pad_x = s(17.0);
-        let tab_gap = s(4.0);
-        let rail_pad = s(4.0);
-        let tab_h = s(32.0);
-        let tab_widths: smallvec::SmallVec<[f32; 16]> = model
-            .tabs
-            .iter()
-            .map(|name| {
-                let (tw, _) = Canvas::measure_text(FontStyle::UiBold, tab_font, name);
-                (tw + 2.0 * tab_pad_x).max(s(76.0))
-            })
-            .collect();
-        let total_tabs_w: f32 = tab_widths.iter().sum::<f32>()
-            + tab_gap * tab_widths.len().saturating_sub(1) as f32;
-        let rail_w = total_tabs_w + 2.0 * rail_pad;
-        let rail_h = tab_h + 2.0 * rail_pad;
-        // Center tabs slightly right of the left brand cluster, never overlapping left/right.
-        let brand_clear = shell.x + s(238.0);
-        let right_clear = shell.right() - s(230.0);
-        let ideal_rail_x = shell.x + (shell.w - rail_w) * 0.5;
-        let rail_x = ideal_rail_x.clamp(brand_clear, (right_clear - rail_w).max(brand_clear));
-        let rail_y = header.center_y() - rail_h * 0.5 + s(1.0);
-        let tab_rail = Rect::new(rail_x, rail_y, rail_w, rail_h);
+        // Vertical category rail inside `tab_rail` (fits all 11+ categories with zero overflow).
+        let rail_head_h = s(38.0);
+        let rail_rows_top = tab_rail.y + rail_head_h + s(8.0);
+        let rail_rows_bottom = tab_rail.bottom() - s(10.0);
+        let avail_rail_h = (rail_rows_bottom - rail_rows_top).max(s(100.0));
+        let tab_count = model.tabs.len().max(1);
+        let tab_slot = (avail_rail_h / tab_count as f32).min(s(44.0));
+        let tab_gap = s(3.0).min(tab_slot * 0.14);
+        let tab_h = (tab_slot - tab_gap).max(s(18.0));
+        let tab_x = if style == MenuStyle::Game {
+            tab_rail.x + s(6.0)
+        } else {
+            tab_rail.x + s(8.0)
+        };
+        let tab_w = if style == MenuStyle::Game {
+            tab_rail.w - s(12.0)
+        } else {
+            tab_rail.w - s(16.0)
+        };
         let mut tab_rects = smallvec::SmallVec::new();
-        let mut tx = rail_x + rail_pad;
-        for w in tab_widths {
-            tab_rects.push(Rect::new(tx, rail_y + rail_pad, w, tab_h));
-            tx += w + tab_gap;
+        for i in 0..model.tabs.len() {
+            let ty = rail_rows_top + i as f32 * tab_slot;
+            tab_rects.push(Rect::new(tab_x, ty, tab_w, tab_h));
         }
 
-        // Setting rows inside the left Bento card.
-        let card_head_h = s(44.0);
+        // Setting rows inside the center settings card.
+        let card_head_h = s(42.0);
         let rows_top = left_card.y + card_head_h + s(6.0);
         let rows_bottom = left_card.bottom() - s(8.0);
         let slot_h = (rows_bottom - rows_top) / VISIBLE_ROWS as f32;
-        let row_h = (slot_h - s(2.5)).max(s(18.0));
-        let row_x = left_card.x + s(10.0);
-        let row_w = left_card.w - s(27.0);
+        let row_h = (slot_h - if style == MenuStyle::Game { s(1.0) } else { s(2.5) }).max(s(18.0));
+        let row_x = left_card.x + if style == MenuStyle::Game { s(6.0) } else { s(10.0) };
+        let row_w = left_card.w - if style == MenuStyle::Game { s(18.0) } else { s(26.0) };
 
         let mut row_rects = smallvec::SmallVec::new();
         let mut toggle_rects = smallvec::SmallVec::new();
@@ -720,13 +748,13 @@ impl MenuLayout {
             let r = Rect::new(row_x, ry, row_w, row_h);
             row_rects.push(r);
 
-            // Control zone sits between 44% and 85.5% of row width; timing sits on the right.
+            // Control zone sits between 44% and 84.5% of row width; timing sits on the right.
             let ctrl_x0 = r.x + r.w * 0.44;
-            let ctrl_x1 = r.x + r.w * 0.855;
+            let ctrl_x1 = r.x + r.w * 0.845;
 
             match &row.control {
                 RowControl::Toggle { .. } => {
-                    let sw_w = s(44.0);
+                    let sw_w = if style == MenuStyle::Game { s(52.0) } else { s(44.0) };
                     let sw_h = s(22.0).min(r.h - s(6.0));
                     let sw_rect = Rect::new(ctrl_x1 - sw_w, r.center_y() - sw_h * 0.5, sw_w, sw_h);
                     toggle_rects.push(Some(sw_rect));
@@ -738,14 +766,18 @@ impl MenuLayout {
                     ..
                 } => {
                     toggle_rects.push(None);
-                    let val_w = s(84.0);
-                    let reset_w = s(56.0);
+                    let val_w = s(76.0);
+                    let reset_w = s(52.0);
                     let reset_h = s(22.0).min(r.h - s(6.0));
-                    let gap = s(10.0);
+                    let gap = s(8.0);
                     let track_x = ctrl_x0 + val_w + gap;
                     let reset_x = ctrl_x1 - reset_w;
-                    let track_w = (reset_x - gap - track_x).max(s(50.0));
-                    let track_h = s(6.0).max(4.0);
+                    let track_w = (reset_x - gap - track_x).max(s(48.0));
+                    let track_h = if style == MenuStyle::Game {
+                        s(9.0).max(5.0)
+                    } else {
+                        s(6.0).max(4.0)
+                    };
                     let track_rect = Rect::new(
                         track_x,
                         r.center_y() - track_h * 0.5,
@@ -896,12 +928,13 @@ struct BackdropCache {
     canvas_h: u32,
     scale_bits: u32,
     theme_name: &'static str,
+    style: MenuStyle,
     canvas: Canvas,
 }
 
 static BACKDROP_CACHE: std::sync::Mutex<Option<BackdropCache>> = std::sync::Mutex::new(None);
 
-fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
+fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme, style: MenuStyle) -> Canvas {
     let scale_bits = layout.scale.to_bits();
     let theme_name = theme.palette.name;
     {
@@ -911,6 +944,7 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
             && cached.canvas_h == layout.canvas_h
             && cached.scale_bits == scale_bits
             && cached.theme_name == theme_name
+            && cached.style == style
         {
             return cached.canvas.clone();
         }
@@ -919,11 +953,56 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
 
-    // Same quiet shell as F9: translucent midnight glass, the horizon beam
-    // on top and a hairline rim; hairlines mark the header and footer.
-    super::tequila_perf::paint_shell(&mut canvas, layout.shell, s, theme, MENU_OPACITY);
-    canvas.fill_hline(layout.shell.x + 1.0, layout.header.bottom().round(), layout.shell.w - 2.0, 1.0, theme.divider);
-    canvas.fill_hline(layout.shell.x + 1.0, layout.footer.y.round(), layout.shell.w - 2.0, 1.0, theme.divider);
+    match style {
+        MenuStyle::Tequila => {
+            // Same quiet shell as F9: translucent midnight glass, the horizon beam
+            // on top and a hairline rim; hairlines mark the header and footer.
+            super::tequila_perf::paint_shell(&mut canvas, layout.shell, s, theme, MENU_OPACITY);
+            canvas.fill_hline(
+                layout.shell.x + 1.0,
+                layout.header.bottom().round(),
+                layout.shell.w - 2.0,
+                1.0,
+                theme.divider,
+            );
+            canvas.fill_hline(
+                layout.shell.x + 1.0,
+                layout.footer.y.round(),
+                layout.shell.w - 2.0,
+                1.0,
+                theme.divider,
+            );
+        }
+        MenuStyle::Game => {
+            // Authentic game matte dark obsidian backdrop (~92% alpha), sharp 3px
+            // corners, subtle 1px hairline border. No neon beam, no corner glows.
+            let r = (3.0 * s).max(2.0);
+            canvas.drop_shadow_rounded_rect(
+                layout.shell,
+                r,
+                10.0 * s,
+                3.0 * s,
+                [0, 0, 0],
+                0.68,
+            );
+            canvas.fill_rounded_rect(layout.shell, r, [0x0a, 0x0b, 0x0f, 235]);
+            canvas.stroke_rounded_rect(layout.shell, r, 1.0, [255, 255, 255, 34]);
+            canvas.fill_hline(
+                layout.shell.x + 1.0,
+                layout.header.bottom().round(),
+                layout.shell.w - 2.0,
+                1.0,
+                [255, 255, 255, 30],
+            );
+            canvas.fill_hline(
+                layout.shell.x + 1.0,
+                layout.footer.y.round(),
+                layout.shell.w - 2.0,
+                1.0,
+                [255, 255, 255, 30],
+            );
+        }
+    }
 
     let mut guard = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(BackdropCache {
@@ -931,21 +1010,34 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
         canvas_h: layout.canvas_h,
         scale_bits,
         theme_name,
+        style,
         canvas: canvas.clone(),
     });
     canvas
 }
 
-/// Paints the full Tequila F10 In-Game Menu into a premultiplied RGBA [`Canvas`]
-/// along with its computed [`MenuLayout`].
+/// Paints the full F10 In-Game Menu into a premultiplied RGBA [`Canvas`]
+/// along with its computed [`MenuLayout`], using the default Tequila style.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_menu(
     model: &MenuModel,
     out_w: u32,
     out_h: u32,
     theme: &GlassTheme,
 ) -> Option<(Canvas, MenuLayout)> {
-    let layout = MenuLayout::compute(model, out_w, out_h)?;
-    Some((paint_menu(model, &layout, theme), layout))
+    render_menu_styled(model, out_w, out_h, theme, MenuStyle::Tequila)
+}
+
+/// Paints the full F10 In-Game Menu in the requested [`MenuStyle`].
+pub(crate) fn render_menu_styled(
+    model: &MenuModel,
+    out_w: u32,
+    out_h: u32,
+    theme: &GlassTheme,
+    style: MenuStyle,
+) -> Option<(Canvas, MenuLayout)> {
+    let layout = MenuLayout::compute_for_style(model, out_w, out_h, style)?;
+    Some((paint_menu_styled(model, &layout, theme, style), layout))
 }
 
 // Repeated telemetry refreshes can reuse the parsed panel and its hit boxes.
@@ -953,6 +1045,7 @@ pub(crate) fn render_menu(
 struct LiveMenu {
     source: Panel,
     size: (u32, u32),
+    style: MenuStyle,
     model: MenuModel,
     layout: MenuLayout,
 }
@@ -964,48 +1057,144 @@ fn render_live_menu(
     theme: &GlassTheme,
     telemetry: TelemetrySnapshot,
 ) -> Option<(Canvas, MenuLayout)> {
+    let style = super::menu_style();
     thread_local! {
         static LAST: std::cell::RefCell<Option<LiveMenu>> = const { std::cell::RefCell::new(None) };
     }
     LAST.with_borrow_mut(|slot| {
         if let Some(last) = slot.as_mut().filter(|last| last.source == *panel) {
-            if last.size != (w, h) {
-                last.layout = MenuLayout::compute(&last.model, w, h)?;
+            if last.size != (w, h) || last.style != style {
+                last.layout = MenuLayout::compute_for_style(&last.model, w, h, style)?;
                 last.size = (w, h);
+                last.style = style;
             }
             last.model.telemetry = telemetry;
         } else {
             let model = MenuModel::from_panel(panel, telemetry)?;
-            let layout = MenuLayout::compute(&model, w, h)?;
-            *slot = Some(LiveMenu { source: panel.clone(), size: (w, h), model, layout });
+            let layout = MenuLayout::compute_for_style(&model, w, h, style)?;
+            *slot = Some(LiveMenu { source: panel.clone(), size: (w, h), style, model, layout });
         }
         let last = slot.as_ref()?;
-        Some((paint_menu(&last.model, &last.layout, theme), last.layout.clone()))
+        Some((paint_menu_styled(&last.model, &last.layout, theme, style), last.layout.clone()))
     })
 }
 
+fn paint_menu_styled(
+    model: &MenuModel,
+    layout: &MenuLayout,
+    theme: &GlassTheme,
+    style: MenuStyle,
+) -> Canvas {
+    match style {
+        MenuStyle::Tequila => paint_menu(model, layout, theme),
+        MenuStyle::Game => paint_game_menu(model, layout, theme),
+    }
+}
+
 fn paint_menu(model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
-    let mut canvas = backdrop_canvas(layout, theme);
+    let mut canvas = backdrop_canvas(layout, theme, MenuStyle::Tequila);
     let p = &theme.palette;
 
-    // 4. Header content: Brand emblem + wordmark, centered glass pill tabs, live FPS pill.
+    // 4. Header content: Chrome Tequila logo, active category title, live FPS readout.
     paint_header(&mut canvas, model, layout, theme);
 
     // 5. Compact Live Telemetry Ribbon.
     paint_telemetry_ribbon(&mut canvas, model, layout, theme);
 
-    // 6. Left Bento Card: Settings Rows.
+    // 6. Left Glass Category Rail (scales cleanly for all 11+ categories).
+    paint_category_rail(&mut canvas, model, layout, theme);
+
+    // 7. Center Bento Card: Settings Rows.
     paint_settings_card(&mut canvas, model, layout, theme);
 
-    // 7. Right Bento Column: Selected Inspector + Performance Advisor + Engine/Status.
+    // 8. Right Bento Column: Selected Inspector + Performance Advisor + Engine/Status.
     paint_inspector_card(&mut canvas, model, layout, theme);
     paint_advisor_card(&mut canvas, model, layout, theme);
     paint_status_card(&mut canvas, model, layout, theme);
 
-    // 8. Bottom Control Hints Bar.
+    // 9. Bottom Control Hints Bar.
     paint_footer(&mut canvas, model, layout, theme, p.name);
 
     canvas
+}
+
+fn paint_category_rail(
+    canvas: &mut Canvas,
+    model: &MenuModel,
+    layout: &MenuLayout,
+    theme: &GlassTheme,
+) {
+    let s = layout.scale;
+    let p = &theme.palette;
+    let rail = layout.tab_rail;
+    let rail_r = metrics::RADIUS_CARD * s;
+    draw_glass_card(canvas, rail, rail_r, theme);
+
+    // Eyebrow header
+    let head_h = 38.0 * s;
+    let eye_font = 10.5 * s;
+    let categories_label = super::tr("menu.f10.categories", "CATEGORIES");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, categories_label);
+    canvas.draw_text(
+        rail.x + 16.0 * s,
+        rail.y + head_h * 0.5 - eh * 0.5,
+        FontStyle::UiBold,
+        eye_font,
+        rgba(p.fg_subtle, 240),
+        TextAlign::Left,
+        categories_label,
+    );
+    canvas.fill_hline(
+        rail.x + 10.0 * s,
+        rail.y + head_h,
+        rail.w - 20.0 * s,
+        1.0,
+        theme.divider,
+    );
+
+    let tab_font = 13.0 * s;
+    for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
+        let active = i == model.active_tab;
+        let hovered = model.hovered_tab == Some(i) && !active;
+        let r = metrics::RADIUS_TILE * s;
+        if active {
+            canvas.fill_rounded_rect_grad_h(
+                rect,
+                r,
+                rgba(theme.accent_primary, if theme.is_light { 34 } else { 52 }),
+                rgba(theme.active_tab_end, if theme.is_light { 20 } else { 32 }),
+            );
+            let bar_w = 3.5 * s;
+            let bar_h = rect.h - 10.0 * s;
+            canvas.fill_rounded_rect_grad_v(
+                Rect::new(rect.x + 2.0 * s, rect.center_y() - bar_h * 0.5, bar_w, bar_h),
+                bar_w * 0.5,
+                rgba(theme.accent_primary, 255),
+                rgba(theme.accent_warm, 255),
+            );
+        } else if hovered {
+            canvas.fill_rounded_rect(rect, r, theme.row_hover);
+        }
+
+        let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
+        let fg = if active {
+            p.fg
+        } else if hovered {
+            p.text()
+        } else {
+            p.fg_muted
+        };
+        let (_, th) = Canvas::measure_text(style, tab_font, name);
+        canvas.draw_text_ellipsis(
+            rect.x + 14.0 * s,
+            rect.center_y() - th * 0.5,
+            (rect.w - 22.0 * s).max(20.0),
+            style,
+            tab_font,
+            rgba(fg, 255),
+            name,
+        );
+    }
 }
 
 fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) {
@@ -1019,28 +1208,34 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     let logo_rect = Rect::new(layout.shell.x + 22.0 * s, cy - logo_h * 0.5, logo_w, logo_h);
     canvas.draw_premul_rgba_bilinear(logo_rect, TEQUILA_LOGO_W, TEQUILA_LOGO_H, tequila_logo_pixels());
 
-    // Text tabs: the active one in white over a slim horizon-gradient line.
-    let tab_font = 13.5 * s;
-    for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
-        let active = i == model.active_tab;
-        let hovered = model.hovered_tab == Some(i) && !active;
-        let style = FontStyle::UiBold;
-        let fg = if active || hovered { p.fg } else { p.fg_muted };
-        let (tw, th) = Canvas::measure_text(style, tab_font, name);
+    // Active category breadcrumb beside logo (all 11 categories live in the left glass rail).
+    if let Some(active_name) = model.tabs.get(model.active_tab) {
+        let sep_x = logo_rect.right() + 18.0 * s;
+        canvas.fill_hline(sep_x, cy - 11.0 * s, 1.0, 22.0 * s, theme.divider);
+        let crumb_font = 11.0 * s;
+        let settings_label = super::tr("menu.f10.settings_upper", "SETTINGS");
+        let (_, ch) = Canvas::measure_text(FontStyle::UiBold, crumb_font, settings_label);
         canvas.draw_text(
-            rect.x + rect.w * 0.5,
-            rect.center_y() - th * 0.5 - 1.0 * s,
-            style,
-            tab_font,
-            rgba(fg, 255),
-            TextAlign::Center,
-            name,
+            sep_x + 16.0 * s,
+            cy - ch - 1.5 * s,
+            FontStyle::UiBold,
+            crumb_font,
+            rgba(p.fg_subtle, 235),
+            TextAlign::Left,
+            settings_label,
         );
-        if active {
-            let line_h = (2.0 * s).max(2.0);
-            let line = Rect::new(rect.x + (rect.w - tw) * 0.5, rect.bottom() - line_h, tw, line_h);
-            canvas.fill_rounded_rect_stops_h(line, line_h * 0.5, &theme.horizon_stops);
-        }
+        let active_font = 16.5 * s;
+        let active_upper = active_name.to_uppercase();
+        let (_, ah) = Canvas::measure_text(FontStyle::Display, active_font, &active_upper);
+        canvas.draw_text(
+            sep_x + 16.0 * s,
+            cy + 1.5 * s - ah * 0.08,
+            FontStyle::Display,
+            active_font,
+            rgba(p.fg, 255),
+            TextAlign::Left,
+            &active_upper,
+        );
     }
 
     // Live FPS and frame time on the right, as plain text.
@@ -1063,8 +1258,9 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
             canvas.draw_text(unit_x - 5.0 * s, fps_y, FontStyle::Numeric, fps_font, rgba(p.fg, 255), TextAlign::Right, &fps_txt);
         }
         _ => {
-            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, "Settings");
-            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, "Settings");
+            let settings_label = super::tr("menu.f10.title", "Settings");
+            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, settings_label);
+            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, settings_label);
         }
     }
 }
@@ -1243,8 +1439,8 @@ fn paint_settings_card(
     let active_name = model
         .tabs
         .get(model.active_tab)
-        .map_or("SETTINGS", String::as_str);
-    let title_upper = active_name.to_ascii_uppercase();
+        .map_or_else(|| super::tr("menu.f10.settings_upper", "SETTINGS"), String::as_str);
+    let title_upper = active_name.to_uppercase();
     let head_font = 11.5 * s;
     let sub_font = 12.0 * s;
     let (_, hh) = Canvas::measure_text(FontStyle::UiBold, head_font, &title_upper);
@@ -1404,9 +1600,10 @@ fn paint_settings_card(
                         84.0 * s,
                         23.0 * s,
                     );
-                    let (_, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
+                    let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
+                    // A value wider than its place grows to the left, away from the track.
                     canvas.draw_text(
-                        val_pill.x + val_pill.w * 0.5,
+                        val_pill.right() - val_pill.w.max(vw) * 0.5,
                         val_pill.center_y() - vh * 0.5,
                         FontStyle::Numeric,
                         12.0 * s,
@@ -1425,7 +1622,8 @@ fn paint_settings_card(
                         rr.h * 0.5,
                         super::tequila_perf::faded(if *reset_enabled { theme.border_card } else { theme.divider }, 0.6),
                     );
-                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, "Reset");
+                    let reset_label = super::tr("menu.f10.hint.reset", "Reset");
+                    let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, reset_label);
                     canvas.draw_text(
                         rr.x + rr.w * 0.5,
                         rr.center_y() - rh * 0.5,
@@ -1433,7 +1631,7 @@ fn paint_settings_card(
                         11.0 * s,
                         rgba(if *reset_enabled { p.fg } else { p.fg_subtle }, 240),
                         TextAlign::Center,
-                        "Reset",
+                        reset_label,
                     );
                 }
             }
@@ -1612,6 +1810,739 @@ fn paint_settings_card(
     }
 }
 
+// ============================================================================
+// Authentic game "Game Style" Monochrome Pause / Settings Menu Theme
+// ============================================================================
+
+const GAME_CARD_BG: [u8; 4] = [0x0f, 0x11, 0x17, 224];
+const GAME_BORDER: [u8; 4] = [255, 255, 255, 30];
+const GAME_HAIRLINE: [u8; 4] = [255, 255, 255, 20];
+const GAME_BAR_BG: [u8; 4] = [0xf4, 0xf5, 0xf7, 255];
+const GAME_BAR_INK: [u8; 3] = [0x0b, 0x0c, 0x10];
+const GAME_FG: [u8; 3] = [0xf4, 0xf5, 0xf7];
+const GAME_MUTED: [u8; 3] = [0xac, 0xb2, 0xbe];
+const GAME_SUBTLE: [u8; 3] = [0x76, 0x7c, 0x88];
+const GAME_HOVER: [u8; 4] = [255, 255, 255, 26];
+const GAME_KEYCAP_BG: [u8; 4] = [0x1c, 0x1f, 0x26, 240];
+const GAME_KEYCAP_BORDER: [u8; 4] = [255, 255, 255, 48];
+
+fn game_card(canvas: &mut Canvas, rect: Rect, s: f32) {
+    let r = (2.5 * s).max(2.0);
+    canvas.fill_rounded_rect(rect, r, GAME_CARD_BG);
+    canvas.stroke_rounded_rect(rect, r, 1.0, GAME_BORDER);
+}
+
+fn game_when_label<'a>(raw: &'a str) -> &'a str {
+    let tr = super::tr;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "now" => tr("menu.f10.timing.live_upper", "LIVE"),
+        "now, resets" => tr("menu.f10.timing.reset_upper", "RESET"),
+        "next start" => tr("menu.f10.timing.restart_upper", "RESTART"),
+        "environment" => tr("menu.f10.timing.env_upper", "ENV"),
+        "rebind" => tr("menu.f10.timing.rebind_upper", "REBIND"),
+        "listening" => tr("menu.f10.timing.listen_upper", "LISTEN"),
+        "active" => tr("menu.f10.badge.active", "active"),
+        "ready" => tr("menu.f10.badge.ready", "ready"),
+        "paused" => tr("menu.f10.badge.paused", "paused"),
+        "inactive" => tr("menu.f10.badge.inactive", "inactive"),
+        "off" => tr("menu.f10.badge.off", "off"),
+        _ => raw.trim(),
+    }
+}
+
+fn paint_game_menu(model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
+    let mut canvas = backdrop_canvas(layout, theme, MenuStyle::Game);
+    paint_game_header(&mut canvas, model, layout);
+    paint_game_status_strip(&mut canvas, model, layout);
+    paint_game_category_rail(&mut canvas, model, layout);
+    paint_game_settings_list(&mut canvas, model, layout);
+    paint_game_inspector(&mut canvas, model, layout);
+    paint_game_advisor(&mut canvas, model, layout);
+    paint_game_status(&mut canvas, model, layout);
+    paint_game_footer(&mut canvas, model, layout);
+    canvas
+}
+
+fn paint_game_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let cy = layout.header.center_y();
+    let left_x = layout.shell.x + 22.0 * s;
+
+    let title_font = 21.0 * s;
+    let settings_label = super::tr("menu.f10.settings_upper", "SETTINGS");
+    let (tw, th) = Canvas::measure_text(FontStyle::Display, title_font, settings_label);
+    canvas.draw_text(
+        left_x,
+        cy - th * 0.5,
+        FontStyle::Display,
+        title_font,
+        rgba(GAME_FG, 255),
+        TextAlign::Left,
+        settings_label,
+    );
+
+    if let Some(active) = model.tabs.get(model.active_tab) {
+        let sep_x = left_x + tw + 16.0 * s;
+        canvas.fill_hline(sep_x, cy - 10.0 * s, 1.0, 20.0 * s, GAME_BORDER);
+        let cat_upper = active.to_uppercase();
+        let cat_font = 13.5 * s;
+        let (_, ch) = Canvas::measure_text(FontStyle::UiBold, cat_font, &cat_upper);
+        canvas.draw_text(
+            sep_x + 16.0 * s,
+            cy - ch * 0.5,
+            FontStyle::UiBold,
+            cat_font,
+            rgba(GAME_MUTED, 255),
+            TextAlign::Left,
+            &cat_upper,
+        );
+    }
+
+    // Minimal monochrome FPS / frame-time / VRAM readout on right.
+    let mut rx = layout.shell.right() - 22.0 * s;
+    if let (Some(used), Some(budget)) = (model.telemetry.vram_used_gb, model.telemetry.vram_budget_gb) {
+        let vram_txt = draw_text!("VRAM  {used:.1}/{budget:.1} GB");
+        let font = 11.5 * s;
+        let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, font, &vram_txt);
+        canvas.draw_text(rx, cy - vh * 0.5, FontStyle::Numeric, font, rgba(GAME_MUTED, 240), TextAlign::Right, &vram_txt);
+        rx -= vw + 18.0 * s;
+        canvas.fill_hline(rx, cy - 8.0 * s, 1.0, 16.0 * s, GAME_BORDER);
+        rx -= 16.0 * s;
+    }
+    if let (Some(fps), Some(ms)) = (model.telemetry.fps, model.telemetry.frame_ms) {
+        let ms_txt = draw_text!("{ms:.1} MS");
+        let (mw, mh) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &ms_txt);
+        canvas.draw_text(rx, cy - mh * 0.5, FontStyle::Numeric, 11.0 * s, rgba(GAME_SUBTLE, 240), TextAlign::Right, &ms_txt);
+        rx -= mw + 12.0 * s;
+        let fps_txt = draw_text!("{fps:.0} FPS");
+        let (_, fh) = Canvas::measure_text(FontStyle::Numeric, 14.0 * s, &fps_txt);
+        canvas.draw_text(rx, cy - fh * 0.5, FontStyle::Numeric, 14.0 * s, rgba(GAME_FG, 255), TextAlign::Right, &fps_txt);
+    }
+}
+
+fn paint_game_status_strip(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let rib = layout.ribbon;
+    let cy = rib.center_y();
+    let mut x = rib.x + 2.0 * s;
+    let font = 11.0 * s;
+
+    let mut chips: smallvec::SmallVec<[String; 6]> = smallvec::SmallVec::new();
+    if let Some(out) = &model.telemetry.output_label {
+        chips.push(out.to_ascii_uppercase());
+    }
+    if let Some(up) = &model.telemetry.upscaler_badge {
+        chips.push(up.to_ascii_uppercase());
+    }
+    if let Some(rt) = &model.telemetry.rt_badge {
+        chips.push(rt.to_ascii_uppercase());
+    }
+    if let Some(fg) = &model.telemetry.fg_badge {
+        chips.push(fg.to_ascii_uppercase());
+    }
+    if let Some(hdr) = &model.telemetry.hdr_badge {
+        chips.push(hdr.to_ascii_uppercase());
+    }
+
+    for (idx, chip) in chips.iter().enumerate() {
+        if idx > 0 {
+            canvas.fill_hline(x, cy - 5.5 * s, 1.0, 11.0 * s, GAME_BORDER);
+            x += 12.0 * s;
+        }
+        let (cw, ch) = Canvas::measure_text(FontStyle::Numeric, font, chip);
+        canvas.draw_text(x, cy - ch * 0.5, FontStyle::Numeric, font, rgba(GAME_MUTED, 235), TextAlign::Left, chip);
+        x += cw + 12.0 * s;
+    }
+
+    if let Some(busy) = model.telemetry.gpu_busy {
+        let gpu_txt = draw_text!("GPU {busy:.0}%");
+        let (_, gh) = Canvas::measure_text(FontStyle::Numeric, font, &gpu_txt);
+        canvas.draw_text(
+            rib.right() - 2.0 * s,
+            cy - gh * 0.5,
+            FontStyle::Numeric,
+            font,
+            rgba(GAME_FG, 240),
+            TextAlign::Right,
+            &gpu_txt,
+        );
+    }
+}
+
+fn paint_game_category_rail(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let rail = layout.tab_rail;
+    game_card(canvas, rail, s);
+
+    let head_h = 38.0 * s;
+    let categories_label = super::tr("menu.f10.categories", "CATEGORIES");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.5 * s, categories_label);
+    canvas.draw_text(
+        rail.x + 14.0 * s,
+        rail.y + head_h * 0.5 - eh * 0.5,
+        FontStyle::UiBold,
+        10.5 * s,
+        rgba(GAME_SUBTLE, 255),
+        TextAlign::Left,
+        categories_label,
+    );
+    canvas.fill_hline(rail.x + 1.0, rail.y + head_h, rail.w - 2.0, 1.0, GAME_BORDER);
+
+    let tab_font = 12.0 * s;
+    for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
+        let active = i == model.active_tab;
+        let hovered = model.hovered_tab == Some(i) && !active;
+        let r = (2.0 * s).max(1.5);
+        if active {
+            canvas.fill_rounded_rect(rect, r, GAME_BAR_BG);
+        } else if hovered {
+            canvas.fill_rounded_rect(rect, r, GAME_HOVER);
+        } else if i + 1 < model.tabs.len() {
+            canvas.fill_hline(rect.x + 6.0 * s, rect.bottom() + 1.0, rect.w - 12.0 * s, 1.0, GAME_HAIRLINE);
+        }
+
+        let upper = name.to_uppercase();
+        let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
+        let fg = if active { GAME_BAR_INK } else if hovered { GAME_FG } else { GAME_MUTED };
+        let (_, th) = Canvas::measure_text(style, tab_font, &upper);
+        canvas.draw_text_ellipsis(
+            rect.x + 12.0 * s,
+            rect.center_y() - th * 0.5,
+            (rect.w - 20.0 * s).max(20.0),
+            style,
+            tab_font,
+            rgba(fg, 255),
+            &upper,
+        );
+    }
+}
+
+fn paint_game_settings_list(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let card = layout.left_card;
+    game_card(canvas, card, s);
+
+    let head_h = 42.0 * s;
+    let active_name = model.tabs.get(model.active_tab).map_or_else(|| super::tr("menu.f10.settings_upper", "SETTINGS"), String::as_str);
+    let title_upper = active_name.to_uppercase();
+    let (_, hh) = Canvas::measure_text(FontStyle::UiBold, 12.0 * s, &title_upper);
+    let title_w = canvas.draw_text(
+        card.x + 16.0 * s,
+        card.y + head_h * 0.5 - hh * 0.5,
+        FontStyle::UiBold,
+        12.0 * s,
+        rgba(GAME_FG, 255),
+        TextAlign::Left,
+        &title_upper,
+    );
+
+    let count_txt = draw_text!("{} / {}", model.cursor_one_based, model.total_items.max(1));
+    let (cw, ch) = Canvas::measure_text(FontStyle::Numeric, 11.5 * s, &count_txt);
+    let count_x = card.right() - 16.0 * s;
+    canvas.draw_text(
+        count_x,
+        card.y + head_h * 0.5 - ch * 0.5,
+        FontStyle::Numeric,
+        11.5 * s,
+        rgba(GAME_MUTED, 255),
+        TextAlign::Right,
+        &count_txt,
+    );
+
+    if !model.page_subtitle.is_empty() {
+        let sub_x = card.x + 16.0 * s + title_w + 14.0 * s;
+        let sub_max_w = (count_x - cw - 16.0 * s - sub_x).max(0.0);
+        if sub_max_w > 40.0 * s {
+            let (_, sh) = Canvas::measure_text(FontStyle::Ui, 11.5 * s, &model.page_subtitle);
+            canvas.draw_text_ellipsis(
+                sub_x,
+                card.y + head_h * 0.5 - sh * 0.5,
+                sub_max_w,
+                FontStyle::Ui,
+                11.5 * s,
+                rgba(GAME_SUBTLE, 240),
+                &model.page_subtitle,
+            );
+        }
+    }
+
+    canvas.fill_hline(card.x + 1.0, card.y + head_h, card.w - 2.0, 1.0, GAME_BORDER);
+
+    let label_font = 13.0 * s;
+    let val_font = 12.5 * s;
+    let when_font = 10.0 * s;
+    let mut slider_iter = layout.sliders.iter();
+
+    for (i, (row, &rect)) in model.rows.iter().zip(&layout.row_rects).enumerate() {
+        let sel = row.selected;
+        let r = (2.0 * s).max(1.5);
+        if sel {
+            // The game's solid crisp white highlight bar with dark ink.
+            canvas.fill_rounded_rect(rect, r, GAME_BAR_BG);
+        } else if row.hovered {
+            canvas.fill_rounded_rect(rect, r, GAME_HOVER);
+        }
+        if !sel && i + 1 < model.rows.len() {
+            canvas.fill_hline(rect.x + 6.0 * s, rect.bottom() + 0.5, rect.w - 12.0 * s, 1.0, GAME_HAIRLINE);
+        }
+
+        let ink = if sel { GAME_BAR_INK } else { GAME_FG };
+        let ink_muted = if sel { [0x38, 0x3c, 0x46] } else { GAME_MUTED };
+        let label_x = rect.x + 14.0 * s;
+        let ctrl_x0 = rect.x + rect.w * 0.44;
+        let ctrl_x1 = rect.x + rect.w * 0.845;
+        let label_max_w = (ctrl_x0 - label_x - 10.0 * s).max(20.0);
+        let label_style = if sel { FontStyle::UiBold } else { FontStyle::UiSemi };
+        let (_, lh) = Canvas::measure_text(label_style, label_font, &row.label);
+        canvas.draw_text_ellipsis(
+            label_x,
+            rect.center_y() - lh * 0.5,
+            label_max_w,
+            label_style,
+            label_font,
+            rgba(ink, 255),
+            &row.label,
+        );
+
+        match &row.control {
+            RowControl::Toggle { on, is_default } => {
+                if let Some(badge) = layout.toggle_rects.get(i).and_then(|o| *o) {
+                    let (bg, fg, border) = match (sel, *on) {
+                        (true, true) => (rgba(GAME_BAR_INK, 255), rgba(GAME_FG, 255), rgba(GAME_BAR_INK, 255)),
+                        (true, false) => ([0, 0, 0, 0], rgba(GAME_BAR_INK, 220), rgba(GAME_BAR_INK, 120)),
+                        (false, true) => (GAME_BAR_BG, rgba(GAME_BAR_INK, 255), GAME_BAR_BG),
+                        (false, false) => ([0x1c, 0x1f, 0x26, 220], rgba(GAME_MUTED, 255), GAME_BORDER),
+                    };
+                    if bg[3] > 0 {
+                        canvas.fill_rounded_rect(badge, 2.0 * s, bg);
+                    }
+                    canvas.stroke_rounded_rect(badge, 2.0 * s, 1.0, border);
+                    let txt = if *on { "ON" } else { "OFF" };
+                    let (_, th) = Canvas::measure_text(FontStyle::UiBold, 10.5 * s, txt);
+                    canvas.draw_text(
+                        badge.x + badge.w * 0.5,
+                        badge.center_y() - th * 0.5,
+                        FontStyle::UiBold,
+                        10.5 * s,
+                        fg,
+                        TextAlign::Center,
+                        txt,
+                    );
+                    if *is_default {
+                        let (_, dh) = Canvas::measure_text(FontStyle::Ui, 10.5 * s, "default");
+                        canvas.draw_text(
+                            badge.x - 10.0 * s,
+                            rect.center_y() - dh * 0.5,
+                            FontStyle::Ui,
+                            10.5 * s,
+                            rgba(ink_muted, 220),
+                            TextAlign::Right,
+                            "default",
+                        );
+                    }
+                }
+            }
+            RowControl::Slider {
+                value_text,
+                fraction,
+                reset_enabled,
+                ..
+            } => {
+                if let Some(sl) = slider_iter.next() {
+                    // Value label
+                    let (_, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
+                    canvas.draw_text(
+                        ctrl_x0 + 38.0 * s,
+                        rect.center_y() - vh * 0.5,
+                        FontStyle::Numeric,
+                        12.0 * s,
+                        rgba(ink, 255),
+                        TextAlign::Center,
+                        value_text,
+                    );
+
+                    // GTA-style segmented horizontal step bar (16 crisp bars).
+                    let segments = 16usize;
+                    let gap = (2.5 * s).max(1.5);
+                    let seg_w = ((sl.track_rect.w - gap * (segments - 1) as f32) / segments as f32).max(2.0);
+                    let filled_count = ((*fraction).clamp(0.0, 1.0) * segments as f32).round() as usize;
+                    let on_color = if sel { rgba(GAME_BAR_INK, 255) } else { GAME_BAR_BG };
+                    let off_color = if sel { rgba(GAME_BAR_INK, 52) } else { [255, 255, 255, 42] };
+                    for seg in 0..segments {
+                        let sx = sl.track_rect.x + seg as f32 * (seg_w + gap);
+                        let sr = Rect::new(sx, sl.track_rect.y, seg_w, sl.track_rect.h);
+                        canvas.fill_rounded_rect(sr, (1.0 * s).max(0.5), if seg < filled_count { on_color } else { off_color });
+                    }
+
+                    // Minimal rectangular Reset button.
+                    let rr = sl.reset_rect;
+                    let reset_border = if sel { rgba(GAME_BAR_INK, 120) } else { GAME_BORDER };
+                    canvas.stroke_rounded_rect(rr, 2.0 * s, 1.0, reset_border);
+                    let reset_label = super::tr("menu.f10.timing.reset_upper", "RESET");
+                    let (_, rh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, reset_label);
+                    let reset_fg = if *reset_enabled { ink } else { ink_muted };
+                    canvas.draw_text(
+                        rr.x + rr.w * 0.5,
+                        rr.center_y() - rh * 0.5,
+                        FontStyle::UiBold,
+                        10.0 * s,
+                        rgba(reset_fg, if *reset_enabled { 255 } else { 150 }),
+                        TextAlign::Center,
+                        reset_label,
+                    );
+                }
+            }
+            RowControl::SegmentedEdit { value } | RowControl::Choice { value } => {
+                let chev_zone = (ctrl_x1 - ctrl_x0).max(80.0 * s);
+                let style = if sel { FontStyle::UiBold } else { FontStyle::UiSemi };
+                let (vw, vh) = Canvas::measure_text(style, val_font, value);
+                let chev_size = 7.0 * s;
+                let chev_col = if sel {
+                    rgba(GAME_BAR_INK, 255)
+                } else {
+                    rgba(GAME_MUTED, 140)
+                };
+                // Draw crisp < Value > chevrons (always visible on selected row or during edit).
+                let show_chevrons = sel || matches!(row.control, RowControl::SegmentedEdit { .. });
+                let box_w = if show_chevrons {
+                    (vw + 40.0 * s).clamp(96.0 * s, chev_zone)
+                } else {
+                    (vw + 12.0 * s).min(chev_zone)
+                };
+                let bx = ctrl_x1 - box_w;
+                if show_chevrons {
+                    canvas.draw_chevron(bx + 8.0 * s, rect.center_y(), chev_size, false, 1.5 * s, chev_col);
+                    canvas.draw_chevron(ctrl_x1 - 8.0 * s, rect.center_y(), chev_size, true, 1.5 * s, chev_col);
+                }
+                let inner_max = (box_w - if show_chevrons { 30.0 * s } else { 8.0 * s }).max(16.0);
+                if vw <= inner_max {
+                    canvas.draw_text(
+                        bx + box_w * 0.5,
+                        rect.center_y() - vh * 0.5,
+                        style,
+                        val_font,
+                        rgba(ink, 255),
+                        TextAlign::Center,
+                        value,
+                    );
+                } else {
+                    canvas.draw_text_ellipsis(
+                        bx + if show_chevrons { 16.0 * s } else { 4.0 * s },
+                        rect.center_y() - vh * 0.5,
+                        inner_max,
+                        style,
+                        val_font,
+                        rgba(ink, 255),
+                        value,
+                    );
+                }
+            }
+            RowControl::RebindListening { prompt } => {
+                let (_, vh) = Canvas::measure_text(FontStyle::UiBold, 11.5 * s, prompt);
+                canvas.draw_text(
+                    ctrl_x1,
+                    rect.center_y() - vh * 0.5,
+                    FontStyle::UiBold,
+                    11.5 * s,
+                    rgba(ink, 255),
+                    TextAlign::Right,
+                    prompt,
+                );
+            }
+            RowControl::EnvLocked { value } => {
+                let (_, vh) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, value);
+                canvas.draw_text_ellipsis(
+                    ctrl_x0,
+                    rect.center_y() - vh * 0.5,
+                    (ctrl_x1 - ctrl_x0).max(40.0),
+                    FontStyle::UiSemi,
+                    12.0 * s,
+                    rgba(ink_muted, 255),
+                    value,
+                );
+            }
+        }
+
+        if !row.when_text.is_empty() {
+            let tag = game_when_label(&row.when_text);
+            let (_, wh) = Canvas::measure_text(FontStyle::UiBold, when_font, tag);
+            canvas.draw_text(
+                rect.right() - 10.0 * s,
+                rect.center_y() - wh * 0.5,
+                FontStyle::UiBold,
+                when_font,
+                rgba(ink_muted, 235),
+                TextAlign::Right,
+                tag,
+            );
+        }
+    }
+
+    // Minimal rectangular monochrome scrollbar.
+    if model.total_items > VISIBLE_ROWS {
+        let track_x = card.right() - 7.0 * s;
+        let track_y = card.y + head_h + 8.0 * s;
+        let track_h = card.bottom() - 10.0 * s - track_y;
+        let track_w = (3.0 * s).max(2.0);
+        canvas.fill_rounded_rect(Rect::new(track_x, track_y, track_w, track_h), 0.0, [255, 255, 255, 26]);
+        let visible_frac = (VISIBLE_ROWS as f32 / model.total_items as f32).clamp(0.14, 1.0);
+        let thumb_h = (track_h * visible_frac).max(22.0 * s);
+        let max_scroll = model.total_items.saturating_sub(VISIBLE_ROWS).max(1) as f32;
+        let pos_frac = (model.scroll_top as f32 / max_scroll).clamp(0.0, 1.0);
+        let thumb_y = track_y + (track_h - thumb_h) * pos_frac;
+        canvas.fill_rounded_rect(Rect::new(track_x, thumb_y, track_w, thumb_h), 0.0, GAME_BAR_BG);
+    }
+}
+
+fn paint_game_inspector(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let card = layout.right_inspector;
+    game_card(canvas, card, s);
+
+    let pad_x = 18.0 * s;
+    let content_w = card.w - 2.0 * pad_x;
+    let mut y = card.y + 16.0 * s;
+
+    let inspector_label = super::tr("menu.f10.inspector", "INSPECTOR");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, inspector_label);
+    canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, inspector_label);
+    y += eh + 8.0 * s;
+
+    let Some(sel) = model.selected_row() else { return };
+
+    let title_upper = sel.label.to_uppercase();
+    let title_font = 17.0 * s;
+    let (_, th) = Canvas::measure_text(FontStyle::Display, title_font, &title_upper);
+    canvas.draw_text_ellipsis(
+        card.x + pad_x,
+        y,
+        content_w,
+        FontStyle::Display,
+        title_font,
+        rgba(GAME_FG, 255),
+        &title_upper,
+    );
+    y += th + 10.0 * s;
+
+    // Monochrome timing tag + current value tag
+    let tag_h = 20.0 * s;
+    let mut tx = card.x + pad_x;
+    if !sel.when_text.is_empty() {
+        let lbl = game_when_label(&sel.when_text);
+        let (lw, lh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, lbl);
+        let tag = Rect::new(tx, y, lw + 14.0 * s, tag_h);
+        canvas.fill_rounded_rect(tag, 2.0 * s, GAME_BAR_BG);
+        canvas.draw_text(tag.x + tag.w * 0.5, tag.center_y() - lh * 0.5, FontStyle::UiBold, 10.0 * s, rgba(GAME_BAR_INK, 255), TextAlign::Center, lbl);
+        tx += tag.w + 8.0 * s;
+    }
+    let val_str = match &sel.control {
+        RowControl::Toggle { on, is_default } => {
+            if *is_default {
+                if *on {
+                    super::tr("menu.f10.value.default_on_upper", "DEFAULT (ON)")
+                } else {
+                    super::tr("menu.f10.value.default_off_upper", "DEFAULT (OFF)")
+                }
+            } else if *on {
+                super::tr("menu.f10.value.enabled_upper", "ENABLED")
+            } else {
+                super::tr("menu.f10.value.disabled_upper", "DISABLED")
+            }
+        }
+        RowControl::Choice { value } | RowControl::SegmentedEdit { value } | RowControl::EnvLocked { value } => value,
+        RowControl::Slider { value_text, .. } => value_text,
+        RowControl::RebindListening { prompt } => prompt,
+    };
+    let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, val_str);
+    let max_vw = (card.right() - pad_x - tx).max(20.0);
+    if max_vw > 40.0 * s {
+        let vtag = Rect::new(tx, y, (vw + 14.0 * s).min(max_vw), tag_h);
+        canvas.stroke_rounded_rect(vtag, 2.0 * s, 1.0, GAME_BORDER);
+        canvas.draw_text_ellipsis(vtag.x + 7.0 * s, vtag.center_y() - vh * 0.5, (vtag.w - 14.0 * s).max(10.0), FontStyle::Numeric, 10.5 * s, rgba(GAME_FG, 255), val_str);
+    }
+    y += tag_h + 12.0 * s;
+
+    canvas.fill_hline(card.x + pad_x, y, content_w, 1.0, GAME_BORDER);
+    y += 12.0 * s;
+
+    let desc_font = 12.5 * s;
+    let line_h = 18.0 * s;
+    let effect_box_h = 52.0 * s;
+    let max_desc_h = (card.bottom() - 14.0 * s - effect_box_h - 10.0 * s - y).max(line_h);
+    let max_lines = (max_desc_h / line_h).floor().clamp(1.0, 4.0) as usize;
+    let about = if model.selected_about.is_empty() {
+        "Configure this option to adjust visual fidelity, latency, or frame pacing."
+    } else {
+        &model.selected_about
+    };
+    for line in Canvas::wrap_text(FontStyle::Ui, desc_font, about, content_w, max_lines) {
+        canvas.draw_text(card.x + pad_x, y, FontStyle::Ui, desc_font, rgba(GAME_MUTED, 255), TextAlign::Left, &line);
+        y += line_h;
+    }
+
+    // Crisp bottom effect notice box.
+    let eff_rect = Rect::new(card.x + pad_x, card.bottom() - 14.0 * s - effect_box_h, content_w, effect_box_h);
+    canvas.fill_rounded_rect(eff_rect, 2.0 * s, [255, 255, 255, 14]);
+    canvas.fill_hline(eff_rect.x, eff_rect.y, (2.5 * s).max(2.0), eff_rect.h, GAME_BAR_BG);
+    let eff_text = if model.selected_effect.is_empty() {
+        "Saved automatically to settings.ini."
+    } else {
+        &model.selected_effect
+    };
+    let eff_lines = Canvas::wrap_text(FontStyle::UiSemi, 11.5 * s, eff_text, eff_rect.w - 22.0 * s, 2);
+    let eff_lh = 16.0 * s;
+    let mut ey = eff_rect.center_y() - eff_lines.len() as f32 * eff_lh * 0.5;
+    for line in eff_lines {
+        canvas.draw_text(eff_rect.x + 12.0 * s, ey, FontStyle::UiSemi, 11.5 * s, rgba(GAME_FG, 240), TextAlign::Left, &line);
+        ey += eff_lh;
+    }
+}
+
+fn paint_game_advisor(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let card = layout.right_advisor;
+    game_card(canvas, card, s);
+
+    let pad_x = 18.0 * s;
+    let content_w = card.w - 2.0 * pad_x;
+    let mut y = card.y + 14.0 * s;
+
+    let badge = advisor_tag(&model.limiter_text);
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, "PERFORMANCE");
+    canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, "PERFORMANCE");
+
+    let (bw, bh) = Canvas::measure_text(FontStyle::Numeric, 10.0 * s, badge);
+    let chip = Rect::new(card.right() - pad_x - (bw + 14.0 * s), y - 3.0 * s, bw + 14.0 * s, 19.0 * s);
+    canvas.stroke_rounded_rect(chip, 2.0 * s, 1.0, GAME_BORDER);
+    canvas.draw_text(chip.x + chip.w * 0.5, chip.center_y() - bh * 0.5, FontStyle::Numeric, 10.0 * s, rgba(GAME_FG, 255), TextAlign::Center, badge);
+    y += eh + 12.0 * s;
+
+    let display_limiter = model.limiter_text.replace(" - ", " \u{2014} ");
+    for (idx, line) in Canvas::wrap_text(FontStyle::UiSemi, 12.5 * s, &display_limiter, content_w, 3).iter().enumerate() {
+        canvas.draw_text(
+            card.x + pad_x,
+            y,
+            if idx == 0 { FontStyle::UiSemi } else { FontStyle::Ui },
+            12.5 * s,
+            rgba(if idx == 0 { GAME_FG } else { GAME_MUTED }, 250),
+            TextAlign::Left,
+            line,
+        );
+        y += 17.5 * s;
+    }
+
+    if let Some(busy) = model.telemetry.gpu_busy {
+        let bar_y = card.bottom() - 18.0 * s;
+        if bar_y > y + 2.0 * s {
+            let pct = draw_text!("{busy:.0}%");
+            canvas.draw_text(card.x + pad_x, bar_y - 14.0 * s, FontStyle::UiBold, 9.5 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, "GPU LOAD");
+            canvas.draw_text(card.right() - pad_x, bar_y - 15.0 * s, FontStyle::Numeric, 10.5 * s, rgba(GAME_FG, 255), TextAlign::Right, &pct);
+            // Segmented monochrome GPU bar
+            let segments = 20usize;
+            let gap = (2.0 * s).max(1.0);
+            let seg_w = ((content_w - gap * (segments - 1) as f32) / segments as f32).max(2.0);
+            let filled = ((busy / 100.0).clamp(0.0, 1.0) * segments as f32).round() as usize;
+            for seg in 0..segments {
+                let sx = card.x + pad_x + seg as f32 * (seg_w + gap);
+                canvas.fill_rounded_rect(
+                    Rect::new(sx, bar_y, seg_w, 6.0 * s),
+                    0.5,
+                    if seg < filled { GAME_BAR_BG } else { [255, 255, 255, 32] },
+                );
+            }
+        }
+    }
+}
+
+fn paint_game_status(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let card = layout.right_status;
+    game_card(canvas, card, s);
+
+    let pad_x = 18.0 * s;
+    let content_w = card.w - 2.0 * pad_x;
+    let mut y = card.y + 14.0 * s;
+
+    let (heading, restart) = status_heading(&model.status_note);
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, 10.0 * s, heading);
+    if restart {
+        let band = Rect::new(card.x + pad_x - 4.0 * s, y - 3.0 * s, content_w + 8.0 * s, eh + 6.0 * s);
+        canvas.fill_rounded_rect(band, 2.0 * s, GAME_BAR_BG);
+        canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_BAR_INK, 255), TextAlign::Left, heading);
+    } else {
+        canvas.draw_text(card.x + pad_x, y, FontStyle::UiBold, 10.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, heading);
+    }
+    y += eh + 10.0 * s;
+
+    if !model.status_note.trim().is_empty() {
+        for line in Canvas::wrap_text(FontStyle::UiSemi, 12.0 * s, &model.status_note, content_w, 3) {
+            canvas.draw_text(card.x + pad_x, y, FontStyle::UiSemi, 12.0 * s, rgba(GAME_FG, 240), TextAlign::Left, &line);
+            y += 16.5 * s;
+        }
+    }
+
+    let tile_h = 36.0 * s;
+    let tile_y = card.bottom() - 12.0 * s - tile_h;
+    if tile_y > y + 4.0 * s {
+        let gap = 10.0 * s;
+        let tile_w = (content_w - gap) * 0.5;
+        let left_val = model.telemetry.output_label.as_deref().unwrap_or_else(|| super::tr("menu.f10.auto_display", "Auto Display"));
+        let right_val = model
+            .telemetry
+            .fg_badge
+            .as_deref()
+            .or(model.telemetry.upscaler_badge.as_deref())
+            .or(model.telemetry.hdr_badge.as_deref())
+            .unwrap_or_else(|| super::tr("menu.f10.standard_pipeline", "Standard Pipeline"));
+        let out_lbl = super::tr("menu.f10.tile.output", "OUTPUT");
+        let pipe_lbl = super::tr("menu.f10.tile.pipeline", "PIPELINE");
+        for (idx, (k, v)) in [(out_lbl, left_val), (pipe_lbl, right_val)].into_iter().enumerate() {
+            let rect = Rect::new(card.x + pad_x + idx as f32 * (tile_w + gap), tile_y, tile_w, tile_h);
+            canvas.fill_rounded_rect(rect, 2.0 * s, [255, 255, 255, 10]);
+            canvas.stroke_rounded_rect(rect, 2.0 * s, 1.0, GAME_HAIRLINE);
+            canvas.draw_text(rect.x + 10.0 * s, rect.y + 4.5 * s, FontStyle::UiBold, 9.0 * s, rgba(GAME_SUBTLE, 255), TextAlign::Left, k);
+            canvas.draw_text_ellipsis(rect.x + 10.0 * s, rect.y + 17.5 * s, (rect.w - 18.0 * s).max(12.0), FontStyle::Numeric, 11.5 * s, rgba(GAME_FG, 255), v);
+        }
+    }
+}
+
+fn paint_game_footer(canvas: &mut Canvas, _model: &MenuModel, layout: &MenuLayout) {
+    let s = layout.scale;
+    let foot = layout.footer;
+    let cy = foot.center_y();
+
+    // Subtle monochrome build tag on bottom-left.
+    let sig = draw_text!("TEQUILA v{}  ·  GAME STYLE", env!("CARGO_PKG_VERSION"));
+    let (_, sh) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, &sig);
+    canvas.draw_text(foot.x + 22.0 * s, cy - sh * 0.5, FontStyle::Numeric, 10.5 * s, rgba(GAME_SUBTLE, 240), TextAlign::Left, &sig);
+
+    // Minimalist dark-keycap prompt strip on bottom-right.
+    let tr = super::tr;
+    let prompts: [(&str, &str); 5] = [
+        ("ESC", tr("menu.f10.hint.back", "Back")),
+        ("ENTER", tr("menu.f10.hint.select", "Select")),
+        ("<-/->", tr("menu.f10.hint.change", "Change")),
+        ("Q/E · LB/RB", tr("menu.f10.hint.category", "Category")),
+        ("F10", tr("menu.f10.hint.close", "Close")),
+    ];
+    let key_font = 10.0 * s;
+    let act_font = 11.5 * s;
+    let cap_h = 20.0 * s;
+    let mut rx = foot.right() - 22.0 * s;
+    for (key, action) in prompts.iter().rev() {
+        let (aw, ah) = Canvas::measure_text(FontStyle::UiSemi, act_font, action);
+        let (kw, kh) = Canvas::measure_text(FontStyle::Mono, key_font, key);
+        let cap_w = kw + 12.0 * s;
+        canvas.draw_text(rx, cy - ah * 0.5, FontStyle::UiSemi, act_font, rgba(GAME_MUTED, 250), TextAlign::Right, action);
+        rx -= aw + 6.0 * s + cap_w;
+        let cap = Rect::new(rx, cy - cap_h * 0.5, cap_w, cap_h);
+        canvas.fill_rounded_rect(cap, 2.0 * s, GAME_KEYCAP_BG);
+        canvas.stroke_rounded_rect(cap, 2.0 * s, 1.0, GAME_KEYCAP_BORDER);
+        canvas.draw_text(cap.x + cap.w * 0.5, cap.center_y() - kh * 0.5, FontStyle::Mono, key_font, rgba(GAME_FG, 255), TextAlign::Center, key);
+        rx -= 16.0 * s;
+    }
+}
+
 /// The top bar's frame generation pill: XeSS's while it is in play (its rate, or what holds it), else the layer's
 /// generator `name` at `extra` generated frames to each of the game's; none while nothing generates.
 fn fg_badge(xess: Option<String>, extra: u32, name: &str) -> Option<String> {
@@ -1626,23 +2557,29 @@ const RESTART_PREFIX: &str = "restart required";
 fn status_heading(note: &str) -> (&'static str, bool) {
     let note = note.trim();
     if note.is_empty() {
-        ("SESSION SNAPSHOT", false)
+        (super::tr("menu.f10.status.session", "SESSION SNAPSHOT"), false)
     } else if note.get(..RESTART_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(RESTART_PREFIX)) {
-        ("RESTART REQUIRED", true)
+        (super::tr("menu.f10.status.restart", "RESTART REQUIRED"), true)
     } else {
-        ("ENGINE & STATUS", false)
+        (super::tr("menu.f10.status.engine", "ENGINE & STATUS"), false)
     }
 }
 
 fn compact_when<'a>(raw: &'a str, tone: Tone, theme: &GlassTheme) -> (&'a str, [u8; 3]) {
     let p = &theme.palette;
+    let tr = super::tr;
     match raw.trim().to_ascii_lowercase().as_str() {
-        "now" => ("live", p.ok),
-        "now, resets" => ("reset", theme.accent_cool),
-        "next start" => ("restart", p.warn),
-        "environment" => ("env", p.warn),
-        "rebind" => ("rebind", p.fg_muted),
-        "listening" => ("listen", p.warn),
+        "now" => (tr("menu.f10.timing.live", "live"), p.ok),
+        "now, resets" => (tr("menu.f10.timing.reset", "reset"), theme.accent_cool),
+        "next start" => (tr("menu.f10.timing.restart", "restart"), p.warn),
+        "environment" => (tr("menu.f10.timing.env", "env"), p.warn),
+        "rebind" => (tr("menu.f10.timing.rebind", "rebind"), p.fg_muted),
+        "listening" => (tr("menu.f10.timing.listen", "listen"), p.warn),
+        "active" => (tr("menu.f10.badge.active", "active"), p.ok),
+        "ready" => (tr("menu.f10.badge.ready", "ready"), p.ok),
+        "paused" => (tr("menu.f10.badge.paused", "paused"), p.warn),
+        "inactive" => (tr("menu.f10.badge.inactive", "inactive"), p.warn),
+        "off" => (tr("menu.f10.badge.off", "off"), p.fg_muted),
         _ => (raw.trim(), tone_rgb(tone, theme)),
     }
 }
@@ -1678,7 +2615,8 @@ fn paint_inspector_card(
 
     // Eyebrow header
     let eye_font = 10.5 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "SELECTED SETTING");
+    let selected_label = super::tr("menu.f10.selected_setting", "SELECTED SETTING");
+    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, selected_label);
     canvas.draw_text(
         card.x + pad_x,
         y,
@@ -1686,7 +2624,7 @@ fn paint_inspector_card(
         eye_font,
         rgba(theme.accent_primary, 240),
         TextAlign::Left,
-        "SELECTED SETTING",
+        selected_label,
     );
     y += eh + 8.0 * s;
 
@@ -1712,11 +2650,15 @@ fn paint_inspector_card(
     let val_str: &str = match &sel.control {
         RowControl::Toggle { on, is_default } => {
             if *is_default {
-                if *on { "Default (ON)" } else { "Default (OFF)" }
+                if *on {
+                    super::tr("menu.f10.value.default_on", "Default (ON)")
+                } else {
+                    super::tr("menu.f10.value.default_off", "Default (OFF)")
+                }
             } else if *on {
-                "Enabled"
+                super::tr("menu.f10.value.enabled", "Enabled")
             } else {
-                "Disabled"
+                super::tr("menu.f10.value.disabled", "Disabled")
             }
         }
         RowControl::Choice { value }
@@ -1739,12 +2681,12 @@ fn paint_inspector_card(
     );
     if !sel.when_text.is_empty() {
         let (short_when, dot) = compact_when(&sel.when_text, sel.when_tone, theme);
-        let when_label = match short_when {
-            "live" => "Instant",
-            "reset" => "Instant Reset",
-            "restart" => "Next Launch",
-            "env" => "Env Locked",
-            other => other,
+        let when_label = match sel.when_text.trim().to_ascii_lowercase().as_str() {
+            "now" => super::tr("menu.f10.timing.instant", "Instant"),
+            "now, resets" => super::tr("menu.f10.timing.instant_reset", "Instant Reset"),
+            "next start" => super::tr("menu.f10.timing.next_launch", "Next Launch"),
+            "environment" => super::tr("menu.f10.timing.env_locked", "Env Locked"),
+            _ => short_when,
         };
         let next_x = card.x + pad_x + w1 + 8.0 * s;
         if next_x + 90.0 * s < card.right() - pad_x {
@@ -1763,7 +2705,7 @@ fn paint_inspector_card(
     let max_desc_h = (card.bottom() - 14.0 * s - effect_box_h - 10.0 * s - y).max(line_h);
     let max_desc_lines = (max_desc_h / line_h).floor().clamp(1.0, 4.0) as usize;
     let about_text = if model.selected_about.is_empty() {
-        "Configure this option to tune visual fidelity, latency, or frame pacing."
+        super::tr("menu.f10.default_about", "Configure this option to tune visual fidelity, latency, or frame pacing.")
     } else {
         &model.selected_about
     };
@@ -1942,6 +2884,8 @@ fn advisor_tag(summary: &str) -> &'static str {
         "LOW MEMORY"
     } else if up.contains("COMPILING") {
         "SHADERS"
+    } else if up.starts_with("IDLE") {
+        "IDLE SAVER"
     } else if up.contains("CAP") {
         "FPS CAP"
     } else if up.starts_with("GPU") {
@@ -2021,19 +2965,19 @@ fn paint_status_card(
             .telemetry
             .output_label
             .as_deref()
-            .unwrap_or("Auto Display");
+            .unwrap_or_else(|| super::tr("menu.f10.auto_display", "Auto Display"));
         let right_val = model
             .telemetry
             .fg_badge
             .as_deref()
             .or(model.telemetry.upscaler_badge.as_deref())
             .or(model.telemetry.hdr_badge.as_deref())
-            .unwrap_or("Standard Pipeline");
+            .unwrap_or_else(|| super::tr("menu.f10.standard_pipeline", "Standard Pipeline"));
 
         draw_mini_tile(
             canvas,
             Rect::new(card.x + pad_x, tile_y, tile_w, tile_h),
-            "OUTPUT",
+            super::tr("menu.f10.tile.output", "OUTPUT"),
             left_val,
             s,
             theme,
@@ -2041,7 +2985,7 @@ fn paint_status_card(
         draw_mini_tile(
             canvas,
             Rect::new(card.x + pad_x + tile_w + gap, tile_y, tile_w, tile_h),
-            "PIPELINE",
+            super::tr("menu.f10.tile.pipeline", "PIPELINE"),
             right_val,
             s,
             theme,
@@ -2222,6 +3166,8 @@ impl Panel {
                     }],
                 },
             ],
+            tabs: Vec::new(),
+            active_tab: 0,
         }
     }
 
@@ -3035,6 +3981,8 @@ mod tests {
         let row = |band: Band, spans: Vec<Span>| Row { band, spans };
         Panel {
             columns: 76,
+            tabs: Vec::new(),
+            active_tab: 0,
             rows: vec![
                 row(
                     Band::Title,
@@ -3333,6 +4281,7 @@ mod tests {
             (Diagnosis::Fine { busy: 78.0 }, "OK"),
             (Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution }, "GPU BOUND"),
             (Diagnosis::CpuBound { busy: 40.0, frame_generation: true }, "CPU BOUND"),
+            (Diagnosis::IdleSaver { cap: 5 }, "IDLE SAVER"),
             (Diagnosis::FrameCap { cap: 30 }, "FPS CAP"),
             (Diagnosis::FrameCap { cap: 60 }, "FPS CAP"),
             (Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }, "VRAM FULL"),
@@ -3478,6 +4427,8 @@ mod tests {
                 Row { band: Band::Title, spans: vec![] },
                 Row { band: Band::Rule, spans: vec![] },
             ],
+            tabs: Vec::new(),
+            active_tab: 0,
         };
         assert!(!is_settings_menu(&minimal));
     }
@@ -3606,6 +4557,7 @@ mod tests {
             let (canvas, layout) = render_menu(&model, w, h, &theme)
                 .unwrap_or_else(|| panic!("menu must fit {w}x{h}"));
             assert!(canvas.width <= w && canvas.height <= h, "{w}x{h}");
+            assert!(layout.tab_rail.right() < layout.left_card.x);
             assert!(layout.left_card.right() < layout.right_inspector.x);
             assert!(layout.header.bottom() < layout.ribbon.y);
             assert!(layout.ribbon.bottom() < layout.left_card.y);
@@ -3614,9 +4566,13 @@ mod tests {
             assert_eq!(layout.tab_rects.len(), 4);
             assert_eq!(layout.row_rects.len(), 14);
             assert_eq!(layout.sliders.len(), 1);
-            // Every tab pill is non-overlapping and inside the header.
+            // Every category item is non-overlapping and fits inside the left rail.
+            for rect in &layout.tab_rects {
+                assert!(rect.y >= layout.tab_rail.y && rect.bottom() <= layout.tab_rail.bottom());
+                assert!(rect.x >= layout.tab_rail.x && rect.right() <= layout.tab_rail.right());
+            }
             for pair in layout.tab_rects.windows(2) {
-                assert!(pair[0].right() <= pair[1].x);
+                assert!(pair[0].bottom() <= pair[1].y);
             }
             // Non-empty painted pixels with translucent drop-shadow corners.
             assert_eq!(canvas.pixels[0][3], 0, "outer corner stays transparent for smooth shadow");
@@ -3804,91 +4760,169 @@ mod tests {
         );
     }
 
-    /// Generates a crisp 1920x1080 PNG preview of the Tequila F10 In-Game Menu
-    /// composited over a twilight Vice-City-inspired backdrop whenever
-    /// `TEQUILA_MENU_PREVIEW_OUT` is set.
+    /// Generates 1920x1080 PNG previews of BOTH `MenuStyle::Tequila` and
+    /// `MenuStyle::Game` with a realistic 11-category `MenuModel` composited
+    /// over a twilight Vice-City-inspired backdrop whenever
+    /// `TEQUILA_MENU_PREVIEW_DIR` (or `TEQUILA_MENU_PREVIEW_OUT`) is set.
     #[test]
     fn render_1080p_preview_png_when_requested() {
-        let Some(out_path) = std::env::var_os("TEQUILA_MENU_PREVIEW_OUT") else {
+        let dir = std::env::var_os("TEQUILA_MENU_PREVIEW_DIR").map(std::path::PathBuf::from);
+        let single = std::env::var_os("TEQUILA_MENU_PREVIEW_OUT").map(std::path::PathBuf::from);
+        if dir.is_none() && single.is_none() {
             return;
-        };
-        let (w, h) = (1920u32, 1080u32);
-        let mut scene = Canvas::new(w, h);
-        // Paint a moody Vice-City twilight city-horizon backdrop so translucent
-        // glassmorphism, rounded corners, and drop shadow are clearly visible.
-        scene.fill_rounded_rect_grad_v(
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            0.0,
-            [12, 18, 44, 255],
-            [28, 16, 48, 255],
-        );
-        // Warm sunset glow near the horizon band.
-        scene.fill_radial_glow(
-            w as f32 * 0.22,
-            h as f32 * 0.62,
-            780.0,
-            340.0,
-            [255, 110, 172, 118],
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            0.0,
-        );
-        scene.fill_radial_glow(
-            w as f32 * 0.78,
-            h as f32 * 0.56,
-            720.0,
-            320.0,
-            [255, 168, 76, 92],
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            0.0,
-        );
-        scene.fill_radial_glow(
-            w as f32 * 0.52,
-            h as f32 * 0.16,
-            840.0,
-            300.0,
-            [56, 132, 246, 84],
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            0.0,
-        );
-        // Distant neon skyline silhouettes + reflections along the bottom third.
-        let horizon_y = 690.0f32;
-        scene.fill_rounded_rect_grad_v(
-            Rect::new(0.0, horizon_y, w as f32, h as f32 - horizon_y),
-            0.0,
-            [11, 18, 38, 255],
-            [5, 9, 20, 255],
-        );
-        let buildings = [
-            (40.0, 180.0, 90.0),
-            (145.0, 250.0, 110.0),
-            (270.0, 160.0, 82.0),
-            (1540.0, 240.0, 108.0),
-            (1660.0, 310.0, 120.0),
-            (1795.0, 210.0, 96.0),
-        ];
-        for (bx, bh, bw) in buildings {
-            scene.fill_rounded_rect(
-                Rect::new(bx, horizon_y - bh, bw, bh),
-                2.0,
-                [9, 15, 34, 245],
-            );
-            // Subtle neon rooftop trim.
-            scene.fill_hline(bx + 4.0, horizon_y - bh + 2.0, bw - 8.0, 2.0, [255, 116, 190, 140]);
         }
+        let (w, h) = (1920u32, 1080u32);
+        let make_scene = || {
+            let mut scene = Canvas::new(w, h);
+            scene.fill_rounded_rect_grad_v(
+                Rect::new(0.0, 0.0, w as f32, h as f32),
+                0.0,
+                [12, 18, 44, 255],
+                [28, 16, 48, 255],
+            );
+            scene.fill_radial_glow(
+                w as f32 * 0.22,
+                h as f32 * 0.62,
+                780.0,
+                340.0,
+                [255, 110, 172, 118],
+                Rect::new(0.0, 0.0, w as f32, h as f32),
+                0.0,
+            );
+            scene.fill_radial_glow(
+                w as f32 * 0.78,
+                h as f32 * 0.56,
+                720.0,
+                320.0,
+                [255, 168, 76, 92],
+                Rect::new(0.0, 0.0, w as f32, h as f32),
+                0.0,
+            );
+            scene.fill_radial_glow(
+                w as f32 * 0.52,
+                h as f32 * 0.16,
+                840.0,
+                300.0,
+                [56, 132, 246, 84],
+                Rect::new(0.0, 0.0, w as f32, h as f32),
+                0.0,
+            );
+            let horizon_y = 690.0f32;
+            scene.fill_rounded_rect_grad_v(
+                Rect::new(0.0, horizon_y, w as f32, h as f32 - horizon_y),
+                0.0,
+                [11, 18, 38, 255],
+                [5, 9, 20, 255],
+            );
+            let buildings = [
+                (40.0, 180.0, 90.0),
+                (145.0, 250.0, 110.0),
+                (270.0, 160.0, 82.0),
+                (1540.0, 240.0, 108.0),
+                (1660.0, 310.0, 120.0),
+                (1795.0, 210.0, 96.0),
+            ];
+            for (bx, bh, bw) in buildings {
+                scene.fill_rounded_rect(
+                    Rect::new(bx, horizon_y - bh, bw, bh),
+                    2.0,
+                    [9, 15, 34, 245],
+                );
+                scene.fill_hline(bx + 4.0, horizon_y - bh + 2.0, bw - 8.0, 2.0, [255, 116, 190, 140]);
+            }
+            scene
+        };
 
-        let panel = sample_panel_picture_page();
+        let mut panel = sample_panel_picture_page();
+        panel.tabs = [
+            "Display",
+            "Upscaling",
+            "Ray Tracing",
+            "HDR & FX",
+            "Camera & World",
+            "Quality",
+            "Textures & LOD",
+            "Audio",
+            "Interface",
+            "Controls",
+            "Mods",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        panel.active_tab = 1; // Upscaling
         let model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
-        let (menu_canvas, layout) = render_menu(&model, w, h, &theme).unwrap();
-        menu_canvas.composite_onto(&mut scene, layout.origin_x as i32, layout.origin_y as i32);
 
-        let rgb = scene.composite_over_rgb([0, 0, 0]);
-        let png = encode_png_rgb(w, h, &rgb);
-        let path = std::path::PathBuf::from(out_path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("create preview dir");
+        let write_preview = |style: MenuStyle, path: std::path::PathBuf| {
+            let mut scene = make_scene();
+            let (menu_canvas, layout) = render_menu_styled(&model, w, h, &theme, style).unwrap();
+            menu_canvas.composite_onto(&mut scene, layout.origin_x as i32, layout.origin_y as i32);
+            let rgb = scene.composite_over_rgb([0, 0, 0]);
+            let png = encode_png_rgb(w, h, &rgb);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create preview dir");
+            }
+            std::fs::write(&path, png).expect("write preview PNG");
+            assert!(path.is_file());
+        };
+
+        if let Some(dir) = dir {
+            write_preview(MenuStyle::Tequila, dir.join("f10-tequila-style.png"));
+            write_preview(MenuStyle::Game, dir.join("f10-game-style.png"));
         }
-        std::fs::write(&path, png).expect("write preview PNG");
-        assert!(path.is_file());
+        if let Some(path) = single {
+            write_preview(MenuStyle::Tequila, path);
+        }
+    }
+
+    #[test]
+    fn eleven_categories_fit_both_styles_and_switch_live() {
+        let mut panel = sample_panel_picture_page();
+        panel.tabs = [
+            "Display",
+            "Upscaling",
+            "Ray Tracing",
+            "HDR & FX",
+            "Camera & World",
+            "Quality",
+            "Textures & LOD",
+            "Audio",
+            "Interface",
+            "Controls",
+            "Mods",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        panel.active_tab = 6; // Textures & LOD
+        let model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        assert_eq!(model.tabs.len(), 11);
+        assert_eq!(model.active_tab, 6);
+        assert_eq!(model.tabs[6], "Textures & LOD");
+
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        for style in [MenuStyle::Tequila, MenuStyle::Game] {
+            for (w, h) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                let (canvas, layout) = render_menu_styled(&model, w, h, &theme, style).unwrap();
+                assert!(canvas.width <= w && canvas.height <= h);
+                assert_eq!(layout.tab_rects.len(), 11);
+                for rect in &layout.tab_rects {
+                    assert!(rect.y >= layout.tab_rail.y && rect.bottom() <= layout.tab_rail.bottom());
+                }
+                for pair in layout.tab_rects.windows(2) {
+                    assert!(pair[0].bottom() <= pair[1].y);
+                }
+            }
+        }
+        // Live style switching updates render output and invalidates cached layout.
+        crate::overlay::show(panel.clone());
+        crate::overlay::ask_menu_style(MenuStyle::Tequila);
+        let a = paint_settings_panel_premul(&panel, 1920, 1080).unwrap();
+        crate::overlay::ask_menu_style(MenuStyle::Game);
+        let b = paint_settings_panel_premul(&panel, 1920, 1080).unwrap();
+        assert_ne!(a.2, b.2, "Game style must render distinctly from Tequila style");
+        crate::overlay::ask_menu_style(MenuStyle::Tequila);
+        crate::overlay::hide();
     }
 }

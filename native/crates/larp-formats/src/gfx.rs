@@ -538,6 +538,61 @@ impl<'a> Movie<'a> {
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
     }
+
+    /// A copy of the movie in which each sprite of `sprites` shows an instance
+    /// of the class named with it and nothing else, so that a movie which places
+    /// the sprite itself shows that class too. The class must extend `Sprite`
+    /// and be defined by the movie. `None` when a sprite is named twice or is
+    /// not one `DefineSprite`, or the ids run out.
+    #[must_use]
+    pub fn with_sprites_showing(&self, sprites: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
+        let mut next = self.highest_character()?;
+        let mut shown = HashMap::with_capacity(sprites.len());
+        let mut table = u16::try_from(sprites.len()).ok()?.to_le_bytes().to_vec();
+        for (sprite, class) in sprites {
+            self.defined(DEFINE_SPRITE, *sprite)?;
+            next = next.checked_add(1)?;
+            if class.contains(&0) || shown.insert(*sprite, next).is_some() {
+                return None;
+            }
+            table.extend(next.to_le_bytes());
+            table.extend(class);
+            table.push(0);
+        }
+        // One frame of `own`'s tags.
+        let sprite = |id: u16, own: &[u8]| {
+            let mut body = [id.to_le_bytes(), [1, 0]].concat();
+            body.extend(own);
+            body.extend(tag_bytes(SHOW_FRAME, &[])?);
+            body.extend(tag_bytes(END, &[])?);
+            tag_bytes(DEFINE_SPRITE, &body)
+        };
+        let mut out = Vec::with_capacity(self.bytes.len() + table.len() + 32 * sprites.len());
+        out.extend(self.bytes.get(..self.first)?);
+        let mut named = false;
+        for tag in &self.tags {
+            if !named && matches!(tag.code, SHOW_FRAME | END) {
+                out.extend(tag_bytes(SYMBOL_CLASS, &table)?);
+                named = true;
+            }
+            let id = (tag.code == DEFINE_SPRITE)
+                .then(|| u16_at(self.bytes.get(tag.body.clone())?, 0))
+                .flatten();
+            match id.and_then(|id| Some((id, *shown.get(&id)?))) {
+                Some((id, instance)) => {
+                    out.extend(sprite(instance, &[])?);
+                    let [low, high] = instance.to_le_bytes();
+                    // At depth 1, where it is.
+                    let place = tag_bytes(PLACE_OBJECT_2, &[PLACE_NAMES_CHARACTER, 1, 0, low, high])?;
+                    out.extend(sprite(id, &place)?);
+                }
+                None => out.extend(self.bytes.get(tag.start..tag.body.end)?),
+            }
+        }
+        let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+        out.get_mut(4..8)?.copy_from_slice(&len);
+        named.then_some(out)
+    }
 }
 
 /// A sprite of a movie, to copy into another one under a class name
@@ -1156,6 +1211,47 @@ mod tests {
             tag(END, &[]),
         ]);
         assert_eq!(copied, expected);
+    }
+
+    #[test]
+    fn a_sprite_shows_an_instance_of_a_class_in_place_of_its_own_shapes() {
+        let shape = tag(DEFINE_SHAPE_3, &[2, 0, 0xAA]);
+        let own = [tag(PLACE_OBJECT_2, &[0b10, 1, 0, 2, 0]), tag(SHOW_FRAME, &[]), tag(END, &[])].concat();
+        let sprite = |id: u8, own: &[u8]| tag(DEFINE_SPRITE, &[&[id, 0, 1, 0][..], own].concat());
+        let table = [&[1, 0, 3, 0][..], b"icons.Icon\0"].concat();
+        let original = movie(&[
+            shape.clone(),
+            sprite(3, &own),
+            sprite(4, &own),
+            tag(SYMBOL_CLASS, &table),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        let parsed = Movie::parse(&original).unwrap();
+
+        let shown = parsed.with_sprites_showing(&[(3, b"icons.Live".to_vec())]).unwrap();
+
+        // The instance is character 5, defined before the sprite that places it;
+        // the sprite keeps its id and its class, and the other one its shape.
+        let empty = [tag(SHOW_FRAME, &[]), tag(END, &[])].concat();
+        let places = [tag(PLACE_OBJECT_2, &[0b10, 1, 0, 5, 0]), empty.clone()].concat();
+        let live = [&[1, 0, 5, 0][..], b"icons.Live\0"].concat();
+        let expected = movie(&[
+            shape,
+            sprite(5, &empty),
+            sprite(3, &places),
+            sprite(4, &own),
+            tag(SYMBOL_CLASS, &table),
+            tag(SYMBOL_CLASS, &live),
+            tag(SHOW_FRAME, &[]),
+            tag(END, &[]),
+        ]);
+        assert_eq!(shown, expected);
+
+        let refused = |sprites: &[(u16, Vec<u8>)]| parsed.with_sprites_showing(sprites).is_none();
+        assert!(refused(&[(9, b"icons.Live".to_vec())]), "no such sprite");
+        assert!(refused(&[(3, b"icons.Live".to_vec()), (3, b"icons.Live".to_vec())]), "one sprite twice");
+        assert!(refused(&[(3, b"icons\0Live".to_vec())]), "a name that would end early");
     }
 
     #[test]

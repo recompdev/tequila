@@ -28,7 +28,7 @@ impl Shots for Every {
     }
 }
 
-struct Never;
+pub(super) struct Never;
 
 impl Shots for Never {
     fn wants(&self, _: u64) -> bool {
@@ -204,7 +204,7 @@ fn an_unsubmitted_present_frame_recovers_after_a_draw_or_readback_failure() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
-fn hidden([width, height]: [u32; 2]) -> Option<usize> {
+pub(super) fn hidden([width, height]: [u32; 2]) -> Option<usize> {
     // SAFETY: a plain creation, with a class of the system's.
     unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None) }
         .ok()
@@ -212,7 +212,7 @@ fn hidden([width, height]: [u32; 2]) -> Option<usize> {
 }
 
 /// A texture of the engine's object `object` with these texels of four bytes.
-fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
+pub(super) fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
     let tex = all.of(object, &[3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap();
     fill(gpu, &tex.resource, [width, height], format, texel);
     tex
@@ -270,7 +270,7 @@ fn panel(at: [u32; 2], size: [u32; 2], n: u32) -> Pane {
     Pane { at, size, texels }
 }
 
-fn plane(object: &usize, colours: u32) -> Plane {
+pub(super) fn plane(object: &usize, colours: u32) -> Plane {
     Plane { token: 0, count: 1, resources: object, part: [0; 2], colours, rest: [0; 7] }
 }
 
@@ -301,6 +301,45 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
 #[test]
 fn a_window_with_its_own_queue_shows_the_same() {
     shown_by(|| true);
+}
+
+/// Every second frame is for a photo: that one is shown and kept without the panels, and the others have them.
+#[test]
+fn a_photo_is_without_the_panels_and_the_next_frame_has_them_again() {
+    #[derive(Clone, Default)]
+    struct Photos(Arc<Mutex<Vec<(u64, Shot)>>>);
+    impl Shots for Photos {
+        fn wants(&self, _: u64) -> bool {
+            true
+        }
+        fn take(&self, frame: u64, shot: Shot) {
+            lock(&self.0).push((frame, shot));
+        }
+        fn bare(&self, frame: u64) -> bool {
+            frame.is_multiple_of(2)
+        }
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let photos = Photos::default();
+    let panel = |_| vec![Arc::new(Pane { at: [36, 16], size: [8, 8], texels: vec![0xff00_ff00; 64] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(photos.clone()), hidden, panel).unwrap();
+    let scene = 0x100usize;
+    let _held = texture(&gpu, &textures, scene, [64, 32], 28, |x, y| 0xff00_0000 | x << 8 | y);
+    for _ in 0..8 {
+        // SAFETY: a picture of the test's, there for the call.
+        unsafe { screen.show(1, &plane(&scene, 0)) };
+    }
+    drop(screen);
+    let photos = lock(&photos.0);
+    let (bare, with): (Vec<_>, Vec<_>) = photos.iter().partition(|(frame, _)| frame.is_multiple_of(2));
+    assert!(!bare.is_empty() && !with.is_empty(), "{} and {}", bare.len(), with.len());
+    assert!(bare.iter().all(|(_, shot)| at(shot, 40, 20) == 0xff00_2814), "a panel is in the photo");
+    assert!(with.iter().all(|(_, shot)| at(shot, 40, 20) == 0xff00_ff00), "the panel is gone from other frames");
+    // Beside the panel both are the picture.
+    assert!(photos.iter().all(|(_, shot)| at(shot, 10, 5) == 0xff00_0a05));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 /// The window changes over from one queue to the other and back, and nothing is lost.
@@ -889,6 +928,51 @@ thread_local!(static SHINES: std::cell::Cell<Option<f32>> = const { std::cell::C
 fn light(c: i32) -> f64 {
     let p = (f64::from(c) / 1023.0).powf(1.0 / 78.84375);
     10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+}
+
+/// Read the actual HDR10 output for both UI paths. A change to UI white cannot alter an uncovered pixel.
+#[test]
+fn reno4_game_ui_white_is_independent_of_the_scene() {
+    let gpu = Gpu::get().expect("D3D12 device for UI brightness test");
+    const SIZE: [u32; 2] = [16, 4];
+    let textures = Textures::new(&gpu.device).unwrap();
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, |_, _| 3 << 30 | 500 * 0x10_0401);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| if x < 8 { 0xffff_ffff } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    let mut scene = None;
+    let samples: [(f64, fn() -> Option<f32>); 4] = [(48.0, || Some(48.0)), (178.0, || Some(178.0)), (203.0, || Some(203.0)), (500.0, || Some(500.0))];
+    for as_light in [false, true] {
+        for (nits, ui) in samples {
+            pass.renodx_ui = ui;
+            SHINES.set(as_light.then_some(150.0));
+            let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+            SHINES.set(None);
+            eprintln!("Native light={as_light} requested={nits} measured={:.2}", light(ten(at(&shot, 2, 1))[0]));
+            for code in ten(at(&shot, 2, 1)) {
+                assert!((light(code - 2)..=light(code + 2)).contains(&nits), "{as_light} {} for {nits}", light(code));
+            }
+            let bare = at(&shot, 12, 1);
+            assert_eq!(*scene.get_or_insert(bare), bare);
+            assert_ne!(bare & 0x3fff_ffff, 0);
+        }
+    }
+    // A LUT-graded backbuffer passes through exactly. Both blending paths still apply UI white.
+    pass.test_lut_graded = true;
+    for as_light in [false, true] {
+        for (nits, ui) in samples {
+            pass.renodx_ui = ui;
+            SHINES.set(as_light.then_some(150.0));
+            let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+            SHINES.set(None);
+            assert_eq!(ten(at(&shot, 12, 1)), [500; 3]);
+            for code in ten(at(&shot, 2, 1)) {
+                assert!((light(code - 2)..=light(code + 2)).contains(&nits));
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
 /// The interface over a picture in HDR as the engine itself lays it: light over light, of which the power 0.65 of its cover is kept back.
@@ -1485,7 +1569,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask(0);
     let none = shows(Round { what: "before any", ..one.clone() });
     assert!(none.told.is_none_or(|[on, ..]| on == 0) && none.between == 0, "{none:?}");
-    if streamline::takes_window(false) {
+    if streamline::takes_window(false, false) {
         assert_eq!(count(), is(false));
     }
     generate::ask(each);
@@ -1502,7 +1586,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let pause = if safe && !streamline::rides_stalls() { 3 } else { 0 };
     let asked_anew = if safe { 3 } else { 0 };
     let menu = if safe { 3 } else { 2 };
-    let first = if is(true) == is(false) && streamline::takes_window(false) { asked_anew } else { new };
+    let first = if is(true) == is(false) && streamline::takes_window(false, false) { asked_anew } else { new };
     right(shows(Round { what: CAPPED, capped: true, frames: 50, empty: 20..30, ..one.clone() }), first + 10 + menu, 2);
     right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
     right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
@@ -1520,11 +1604,11 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     // (That alone makes no new ones.)
-    if streamline::takes_window(false) {
+    if streamline::takes_window(false, false) {
         assert_eq!(count(), is(true));
     }
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { asked_anew } else { new }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false, false) { asked_anew } else { new }, 2);
     assert_eq!(count(), is(true));
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
@@ -1558,6 +1642,47 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     assert!(!streamline::has_window());
     complaints.extend(gpu.complaints());
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+#[test]
+fn a_photo_capture_excludes_overlay_panes() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    #[derive(Clone, Default)]
+    struct PhotoShots(Arc<Mutex<Vec<Shot>>>);
+    impl Shots for PhotoShots {
+        fn wants(&self, _: u64) -> bool {
+            true
+        }
+        fn photo(&self, _: u64) -> bool {
+            true
+        }
+        fn take(&self, _: u64, shot: Shot) {
+            lock(&self.0).push(shot);
+        }
+    }
+
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let photos = PhotoShots::default();
+    let green_pane = |_| vec![Arc::new(Pane { at: [0, 0], size: [4, 4], texels: vec![0xff00_ff00; 16] })];
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(photos.clone()), hidden, green_pane).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let object = 0x555usize;
+    let _held = texture(&gpu, &textures, object, [16, 8], 28, |_, _| 0xff00_0000);
+    let planes = [plane(&object, 0)];
+    assert!(s.show(&planes, None).unwrap());
+    let shots = lock(&photos.0);
+    assert_eq!(shots.len(), 1);
+    assert_eq!(at(&shots[0], 0, 0), 0xff00_0000, "overlay pane must not be baked into Photo Mode PNG");
+    assert_eq!(at(&shots[0], 3, 3), 0xff00_0000);
+    let window = s.chain.as_ref().unwrap().window;
+    drop(s);
+    drop(screen);
+    // SAFETY: this thread created the window and the chain has retired.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
 #[test]

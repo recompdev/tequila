@@ -1192,6 +1192,7 @@ pub(crate) struct HostPipeline {
     /// (`crate::hdr::renodx_host`) for a stage whose DXIL declares it
     /// ([`declares_layer_constants`]). `crate::draw` fills it at each full bind.
     pub(crate) layer_constants: Option<u32>,
+    pub(crate) reno4: bool,
     /// The root parameters whose data is static while set (`crate::draw::static_data_params`
     /// of [`Self::stages`]), laid out once here rather than at each bind's epoch sync.
     // Ported from VODKA v0.8.1 (`derive_static_param_masks`), GPL-3.0-or-later.
@@ -1215,37 +1216,9 @@ fn layer_constants_param(visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARA
 }
 
 /// Whether DXIL container `dxil` binds the layer's constants: a CBV range in its PSV0
-/// resource bindings that holds `b13` of `space50` (`crate::tonemap`). This is what the
-/// translator's `Shader::layer_constants_handle` (larp-shader `hdr_join`) and a replacement
-/// reading `RenoDXConfig` declare, so the host's root signature matches the code exactly.
-pub(crate) fn declares_layer_constants(dxil: &[u8]) -> bool {
-    /// `PSVResourceType::CBV`.
-    const CBV: u32 = 2;
-    let Some(psv) = larp_shader::Container::parse(dxil)
-        .ok()
-        .and_then(|c| c.part(larp_shader::FourCC::PSV0).map(|p| p.data))
-    else {
-        return false;
-    };
-    let word = |at: usize| psv.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let Some(at) = word(0).map(|info| 4 + info as usize) else {
-        return false;
-    };
-    // The record size follows the count only when there are records.
-    let (Some(count), Some(size)) = (word(at), word(at + 4)) else {
-        return false;
-    };
-    let (register, space) = (crate::tonemap::LAYER_CONSTANTS_REGISTER, crate::tonemap::LAYER_CONSTANTS_SPACE);
-    let size = size as usize;
-    size >= 16
-        && (0..count as usize).any(|i| {
-            let r = at + 8 + i * size;
-            word(r) == Some(CBV)
-                && word(r + 4) == Some(space)
-                && word(r + 8).is_some_and(|lower| lower <= register)
-                && word(r + 12).is_some_and(|upper| upper >= register)
-        })
-}
+/// resource bindings that holds `b13` of `space50` (`crate::tonemap`). Shared with
+/// `larp_shader::emit` so runtime and offline checks use one source of truth.
+pub(crate) use larp_shader::emit::declares_layer_constants;
 
 /// The visibility of the one layer-constants root CBV of a pipeline whose stage `i` has
 /// visibility `visibilities[i]` and declares the constants when `declares(i)`: that stage's
@@ -1712,6 +1685,7 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
+        let mut fitted = false;
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
@@ -1721,6 +1695,7 @@ impl HostPipeline {
                 match linked {
                     Ok(None) => {}
                     Ok(Some(mut linked)) => {
+                        fitted = true;
                         let bytes = std::mem::take(&mut linked.dxil);
                         if linked != original.host {
                             return refuse("linked mesh binding ABI changed", shaders);
@@ -1749,9 +1724,32 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
-        // The pair as it was, should the host refuse the one without its unread outputs.
+        // The pair as it was, should the host refuse the packed one or the one without its unread
+        // outputs.
         let mut whole = None;
-        if mesh.is_some()
+        // Both programs in the form that hands 16-bit values on two to a dword, where the card then
+        // holds more groups of the mesh program.
+        let packed = || {
+            let ms = dxils[0].as_deref()?;
+            if mesh.is_none() || dxils.len() != 2 || fitted || !super::meshtrim::packs(host, ms) {
+                return None;
+            }
+            let make = !super::make::in_play_now();
+            let of = |i: usize| {
+                let (s, _, masked) = stages[i];
+                let t = translation(s, masked, fallback, lean.of(i))?;
+                let own = t.replaced || s.container.is_empty() || crate::shader_cache::postfx_strips(&s.container).any();
+                if own { None } else { crate::shader_links::packed(&s.container, masked, lean.of(i), &t.host, make) }
+            };
+            let pair = [of(0)?, of(1)?];
+            (super::meshtrim::room(&pair[0])? > super::meshtrim::room(ms)?).then_some(pair)
+        };
+        let packed = packed();
+        let is_packed = packed.is_some();
+        if let Some(pair) = packed {
+            super::meshtrim::packed();
+            whole = Some(std::mem::replace(&mut dxils, pair.map(|bytes| Some(Arc::from(bytes))).to_vec()));
+        } else if mesh.is_some()
             && let [Some(ms), Some(ps)] = &dxils[..]
             && let Some(pair) = super::meshtrim::trim(host, ms, ps)
         {
@@ -2176,10 +2174,10 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        // RenoDX (`LARP_RENODX=1` only; unset, nothing is read and every root signature
-        // is as before): one root CBV of the layer's constants after every stage's
-        // parameters, for the stages whose DXIL (linked, as created) declares them.
-        let layer_constants = if crate::hdr::renodx_host() {
+        // Joined shaders also carry an inactive path. Supply their constants
+        // in every mode, including SDR and offline PSO creation.
+        let reno4 = stages.iter().any(|(s, _, _)| crate::tonemap::joined(&s.hash));
+        let layer_constants = if reno4 || crate::hdr::renodx_host() {
             let visibilities: Vec<_> = stages.iter().map(|&(_, vis, _)| vis).collect();
             layer_constants_visibility(&visibilities, |i| {
                 dxils.get(i).and_then(|d| d.as_deref()).is_some_and(declares_layer_constants)
@@ -2409,7 +2407,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                layer_constants,
+                layer_constants, reno4,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: shader_name.into(),
@@ -2467,7 +2465,8 @@ impl HostPipeline {
             if let (Err(e), Some(whole)) = (&made, &whole)
                 && !super::blobs::passed_over()
             {
-                super::meshtrim::refused(e, &shader_name);
+                let refused = if is_packed { super::meshtrim::packed_refused } else { super::meshtrim::refused };
+                refused(e, &shader_name);
                 made = make(bytecode(&whole[0]), bytecode(&whole[1]));
             }
             let (name, pso) = match made {
@@ -2491,7 +2490,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
-                layer_constants,
+                layer_constants, reno4,
                 static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: shader_name.into(),
@@ -2676,7 +2675,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
-            layer_constants,
+            layer_constants, reno4,
             static_data_params: crate::draw::static_data_params(&bound),
             stages: bound,
             name: shader_name.into(),

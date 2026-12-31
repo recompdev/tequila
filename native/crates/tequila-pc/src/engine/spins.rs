@@ -211,9 +211,13 @@ pub(super) fn install(base: usize) {
     if SPIN_FIX_STATE.set(state).is_err() {
         return;
     }
+    let truekeys = tequila_input::truekeys();
     // SAFETY: the retail image mapped at `base`, before any title thread
     // runs; the state is published above.
-    match unsafe { install_sites(base, &fixes) } {
+    match unsafe { install_sites(base, &fixes, truekeys) } {
+        [Ok(()), Ok(())] if truekeys => {
+            tracing::info!("the engine: waits for its jobs' queue give way (LARP_TTAS_SPINFIX); its lock stays its own, TrueKeys' trigger pressure bar needs it so");
+        }
         [Ok(()), Ok(())] => tracing::info!("the engine: waits for its lock and its jobs' queue give way (LARP_TTAS_SPINFIX)"),
         [lock, pop] => tracing::warn!("the engine: only partly: its lock {lock:?}, its jobs' queue {pop:?} (LARP_TTAS_SPINFIX)"),
     }
@@ -222,14 +226,21 @@ pub(super) fn install(base: usize) {
 /// Each loader call compares its own site's entry bytes before writing: a
 /// mismatch leaves that site the title's and the other is placed on its own.
 ///
+/// `leave_lock`: the lock stays the title's. TrueKeys draws its trigger pressure bar with functions of the title's, this one among them, and only when
+/// each begins as it does in the title (`PROLOGUES` in its `crates/controls/src/ui.rs`); with ours in place the bar never shows.
+///
 /// # Safety
 /// The sites are mapped and no thread runs them; the state is published before
 /// title code runs.
-unsafe fn install_sites(base: usize, fixes: &SpinFixes) -> [Result<(), larp_loader::DetourError>; 2] {
+unsafe fn install_sites(base: usize, fixes: &SpinFixes, leave_lock: bool) -> [Result<(), larp_loader::DetourError>; 2] {
     // SAFETY: as this function's contract; the hooks have the sites' signatures.
     unsafe {
         [
-            larp_loader::replace(base + fixes.critical_lock.rva, fixes.critical_lock.entry, critical_lock_hook as *const () as usize),
+            if leave_lock {
+                Ok(())
+            } else {
+                larp_loader::replace(base + fixes.critical_lock.rva, fixes.critical_lock.entry, critical_lock_hook as *const () as usize)
+            },
             larp_loader::replace(base + fixes.mpmc_pop.rva, fixes.mpmc_pop.entry, mpmc_pop_hook as *const () as usize),
         ]
     }
@@ -335,7 +346,7 @@ mod tests {
             }
             page[bad.rva + bad.entry.len() - 1] ^= 1;
             // SAFETY: synthetic sites in our own buffer; nothing runs them.
-            let results = unsafe { install_sites(base, &fixes) };
+            let results = unsafe { install_sites(base, &fixes, false) };
             // SAFETY: re-borrow the buffer the loader wrote through `base`.
             let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
             for (site, result) in sites.into_iter().zip(results) {
@@ -348,6 +359,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// (Its bar of the trigger pressure is drawn with the title's own functions, once the first ten bytes of each are the title's.)
+    #[test]
+    fn with_truekeys_the_lock_stays_the_titles_and_the_queue_is_ours() {
+        let mut fixes = larp_game::hooks::hooks(crate::title::BUILD).unwrap().spin_fixes.unwrap();
+        fixes.critical_lock.rva = 0x100;
+        fixes.mpmc_pop.rva = 0x200;
+        // Never executed and never freed.
+        let page: &'static mut [u8] = vec![0u8; 0x2000].leak();
+        let base = page.as_mut_ptr() as usize;
+        for site in [fixes.critical_lock, fixes.mpmc_pop] {
+            page[site.rva..site.rva + site.entry.len()].copy_from_slice(site.entry);
+        }
+        // SAFETY: synthetic sites in our own buffer; nothing runs them.
+        let results = unsafe { install_sites(base, &fixes, true) };
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        // SAFETY: re-borrow the buffer the loader wrote through `base`.
+        let page = unsafe { std::slice::from_raw_parts(base as *const u8, 0x2000) };
+        let lock = fixes.critical_lock;
+        assert_eq!(page[lock.rva..lock.rva + lock.entry.len()], *lock.entry, "as TrueKeys knows it");
+        assert_eq!(page[fixes.mpmc_pop.rva], 0xE9, "a jump to the host version");
     }
 
     #[test]

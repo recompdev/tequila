@@ -22,9 +22,11 @@ pub mod program;
 mod quiet;
 mod reads;
 mod saves;
+pub(crate) use saves::last_autosave;
 pub mod story_events;
 pub(crate) mod pool_size;
 mod services;
+pub(crate) mod storage;
 mod shield;
 mod skip;
 mod store;
@@ -165,7 +167,7 @@ pub fn process() {
 ///
 /// # Safety
 /// `base` is where the program whose BLAKE3 is `hash` is mapped.
-pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String> {
+pub unsafe fn install(hash: &str, base: usize, game: Game, storage_client: bool) -> Result<(), String> {
     if hash != crate::title::BUILD {
         return Err("the system's side is known for one build of the game, and this is another".into());
     }
@@ -188,6 +190,10 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     ending::install();
     let mut places = imports::places(&own.info, &[ours(base), game.answers.clone()].concat())?;
     places.extend(absent::places(&own.info)?);
+    if storage_client {
+        // SAFETY: verified, mapped program before publishing imports to mods.
+        unsafe { storage::provide(base, &own, &mut places) };
+    }
     places.extend(movies::places(&own.info, &game.folder, &game.copies, &[memory::imports(base), threads::imports()].concat())?);
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
@@ -215,6 +221,11 @@ fn reading_threads() -> usize {
 /// A frame is over: the pool of what is streamed gets as large as it is to be now.
 pub(crate) fn pool_frame() {
     streamed::frame();
+}
+
+/// Lock-free `[used, budget, cumulative_over_budget_refusals]` from the streamed memory pool.
+pub(crate) fn streamed_pressure_sample() -> Option<[u64; 3]> {
+    streamed::pressure_sample()
 }
 
 /// How much of the world the game should aim for with a card of `bytes`, of which Windows gives it `given` (0: it does not say): with 10 GiB and more what

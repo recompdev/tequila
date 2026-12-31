@@ -142,6 +142,18 @@ impl Flow {
         self.rode
     }
 
+    /// Whether DLSS's pictures stay on across an engine camera cut (`said.reset`) without turning DLSS-G off for the
+    /// three-frame warmup and triggering Streamline's sync-present mutex drop (`dlfgPresent.cpp:1553`). Only when
+    /// DLSS-G is already running steadily and nothing else broke: clears `earlier` so Streamline gets `reset = 1`
+    /// and identity prev/curr matrices, discarding optical flow history across the cut.
+    fn rides_cut(&mut self, cut: bool, goes_on: bool) -> bool {
+        let kept = cut && goes_on && !self.anew && self.on && self.ready_frames == READY;
+        if kept {
+            self.earlier = None;
+        }
+        kept
+    }
+
     /// Take the streak out of the flow until the present succeeds. An abandoned list breaks it too.
     fn start(&mut self, seen: Seen, sizes: Option<[[u32; 2]; 2]>, reset: bool, eligible: bool, safe: bool) -> Turn {
         let mut does = self.decides(seen);
@@ -546,10 +558,13 @@ impl Through {
         let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, front, regained };
         let frame = frame.filter(|_| number != 0);
         let sizes = frame.as_ref().map(|(k, _)| [k.said.render, k.said.vectors_size]);
-        let anew = safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
+        let cut = frame.as_ref().is_some_and(|(k, _)| k.said.reset);
         // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
         let eligible = frame.is_some() && streamline::settled(front) && (!safe || front);
-        let goes_on = streamline::rides_stalls() && safe && eligible && !anew && !regained && sizes == self.flow.sizes;
+        let steady = safe && eligible && !dropped && !regained && sizes == self.flow.sizes;
+        let kept_cut = self.flow.rides_cut(cut, streamline::keep_on_cut() && steady);
+        let anew = safe && (dropped || (cut && !kept_cut));
+        let goes_on = streamline::rides_stalls() && steady && !anew;
         let rides = self.flow.rides(stalled.then_some(since), goes_on);
         self.flow.tally.ridden += u32::from(rides);
         let reset = stalled && !rides || anew;
@@ -1002,6 +1017,54 @@ mod tests {
         let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
         assert_eq!(finish(&mut flow, turn, false, true, true), Does::Alone(Why::Refused));
         warm_up(&mut flow);
+    }
+
+    #[test]
+    fn a_camera_cut_keeps_the_pictures_on_with_a_history_reset() {
+        let ready = || {
+            let mut flow = Flow::default();
+            warm_up(&mut flow);
+            flow.on = true;
+            flow
+        };
+        let mut flow = ready();
+        assert!(!flow.rides_cut(false, true) && flow.earlier.is_some());
+        assert!(flow.rides_cut(true, true));
+        assert!(flow.earlier.is_none());
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_none(), "cut frame must send reset = 1 and identity matrices");
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes);
+        assert_eq!(flow.ready_frames, READY);
+
+        // Following frame resumes normal motion history.
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(turn.earlier.is_some());
+        assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes);
+
+        // Consecutive camera cuts both stay active without dropping to warmup.
+        for _ in 0..2 {
+            assert!(flow.rides_cut(true, true));
+            let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+            assert!(turn.earlier.is_none());
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Makes);
+            assert_eq!(flow.ready_frames, READY);
+        }
+
+        // Opt-out, not yet on, incomplete warmup, or pending watchdog re-arm all refuse.
+        assert!(!ready().rides_cut(true, false));
+        assert!(!Flow { on: false, ..ready() }.rides_cut(true, true));
+        assert!(!Flow { ready_frames: READY - 1, ..ready() }.rides_cut(true, true));
+        assert!(!Flow { anew: true, ..ready() }.rides_cut(true, true));
+
+        // A cut whose constants or tags fail still falls back and restarts warmup.
+        for (constants, tags) in [(false, true), (true, false)] {
+            let mut flow = ready();
+            assert!(flow.rides_cut(true, true));
+            let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+            assert_eq!(finish(&mut flow, turn, constants, tags, true), Does::Alone(Why::Refused));
+            assert_eq!(flow.ready_frames, 0);
+            warm_up(&mut flow);
+        }
     }
 
     #[test]

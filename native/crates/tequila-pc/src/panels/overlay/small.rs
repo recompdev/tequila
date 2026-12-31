@@ -89,7 +89,7 @@ impl Said {
         }
         let gigabytes = |bytes: u64| bytes as f64 / f64::from(1 << 30);
         if let Some([used, given]) = few.card_memory.filter(|m| *m != [0, 0] && look.has(Part::Memory)) {
-            let of = if given > 0 { format!("/{:.0}", gigabytes(given)) } else { String::new() };
+            let of = if given > 0 { format!("/{:.1}", gigabytes(given)) } else { String::new() };
             // (Beyond what Windows gives, the card's memory is swapped.)
             let kind = if given > 0 && used > given { Kind::Full } else { Kind::Figure };
             said.add([("VRAM".into(), Kind::Before), (format!("{:.1}{of}G", gigabytes(used)), kind)]);
@@ -206,7 +206,7 @@ pub(super) struct Pen {
 }
 
 /// `LARP_PC_OVERLAY_OPT` is not 0.
-fn keeps() -> bool {
+pub(super) fn keeps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_PC_OVERLAY_OPT").is_ok_and(|v| v.trim() == "0"))
 }
@@ -300,13 +300,13 @@ mod tests {
         let look = Look::default();
         let mut plain = look.clone();
         plain.detail = false;
-        assert_eq!(words(&few(), &look), "60 FPS | FG 118 | 16.7 ms | 1% 50 | GPU 97% | CPU 55% | VRAM 8.4/16G | RAM 9.0G");
-        assert_eq!(words(&Few { celsius: Some(64), ..few() }, &plain), "60 FPS | FG 118 | GPU 97% 64° | CPU 55% | VRAM 8.4/16G");
+        assert_eq!(words(&few(), &look), "60 FPS | FG 118 | 16.7 ms | 1% 50 | GPU 97% | CPU 55% | VRAM 8.4/16.0G | RAM 9.0G");
+        assert_eq!(words(&Few { celsius: Some(64), ..few() }, &plain), "60 FPS | FG 118 | GPU 97% 64° | CPU 55% | VRAM 8.4/16.0G");
         assert_eq!(words(&Few::default(), &look), "- FPS");
         let odd = Few { frame: Some(f32::NAN), card: Some(180.0), processor: Some(f32::INFINITY), card_memory: Some([2 * GB, 0]), memory: Some(0), ..Few::default() };
         assert_eq!(words(&odd, &look), "- FPS | GPU 100% | VRAM 2.0G");
         let over = Said::of(&Few { card_memory: Some([17 * GB, 16 * GB]), ..few() }, &look);
-        assert!(over.words.iter().any(|(text, kind)| text == "17.0/16G" && *kind == Kind::Full));
+        assert!(over.words.iter().any(|(text, kind)| text == "17.0/16.0G" && *kind == Kind::Full));
     }
 
     #[test]

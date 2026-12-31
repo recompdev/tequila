@@ -51,7 +51,7 @@ pub(crate) enum On {
 /// How many kinds there are.
 pub(crate) const KINDS: usize = 17;
 
-const NAMES: [&str; KINDS] = [
+pub(super) const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -100,6 +100,10 @@ pub(crate) fn spent(on: On, time: Duration) {
         if let Some(began) = now.checked_sub(time).filter(|_| when.len() < REMEMBERED) {
             when.push((began, now));
         }
+    }
+    // (Whether a frame waited for it: [`super::hitch_chain`], if somebody asked. The many short ones do not even look.)
+    if time >= HELD || matches!(on, On::Card | On::Lists) {
+        super::hitch_chain::did(on, time);
     }
 }
 
@@ -287,7 +291,9 @@ impl Slow {
             *new -= old;
         }
         self.before = now;
-        if !is_long(took, usual) {
+        let long = is_long(took, usual);
+        super::hitch_chain::shown(number, usual, long);
+        if !long {
             return None;
         }
         let at = self.longest.partition_point(|l| l.took >= took);

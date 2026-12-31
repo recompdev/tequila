@@ -26,7 +26,7 @@ fn picture_controls_and_nr_status_fit_the_grid_and_glass_menu() {
         ("HDR Brightness Multiplier", "4.00x"),
         ("HDR Tone Mapper", "RenoDX"),
         ("Gamma", "30"),
-        ("Neural Rendering resolution", "100%"),
+        ("Neural Rendering resolution", "default (70% Quality)"),
         ("Neural Rendering (DLSS 5)", "on"),
     ];
     let span = |column, text: &str, tone| Span { column, text: text.into(), tone };
@@ -54,7 +54,7 @@ fn picture_controls_and_nr_status_fit_the_grid_and_glass_menu() {
         rows.push(Row { band: Band::Plain, spans: vec![span(1, text, Tone::Text)] });
     }
     rows.push(rule);
-    let panel = Panel { columns: 76, rows };
+    let panel = Panel { columns: 76, rows, tabs: Vec::new(), active_tab: 0 };
     for row in &panel.rows {
         let mut end = 0;
         for s in &row.spans {

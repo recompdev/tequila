@@ -46,6 +46,10 @@ places! {
     0x11D_4750 [0x48 0x83 0xEC 0x28 0x4C 0x89 0xC0] reverb::begin_room;
     0x116_6020 [0xE9 0xEB 0x9E 0xDD 0x04] reverb::end_room;
     0x4E5_B200 [0x48 0x83 0xEC 0x28 0x48 0x89 0xC8] reverb::give_block;
+
+    // What Windows tells of its outputs: one is gone, another device is the usual one. The engine begins anew at each, whichever device it was.
+    0x43A_D530 [0x48 0x83 0xEC 0x28 0x41 0x83 0xF8 0x08 0x77 0x17] endpoint::state_changed;
+    0x43A_D560 [0x48 0x83 0xEC 0x28 0x48 0x81 0xC1 0xE0 0x31 0xFC 0xFF] endpoint::usual_changed;
 }
 
 /// The one call that sets memory aside for the hardware. (Its function is an import's; the caller begins the whole mixer.)
@@ -134,6 +138,15 @@ const HANDS_OVER: (usize, [u8; 3]) = (0x5C5_9562, [0x48, 0x8D, 0x8E]);
 pub fn outputs_changed(object: usize) {
     // SAFETY: the engine's function, which Windows' own thread for such messages calls too, and its own object: that is never freed.
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(at(CHANGED.0))(object - PART) };
+}
+
+/// Where the part that Windows tells of its outputs is in the engine's object for sound. (Both functions for that take it off before they call [`CHANGED`].)
+const LISTENER: usize = 0x3_CE20;
+
+/// The same as [`outputs_changed`], from what Windows calls. `listener`: the engine's object it was called with.
+pub fn heard_a_change(listener: usize) {
+    // SAFETY: what the engine's own two functions did, with the same object, on the same thread of Windows'.
+    unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(at(CHANGED.0))(listener - LISTENER) };
 }
 
 /// The engine's switch for plain stereo in place of the rich formats.

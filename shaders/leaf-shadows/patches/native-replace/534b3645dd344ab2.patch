@@ -1,0 +1,37 @@
+--- a/shaders/native-replace/534b3645dd344ab2.compute.hlsl
++++ b/shaders/native-replace/534b3645dd344ab2.compute.hlsl
+@@ -192,4 +192,4 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
+     {
+-        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace());
+-        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _68);
++        sun_leaf_candidate(rq.CandidatePrimitiveIndex(), rq.CandidateTriangleBarycentrics(), rq.CandidateTriangleFrontFace(), rq.CandidateTriangleRayT());
++        return sun_leaf_commits((header.x & 7u) == 3u, views.materials.x, record, _67);
+     }
+@@ -222,2 +222,3 @@ void comp_main()
+ {
++    sun_leaf_tables = asuint(_62_m0[1u].x);
+     uint4 _85 = asuint(_62_m0[1u]);
+@@ -795,2 +796,3 @@ void comp_main()
+                         float _1674 = asfloat(_1670);
++                        sun_leaf_width(_1674);
+                         float _1675 = (-0.0f) - _1674;
+@@ -4428,2 +4430,3 @@ if (rq.Proceed())
+                                     float _14178 = asfloat(_14167);
++                                    sun_leaf_width(_14178);
+                                     float _14179 = (-0.0f) - _14178;
+@@ -8314,2 +8317,3 @@ if (rq.Proceed())
+                         float _26538 = asfloat(_26535);
++                        sun_leaf_width(_26538);
+                         float _26539 = (-0.0f) - _26538;
+@@ -11907,2 +11911,3 @@ if (rq.Proceed())
+                                     float _38801 = asfloat(_38790);
++                                    sun_leaf_width(_38801);
+                                     float _38802 = (-0.0f) - _38801;
+@@ -15785,2 +15790,3 @@ if (rq.Proceed())
+                     float _51105 = asfloat(_51102);
++                    sun_leaf_width(_51105);
+                     float _51106 = (-0.0f) - _51105;
+@@ -19343,2 +19349,3 @@ if (rq.Proceed())
+                                 float _63356 = asfloat(_63347);
++                                sun_leaf_width(_63356);
+                                 float _63357 = (-0.0f) - _63356;

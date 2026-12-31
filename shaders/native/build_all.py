@@ -30,6 +30,7 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from build_ada_lighting import restore_mad
+from build_gbuffer import place_texcoord9
 from build_wave21 import surface_barycentrics
 
 
@@ -45,32 +46,46 @@ STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Me
 PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "fog_even", "guides", "neural", "plain", "programs/0e90505eff274aa4", "programs/117143a278e9a631",
-           "programs/34fb51b8a0312e82", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_energy",
+CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_place", "fog_even", "guides", "neural", "plain",
+           "programs/0e90505eff274aa4", "programs/117143a278e9a631",
+           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy",
            "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
            "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
-           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane"}
+           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
+           "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
 MAD = (restore_mad,)
 POST = {
     "3e6992c064c72c10.mesh": MAD,
+    "3ec62ecabb36f1d2.pixel": MAD,
+    "3ec62ecabb36f1d2.quad-mask-pixel": MAD,
     "41b1fbed3ee9b8ff.mesh": MAD,
     "48e74d16cbfa45e3.quad-mask-pixel": MAD,
     "4ee6e34d8e008c63.mesh": MAD,
+    "55157e536826fe12.mesh": MAD,
     "59b1ba494f18c894.pixel": (restore_mad, surface_barycentrics),
     "59b1ba494f18c894.quad-mask-pixel": (restore_mad, surface_barycentrics),
     "5b6eed17c131f881.compute": MAD,
     "6697dff15287e544.compute": MAD,
+    "89a622617919c92a.mesh": MAD,
     "903776ba469c8bac.mesh": MAD,
+    "910b4be059bfb28f.mesh": MAD,
+    "93b71ecaee341239.mesh": MAD,
+    "9b330a4c15bc3e97.mesh": MAD,
     "9b75e0fbdd13c3aa.pixel": MAD,
     "9b75e0fbdd13c3aa.quad-mask-pixel": MAD,
+    "adc5c689b0552cc2.mesh": MAD,
     "b36c288fccc767b0.pixel": MAD,
     "b36c288fccc767b0.quad-mask-pixel": MAD,
+    "b37565055f2f7d3b.pixel": MAD,
+    "b37565055f2f7d3b.quad-mask-pixel": MAD,
     "b8ca32a6899b87fb.pixel": (restore_mad, surface_barycentrics),
     "b8ca32a6899b87fb.quad-mask-pixel": (restore_mad, surface_barycentrics),
+    "cf43bdbfc75c9296.mesh": (place_texcoord9,),
     "d4f7cbbbf181e452.pixel": MAD,
     "d4f7cbbbf181e452.quad-mask-pixel": MAD,
+    "ff2afa5e9a460ff0.mesh": MAD,
 }
 
 
@@ -180,6 +195,10 @@ def others():
     add("programs/0e90505eff274aa4", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug",
         "programs/0e90505eff274aa4.compute")
     add("programs/34fb51b8a0312e82", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis",
+        "programs/34fb51b8a0312e82.compute")
+    add("programs/34fb51b8a0312e82_short", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1",
+        "programs/34fb51b8a0312e82.compute")
+    add("programs/34fb51b8a0312e82_leaves", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1",
         "programs/34fb51b8a0312e82.compute")
     # As programs/build_bent_cones.py makes it, from the source of the classic version.
     programs.append(Program(f"{SHADERS}/programs/117143a278e9a631.dxil", "shaders/replace/117143a278e9a631.compute.hlsl",
@@ -295,6 +314,8 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 
 - `restore_mad` (`build_ada_lighting.py`): `-Gis` also marks explicit `mad`s precise. This lets them fuse again.
 - `surface_barycentrics` (`build_wave21.py`): restores the declared `SV_Barycentrics` mask.
+- `place_texcoord9` (`build_gbuffer.py`): puts `TEXCOORD9` beside `TEXCOORD3`, where the pixel program has it. dxc takes
+  the first free place.
 
 ## The step before dxc
 
@@ -312,6 +333,14 @@ applies the same edits in a temporary copy before running Windows SDK 10.0.26100
 Both `d4f7cbbbf181e452` entries use `road_normals.hlsli` to compute fine gradients before the layer branches
 and compensate for up to two levels of negative sampler bias on the four normal maps. Set
 `LARP_PC_ROAD_NORMALS=0` before launch to use the pack's road shaders.
+
+## Layered surfaces
+
+`3ec62ecabb36f1d2`, `ee41ebc3eb3fbbdc` and `f95c2dcd205a0f5f` leave out work the title multiplies by zero: a second layer
+that is not painted, the weather's maps where its record holds them at zero, and the room behind glass that lets nothing
+through. They share `gbuffer_layers.hlsli`. Where the title's order of a sum or product is the driver's to choose, the
+sources take the one NVIDIA's driver takes for the pack's programs, so the bits stay the same there. They run on NVIDIA
+alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders for the three.
 
 ## Known gaps
 
@@ -364,7 +393,7 @@ def check():
                 warnings.append(f"{path}: the same bytes as the pixel program, so it has no coverage mask")
 
     # The base commit is absent from shallow clones.
-    diff = subprocess.run(["git", "diff", "--name-only", "--diff-filter=d", BASE, "--", "*.dxil"],
+    diff = subprocess.run(["git", "diff", "--name-only", "--diff-filter=d", BASE, "--", SHADERS + "/*.dxil"],
                           cwd=ROOT, capture_output=True, text=True)
     listed = {program.dxil for program in all_programs if changed(program)}
     if diff.returncode:

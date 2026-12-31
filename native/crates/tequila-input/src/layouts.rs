@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::controls_ini::{keys, no_key};
-use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, key, rewrite, with_lines};
+use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, is_own, key, rewrite, with_lines};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -201,14 +201,14 @@ impl Layout {
         if text == "default" { Some(Self::Modern) } else { Self::ALL.into_iter().find(|l| l.as_str() == text) }
     }
 
-    /// Every line of `bindings.ini` with a key, as this layout has it.
+    /// Every line of `bindings.ini` with a key of the game's, as this layout has it. (Tequila's own keys stay as the player has them.)
     pub(crate) fn lines(self) -> Vec<(&'static str, String)> {
         let own = match self {
             Self::Usual | Self::Custom => Vec::new(),
             Self::Classic => composed(&Said::new(), CLASSIC),
             Self::Modern => composed(&Said::new(), MODERN),
         };
-        let mut all: Vec<(&str, String)> = CONTROLS.iter().map(|m| (m.key, m.default_text.to_owned())).collect();
+        let mut all: Vec<(&str, String)> = CONTROLS.iter().filter(|m| !is_own(m.key)).map(|m| (m.key, m.default_text.to_owned())).collect();
         all.push(("AutoPadLayout", "1".into()));
         for (line, value) in &mut all {
             if let Some((_, new)) = own.iter().find(|(name, _)| name == line) {
@@ -266,6 +266,15 @@ mod tests {
     #[test]
     fn the_usual_layout_is_the_usual_file() {
         assert_eq!(with_lines(DEFAULT_BINDINGS_INI, Layout::Usual.lines()), DEFAULT_BINDINGS_INI);
+    }
+
+    #[test]
+    fn a_layout_leaves_tequilas_own_keys_alone() {
+        let mine = DEFAULT_BINDINGS_INI.replace("ToggleNeuralRendering = F3", "ToggleNeuralRendering = none").replace("= F5", "= F2");
+        for layout in [Layout::Usual, Layout::Classic, Layout::Modern] {
+            let text = with_lines(&mine, layout.lines());
+            assert!(text.contains("\nToggleNeuralRendering = none\nToggleOnFoot = F2\nToggleCursorLock = F6\n"), "{layout:?}");
+        }
     }
 
     #[test]

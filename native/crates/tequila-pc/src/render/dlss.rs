@@ -358,6 +358,13 @@ impl Drop for Ahead {
     }
 }
 
+type SrKey = ([u32; 2], [u32; 2], Option<u32>);
+
+struct SrReturn {
+    key: SrKey,
+    result: Result<Ahead, String>,
+}
+
 #[derive(Default)]
 struct Asked {
     flags: u32,
@@ -373,11 +380,12 @@ struct Asked {
     /// from a world that has persistently lost its guides.
     drawn: u64,
     ahead: Arc<Mutex<Ahead>>,
-    /// A cold return from RR. The render thread only ever polls this mailbox.
-    returning: Option<Receiver<Ahead>>,
+    /// Async SR creation/recreation via `feature_alone` (dedicated queue + fence).
+    returning: Option<(SrKey, Receiver<SrReturn>)>,
     /// AMD's or Intel's, if that is who does it.
     other: Option<Other>,
-    refused: Option<([u32; 2], [u32; 2], Option<u32>)>,
+    refused: Option<SrKey>,
+    sr_retries: u8,
     /// The last picture of Ray Reconstruction's.
     rebuilt: Option<Rebuilt>,
     /// Which made the picture before this one (that with the rays: `true`); none: there is nothing before the next.
@@ -416,6 +424,8 @@ impl Rebuilt {
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
 /// Count the actual backend, including a failed FSR/XeSS creation falling back to DLSS.
 static DLSS_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
+/// Those that AMD's or Intel's library serves.
+static OTHER_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn has_dlss() -> bool {
     there() && DLSS_CONTEXTS.load(Acquire) != 0
@@ -425,6 +435,14 @@ pub(super) fn has_dlss() -> bool {
 pub(super) fn pipe_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| says("LARP_PC_DLSS_PIPE_OPT"))
+}
+
+/// Whether a question of the engine's ([`query`]) has to look at its context. Only another's context has an answer of its own. The engine asks for
+/// the next picture's place within a pixel while the picture before it may still be recorded, which holds [`CONTEXTS`] for all of NVIDIA's call.
+/// `LARP_PC_DLSS_CPU_FAST=0`: every question waits for that, as before.
+fn asks_context() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    OTHER_CONTEXTS.load(Acquire) != 0 || !*FAST.get_or_init(|| says("LARP_PC_DLSS_CPU_FAST"))
 }
 
 /// Features nobody records with any more, which lists on their way may still use.
@@ -438,7 +456,7 @@ pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Minimum grace period before reclaiming unused scratch resources.
+/// Minimum grace period for unused scratch resources: age alone is not proof of GPU completion.
 pub(super) const GONE: Duration = Duration::from_secs(5);
 
 // Scratch textures are referenced by raw descriptors and CopyResource, not
@@ -468,7 +486,18 @@ fn leave(feature: Option<Feature>) {
 /// Run even if the next picture is FSR or plain. Never wait for NGX creation here.
 /// The context lock excludes new recordings with a feature once leave takes it.
 pub(super) fn sweep(through: impl Fn(Instant) -> bool) {
-    let Some(ngx) = NGX.get() else { return };
+    sweep_with(&LEFT_OTHERS, NGX.get(), through);
+}
+
+fn sweep_with<T>(others: &Mutex<Vec<(Instant, T)>>, ngx: Option<&Ngx>, through: impl Fn(Instant) -> bool) {
+    // The other contexts do not need NGX, and their destruction may call back into the renderer.
+    let done: Vec<_> = {
+        let mut retired = held_here(others);
+        retired.extract_if(.., |(since, _)| through(*since)).collect()
+    };
+    drop(done);
+
+    let Some(ngx) = ngx else { return };
     // A loading screen can stop dispatching altogether. Retire an idle fallback
     // even then, without waiting for the recorder or touching an active SR.
     if super::card::short() && dlss_inputs::vram_trim() && smart_sr() && keep_override() != Some(true)
@@ -481,18 +510,49 @@ pub(super) fn sweep(through: impl Fn(Instant) -> bool) {
             }
         }
     }
-    if held(&LEFT).is_empty() {
-        return;
-    }
-    let Ok(_one) = ONE.try_lock() else { return };
-    let done: Vec<_> = held(&LEFT).extract_if(.., |(since, ..)| through(*since)).collect();
-    for (_, handle, params) in done {
+    sweep_features(ngx, through);
+}
+
+fn sweep_features(ngx: &Ngx, through: impl Fn(Instant) -> bool) {
+    release_ready(&LEFT, &ONE, through, |handle, params| {
         // SAFETY: made by the library for us, with all referencing lists complete.
         unsafe {
             (ngx.release)(handle as *mut c_void);
             (ngx.destroy)(params as *mut Params);
         }
+    });
+}
+
+fn release_ready(left: &Mutex<Vec<(Instant, usize, usize)>>, one: &Mutex<()>, through: impl Fn(Instant) -> bool, mut release: impl FnMut(usize, usize)) {
+    if held_here(left).is_empty() {
+        return;
     }
+    let Ok(_one) = one.try_lock() else { return };
+    let done: Vec<_> = held_here(left).extract_if(.., |(since, ..)| through(*since)).collect();
+    for (_, handle, params) in done {
+        release(handle, params);
+    }
+}
+
+/// The engine rebuilds the targets and starts the next feature in the same frame.
+/// Try at teardown, then again before creation: making room for targets in between
+/// can finish the last lists. Leave busy features to the normal frame-end sweep.
+fn sweep_on_reset() {
+    let Some(renderer) = super::hooks::pt_renderer() else { return };
+    sweep_on_reset_with(&renderer.device, |when| renderer.lists.through(when));
+}
+
+fn sweep_on_reset_with(device: &ID3D12Device, through: impl Fn(Instant) -> bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| says("LARP_PC_DLSS_RESET_RETIRE")) {
+        return;
+    }
+    let Some(ngx) = NGX.get() else { return };
+    sweep_features(ngx, |when| {
+        // As in rr::poll, removal can signal all fences without completing work.
+        // SAFETY: a plain query of the installed device.
+        through(when) && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+    });
 }
 
 /// # Safety
@@ -511,11 +571,11 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if field::<u64>(desc, 0) != 0x1_0000 {
             return UNKNOWN;
         }
+        sweep_on_reset();
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         let who = upscaler::who();
         if matches!(who, Who::Fsr | Who::Xess) {
-            held(&LEFT_OTHERS).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone()).ok_or("there is no card".to_owned());
             let made = device.and_then(|device| match who {
                 Who::Fsr => fsr::Context::new(&device, desc).map(Other::Fsr),
@@ -534,6 +594,8 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
                 upscaler::dlss_stands_in();
                 make_ahead(&asked, [field(desc, 0x1C), field(desc, 0x20)]);
             }
+        } else {
+            OTHER_CONTEXTS.fetch_add(1, Release);
         }
         let name = NEXT.fetch_add(1, Relaxed);
         held(&CONTEXTS).get_or_insert_default().insert(name, asked);
@@ -552,6 +614,8 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
         Some(asked) => {
             if asked.other.is_none() {
                 DLSS_CONTEXTS.fetch_sub(1, Release);
+            } else {
+                OTHER_CONTEXTS.fetch_sub(1, Release);
             }
             leave(asked.feature);
             leave(asked.rays);
@@ -559,6 +623,8 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
         }
         None => return WRONG,
     }
+    // The context lock is gone and any unclaimed prewarmed handles have been queued.
+    sweep_on_reset();
     DONE
 }
 
@@ -573,20 +639,28 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
-/// How many such places there are for a width drawn and a width shown.
-fn phases(render: u32, output: u32) -> i32 {
-    (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32
+/// Ray Reconstruction gathers its picture over at least so many of them, also where few pixels or none are left out (Darner #1229).
+const RAYS_PHASES: i32 = 32;
+
+/// How many such places there are for a width drawn and a width shown; `rays`: Ray Reconstruction makes the picture.
+fn phases(render: u32, output: u32, rays: bool) -> i32 {
+    let places = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
+    if rays { places.max(RAYS_PHASES) } else { places }
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
     if desc.is_null() {
         return WRONG;
     }
+    let context = if asks_context() { context } else { std::ptr::null_mut() };
     let desc = desc.cast_const();
+    // (Whether another than DLSS makes the pictures of what is asked about.)
+    let mut other = false;
     if !context.is_null() {
         // SAFETY: the engine's place for what `create` gave it.
         let name = unsafe { context.read() };
         let mut all = held(&CONTEXTS);
+        other = all.as_ref().and_then(|all| all.get(&name)).is_some_and(|asked| asked.other.is_some());
         // SAFETY: a description of the engine's.
         let said = all.as_mut().and_then(|all| unsafe { match all.get_mut(&name)?.other.as_mut()? { Other::Fsr(context) => context.query(desc), Other::Xess(_) => None } });
         if let Some(DONE) = said {
@@ -601,7 +675,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
                 if out.is_null() {
                     return WRONG;
                 }
-                out.write(phases(field(desc, 0x10), field(desc, 0x14)));
+                out.write(phases(field(desc, 0x10), field(desc, 0x14), !other && rr::on()));
             }
             0x1_0005 => {
                 let (index, count) = (field::<i32>(desc, 0x10), field::<i32>(desc, 0x14));
@@ -641,6 +715,7 @@ fn quality(render: [u32; 2], output: [u32; 2]) -> i32 {
 const PRESET_K: u32 = 11;
 const PRESET_M: u32 = 13;
 /// Ray Reconstruction's two of now.
+const RAYS_D: u32 = 4;
 const RAYS_E: u32 = 5;
 const RAYS_F: u32 = 6;
 /// The whole u32 range is a valid explicit request. Keep Auto outside it.
@@ -717,6 +792,19 @@ fn is_older(name: &str) -> bool {
     !newer && ["RTX 30", "RTX 20", "RTX A", "QUADRO RTX", "TITAN RTX"].into_iter().any(has)
 }
 
+/// Whether a card of this name is an RTX 40 or a workstation card of that time (Ada), which makes one picture to a frame by itself. (What the driver offers
+/// does not tell: where it has no number an RTX 30 says one too.) From Tequila's `crates/larp-gpu/src/framewarp/mfg.rs`.
+fn is_ada(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ADA") || name.contains("L40") || name.contains("RTX 40") && !name.contains("QUADRO")
+}
+
+/// [`is_ada`] of the card in use.
+pub(super) fn on_ada() -> bool {
+    static ADA: OnceLock<bool> = OnceLock::new();
+    *ADA.get_or_init(|| super::figures::card_name().is_some_and(|name| is_ada(&name)))
+}
+
 /// The models to try for DLSS, in turn. Nothing chosen: M, but K on RTX 20 and 30, which M takes a quarter of their frame rate and twice the memory;
 /// and K where the library is older than M (before 310.4). (After Tequila's `dlss.rs`, the choice by card after VODKA v0.9.1.)
 /// (`older` is not said of one with the package that brings M for it, [`super::unlock`].)
@@ -728,12 +816,11 @@ fn models(asked: Option<u32>, older: bool) -> Vec<u32> {
     }
 }
 
-/// Ray Reconstruction's model for a mode ([`quality`]'s number). Nothing chosen (0): E from Balanced up, F below that. F keeps hair, skin and signs
-/// sharper while the camera turns, but trembles more in the dark. A driver before 580.00 has no F.
-fn rays_model(asked: u32, performance: bool, has_f: bool) -> u32 {
+/// Ray Reconstruction's model for a mode ([`quality`]'s number). Nothing chosen (0): D, avoiding the road and tail-light ghosting reported with E and F.
+/// E and F remain selectable explicitly; a driver before 580.00 has no F.
+fn rays_model(asked: u32, _performance: bool, has_f: bool) -> u32 {
     match asked {
-        0 if performance && has_f => RAYS_F,
-        0 => RAYS_E,
+        0 => RAYS_D,
         RAYS_F if !has_f => RAYS_E,
         asked => asked,
     }
@@ -800,8 +887,21 @@ fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result
     said
 }
 
+/// The marks a feature is made with. Ray Reconstruction is never left to find the exposure itself (Darner #1229).
+fn creation_flags(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
+    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure && !rays, 64)];
+    marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum()
+}
+
+/// Whether a feature serves a picture as to its exposure. One that finds it itself takes every picture; Ray Reconstruction never does, and takes them
+/// too: with the engine's where there is one.
+fn exposure_fits(made_auto: bool, rays: bool, wanted_auto: bool) -> bool {
+    rays || made_auto || !wanted_auto
+}
+
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
     let Request { flags, render, output, quality, auto_exposure } = request;
+    let auto_exposure = auto_exposure && !rays;
     let mut params = std::ptr::null_mut();
     // SAFETY: a place for the answer.
     let said = unsafe { (ngx.allocate)(&mut params) };
@@ -809,12 +909,11 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
-    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure, 64)];
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
     map.i32(c"PerfQualityValue", quality);
-    map.i32(c"DLSS.Feature.Create.Flags", marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum());
+    map.i32(c"DLSS.Feature.Create.Flags", creation_flags(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
     let names = if rays {
@@ -941,28 +1040,33 @@ impl Asked {
         }
     }
 
-    /// The existing private queue path serializes NGX with ONE, then waits for its
-    /// own GPU fence. Never hold the ahead mutex or wait on that queue here.
-    /// An abandoned mailbox drops Ahead, which retires any unclaimed handle.
-    fn start_return(&mut self, device: &ID3D12Device, request: Request) -> bool {
-        if self.returning.is_some() {
+    /// Build SR off the engine command list via `feature_alone` (dedicated queue + fence),
+    /// serializing NGX with ONE without blocking the render thread. An abandoned mailbox
+    /// drops `Ahead`, retiring any unclaimed handle cleanly.
+    fn start_return(&mut self, device: &ID3D12Device, request: Request, key: SrKey) -> bool {
+        if self.returning.as_ref().is_some_and(|(active, _)| *active == key) {
             return true;
         }
+        self.returning = None;
         let (tx, rx) = mpsc::sync_channel(1);
         let device = device.clone();
         let worker = move || {
             let began = Instant::now();
-            match feature_alone(&device, request, false) {
+            let result = match feature_alone(&device, request, false) {
                 Ok(feature) => {
-                    tracing::info!("DLSS: SR ready after RR in {:?}", began.elapsed());
-                    let _ = tx.send(Ahead { feature: Some(feature), rays: None });
+                    tracing::info!("DLSS: SR ready on dedicated queue in {:?}", began.elapsed());
+                    Ok(Ahead { feature: Some(feature), rays: None })
                 }
-                Err(why) => tracing::warn!("DLSS: SR return on its own queue failed, retrying on the engine list: {why}"),
-            }
+                Err(why) => {
+                    tracing::warn!("DLSS: SR creation on dedicated queue failed: {why}");
+                    Err(why)
+                }
+            };
+            let _ = tx.send(SrReturn { key, result });
         };
         match std::thread::Builder::new().name("DLSS SR return".into()).spawn(worker) {
             Ok(_) => {
-                self.returning = Some(rx);
+                self.returning = Some((key, rx));
                 true
             }
             Err(why) => {
@@ -972,19 +1076,37 @@ impl Asked {
         }
     }
 
-    fn poll_return(&mut self) {
-        let Some(rx) = &self.returning else { return };
+    fn poll_return(&mut self, wanted: SrKey) {
+        if self.returning.as_ref().is_some_and(|(active, _)| *active != wanted) {
+            self.returning = None;
+            self.sr_retries = 0;
+            return;
+        }
+        let Some((_, rx)) = &self.returning else { return };
         match rx.try_recv() {
-            Ok(mut ready) if self.feature.is_none() => {
+            Ok(SrReturn { result: Ok(mut ready), .. }) if self.feature.is_none() => {
                 self.feature = ready.feature.take();
+                self.sr_retries = 0;
+                // Force history reset on the first render with the newly created SR feature.
+                self.last = None;
                 // A toggle back to RR during creation starts a new retention interval.
                 if dlss_inputs::vram_trim() {
                     self.steady = 0;
                 }
             }
+            Ok(SrReturn { key, result: Err(_) }) => {
+                if self.sr_retries == 0 {
+                    self.sr_retries = 1;
+                } else {
+                    self.refused = Some(key);
+                }
+                self.steady = 0;
+            }
             Err(TryRecvError::Empty) => return,
-            // A failed worker gets one normal foreground attempt, not a loop of workers.
-            Err(TryRecvError::Disconnected) => self.steady = 0,
+            Err(TryRecvError::Disconnected) => {
+                self.refused = Some(wanted);
+                self.steady = 0;
+            }
             Ok(_) => {}
         }
         self.returning = None;
@@ -1087,8 +1209,12 @@ fn plain_ones() -> (u32, bool) {
     })
 }
 
+fn is_menu_state(plain_menus: bool, paused: bool, photo_mode: bool, loading: bool) -> bool {
+    plain_menus && ((paused && !photo_mode) || loading)
+}
+
 fn menu_open() -> bool {
-    plain_ones().1 && (tequila_input::paused() || tequila_input::on_loading_screen())
+    is_menu_state(plain_ones().1, tequila_input::paused(), tequila_input::photo_mode(), tequila_input::on_loading_screen())
 }
 
 // VK #4251. Even a busy map or a long load can outlive the stale-guide
@@ -1350,11 +1476,12 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         rr::shows(request.render, output);
     }
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && exposure_fits(f.auto_exposure, f.rays, auto_exposure)
     };
+    let sr_key = (render, output, asked_model());
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
-        asked.poll_return();
+        asked.poll_return(sr_key);
         let nothing = asked.feature.is_none() && asked.rays.is_none();
         let ahead = asked.ahead.clone();
         let there = if nothing { Some(held_here(&ahead)) } else { ahead.try_lock().ok() };
@@ -1375,7 +1502,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
-    let refused = asked.feature.is_none() && asked.refused == Some((render, output, asked_model()));
+    let refused = asked.feature.is_none() && asked.refused == Some(sr_key);
     let (hdr, vectors_at_output) = (asked.flags & HDR != 0, asked.flags & VECTORS_AT_OUTPUT != 0);
     let drawn = super::frames::drawn();
     let draws = drawn.saturating_sub(std::mem::replace(&mut asked.drawn, drawn));
@@ -1417,7 +1544,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let returning = asked.returning.is_some();
     let found = found.filter(|_| !returning);
     let cold = smart_sr() && asked.other.is_none() && asked.feature.is_none() && asked.steady > 0 && !refused;
-    let plainly = menu_or_brief || returning || (found.is_none() && cold);
+    let sr_missing = asked.other.is_none() && asked.feature.is_none() && found.is_none() && !refused;
+    let plainly = menu_or_brief || returning || (found.is_none() && cold) || sr_missing;
     if refused && found.is_none() && !plainly {
         return Err("it was refused for this size and model".into());
     }
@@ -1698,7 +1826,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 }
             }
             asked.rebuilt = None;
-            if plainly || cold || plain_menu {
+            let need_sr = asked.feature.is_none() && !refused;
+            if plainly || cold || plain_menu || need_sr {
                 let format = |f| super::passes::plain(DXGI_FORMAT(f as i32));
                 if dlss_inputs::large(&renderer.device, list, (source, format(color.format)), (target, format(out.format)), render, output) {
                     // (What comes next begins anew.)
@@ -1707,9 +1836,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     if plain_menu {
                         leave(asked.feature.take());
                     }
-                    if cold && !returning && !menu_or_brief && !menu {
+                    if (cold || need_sr) && !returning && !menu_or_brief && !menu {
                         raw::made(false);
-                        if !asked.start_return(&renderer.device, request) {
+                        if !asked.start_return(&renderer.device, request, sr_key) {
                             asked.steady = 0;
                         }
                     } else {
@@ -1730,10 +1859,20 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             // could have rebound the heap since sanitization.
             let reuse = dlss_inputs::rr_gpu_opt() && found.is_none() && !plainly && !cold && asked.feature.is_some();
             if asked.feature.is_none() {
-                match feature(ngx, list.as_raw(), request, false) {
-                    Ok(f) => asked.feature = Some(f),
+                // Always create SR off the engine command list on a dedicated queue + fence.
+                drop(one.take());
+                let created = feature_alone(&renderer.device, request, false);
+                // SAFETY: restore the renderer's descriptor heaps on the aside list after creation;
+                // `reuse` is false here so subsequent compute passes also rebind their root signatures.
+                unsafe { list.SetDescriptorHeaps(&renderer.views.heaps()) };
+                one.get_or_insert_with(|| held(&ONE));
+                match created {
+                    Ok(f) => {
+                        asked.feature = Some(f);
+                        asked.last = None;
+                    }
                     Err(why) => {
-                        asked.refused = Some((render, output, asked_model()));
+                        asked.refused = Some(sr_key);
                         return Err(why);
                     }
                 }
@@ -1777,6 +1916,141 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for SDK destruction, which may call code that needs the retirement lock.
+    struct RetiredProbe {
+        releases: Arc<AtomicUsize>,
+        others: std::sync::Weak<Mutex<Vec<(Instant, RetiredProbe)>>>,
+    }
+
+    impl Drop for RetiredProbe {
+        fn drop(&mut self) {
+            if let Some(others) = self.others.upgrade() {
+                assert!(others.try_lock().is_ok(), "destroyed under the retirement lock");
+            }
+            self.releases.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn retired_probe(others: &Arc<Mutex<Vec<(Instant, RetiredProbe)>>>, at: Instant) -> Arc<AtomicUsize> {
+        let releases = Arc::new(AtomicUsize::new(0));
+        held_here(others).push((at, RetiredProbe { releases: releases.clone(), others: Arc::downgrade(others) }));
+        releases
+    }
+
+    #[test]
+    fn reset_releases_completed_sr_and_rr_before_replacement_without_waiting_a_frame() {
+        let one = Mutex::new(());
+        let at = Instant::now();
+        let left = Mutex::new(vec![(at, 1, 11), (at, 2, 22)]);
+        let mut freed = Vec::new();
+        let mut release = |handle, params| {
+            assert!(left.try_lock().is_ok(), "NGX may call back into the renderer");
+            assert!(one.try_lock().is_err(), "serialize against NGX creation and evaluation");
+            freed.push((handle, params));
+        };
+        // The engine destroys the context before the last list lands.
+        release_ready(&left, &one, |_| false, &mut release);
+        assert_eq!(held_here(&left).len(), 2);
+        // Target teardown drained the queues. Creation can reclaim both immediately.
+        release_ready(&left, &one, |when| when == at, &mut release);
+        assert!(held_here(&left).is_empty());
+        release_ready(&left, &one, |_| true, &mut release);
+        assert_eq!(freed, [(1, 11), (2, 22)]);
+    }
+
+    #[test]
+    fn reset_leaves_busy_ngx_and_unfinished_lists_for_the_frame_sweep() {
+        let one = Mutex::new(());
+        let latest = Instant::now();
+        let first = latest - GONE * 2;
+        let left = Mutex::new(vec![(first, 1, 11), (latest, 2, 22)]);
+        let busy = held_here(&one);
+        release_ready(&left, &one, |_| true, |_, _| panic!("NGX is busy"));
+        assert_eq!(held_here(&left).len(), 2);
+        drop(busy);
+
+        let mut freed = Vec::new();
+        release_ready(&left, &one, |when| when < latest, |h, p| freed.push((h, p)));
+        assert_eq!(freed, [(1, 11)]);
+        assert_eq!(*held_here(&left), [(latest, 2, 22)]);
+        release_ready(&left, &one, |_| true, |h, p| freed.push((h, p)));
+        assert_eq!(freed, [(1, 11), (2, 22)]);
+    }
+
+    #[test]
+    fn an_other_retired_before_first_evaluation_is_polled_with_the_installed_lists() {
+        // A local stand-in for the renderer's lists and the once-installed monitor.
+        let renderer = Arc::new(AtomicBool::new(false));
+        let lists = OnceLock::new();
+        super::super::start::install_watched(&renderer, |_| Ok(()), |r| {
+            assert!(lists.set(r.clone()).is_ok());
+        }).unwrap();
+
+        // Creation and destruction need not have recorded an evaluation at all.
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let releases = retired_probe(&others, Instant::now());
+        let poll = || {
+            if let Some(lists) = lists.get() {
+                sweep_with(&others, None, |_| lists.load(Acquire));
+            }
+        };
+
+        poll();
+        assert_eq!(releases.load(Relaxed), 0, "unfinished lists");
+        renderer.store(true, Release);
+        poll();
+        assert_eq!(releases.load(Relaxed), 1, "no evaluation was needed to install the list monitor");
+        assert!(Arc::ptr_eq(lists.get().unwrap(), &renderer));
+        poll();
+        assert_eq!(releases.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_renderer_installation_does_not_bind_its_lists() {
+        let renderer = Arc::new(AtomicBool::new(false));
+        let lists = OnceLock::new();
+        let result = super::super::start::install_watched(&renderer, |_| Err("installation failed".into()), |r| {
+            assert!(lists.set(r.clone()).is_ok());
+        });
+        assert_eq!(result, Err("installation failed".into()));
+        assert!(lists.get().is_none());
+    }
+
+    #[test]
+    fn a_retired_other_is_released_without_ngx_once_its_lists_are_through() {
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let at = Instant::now();
+        let releases = retired_probe(&others, at);
+
+        sweep_with(&others, None, |when| when == at);
+        assert_eq!(releases.load(Relaxed), 1);
+        assert!(held_here(&others).is_empty());
+        sweep_with(&others, None, |_| true);
+        assert_eq!(releases.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn an_old_other_stays_while_any_referencing_list_is_not_through() {
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let recent = Instant::now();
+        let old = recent - GONE * 2;
+        let pending = retired_probe(&others, old);
+        let complete = retired_probe(&others, recent);
+
+        sweep_with(&others, None, |_| false);
+        assert_eq!(pending.load(Relaxed), 0);
+        assert_eq!(complete.load(Relaxed), 0);
+
+        sweep_with(&others, None, |when| when == recent);
+        assert_eq!(pending.load(Relaxed), 0);
+        assert_eq!(complete.load(Relaxed), 1);
+        assert_eq!(held_here(&others).len(), 1);
+
+        sweep_with(&others, None, |_| true);
+        assert_eq!(pending.load(Relaxed), 1);
+        assert!(held_here(&others).is_empty());
+    }
 
     #[test]
     fn xess_transitions_only_the_selected_inputs_even_with_partial_sanitization() {
@@ -1911,6 +2185,14 @@ mod tests {
     }
 
     #[test]
+    fn photo_mode_is_not_treated_as_a_pause_menu() {
+        assert!(!is_menu_state(true, true, true, false));
+        assert!(is_menu_state(true, true, false, false));
+        assert!(is_menu_state(true, false, true, true));
+        assert!(!is_menu_state(false, true, false, true));
+    }
+
+    #[test]
     fn a_busy_map_never_needs_a_cold_sr_even_during_a_budget_pause() {
         for short in [false, true] {
             assert!(menu_fallback(true, false, short, None));
@@ -1960,25 +2242,55 @@ mod tests {
     }
 
     #[test]
-    fn sr_return_is_polled_and_a_failed_worker_gets_a_foreground_retry() {
+    fn sr_return_is_polled_and_refusals_do_not_loop() {
+        let key = ([1280, 720], [1920, 1080], None);
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut asked = Asked { steady: UNWANTED, returning: Some(rx), ..Asked::default() };
-        asked.poll_return();
+        let mut asked = Asked { steady: UNWANTED, returning: Some((key, rx)), ..Asked::default() };
+        asked.poll_return(key);
         assert!(asked.returning.is_some() && asked.feature.is_none());
+        // First explicit failure allows one retry before latching refused.
+        assert!(tx.send(SrReturn { key, result: Err("transient".into()) }).is_ok());
+        asked.poll_return(key);
+        assert_eq!((asked.refused, asked.sr_retries, asked.steady), (None, 1, 0));
+        assert!(asked.returning.is_none() && asked.feature.is_none());
+
+        // Second failure latches refused.
+        let (tx, rx) = mpsc::sync_channel(1);
+        asked.returning = Some((key, rx));
+        assert!(tx.send(SrReturn { key, result: Err("refused".into()) }).is_ok());
+        asked.poll_return(key);
+        assert_eq!(asked.refused, Some(key));
+        assert!(asked.returning.is_none() && asked.feature.is_none());
+
+        // A disconnected (panicked) worker latches refused immediately so it does not respawn infinitely.
+        let (tx, rx) = mpsc::sync_channel(1);
+        asked.refused = None;
+        asked.sr_retries = 0;
+        asked.returning = Some((key, rx));
         drop(tx);
-        asked.poll_return();
-        assert!(asked.returning.is_none() && asked.steady == 0);
+        asked.poll_return(key);
+        assert_eq!((asked.refused, asked.steady), (Some(key), 0));
+        assert!(asked.returning.is_none());
+
+        // Changing resolution or model drops a stale in-flight mailbox cleanly and resets retries.
+        let (_tx, rx) = mpsc::sync_channel(1);
+        asked.sr_retries = 1;
+        asked.returning = Some((key, rx));
+        asked.poll_return(([1920, 1080], [3840, 2160], Some(PRESET_K)));
+        assert!(asked.returning.is_none() && asked.sr_retries == 0);
     }
 
     #[test]
-    fn sr_return_transfers_the_completed_handle_once() {
+    fn sr_return_transfers_the_completed_handle_once_and_resets_history() {
+        let key = ([1280, 720], [1920, 1080], None);
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut asked = Asked { steady: 599, returning: Some(rx), ..Asked::default() };
+        let mut asked = Asked { steady: 599, last: Some(false), returning: Some((key, rx)), ..Asked::default() };
         let feature = Feature { handle: 42, params: 0, render: [1280, 720], output: [1920, 1080], auto_exposure: false, model: None, accepted: 0, rays: false, quality: 2 };
-        assert!(tx.send(Ahead { feature: Some(feature), rays: None }).is_ok());
-        asked.poll_return();
-        asked.poll_return();
+        assert!(tx.send(SrReturn { key, result: Ok(Ahead { feature: Some(feature), rays: None }) }).is_ok());
+        asked.poll_return(key);
+        asked.poll_return(key);
         assert!(asked.returning.is_none());
+        assert_eq!(asked.last, None, "first render with new SR feature must reset history");
         assert_eq!(asked.steady, if dlss_inputs::vram_trim() { 0 } else { 599 });
         asked.steady = STEADY - 1;
         assert!(!asked.idle_sr());
@@ -2000,10 +2312,31 @@ mod tests {
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
-        assert_eq!([phases(2560, 2560), phases(1280, 2560), phases(1707, 2560)], [8, 32, 18]);
+        assert_eq!([phases(2560, 2560, false), phases(1280, 2560, false), phases(1707, 2560, false)], [8, 32, 18]);
         let all: Vec<[f32; 2]> = (1..=8).map(|i| [halton(i, 2) - 0.5, halton(i, 3) - 0.5]).collect();
         assert!(all.iter().flatten().all(|v| (-0.5..0.5).contains(v)));
         assert_eq!(all[0][0], 0.0);
+    }
+
+    #[test]
+    fn ray_reconstruction_has_at_least_32_places_at_every_size() {
+        // Quality, Ultra Quality, full size (DLAA).
+        for drawn in [1707, 1971, 2560] {
+            assert_eq!(phases(drawn, 2560, true), 32, "{drawn}");
+            assert!(phases(drawn, 2560, false) < 32, "{drawn}");
+        }
+        // Where there are more, they stay.
+        assert_eq!([phases(853, 2560, true), phases(853, 2560, false)], [73, 73]);
+    }
+
+    #[test]
+    fn ray_reconstruction_is_never_left_to_find_the_exposure_and_super_resolution_is_as_before() {
+        let flags = HDR | DEPTH_INVERTED;
+        assert_eq!([creation_flags(flags, true, false), creation_flags(flags, false, false)], [1 | 2 | 8 | 64, 1 | 2 | 8]);
+        assert_eq!([creation_flags(flags, true, true), creation_flags(flags, false, true)], [1 | 2 | 8; 2]);
+        // Super Resolution made without it is made anew for a picture that needs it; Ray Reconstruction is not, or it would be at every picture.
+        assert!(!exposure_fits(false, false, true) && exposure_fits(true, false, true) && exposure_fits(false, false, false));
+        assert!(exposure_fits(false, true, true) && exposure_fits(false, true, false));
     }
 
     #[test]
@@ -2027,8 +2360,53 @@ mod tests {
         assert!(["NVIDIA GeForce RTX 3080 Ti", "NVIDIA GeForce RTX 2070", "NVIDIA RTX A4000", "Quadro RTX 4000"].into_iter().all(is_older));
         let newer = ["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 5070", "NVIDIA RTX 2000 Ada Generation", "AMD Radeon RX 9070"];
         assert!(!newer.into_iter().any(is_older));
+        assert_eq!(newer.map(is_ada), [true, false, true, false]);
+        assert!(!["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 2070", "Quadro RTX 4000", "NVIDIA RTX PRO 6000 Blackwell"].into_iter().any(is_ada));
+        assert!(["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA L40S"].into_iter().all(is_ada));
         let asked = |model| [(false, true), (true, true), (true, false)].map(|(performance, has_f)| rays_model(model, performance, has_f));
-        assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[5, 6, 5], [6, 6, 5], [4, 4, 4]]);
+        assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[4, 4, 4], [6, 6, 5], [4, 4, 4]]);
+    }
+
+    /// Run alone with LARP_PC_DLSS_RESET_RETIRE=0 and 1. Measure the two reported
+    /// SR transitions at creation, before the first frame-end sweep can run.
+    #[test]
+    #[ignore = "needs an NVIDIA card, driver and DLSS model files"]
+    fn memory_during_dlss_mode_changes() {
+        use super::super::testgpu::Gpu;
+        use windows::Win32::Graphics::Dxgi::*;
+        let gpu = Gpu::get().expect("a card");
+        prepare(&gpu.device, &super::super::nvidia_files::folders()).unwrap();
+        let ngx = NGX.get().unwrap();
+        // SAFETY: query the adapter of this test's device.
+        let adapter: IDXGIAdapter3 = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap().EnumAdapterByLuid(gpu.device.GetAdapterLuid()) }.unwrap();
+        let usage = || [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query into the test's own structure.
+            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.unwrap();
+            info.CurrentUsage >> 20
+        });
+        let early = says("LARP_PC_DLSS_RESET_RETIRE");
+        let mut current = None;
+        for render in [[1488, 832], [1280, 720], [848, 480]].into_iter().cycle().take(6) {
+            let replacing = current.is_some();
+            leave(current.take());
+            // Every private creation list has already completed on its own fence.
+            sweep_on_reset_with(&gpu.device, |_| true);
+            assert_eq!(held(&LEFT).len(), usize::from(replacing && !early));
+            let request = Request::of(HDR | DEPTH_INVERTED | AUTO_EXPOSURE, render, render, [2560, 1440], true);
+            current = Some(on_a_list_of_ours(&gpu.device, |list| {
+                let _one = held(&ONE);
+                feature_with(ngx, list.as_raw(), request, false, Some(PRESET_K), PRESET_K, [PRESET_K; 6])
+            }).unwrap());
+            let during = usage();
+            sweep_features(ngx, |_| true);
+            assert!(held(&LEFT).is_empty());
+            println!("reset retirement {early}, {render:?}, [local, shared] MiB after creation {during:?}, at frame end {:?}", usage());
+        }
+        leave(current);
+        sweep_features(ngx, |_| true);
+        assert!(held(&LEFT).is_empty());
+        assert!(gpu.complaints().is_empty());
     }
 
     /// Both kinds for every mode, one behind the other, from where a player's files would be found; and a picture by each.
@@ -2244,7 +2622,7 @@ mod tests {
                     let light = light(frame);
                     fill(&given[0].1, wide, 16, &|i| floats(&[light[i], light[i], light[i], 1.0]));
                     fill(&given[3].1, DXGI_FORMAT_R8_UNORM, 1, &|_| vec![mask]);
-                    let count = phases(RENDER[0], OUTPUT[0]);
+                    let count = phases(RENDER[0], OUTPUT[0], rays);
                     let place = frame as i32 % count + 1;
                     map.f32(c"Jitter.Offset.X", halton(place, 2) - 0.5);
                     map.f32(c"Jitter.Offset.Y", halton(place, 3) - 0.5);
@@ -2352,5 +2730,99 @@ mod tests {
         assert_eq!((query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), count), (DONE, 32));
         desc[0] = 5;
         assert_eq!(query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), UNKNOWN);
+    }
+
+    /// All the engine asks of a context, by its name: how many places there are, one of them, the memory it takes, and what nobody knows.
+    fn answers(name: usize) -> (i32, [u32; 2], [u64; 2], u32) {
+        let (mut context, mut count, mut place, mut memory) = (name, 0i32, [0f32; 2], [7u64; 2]);
+        let (count_at, place_at, memory_at) = (&raw mut count as u64, (&raw mut place).cast::<f32>(), &raw mut memory as u64);
+        let mut ask = |words: [u64; 5]| query(&mut context, words.as_ptr().cast_mut().cast());
+        assert_eq!(ask([0x1_0004, 0, 1712 | 2560 << 32, count_at, 0]), DONE);
+        assert_eq!(ask([0x1_0005, 0, 21 | 18 << 32, place_at as u64, place_at.wrapping_add(1) as u64]), DONE);
+        assert_eq!(ask([0x1_0008, 0, memory_at, 0, 0]), DONE);
+        let unknown = ask([5, 0, 0, 0, 0]);
+        (count, place.map(f32::to_bits), memory, unknown)
+    }
+
+    #[test]
+    fn a_question_does_not_wait_for_the_picture_that_is_recorded() {
+        let name = NEXT.fetch_add(1, Relaxed);
+        held(&CONTEXTS).get_or_insert_default().insert(name, Asked::default());
+        let wanted = (18, [halton(4, 2) - 0.5, halton(4, 3) - 0.5].map(f32::to_bits), [0; 2], UNKNOWN);
+        // While there is another's context, all of them are looked at.
+        OTHER_CONTEXTS.fetch_add(1, Release);
+        assert!(asks_context());
+        assert_eq!(answers(name), wanted);
+        OTHER_CONTEXTS.fetch_sub(1, Release);
+        std::thread::scope(|s| {
+            let (answer, answered) = mpsc::channel();
+            // As `evaluate` has it.
+            let recorded = held(&CONTEXTS);
+            s.spawn(move || answer.send(answers(name)));
+            if !asks_context() {
+                assert_eq!(answered.recv_timeout(Duration::from_secs(10)), Ok(wanted));
+            }
+            drop(recorded);
+            if asks_context() {
+                assert_eq!(answered.recv(), Ok(wanted));
+            }
+        });
+        held(&CONTEXTS).get_or_insert_default().remove(&name);
+    }
+
+    /// How long the engine waits for an answer while a picture is recorded. Run it with LARP_PC_DLSS_CPU_FAST=0 and without.
+    #[test]
+    #[ignore = "manual CPU microbenchmark, needs a card and a driver that have it, and NVIDIA's files"]
+    fn a_question_beside_a_recorded_picture() {
+        use super::super::passes::{texture, turn};
+        use super::super::testgpu::Gpu;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let gpu = Gpu::get().expect("a card");
+        prepare(&gpu.device, &super::super::nvidia_files::folders()).unwrap();
+        let ngx = NGX.get().expect("the driver's part");
+        let (render, output) = ([1712, 960], [2560, 1440]);
+        let f = feature_alone(&gpu.device, Request::of(HDR | DEPTH_INVERTED | AUTO_EXPOSURE, render, render, output, true), false).unwrap();
+        let of = |size, format| texture(&gpu.device, size, format).unwrap();
+        let wide = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let (color, out) = (of(render, wide), of(output, wide));
+        let (depth, vectors) = (of(render, DXGI_FORMAT_R32_FLOAT), of(render, DXGI_FORMAT_R16G16_FLOAT));
+        let numbers = Numbers { jitter: [0.0; 2], vectors_scale: [1.0; 2], milliseconds: 16.0, before_exposure: 1.0 };
+        let name = NEXT.fetch_add(1, Relaxed);
+        held(&CONTEXTS).get_or_insert_default().insert(name, Asked::default());
+        let (mut recorded, mut waited) = (Vec::new(), Vec::new());
+        std::thread::scope(|s| {
+            let ((begin, begun), (answer, answered)) = (mpsc::channel::<()>(), mpsc::channel());
+            s.spawn(move || {
+                for () in begun {
+                    let at = Instant::now();
+                    answers(name);
+                    answer.send(at.elapsed()).unwrap();
+                }
+            });
+            for n in 0..500 {
+                gpu.run(|list| {
+                    turn(list, &out, Is::Home, Is::Written);
+                    let told = Told { color: &color, depth: &depth, vectors: &vectors, exposure: None, mask: None, out: &out, render, numbers: &numbers, reset: n == 0 };
+                    let all = held(&CONTEXTS);
+                    let at = Instant::now();
+                    begin.send(()).unwrap();
+                    tell(ngx, list, &f, &told).unwrap();
+                    recorded.push(at.elapsed());
+                    drop(all);
+                    turn(list, &out, Is::Written, Is::Home);
+                });
+                waited.push(answered.recv().unwrap());
+            }
+        });
+        held(&CONTEXTS).get_or_insert_default().remove(&name);
+        for (what, all) in [("the library records for", &mut recorded), ("four questions meanwhile take", &mut waited)] {
+            all.sort();
+            println!("{what} {:?} (median), {:?} (one in ten is longer)", all[all.len() / 2], all[all.len() * 9 / 10]);
+        }
+        // SAFETY: made by the library for us; the card is through with it.
+        unsafe {
+            (ngx.release)(f.handle as *mut c_void);
+            (ngx.destroy)(f.params as *mut Params);
+        }
     }
 }

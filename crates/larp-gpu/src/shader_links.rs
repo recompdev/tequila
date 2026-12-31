@@ -147,12 +147,41 @@ impl Entry<'_> {
         }
     }
 
+    /// The packed form of a stage whose bindings are `host`'s: the one kept here or, if `make`, the
+    /// one `translate` works out. That there is none is kept too, as an entry with nothing in it.
+    fn packed(&self, host: &HostShader, make: bool, translate: impl FnOnce() -> Option<HostShader>) -> Option<Vec<u8>> {
+        if let Some(dxil) = self.read() {
+            return Some(dxil).filter(|d| !d.is_empty());
+        }
+        let dxil = make.then(|| packed_of(host, translate()))?;
+        self.write(dxil.as_deref().unwrap_or_default());
+        dxil
+    }
+
     fn refusal<T>(&self, translate: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         if let Some(why) = self.read().and_then(|body| String::from_utf8(body).ok()) {
             COUNTS[2].fetch_add(1, Relaxed);
             return Err(why);
         }
         translate().inspect_err(|why| self.write(why.as_bytes()))
+    }
+}
+
+/// The code of `made`, if it binds what `host` does: the pipeline binds that for either form.
+fn packed_of(host: &HostShader, made: Option<HostShader>) -> Option<Vec<u8>> {
+    let mut made = made?;
+    let dxil = std::mem::take(&mut made.dxil);
+    (made == HostShader { dxil: Vec::new(), ..host.clone() }).then_some(dxil)
+}
+
+/// `larp_shader::emit::translate_packed` for a mesh or pixel program whose translation has the
+/// bindings `host`. Without `make` (during play, where a draw waits for it) only what is on disk.
+pub(crate) fn packed(original: &[u8], quad: bool, lean: bool, host: &HostShader, make: bool) -> Option<Vec<u8>> {
+    let translate = || emit::translate_packed(original, quad, lean).ok().flatten();
+    let bindings = format!("{:?}", HostShader { dxil: Vec::new(), ..host.clone() });
+    match Entry::of("packed.dxil", original, &[&[u8::from(quad), u8::from(lean)], bindings.as_bytes()]) {
+        Some(entry) => entry.packed(host, make, translate),
+        None => make.then(|| packed_of(host, translate()))?,
     }
 }
 
@@ -312,6 +341,27 @@ mod tests {
         let changed = folder.entry(&[b"changed"]);
         changed.keep(&shader(b"code", &[1]), &host);
         assert!(changed.stage(&host).is_none());
+    }
+
+    #[test]
+    fn a_packed_stage_is_made_once_and_never_during_play() {
+        let folder = Folder::new("packed");
+        let host = shader(b"", &[1, 2]);
+        let entry = folder.entry(&[b"stage"]);
+        // In play nobody waits for a translation.
+        assert_eq!(entry.packed(&host, false, || panic!("in play")), None);
+        assert_eq!(entry.packed(&host, true, || Some(shader(b"code", &[1, 2]))).as_deref(), Some(&b"code"[..]));
+        // From disk from now on, in play too.
+        for make in [false, true] {
+            assert_eq!(entry.packed(&host, make, || panic!("it is kept")).as_deref(), Some(&b"code"[..]));
+        }
+        // One that binds something else, and one there is not: known from then on.
+        for (name, made) in [(&b"other"[..], Some(shader(b"code", &[1]))), (b"none", None)] {
+            let entry = folder.entry(&[name]);
+            assert_eq!(entry.packed(&host, true, || made), None);
+            assert_eq!(entry.read().as_deref(), Some(&b""[..]));
+            assert_eq!(entry.packed(&host, true, || panic!("it is known")), None);
+        }
     }
 
     #[test]

@@ -2603,11 +2603,11 @@ const _: () = {
     // as `min(class, 3) << 6 | round(63 sqrt(v))` and read back the same way. A fully shadowed
     // pixel (class 3, value 0: 0xC0) is then lit at 192/255, so in tiles with an atlas block the
     // shadow is lost and only the tiles whose table entry is 0 stay dark: the 16x16 screen-pixel
-    // blocks around local lights at `rt_local_shadows` medium and above. The layer's layout is
-    // `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads to within 3/255 of
-    // sqrt(v), and every writer and reader of the atlas takes it: the seven replacements of the
-    // path (shaders/replace: 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355,
-    // 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621, c07823591d4c66c0) and the two
+    // blocks around local lights at `rt_local_shadows` medium and above. Here every writer
+    // stores the visibility itself, from 0 to 255 and without the square root, and every reader
+    // takes it: the seven replacements of the path (shaders/replace: 96ccb14ef981fd85,
+    // 0e64f14fae060d04, 002e93a6cc2aa355, 07c93bfb77fecebb, dbdbf36298727135, b1eb5db361c10621,
+    // c07823591d4c66c0; what they do with the class is in shadow_atlas.hlsli there) and the two
     // translated programs below. Found by the instructions the layout is made of, in every
     // compute program the title built in a run at that setting: the store
     // `v_fma_f32 x, 63.0, sqrt, 0.5` / `v_min_u32 c, 3, k` / `v_lshl_or_b32 d, c, 6, x` (those
@@ -2620,68 +2620,80 @@ const _: () = {
     // eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: it binds the atlas at table 1
     // +0x160 and its twin at +0x140 (`s_load_dwordx8` at 0x63f0 and 0x6344) and stores into both,
     // at 0x6404 and 0x6410, `v[5:8]`: v5 = `v_cvt_u32_f32` of `v_fma_f32 v5, 63.0, sqrt, 0.5`
-    // (0x60d0-0x60ec), copied to v6..v8 (0x63b8-0x63d0) and not written in between. That is
-    // `round(63 sqrt(v))` with class 0, the console's layout with no class bits; in the layer's it
-    // is that value << 2. The stretch 0x60d8..0x60f0 makes room for the shift: of its two
-    // `s_mov_b64 .., exec` (0x60d8 into s[36:37], 0x60dc into s[6:7]), which save the same exec,
-    // the second goes, and its one read, `s_mov_b64 exec, s[6:7]` at 0x6318, reads s[36:37],
-    // which nothing writes after 0x60d8 (its one other read is `s_bcnt1_i32_b64` at 0x61dc).
-    // Every path to the stores runs 0x60d8..0x60f0, and nothing branches into it.
+    // (0x60d0-0x60ec), copied to v6..v8 (0x63b8-0x63d0) and not written in between. v5 is within
+    // 0..1 before the root.
     Code {
         len: 29632,
         fnv: 0x40c3_10aa_bce1_82f4,
-        from: 0x60d8,
-        to: 0x60f0,
+        from: 0x60d0,
+        to: 0x60d4,
         every_host: true,
         words: &[
-            0xBEA4_047E, // 60d8 s_mov_b64 s[36:37], exec (the title's)
-            0xD54B_0005, // 60dc v_fma_f32 v5, 63.0, v5, 0.5 (the title's at 0x60e0)
-            0x03C2_0AFF,
-            0x427C_0000,
-            0x7E0A_0F05, // 60e8 v_cvt_u32_f32 v5, v5 (0x60ec)
-            0x340A_0A82, // 60ec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+            0xBF80_0000, // 60d0 s_nop 0 (v_sqrt_f32 v5, v5)
         ],
     },
     Code {
         len: 29632,
         fnv: 0x40c3_10aa_bce1_82f4,
-        from: 0x6318,
-        to: 0x631c,
+        from: 0x60e0,
+        to: 0x60ec,
         every_host: true,
         words: &[
-            0xBEFE_0424, // 6318 s_mov_b64 exec, s[36:37] (s[6:7] in the title's code)
+            0xD54B_0005, // 60e0 v_fma_f32 v5, 255.0, v5, 0.5 (63.0)
+            0x03C2_0AFF,
+            0x437F_0000,
         ],
     },
     // e6ac855a4cddb16d, CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard (it reads the atlas
     // nowhere). It stores two values into the atlas and its twin (table 1 +0x160 and +0x140, at
     // 0x70a8-0x70c4), one for each pixel of a checkerboard pair, chosen by `v_cndmask_b32` at
     // 0x7078 and 0x7084: the lane's own, v5 = `v_cvt_u32_f32` of `v_fma_f32 v9, 63.0, sqrt, 0.5`
-    // (0x6ccc-0x6cec), class 0; and the other pixel's, v6 at 0x704c, either a neighbour's v5
-    // (`quad_perm` copies at 0x6f5c, 0x6f64, 0x6f9c) or `min(class, 3) << 6 | value` made at
-    // 0x6f94. The layer's layout takes both: v5 is shifted where it is made, so its copies are
-    // too, and the store at 0x6f94 puts the value above the class. Room for the shift: the
-    // title's three words there are `s_and_b32 s0, s80, exec_lo` (0x6cd4, 0x87007E50),
-    // `s_mov_b32 s36, exec_lo` (0x6cd8, 0xBEA4037E) and `s_and_b32 s39, exec_lo, s0` (0x6cdc,
-    // 0x8727007E). s0's reaching definition at 0x6cdc is the first of them (nothing between
-    // writes s0, s80 or exec_lo), so s39 = exec_lo & (s80 & exec_lo) = s80 & exec_lo, and SCC,
-    // which `s_and_b32` sets to s39 != 0 and `s_mov_b32` leaves, is the same. s0 is read nowhere
-    // else before it is written again (0x6d4c on the path through 0x6cf8, 0x6f40 on the path
-    // that branches to 0x6f1c; nothing branches into 0x6cd4..0x6cf0), so the two `s_and_b32`
-    // become one, `s_and_b32 s39, s80, exec_lo`.
+    // (0x6ccc-0x6cec); and the other pixel's, v6 at 0x704c, either a neighbour's v5 (`quad_perm`
+    // copies at 0x6f5c, 0x6f64, 0x6f9c) or the root of v7 (0x6f50-0x6f84) below a class, which is
+    // left out (0x6f94). Both are within 0..1 before the root. (v7, the class, is written again
+    // at 0x6f9c before anything else reads it.)
     Code {
         len: 32896,
         fnv: 0x342a_9848_c7dc_1377,
-        from: 0x6cd4,
-        to: 0x6cf0,
+        from: 0x6ccc,
+        to: 0x6cd0,
         every_host: true,
         words: &[
-            0x8727_7E50, // 6cd4 s_and_b32 s39, s80, exec_lo (0x6cd4 and 0x6cdc)
-            0xBEA4_037E, // 6cd8 s_mov_b32 s36, exec_lo (the title's)
-            0xD54B_0009, // 6cdc v_fma_f32 v9, 63.0, v9, 0.5 (the title's at 0x6ce0)
+            0xBF80_0000, // 6ccc s_nop 0 (v_sqrt_f32 v9, v9)
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6ce0,
+        to: 0x6cec,
+        every_host: true,
+        words: &[
+            0xD54B_0009, // 6ce0 v_fma_f32 v9, 255.0, v9, 0.5 (63.0)
             0x03C2_12FF,
-            0x427C_0000,
-            0x7E0A_0F09, // 6ce8 v_cvt_u32_f32 v5, v9 (0x6cec)
-            0x340A_0A82, // 6cec v_lshlrev_b32 v5, 2, v5: the layer's layout, class 0
+            0x437F_0000,
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f50,
+        to: 0x6f54,
+        every_host: true,
+        words: &[
+            0x7E0C_0307, // 6f50 v_mov_b32 v6, v7 (v_sqrt_f32 v6, v7)
+        ],
+    },
+    Code {
+        len: 32896,
+        fnv: 0x342a_9848_c7dc_1377,
+        from: 0x6f74,
+        to: 0x6f80,
+        every_host: true,
+        words: &[
+            0xD54B_0006, // 6f74 v_fma_f32 v6, 255.0, v6, 0.5 (63.0)
+            0x03C2_0CFF,
+            0x437F_0000,
         ],
     },
     Code {
@@ -2691,8 +2703,112 @@ const _: () = {
         to: 0x6f9c,
         every_host: true,
         words: &[
-            0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
-            0x041D_0506,
+            0xBF80_0000, // 6f94 s_nop 0 (v_lshl_or_b32 v6, v7, 6, v6)
+        ],
+    },
+    // 2620618869072a85, CS_RTConstantCostShadowsTileClassificationNormalCones: which lights of a
+    // 16x16-pixel tile are traced, and with how many rays. It has room for the weights of 16
+    // lights with a shadow (the halves of v23..v30) and leaves out the others (0x255c). Nothing
+    // then writes their entries of the shadow mask's table, which stay at the clear's
+    // 0xffff_ffff; the lighting (48e74d16cbfa45e3 at 0x1c54) takes that for a block of the atlas,
+    // outside the texture, and reads 0: dark boxes where a night road has many headlights. The
+    // lights past the sixteenth are now traced as the dimmest are, one ray in eight pixels. Found
+    // and first done by Fidelity (808squigg, GPL-3.0-or-later), there in the translator.
+    //
+    // v38 counts the lights and is read nowhere else than at 0x255c, 0x25cc..0x26c4 and 0x26cc.
+    // The light's weight v42 is picked from the halves by fifteen compares and moves; done as
+    // seven and a shift, there is room to give the lights past the count what follows from:
+    // - v42 = 65504, so v43 = v42 * v32 (0.75 or 2) is over the least light (0x275c), and not
+    //   below 0, the mark of a light that gets all rays (0x26e0);
+    // - v44 = v43 * v44 = 0.02 or 0.05 of the tile's light, so the fewest rays (0x2714..0x2734)
+    //   and no mark of a light that matters (0x2764).
+    // The least share (0x2754, from the constants) is left out for them by the s_andn2_b64, in
+    // the place of the title's s_nop at 0x271c. Between 0x25cc and 0x2788 nothing is branched
+    // into, v45 and v46 are written (0x26f0, 0x26f4) before the title reads them, and s[8:9] is
+    // written at 0x2770 before it does.
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x255c,
+        to: 0x2564,
+        every_host: true,
+        words: &[
+            0xBE82_04C1, // 255c s_mov_b64 s[2:3], -1 (v_cmp_gt_i32 s[2:3], 16, v38)
+        ],
+    },
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x25cc,
+        to: 0x26d8,
+        every_host: true,
+        words: &[
+            0x2C54_4C81, // 25cc v_lshrrev_b32 v42, 1, v38: which two halves
+            0x3456_4C84, // 25d0 v_lshlrev_b32 v43, 4, v38: 16 more for the upper one (the low five bits count)
+            0x7E5A_0317, // 25d4 v_mov_b32 v45, v23
+            0xD4C2_0000, // 25d8 v_cmp_eq_u32 s[0:1], 1, v42
+            0x0002_5481,
+            0xD501_002D, // 25e0 v_cndmask_b32 v45, v45, v24, s[0:1]
+            0x0002_312D,
+            0xD4C2_0000, // 25e8 v_cmp_eq_u32 s[0:1], 2, v42
+            0x0002_5482,
+            0xD501_002D, // 25f0 v_cndmask_b32 v45, v45, v25, s[0:1]
+            0x0002_332D,
+            0xD4C2_0000, // 25f8 v_cmp_eq_u32 s[0:1], 3, v42
+            0x0002_5483,
+            0xD501_002D, // 2600 v_cndmask_b32 v45, v45, v26, s[0:1]
+            0x0002_352D,
+            0xD4C2_0000, // 2608 v_cmp_eq_u32 s[0:1], 4, v42
+            0x0002_5484,
+            0xD501_002D, // 2610 v_cndmask_b32 v45, v45, v27, s[0:1]
+            0x0002_372D,
+            0xD4C2_0000, // 2618 v_cmp_eq_u32 s[0:1], 5, v42
+            0x0002_5485,
+            0xD501_002D, // 2620 v_cndmask_b32 v45, v45, v28, s[0:1]
+            0x0002_392D,
+            0xD4C2_0000, // 2628 v_cmp_eq_u32 s[0:1], 6, v42
+            0x0002_5486,
+            0xD501_002D, // 2630 v_cndmask_b32 v45, v45, v29, s[0:1]
+            0x0002_3B2D,
+            0xD4C2_0000, // 2638 v_cmp_eq_u32 s[0:1], 7, v42
+            0x0002_5487,
+            0xD501_002D, // 2640 v_cndmask_b32 v45, v45, v30, s[0:1]
+            0x0002_3D2D,
+            0x2C54_5B2B, // 2648 v_lshrrev_b32 v42, v43, v45: the weight
+            0xD483_0008, // 264c v_cmp_le_i32 s[8:9], 16, v38: past the count
+            0x0002_4C90,
+            0x4A4C_4C81, // 2654 v_add_nc_u32 v38, 1, v38 (the title's at 0x26cc)
+            0xD501_002A, // 2658 v_cndmask_b32 v42, v42, 0x7bff, s[8:9]
+            0x0021_FF2A,
+            0x0000_7BFF,
+            0xD501_002C, // 2664 v_cndmask_b32 v44, v44, 4e-7, s[8:9]
+            0x0021_FF2C,
+            0x34D6_BF95,
+        ],
+    },
+    Code {
+        len: 12544,
+        fnv: 0xb65c_23c4_01d0_60aa,
+        from: 0x271c,
+        to: 0x275c,
+        every_host: true,
+        words: &[
+            0xD404_0002, // 271c v_cmp_gt_f32 s[2:3], 0.25, v44 (the title's at 0x2720)
+            0x0002_58FF,
+            0x3E80_0D1B,
+            0xD501_0029, // 2728 v_cndmask_b32 v41, 4, 8, s[2:3]
+            0x0009_1084,
+            0xD404_0002, // 2730 v_cmp_gt_f32 s[2:3], 0.5, v44
+            0x0002_58FF,
+            0x3F00_068E,
+            0xD501_002E, // 273c v_cndmask_b32 v46, 2, v41, s[2:3]
+            0x000A_5282,
+            0xBEFE_0404, // 2744 s_mov_b64 exec, s[4:5]
+            0x4A50_0728, // 2748 v_add_nc_u32 v40, v40, v3
+            0x4A52_5502, // 274c v_add_nc_u32 v41, v2, v42
+            0xD406_0002, // 2750 v_cmp_ge_f32 s[2:3], s78, v44
+            0x0002_584E,
+            0x8A82_0802, // 2758 s_andn2_b64 s[2:3], s[2:3], s[8:9]
         ],
     },
     // geektechniquestudios (larpcity/larp #2998), via rinsrevenge (VODKA #404).
@@ -2888,6 +3004,534 @@ const _: () = {
             0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
             0xFA00_0040, 0xBE8D_0380,
         ],
+    },
+    // Power cables, drawn as a strip of triangles along the wire. The mesh programs make a thin one up to
+    // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one), and the
+    // pixel programs take pixels back out of it by a noise that changes with every frame, against its
+    // coverage. The console's own TAA smooths that; DLSS, FSR and XeSS get loose pixels for a wire and make
+    // a frayed, crawling rope of them. Here a cable keeps its own width, and its coverage counts twice: from
+    // a half on no pixel goes, and what is thinner still, far away, fades as the title has it. The mirror's,
+    // the forward pass's (which blends by the coverage) and the shadows' programs stay as they are.
+    // After PengVIn c9d6c639 (crates/pengvin-gpu/src/d3d12x/cables.rs), GPL-3.0-or-later, which patches the
+    // pipelines' own copies of these programs and keeps every pixel (far away that is a dark band, of cables
+    // thinner than a pixel); the places were found anew in these.
+    // PS_Cable_Deferred (d42a2d8a9d2c954a, and ff25dd14b2e3c94b for the tessellated ones).
+    Code {
+        len: 2240,
+        fnv: 0x9843_5f7c_a605_b139,
+        from: 0x50,
+        to: 0x54,
+        every_host: true,
+        words: &[0x060E_0F07], // v_add_f32 v7, v7, v7: twice the coverage (s_waitcnt, which does nothing here)
+    },
+    Code {
+        len: 2240,
+        fnv: 0x3391_05b6_bb65_7ffe,
+        from: 0x50,
+        to: 0x54,
+        every_host: true,
+        words: &[0x060E_0F07], // v_add_f32 v7, v7, v7
+    },
+    // MSNC_VS_Cable (38ad582f523fd7cf) and MSTS_VS_PNTri, the tessellated one (124a1580cd80cde1).
+    Code {
+        len: 2880,
+        fnv: 0x1ad5_558d_f03f_1eee,
+        from: 0x538,
+        to: 0x53c,
+        every_host: true,
+        words: &[0x563E_2C80], // v_fmac_f32 v31, 0, v22 (0.5: this frame's width)
+    },
+    Code {
+        len: 2880,
+        fnv: 0x1ad5_558d_f03f_1eee,
+        from: 0x724,
+        to: 0x728,
+        every_host: true,
+        words: &[0x5624_3E80], // v_fmac_f32 v18, 0, v31 (0.5: the last frame's)
+    },
+    Code {
+        len: 4096,
+        fnv: 0xa3b5_3569_7c89_38e3,
+        from: 0x530,
+        to: 0x534,
+        every_host: true,
+        words: &[0x5640_2680], // v_fmac_f32 v32, 0, v19
+    },
+    Code {
+        len: 4096,
+        fnv: 0xa3b5_3569_7c89_38e3,
+        from: 0x768,
+        to: 0x76c,
+        every_host: true,
+        words: &[0x5668_3480], // v_fmac_f32 v52, 0, v26
+    },
+    // Light probes: the program that places them and sends out their rays. It asks whether one of the eight cells about a point is free, in two places,
+    // and gives the flags 8 if so. The title's compiler has written that question out for every way the eight can be inside, outside, used and free, which
+    // makes 13,500 of the program's 13,900 blocks and 320 of its 326 KiB. AMD's compiler runs out of registers over them and keeps 5.6 KB a lane in
+    // memory instead, for the whole program: 3 ms a frame on an RX 6600. Here the eight are asked in a loop, as the title asks them: a cell outside is
+    // passed over, the first free one ends it. Up to the four numbers of the first lane (the point's cell and the level) the words are the title's. Nothing
+    // but the flags is read behind either place. (The rest of the title's stretch stays, and nothing leads there. Other code of the program lies in it.)
+    Code {
+        len: 333760,
+        fnv: 0x8631_d364_a1b0_2e46,
+        from: 0x23c8,
+        to: 0x24fc,
+        every_host: true,
+        words: &[
+            0xF408_0302, 0xFA00_0380, // +0x00 s_load_dwordx4 s[12:15], s[4:5], 0x000380
+            0xD54B_001B, 0x03C1_E10E, // +0x08 v_fma_f32 v27, v14, 0.5, 0.5
+            0xD54B_0015, 0x03C1_E117, // +0x10 v_fma_f32 v21, v23, 0.5, 0.5
+            0xD54B_0014, 0x03C1_E118, // +0x18 v_fma_f32 v20, v24, 0.5, 0.5
+            0x7E1A_0D0D, // +0x20 v_cvt_f32_u32 v13, v13
+            0x7E1A_0F0D, // +0x24 v_cvt_u32_f32 v13, v13
+            0x7E96_050D, // +0x28 v_readfirstlane_b32 s75, v13
+            0xBF8C_C07F, // +0x2c s_waitcnt lgkmcnt(0)
+            0xF424_1706, 0xFA00_0408, // +0x30 s_buffer_load_dwordx2 s[92:93], s[12:15], 0x000408
+            0xBF8C_C07F, // +0x38 s_waitcnt lgkmcnt(0)
+            0x7E2C_0C5C, // +0x3c v_cvt_f32_u32 v22, s92
+            0x7E2E_0C5D, // +0x40 v_cvt_f32_u32 v23, s93
+            0xD54B_000E, 0x03C6_3716, // +0x44 v_fma_f32 v14, v22, v27, -0.5
+            0xD54B_0015, 0x03C6_2B16, // +0x4c v_fma_f32 v21, v22, v21, -0.5
+            0xD54B_0014, 0x03C6_2917, // +0x54 v_fma_f32 v20, v23, v20, -0.5
+            0x7E1C_110E, // +0x5c v_cvt_i32_f32 v14, v14
+            0x7EA0_050E, // +0x60 v_readfirstlane_b32 s80, v14
+            0x7E1C_1115, // +0x64 v_cvt_i32_f32 v14, v21
+            0x7EB4_050E, // +0x68 v_readfirstlane_b32 s90, v14
+            0x7E1C_1114, // +0x6c v_cvt_i32_f32 v14, v20
+            0x7E24_050E, // +0x70 v_readfirstlane_b32 s18, v14
+            0xF408_0302, 0xFA00_0640, // +0x74 s_load_dwordx4 s[12:15], s[4:5], 0x000640
+            0x934B_5C4B, // +0x7c s_mul_i32 s75, s75, s92
+            0xBE88_0B84, // +0x80 s_brev_b32 s8, 4
+            0xBE93_0380, // +0x84 s_mov_b32 s19, 0
+            0x874C_8113, // +0x88 s_and_b32 s76, s19, 1 (the next cell: its place across)
+            0x814C_4C50, // +0x8c s_add_i32 s76, s80, s76
+            0xBF0B_4C5C, // +0x90 s_cmp_le_u32 s92, s76 (outside: the one after)
+            0xBF85_001B, // +0x94 s_cbranch_scc1 label_24CC
+            0x904D_8113, // +0x98 s_lshr_b32 s77, s19, 1 (its row)
+            0x874D_814D, // +0x9c s_and_b32 s77, s77, 1
+            0x814D_4D5A, // +0xa0 s_add_i32 s77, s90, s77
+            0xBF0B_4D5C, // +0xa4 s_cmp_le_u32 s92, s77
+            0xBF85_0016, // +0xa8 s_cbranch_scc1 label_24CC
+            0x904E_8213, // +0xac s_lshr_b32 s78, s19, 2 (its height)
+            0x814E_4E12, // +0xb0 s_add_i32 s78, s18, s78
+            0xBF0B_4E5D, // +0xb4 s_cmp_le_u32 s93, s78
+            0xBF85_0012, // +0xb8 s_cbranch_scc1 label_24CC
+            0x8807_4D4C, // +0xbc s_or_b32 s7, s76, s77 (past the sign it is outside too)
+            0x8807_4E07, // +0xc0 s_or_b32 s7, s7, s78
+            0xBF04_8007, // +0xc4 s_cmp_lt_i32 s7, 0
+            0xBF85_000E, // +0xc8 s_cbranch_scc1 label_24CC
+            0x8107_4C4B, // +0xcc s_add_i32 s7, s75, s76 (its number: ((level * wide + x) * wide + y) * high + z)
+            0x9307_5C07, // +0xd0 s_mul_i32 s7, s7, s92
+            0x8107_4D07, // +0xd4 s_add_i32 s7, s7, s77
+            0x9307_5D07, // +0xd8 s_mul_i32 s7, s7, s93
+            0x8107_4E07, // +0xdc s_add_i32 s7, s7, s78
+            0x7E1A_0207, // +0xe0 v_mov_b32 v13, s7
+            0xBF8C_C07F, // +0xe4 s_waitcnt lgkmcnt(0)
+            0xE000_2000, 0x8003_0D0D, // +0xe8 buffer_load_format_x v13, v13, s[12:15], 0 idxen
+            0xBF8C_3F70, // +0xf0 s_waitcnt vmcnt(0)
+            0x7E0E_050D, // +0xf4 v_readfirstlane_b32 s7, v13
+            0x8707_0807, // +0xf8 s_and_b32 s7, s7, s8 (the bit of one that is used)
+            0xBF06_8007, // +0xfc s_cmp_eq_u32 s7, 0
+            0xBF85_0005, // +0x100 s_cbranch_scc1 label_24E0
+            0x8113_8113, // +0x104 s_add_i32 s19, s19, 1
+            0xBF0A_8813, // +0x108 s_cmp_lt_u32 s19, 8
+            0xBF85_FFDE, // +0x10c s_cbranch_scc1 label_2450
+            0xBE87_031B, // +0x110 s_mov_b32 s7, s27 (none is free: the flags as they were)
+            0xBF82_0001, // +0x114 s_branch label_24E4
+            0x8807_881B, // +0x118 s_or_b32 s7, s27, 8 (one is free)
+            0x7E28_0207, // +0x11c v_mov_b32 v20, s7
+            0xBE8C_1F00, // +0x120 s_getpc_b64 s[12:13] (on, where the title goes on)
+            0x800C_FF0C, 0x0002_7B7C, // +0x124 s_add_u32 s12, s12, lit(0x00027b7c)
+            0x820D_800D, // +0x12c s_addc_u32 s13, s13, 0
+            0xBE80_200C, // +0x130 s_setpc_b64 s[12:13]
+        ],
+    },
+    Code {
+        len: 333760,
+        fnv: 0x8631_d364_a1b0_2e46,
+        from: 0x2b358,
+        to: 0x2b48c,
+        every_host: true,
+        words: &[
+            0xF408_0302, 0xFA00_0380, // +0x00 s_load_dwordx4 s[12:15], s[4:5], 0x000380
+            0xD54B_0011, 0x03C1_E115, // +0x08 v_fma_f32 v17, v21, 0.5, 0.5
+            0xD54B_0013, 0x03C1_E113, // +0x10 v_fma_f32 v19, v19, 0.5, 0.5
+            0xD54B_0014, 0x03C1_E114, // +0x18 v_fma_f32 v20, v20, 0.5, 0.5
+            0x7E24_0D12, // +0x20 v_cvt_f32_u32 v18, v18
+            0xBF8C_C07F, // +0x24 s_waitcnt lgkmcnt(0)
+            0xF424_1506, 0xFA00_0408, // +0x28 s_buffer_load_dwordx2 s[84:85], s[12:15], 0x000408
+            0xBF8C_C07F, // +0x30 s_waitcnt lgkmcnt(0)
+            0x7E2A_0C54, // +0x34 v_cvt_f32_u32 v21, s84
+            0x7E2C_0C55, // +0x38 v_cvt_f32_u32 v22, s85
+            0xD54B_0013, 0x03C6_2715, // +0x3c v_fma_f32 v19, v21, v19, -0.5
+            0xD54B_0014, 0x03C6_2915, // +0x44 v_fma_f32 v20, v21, v20, -0.5
+            0xD54B_0011, 0x03C6_2316, // +0x4c v_fma_f32 v17, v22, v17, -0.5
+            0x7E26_1113, // +0x54 v_cvt_i32_f32 v19, v19
+            0x7E22_1111, // +0x58 v_cvt_i32_f32 v17, v17
+            0x7E96_0513, // +0x5c v_readfirstlane_b32 s75, v19
+            0x7E26_1114, // +0x60 v_cvt_i32_f32 v19, v20
+            0x7E24_0511, // +0x64 v_readfirstlane_b32 s18, v17
+            0x7E22_0F12, // +0x68 v_cvt_u32_f32 v17, v18
+            0x7E34_0513, // +0x6c v_readfirstlane_b32 s26, v19
+            0x7E36_0511, // +0x70 v_readfirstlane_b32 s27, v17
+            0xF408_0302, 0xFA00_0640, // +0x74 s_load_dwordx4 s[12:15], s[4:5], 0x000640
+            0x931B_541B, // +0x7c s_mul_i32 s27, s27, s84
+            0xBE88_0B84, // +0x80 s_brev_b32 s8, 4
+            0xBE93_0380, // +0x84 s_mov_b32 s19, 0
+            0x874C_8113, // +0x88 s_and_b32 s76, s19, 1
+            0x814C_4C4B, // +0x8c s_add_i32 s76, s75, s76
+            0xBF0B_4C54, // +0x90 s_cmp_le_u32 s84, s76
+            0xBF85_001B, // +0x94 s_cbranch_scc1 label_2B45C
+            0x904D_8113, // +0x98 s_lshr_b32 s77, s19, 1
+            0x874D_814D, // +0x9c s_and_b32 s77, s77, 1
+            0x814D_4D1A, // +0xa0 s_add_i32 s77, s26, s77
+            0xBF0B_4D54, // +0xa4 s_cmp_le_u32 s84, s77
+            0xBF85_0016, // +0xa8 s_cbranch_scc1 label_2B45C
+            0x904E_8213, // +0xac s_lshr_b32 s78, s19, 2
+            0x814E_4E12, // +0xb0 s_add_i32 s78, s18, s78
+            0xBF0B_4E55, // +0xb4 s_cmp_le_u32 s85, s78
+            0xBF85_0012, // +0xb8 s_cbranch_scc1 label_2B45C
+            0x8807_4D4C, // +0xbc s_or_b32 s7, s76, s77
+            0x8807_4E07, // +0xc0 s_or_b32 s7, s7, s78
+            0xBF04_8007, // +0xc4 s_cmp_lt_i32 s7, 0
+            0xBF85_000E, // +0xc8 s_cbranch_scc1 label_2B45C
+            0x8107_4C1B, // +0xcc s_add_i32 s7, s27, s76
+            0x9307_5407, // +0xd0 s_mul_i32 s7, s7, s84
+            0x8107_4D07, // +0xd4 s_add_i32 s7, s7, s77
+            0x9307_5507, // +0xd8 s_mul_i32 s7, s7, s85
+            0x8107_4E07, // +0xdc s_add_i32 s7, s7, s78
+            0x7E22_0207, // +0xe0 v_mov_b32 v17, s7
+            0xBF8C_C07F, // +0xe4 s_waitcnt lgkmcnt(0)
+            0xE000_2000, 0x8003_1111, // +0xe8 buffer_load_format_x v17, v17, s[12:15], 0 idxen
+            0xBF8C_3F70, // +0xf0 s_waitcnt vmcnt(0)
+            0x7E0E_0511, // +0xf4 v_readfirstlane_b32 s7, v17
+            0x8707_0807, // +0xf8 s_and_b32 s7, s7, s8
+            0xBF06_8007, // +0xfc s_cmp_eq_u32 s7, 0
+            0xBF85_0005, // +0x100 s_cbranch_scc1 label_2B470
+            0x8113_8113, // +0x104 s_add_i32 s19, s19, 1
+            0xBF0A_8813, // +0x108 s_cmp_lt_u32 s19, 8
+            0xBF85_FFDE, // +0x10c s_cbranch_scc1 label_2B3E0
+            0xBE87_0318, // +0x110 s_mov_b32 s7, s24
+            0xBF82_0001, // +0x114 s_branch label_2B474
+            0x8807_8818, // +0x118 s_or_b32 s7, s24, 8
+            0x7E22_0207, // +0x11c v_mov_b32 v17, s7
+            0xBE8C_1F00, // +0x120 s_getpc_b64 s[12:13]
+            0x800C_FF0C, 0x0002_528C, // +0x124 s_add_u32 s12, s12, lit(0x0002528c)
+            0x820D_800D, // +0x12c s_addc_u32 s13, s13, 0
+            0xBE80_200C, // +0x130 s_setpc_b64 s[12:13]
+        ],
+    },
+    // A lens's pictures (binoculars, scopes) on a screen wider than 16:9. Each is square, and
+    // the title spreads it over the screen's width: its rows are picked at height / width
+    // about the middle, so on 32:9 it is twice as large as on 16:9 and its rim leaves the
+    // picture's smeared ends in sight. Here both coordinates are divided about the middle by
+    // m = min(1, height / width * 16 / 9): the picture keeps the size it has on a 16:9 screen
+    // of this height. At 16:9 and narrower m is 1. The words are the title's, but those of
+    // the coordinates; the console's leading words, which do nothing, make the room.
+    // PS_BlackOverlay_Clamp_WithMask_53fd901f (4feb144b)
+    Code {
+        len: 448,
+        fnv: 0xbebc0b7fcb19f686,
+        from: 0,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbfa00003,
+            0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0304, 0xfa000020, 0xf40c0004,
+            0xfa000040, 0xf4080604, 0xfa000000, 0xf4080504, 0xfa000060, 0xf4080704,
+            0xfa000080, 0xc8080000, 0xc8000100, 0xbe8a03ff, 0x14500000, 0xbe8b0380,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf424020e, 0xfa000000, 0xf424060c,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00003218, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x06060408, 0x060c0009, 0xb0080092,
+            0xbe8903ff, 0x00c00000, 0xf09c010a, 0x00430303, 0x00000006, 0xf424030a,
+            0xfa000000, 0xbf8cc07f, 0x060e000d, 0x0608040c, 0xf09c010a, 0x00400004,
+            0x00000007, 0xbf8c3f70, 0x0e040700, 0x7e060280,
+        ],
+    },
+    // PS_Overlay_BorderTransparentBlack_WithMask_53fd901f (c5ed13ea)
+    Code {
+        len: 448,
+        fnv: 0x3c4272770e90b152,
+        from: 0,
+        to: 0xf8,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbfa00003,
+            0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0304, 0xfa000020, 0xf40c0004,
+            0xfa000040, 0xf4080604, 0xfa000000, 0xf4080504, 0xfa000060, 0xf4080704,
+            0xfa000080, 0xc8080000, 0xc8000100, 0xbe8a03ff, 0x18500000, 0xbe8b0380,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf424020e, 0xfa000000, 0xf424060c,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00003218, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x06060408, 0x060c0009, 0xb00801b6,
+            0xbe8903ff, 0x00c00000, 0xf09c010a, 0x00430403, 0x00000006, 0xf424030a,
+            0xfa000000, 0xbf8cc07f, 0x0606000d, 0x0604040c, 0xf09c0f08, 0x00400002,
+            0xbf8c3f70, 0x0e0e0903,
+        ],
+    },
+    // PS_Overlay_Clamp_53fd901f (768b3b09)
+    Code {
+        len: 384,
+        fnv: 0x4e838529bccc0319,
+        from: 0,
+        to: 0xb0,
+        every_host: true,
+        words: &[
+            0xbfa00003, 0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0004, 0xfa000040,
+            0xf4080304, 0xfa000000, 0xf4080404, 0xfa000060, 0xc8080000, 0xc8000100,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf4240288, 0xfa000000, 0xf4240206,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00001208, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x0606000b, 0x0604040a, 0xb0080092,
+            0xbe8a03ff, 0x14500000, 0xbe8b0380, 0xbe8903ff, 0x00c00000, 0xf09c0f08,
+            0x00400002, 0xbf8c3f70,
+        ],
+    },
+    // PS_CopyWithMask_5876bead (d7754b8e)
+    Code {
+        len: 448,
+        fnv: 0xe58a7edc2d951432,
+        from: 0,
+        to: 0xbc,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbfa00003, 0xbe900309, 0xbe910380, 0xbefc030a, 0xf40c0008,
+            0xfa000020, 0xf4080308, 0xfa000060, 0xc81c0000, 0xc8180100, 0xbe92047e,
+            0xc81d0001, 0xc8190101, 0xbf8cc07f, 0xf4240206, 0xfa000000, 0xbf8cc07f,
+            0xf4080308, 0xfa000000, 0xbf8cc07f, 0xf4240386, 0xfa000048, 0xbe8a03ff,
+            0x18500000, 0xbe8b0380, 0xbf8cc07f, 0xd5070002, 0x00001e0e, 0x0e0204ff,
+            0x3fe38e39, 0x1e0202f2, 0x7e025501, 0x06060ef1, 0x0e060303, 0x060606f0,
+            0x06080cf1, 0x0e080304, 0x0e080504, 0x060808f0, 0x06060608, 0x06080809,
+            0xb00801b6, 0xbe8903ff, 0x00c00000, 0xf09c0108, 0x00400103,
+        ],
+    },
+    // PS_LensDistortion_69cf700d (9932994f)
+    Code {
+        len: 1088,
+        fnv: 0x034d950b8851e23d,
+        from: 0,
+        to: 0x118,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000,
+            0xbf800000, 0xbfa00003, 0xbeb0047e, 0xbefe0a7e, 0xbeb20309, 0xbeb30380,
+            0xbefc030a, 0xf40c0419, 0xfa000080, 0xf40c0619, 0xfa000040, 0xf40c0819,
+            0xfa000020, 0xf40c0019, 0xfa000060, 0xf4080b19, 0xfa000000, 0xf4080a19,
+            0xfa0000c0, 0xc8280100, 0xc8100000, 0xc8290101, 0xc8110001, 0xbf8cc07f,
+            0xf42c0214, 0xfa000000, 0xf4240d16, 0xfa000048, 0xb02c01b6, 0xbead03ff,
+            0x00c00000, 0xbeae03ff, 0x18500000, 0xbeaf0380, 0xbf8cc07f, 0xd5070005,
+            0x00006a34, 0x0e0c0aff, 0x3fe38e39, 0x1e0c0cf2, 0x7e0c5506, 0x061608f1,
+            0x0e160d0b, 0x061616f0, 0x061a14f1, 0x0e1a0d0d, 0x0e1a0b0d, 0x061a1af0,
+            0xd503000c, 0x0001e009, 0x060e1608, 0x06101a09, 0xf09c0108, 0x01680007,
+            0x06101a0b, 0x060e160a, 0xf09c0108, 0x01660307, 0x06101a0d, 0x060e160c,
+            0xbe8c047e, 0xf09c0108, 0x01640207, 0xbf8c3f72,
+        ],
+    },
+    // PS_Overlay_BorderTransparentBlack_53fd901f (67f588b1)
+    Code {
+        len: 384,
+        fnv: 0x9c59a45ae5beea9b,
+        from: 0,
+        to: 0xb0,
+        every_host: true,
+        words: &[
+            0xbfa00003, 0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0004, 0xfa000040,
+            0xf4080304, 0xfa000000, 0xf4080404, 0xfa000060, 0xc8080000, 0xc8000100,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf4240288, 0xfa000000, 0xf4240206,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00001208, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x0606000b, 0x0604040a, 0xb00801b6,
+            0xbe8a03ff, 0x18500000, 0xbe8b0380, 0xbe8903ff, 0x00c00000, 0xf09c0f08,
+            0x00400002, 0xbf8c3f70,
+        ],
+    },
+    // PS_BlackOverlay_BorderTransparentBlack_53fd901f (d70ec263)
+    Code {
+        len: 384,
+        fnv: 0xce9121cb8767210d,
+        from: 0,
+        to: 0xb0,
+        every_host: true,
+        words: &[
+            0xbfa00003, 0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0004, 0xfa000040,
+            0xf4080304, 0xfa000000, 0xf4080404, 0xfa000060, 0xc8080000, 0xc8000100,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf4240288, 0xfa000000, 0xf4240206,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00001208, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x0606000b, 0x0604040a, 0xb00801b6,
+            0xbe8a03ff, 0x18500000, 0xbe8b0380, 0xbe8903ff, 0x00c00000, 0xf09c0108,
+            0x00400202, 0x7e060280,
+        ],
+    },
+    // PS_BlackOverlay_Clamp_53fd901f (640b1ce3)
+    Code {
+        len: 384,
+        fnv: 0x54225e9e732407da,
+        from: 0,
+        to: 0xb0,
+        every_host: true,
+        words: &[
+            0xbfa00003, 0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0004, 0xfa000040,
+            0xf4080304, 0xfa000000, 0xf4080404, 0xfa000060, 0xc8080000, 0xc8000100,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf4240288, 0xfa000000, 0xf4240206,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00001208, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x0606000b, 0x0604040a, 0xb0080092,
+            0xbe8a03ff, 0x14500000, 0xbe8b0380, 0xbe8903ff, 0x00c00000, 0xf09c0108,
+            0x00400202, 0x7e060280,
+        ],
+    },
+    // PS_BlackOverlay_BorderTransparentBlack_WithMask_53fd901f (48753c13)
+    Code {
+        len: 448,
+        fnv: 0x06b98b8b3e29bc83,
+        from: 0,
+        to: 0x100,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbfa00003,
+            0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0304, 0xfa000020, 0xf40c0004,
+            0xfa000040, 0xf4080604, 0xfa000000, 0xf4080504, 0xfa000060, 0xf4080704,
+            0xfa000080, 0xc8080000, 0xc8000100, 0xbe8a03ff, 0x18500000, 0xbe8b0380,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf424020e, 0xfa000000, 0xf424060c,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00003218, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x06060408, 0x060c0009, 0xb00801b6,
+            0xbe8903ff, 0x00c00000, 0xf09c010a, 0x00430303, 0x00000006, 0xf424030a,
+            0xfa000000, 0xbf8cc07f, 0x060e000d, 0x0608040c, 0xf09c010a, 0x00400004,
+            0x00000007, 0xbf8c3f70, 0x0e040700, 0x7e060280,
+        ],
+    },
+    // PS_Overlay_Clamp_WithMask_53fd901f (0fe2a2b5)
+    Code {
+        len: 448,
+        fnv: 0x045086e41b2cf679,
+        from: 0,
+        to: 0xf8,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbf800000, 0xbfa00003,
+            0xbe880309, 0xbe890380, 0xbefc030a, 0xf40c0304, 0xfa000020, 0xf40c0004,
+            0xfa000040, 0xf4080604, 0xfa000000, 0xf4080504, 0xfa000060, 0xf4080704,
+            0xfa000080, 0xc8080000, 0xc8000100, 0xbe8a03ff, 0x14500000, 0xbe8b0380,
+            0xc8090001, 0xc8010101, 0xbf8cc07f, 0xf424020e, 0xfa000000, 0xf424060c,
+            0xfa000048, 0xbf8cc07f, 0xd5070005, 0x00003218, 0x0e020aff, 0x3fe38e39,
+            0x1e0202f2, 0x7e025501, 0x060404f1, 0x0e040302, 0x060404f0, 0x060000f1,
+            0x0e000300, 0x0e000b00, 0x060000f0, 0x06060408, 0x060c0009, 0xb0080092,
+            0xbe8903ff, 0x00c00000, 0xf09c010a, 0x00430403, 0x00000006, 0xf424030a,
+            0xfa000000, 0xbf8cc07f, 0x0606000d, 0x0604040c, 0xf09c0f08, 0x00400002,
+            0xbf8c3f70, 0x0e0e0903,
+        ],
+    },
+    // The blur around a lens: its mask is spread like the lens's pictures above, by a scale and
+    // an offset the title gives (1, height / width), and gets the same m from them. Room: the
+    // leading words, the loop's alignment, and two literals that a register already holds.
+    // PS_GaussianSeparableHorizontalWithMask_c7c1a839 (a8c15d25)
+    Code {
+        len: 832,
+        fnv: 0x8ef316e9ad1b1c54,
+        from: 0,
+        to: 0x260,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbfa00003, 0xbe820309, 0xbe890380, 0xbefc0302, 0xf40c0504,
+            0xfa000040, 0xf40c0304, 0xfa0000a0, 0xf4080104, 0xfa0000c0, 0xc83c0000,
+            0xc8400100, 0xb01c0092, 0xbe9d03ff, 0x00c00000, 0xbe9e03ff, 0x14500000,
+            0xc83d0001, 0xc8410101, 0xbe9f0380, 0xbf8cc07f, 0xf4280002, 0xfa000080,
+            0xf4240282, 0xfa000090, 0xbf8cc07f, 0x7e0a5403, 0x0e0a0a02, 0x0e0a0aff,
+            0x3f100000, 0x200a0af2, 0xd54b0000, 0x03c20af1, 0xd54b0001, 0x04021f05,
+            0x56002105, 0xd54b0003, 0x002a0202, 0xd54b0002, 0x002e0003, 0xd4050002,
+            0x00010001, 0xf09c070a, 0x00e50303, 0x00000002, 0x87ea027e, 0xbf870008,
+            0xbf8c3f70, 0x0e0408ff, 0x3f372474, 0x560406ff, 0x3e59999a, 0x56040aff,
+            0x3d93a92a, 0x7e060302, 0xf4200042, 0xfa000014, 0xbf8c3f70, 0xd5108001,
+            0x00020703, 0xd5048003, 0x000206f2, 0xd405006a, 0x00010000, 0xbe98047e,
+            0x02020701, 0xbf8cc07f, 0xd5078001, 0x00000301, 0x7c2802ff, 0x38d1b717,
+            0xbf880007, 0xb0280092, 0xbea9031d, 0xbeaa0ba8, 0xbeab0380, 0xf09c0708,
+            0x0143010f, 0xbf8c3f70, 0x8afe7e18, 0xbf880049, 0xf4080504, 0xfa000020,
+            0xf4280002, 0xfa000000, 0x0e0202f0, 0xbf8cc07f, 0xd5030003, 0x000006ff,
+            0xc0400000, 0xbe82047e, 0x0e020701, 0x7e021101, 0x4a060281, 0xe0302000,
+            0x80050101, 0xe0302000, 0x80050403, 0x7e060280, 0x7e260303, 0x7e0c0303,
+            0xbf8c3f70, 0x7d220901, 0xbf88002f, 0xf4200042, 0xfa000078, 0xf4080104,
+            0xfa000000, 0x7e060280, 0xbe94047e, 0xbe96047e, 0xbe8a031e, 0xbe8b0380,
+            0x7e260303, 0x7e0c0303, 0xbf8cc07f, 0x7e1c0201, 0xbf820001, 0x87fe1608,
+            0xe0302000, 0x80010801, 0xe0302004, 0x80011101, 0xb0080092, 0xbe8903ff,
+            0x00c00000, 0x4a020281, 0xbf8c3f71, 0xd54b0009, 0x043c0108, 0xd54b000b,
+            0x443e1000, 0xf090070a, 0x00430809, 0x00000e10, 0xf090070a, 0x00430b0b,
+            0x00000e10, 0x7e000000, 0xbe88047e, 0xbf8c3f70, 0x0610110b, 0x0604130c,
+            0x0614150d, 0x560c2308, 0x56262302, 0x5606230a, 0x7da40901, 0xbf800000,
+            0x8a967e16, 0xbf85ffdf,
+        ],
+    },
+    // PS_GaussianSeparableVerticalWithMask_c7c1a839 (467e87cc)
+    Code {
+        len: 832,
+        fnv: 0x8dcbda3bf141feb8,
+        from: 0,
+        to: 0x260,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbfa00003, 0xbe820309, 0xbe890380, 0xbefc0302, 0xf40c0504,
+            0xfa000040, 0xf40c0304, 0xfa0000a0, 0xf4080104, 0xfa0000c0, 0xc83c0000,
+            0xc8480100, 0xb01c0092, 0xbe9d03ff, 0x00c00000, 0xbe9e03ff, 0x14500000,
+            0xc83d0001, 0xc8490101, 0xbe9f0380, 0xbf8cc07f, 0xf4280002, 0xfa000080,
+            0xf4240282, 0xfa000090, 0xbf8cc07f, 0x7e0a5403, 0x0e0a0a02, 0x0e0a0aff,
+            0x3f100000, 0x200a0af2, 0xd54b0000, 0x03c20af1, 0xd54b0001, 0x04021f05,
+            0x56002505, 0xd54b0003, 0x002a0202, 0xd54b0004, 0x002e0003, 0xd4050002,
+            0x00010001, 0xf09c0708, 0x00e50303, 0x87ea027e, 0xbf870008, 0xbf8c3f70,
+            0x0e0408ff, 0x3f372474, 0x560406ff, 0x3e59999a, 0x56040aff, 0x3d93a92a,
+            0x7e060302, 0xf4200042, 0xfa000014, 0xbf8c3f70, 0xd5108001, 0x00020703,
+            0xd5048003, 0x000206f2, 0xd405006a, 0x00010000, 0xbe98047e, 0x02020701,
+            0xbf8cc07f, 0xd5078001, 0x00000301, 0x7c2802ff, 0x38d1b717, 0xbf880008,
+            0xb0280092, 0xbea9031d, 0xbeaa0ba8, 0xbeab0380, 0xf09c070a, 0x0143010f,
+            0x00000012, 0xbf8c3f70, 0x8afe7e18, 0xbf880049, 0xf4080504, 0xfa000020,
+            0xf4280002, 0xfa000004, 0x0e0202f0, 0xbf8cc07f, 0xd5030003, 0x000004ff,
+            0xc0400000, 0xbe82047e, 0x0e020701, 0x7e021101, 0x4a060281, 0xe0302000,
+            0x80050101, 0xe0302000, 0x80050403, 0x7e060280, 0x7e0e0303, 0x7e0c0303,
+            0xbf8c3f70, 0x7d220901, 0xbf88002f, 0xf4200042, 0xfa000078, 0xf4080104,
+            0xfa000000, 0x7e060280, 0xbe94047e, 0xbe96047e, 0xbe8a031e, 0xbe8b0380,
+            0x7e0e0303, 0x7e0c0303, 0xbf8cc07f, 0x7e040201, 0xbf820001, 0x87fe1608,
+            0xe0302000, 0x80010801, 0xe0302004, 0x80011101, 0xb0080092, 0xbe8903ff,
+            0x00c00000, 0x4a020281, 0xbf8c3f71, 0xd54b0009, 0x04480108, 0xd54b000d,
+            0x444a1000, 0xf090070a, 0x0043080f, 0x00000209, 0xf090070a, 0x00430b0f,
+            0x0000020d, 0x7e000000, 0xbe88047e, 0xbf8c3f70, 0x0610110b, 0x061c130c,
+            0x0614150d, 0x560c2308, 0x560e230e, 0x5606230a, 0x7da40901, 0xbf800000,
+            0x8a967e16, 0xbf85ffdf,
+        ],
+    },
+    // PS_PostFXFootage_LinearDodge_TexSingleRGBA_24ae57cf (46cb8297)
+    // The "PAUSE" of the phone's camera on a screen wider than 16:9: its picture stands in the
+    // 16:9 middle (`larp-wide` `overlays`: the scale across it, s16, is then above 1) and its
+    // edges are carried on to the sides. Its first 31 columns of 2048 are the bright noise of a
+    // tape's edge; the picture starts after them there, so that they are not carried on.
+    Code {
+        len: 1280,
+        fnv: 0x00d9bd1b642960bf,
+        from: 0,
+        to: 0x88,
+        every_host: true,
+        words: &[
+            0xbf800000, 0xbfa00003, 0xbea8047e, 0xbefe0a7e, 0xbe880309, 0xbe890380,
+            0xbe82030b, 0xf4080704, 0xfa0000a0, 0xf40c0504, 0xfa000040, 0xbe8b0380,
+            0xbefc0302, 0xc8100000, 0xc81c0100, 0xc8200200, 0xc82c0300, 0xc8110001,
+            0xc81d0101, 0xc8210201, 0xc82d0301, 0xbf8cc07f, 0xf42c030e, 0xfa000050,
+            0xf428080e, 0xfa000190, 0xbf8cc07f, 0xd54b0004, 0x004a0810, 0xd54b8000,
+            0x03ddec10, 0x0e0000ff, 0x3c780000, 0x20080900,
+        ],
+    },
+    // CS_UIOverlayAlphaCompensation_a4006c24 (47631473)
+    // The title raises the interface's alpha to a power in the opening credits, for the way the
+    // console's display lays one plane over another. Here it is laid over the scene by one minus
+    // that alpha, on an HDR output raised to a power of the layer's own for every picture, and the
+    // title's only darkens what is behind a soft glow, up to a hard edge. The alpha is left as it
+    // is: no log, product and exp.
+    Code {
+        len: 256,
+        fnv: 0xfd98614a5020d51d,
+        from: 0x4c,
+        to: 0x58,
+        every_host: true,
+        words: &[0xbf800000, 0xbf800000, 0xbf800000],
     },
 ]
 }

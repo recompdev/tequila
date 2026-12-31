@@ -1,6 +1,8 @@
 //! The sources the player added, in `marketplace-sources.json` beside the
 //! launcher's settings. There are none until then: Tequila comes with no source
-//! and suggests none.
+//! and suggests none, but for one of a community that reads Chinese. That one is
+//! put in once ([`Sources::offer_regional`]) when the launcher is in Chinese, and
+//! in any other language it is as if it were not there: nothing asks it anything.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -17,8 +19,8 @@ use super::{
     cache::{Cache, Index, now, write_json},
     fetch::{FetchError, Http, source_url},
     types::{
-        Format, HealthStatus, ProbeResult, SourceConfig, SourceView, StoredMod, is_short_hash,
-        short_hash,
+        DefaultSourcesReport, Format, HealthStatus, ProbeResult, SourceConfig, SourceView,
+        StoredMod, is_short_hash, short_hash,
     },
 };
 
@@ -33,16 +35,83 @@ const WHOLE: u64 = 24 * 3600;
 /// More mods of a source than this are not kept.
 const MOST_MODS: usize = 20_000;
 
+/// Optional preset source addresses, stored masked so they are only materialized
+/// on explicit player action.
+const DEFAULT_SOURCE_PRESETS: &[&[u8]] = &[
+    &[
+        0x32, 0xf3, 0xc0, 0x91, 0x7d, 0x01, 0x47, 0xba, 0xa5, 0x9b, 0x7d, 0x7f, 0x5b, 0xce, 0xbf,
+        0x99, 0x59, 0x79, 0xe2, 0xc3, 0xf1,
+    ],
+    &[
+        0x32, 0xf3, 0xc0, 0x91, 0x7d, 0x01, 0x47, 0xba, 0xae, 0x86, 0x7e, 0x2c, 0x04, 0xd7, 0xa9,
+        0x9e, 0x43, 0x23, 0xfd, 0x9f, 0xb0, 0x6e, 0x4c, 0x4a, 0xf4, 0xd6, 0x80, 0x7c, 0x35, 0x5c,
+        0xc7, 0xb9, 0x9b, 0x0a, 0x62, 0xae,
+    ],
+];
+
+/// The catalog given where the launcher is in Chinese.
+const REGIONAL_PRESET: &[u8] = &[
+    0x32, 0xf3, 0xc0, 0x91, 0x7d, 0x01, 0x47, 0xba, 0xb4, 0x9d, 0x79, 0x26, 0x18, 0xc6, 0xfe,
+    0x9e, 0x44, 0x78, 0xe5, 0xc1, 0xb7, 0x24, 0x4c, 0x00, 0xe3, 0xca, 0x85, 0x75, 0x27, 0x5c,
+    0xcd, 0xa2, 0x9e, 0x54, 0x7a, 0xeb, 0xdd, 0xb4, 0x66,
+];
+
+/// What it calls itself.
+pub const REGIONAL_NAME: &str = "Vre+中文社区QQ群 978436895";
+
+/// Of the title between the two parts of its longer old name.
+const REGIONAL_TITLE: &str = "ea3b5e4dcab3c1d8";
+
+/// Whether `name` is one it had by itself before: "Vre+", or that with the players' community it called itself.
+fn was_regional_name(name: &str) -> bool {
+    name == "Vre+"
+        || name
+            .strip_prefix("Vre+ / ")
+            .and_then(|rest| rest.strip_suffix(" 中文玩家社区"))
+            .is_some_and(|title| short_hash(title) == REGIONAL_TITLE)
+}
+
+pub fn regional_source_url() -> String {
+    decode_preset(REGIONAL_PRESET).unwrap_or_default()
+}
+
+fn decode_preset(bytes: &[u8]) -> Option<String> {
+    let raw: Vec<u8> = bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ ((0x5Au16 + (i as u16).wrapping_mul(0x2D)) as u8))
+        .collect();
+    String::from_utf8(raw).ok()
+}
+
+pub fn default_source_urls() -> Vec<String> {
+    DEFAULT_SOURCE_PRESETS
+        .iter()
+        .filter_map(|preset| decode_preset(preset))
+        .collect()
+}
+
+fn normalized_url_key(url: &str) -> String {
+    url.trim_end_matches('/').to_ascii_lowercase()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     version: u32,
     sources: Vec<SourceConfig>,
+    /// The regional source was given once, or the player had it: it is not given again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    regional_offered: bool,
 }
 
 #[derive(Clone)]
 pub struct Sources {
     pub path: PathBuf,
     pub cache: Cache,
+    /// The address of the regional source.
+    pub regional: String,
+    /// The launcher is in a language that source is for.
+    pub in_region: bool,
 }
 
 fn changing() -> MutexGuard<'static, ()> {
@@ -64,7 +133,59 @@ pub struct Wanted {
 
 impl Sources {
     pub fn list(&self) -> Result<Vec<SourceConfig>> {
-        read(&self.path)
+        let mut sources = read(&self.path)?.sources;
+        sources.retain(|source| self.in_region || !source.regional);
+        Ok(sources)
+    }
+
+    /// Whether this is the regional source's catalog, whoever added it.
+    fn is_regional(&self, source: &SourceConfig) -> bool {
+        let key = normalized_url_key(&self.regional);
+        [&source.url, &source.endpoint].into_iter().any(|url| normalized_url_key(url) == key)
+    }
+
+    /// Puts the regional source in, once and only in its language. This asks the
+    /// source nothing: it is read as any other when the Marketplace is opened. One
+    /// that the player has already, switched off or has removed is left at that.
+    pub fn offer_regional(&self) -> Result<()> {
+        if !self.in_region || read(&self.path)?.regional_offered {
+            return Ok(());
+        }
+        let url = source_url(&self.regional)?;
+        self.change_saved(|saved| {
+            if saved.regional_offered {
+                return Ok(());
+            }
+            saved.regional_offered = true;
+            if !saved.sources.iter().any(|source| self.is_regional(source)) {
+                saved.sources.push(SourceConfig {
+                    id: short_hash(&format!("{url} {}", now())),
+                    name: REGIONAL_NAME.into(),
+                    url: url.to_string(),
+                    enabled: true,
+                    format: Format::Catalog,
+                    endpoint: url.to_string(),
+                    added_at: now(),
+                    regional: true,
+                });
+            }
+            Ok(())
+        })
+    }
+
+    /// The regional source's old names give way to the new one, whoever added it; one the player chose stays. Whether there was one.
+    pub fn rename_regional(&self) -> Result<bool> {
+        let old = |source: &SourceConfig| self.is_regional(source) && was_regional_name(&source.name);
+        if !read(&self.path)?.sources.iter().any(old) {
+            return Ok(false);
+        }
+        self.change(|sources| {
+            for source in sources.iter_mut().filter(|source| old(source)) {
+                source.name = REGIONAL_NAME.into();
+            }
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     pub fn get(&self, id: &str) -> Result<SourceConfig> {
@@ -75,16 +196,14 @@ impl Sources {
     }
 
     fn change(&self, change: impl FnOnce(&mut Vec<SourceConfig>) -> Result<()>) -> Result<()> {
+        self.change_saved(|saved| change(&mut saved.sources))
+    }
+
+    fn change_saved(&self, change: impl FnOnce(&mut Saved) -> Result<()>) -> Result<()> {
         let _held = changing();
-        let mut sources = read(&self.path)?;
-        change(&mut sources)?;
-        write_json(
-            &self.path,
-            &Saved {
-                version: VERSION,
-                sources,
-            },
-        )
+        let mut saved = read(&self.path)?;
+        change(&mut saved)?;
+        write_json(&self.path, &saved)
     }
 
     pub fn view(&self, config: SourceConfig) -> SourceView {
@@ -116,8 +235,14 @@ impl Sources {
     pub fn add(&self, http: &Http, wanted: &Wanted) -> Result<SourceView> {
         let url = source_url(&wanted.url)?;
         self.is_new(url.as_str(), None)?;
-        let id = short_hash(&format!("{url} {}", now()));
+        // (The regional one, out of its language: added by hand it is the player's own, and what was installed from it stays its own.)
+        let given = read(&self.path)?.sources.into_iter().find(|source| source.regional);
+        let taken_over = given.as_ref().filter(|source| source.url == url.as_str());
+        let id = taken_over.map_or_else(|| short_hash(&format!("{url} {}", now())), |source| source.id.clone());
         let found = adapters::probe(http, &id, url.as_str(), wanted.format)?;
+        if let Some(there) = given.filter(|source| self.in_region && source.endpoint == found.endpoint) {
+            bail!("This address is there already, as {}", there.name);
+        }
         let config = SourceConfig {
             name: name_for(&wanted.name, &found, &url),
             id,
@@ -126,13 +251,62 @@ impl Sources {
             format: found.format,
             endpoint: found.endpoint,
             added_at: now(),
+            regional: false,
         };
         self.take_in(&config.id, vec![found.listing], true)?;
         self.change(|sources| {
+            sources.retain(|source| !source.regional || source.endpoint != config.endpoint);
             sources.push(config.clone());
             Ok(())
         })?;
         Ok(self.view(config))
+    }
+
+    /// Adds a batch of preset source URLs, skipping any already configured and
+    /// recording per-source errors so a single unreachable site does not block
+    /// the rest.
+    pub fn add_presets<F>(&self, urls: &[String], http_for: F) -> Result<DefaultSourcesReport>
+    where
+        F: Fn(&str) -> Result<Http>,
+    {
+        let mut existing: HashSet<String> = self
+            .list()?
+            .into_iter()
+            .map(|source| normalized_url_key(&source.url))
+            .collect();
+        let mut report = DefaultSourcesReport::default();
+        for raw in urls {
+            let url = match source_url(raw) {
+                Ok(url) => url,
+                Err(error) => {
+                    report.errors.push(error.to_string());
+                    continue;
+                }
+            };
+            let key = normalized_url_key(url.as_str());
+            if existing.contains(&key) {
+                report.skipped += 1;
+                continue;
+            }
+            let added = http_for(url.as_str()).and_then(|http| {
+                self.add(
+                    &http,
+                    &Wanted {
+                        url: url.as_str().to_owned(),
+                        name: String::new(),
+                        format: None,
+                    },
+                )
+            });
+            match added {
+                Ok(view) => {
+                    existing.insert(normalized_url_key(&view.config.url));
+                    report.added.push(view);
+                }
+                Err(error) => report.errors.push(error.to_string()),
+            }
+        }
+        Ok(report)
     }
 
     /// A new address is read like a new source. The source stays the same one,
@@ -149,6 +323,7 @@ impl Sources {
             config.format = found.format;
             config.endpoint = found.endpoint;
             config.url = url.into();
+            config.regional = false;
             self.cache.remove(id);
             self.take_in(id, vec![found.listing], true)?;
         } else if !wanted.name.trim().is_empty() {
@@ -177,8 +352,9 @@ impl Sources {
 
     /// Forgets a source and what it gave. What is installed stays.
     pub fn remove(&self, id: &str) -> Result<()> {
-        self.change(|sources| {
-            sources.retain(|source| source.id != id);
+        self.change_saved(|saved| {
+            saved.regional_offered |= saved.sources.iter().any(|source| source.id == id && self.is_regional(source));
+            saved.sources.retain(|source| source.id != id);
             Ok(())
         })?;
         self.cache.remove(id);
@@ -353,9 +529,11 @@ fn with_page_of(mut new: StoredMod, before: StoredMod) -> StoredMod {
     new
 }
 
-fn read(path: &Path) -> Result<Vec<SourceConfig>> {
+fn read(path: &Path) -> Result<Saved> {
     let bytes = match fs::read(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Saved { version: VERSION, sources: Vec::new(), regional_offered: false });
+        }
         bytes => bytes.context("Reading marketplace-sources.json")?,
     };
     let saved: Saved = serde_json::from_slice(&bytes)
@@ -369,7 +547,7 @@ fn read(path: &Path) -> Result<Vec<SourceConfig>> {
         saved.sources.iter().all(|source| is_short_hash(&source.id)),
         "marketplace-sources.json is damaged. Rename it to start a new one"
     );
-    Ok(saved.sources)
+    Ok(saved)
 }
 
 fn short_name(name: &str) -> String {

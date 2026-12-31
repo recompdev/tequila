@@ -31,6 +31,7 @@ pub(super) struct How {
     /// How much larger than the panel's text.
     pub(super) em: f32,
     pub(super) bold: bool,
+    pub(super) condensed: bool,
     pub(super) side: Side,
     /// They go on in the next line. (Otherwise they are one line in the middle of their room, cut off where it ends.)
     pub(super) wrap: bool,
@@ -38,7 +39,7 @@ pub(super) struct How {
 
 impl How {
     pub(super) const fn of(colour: Colour) -> How {
-        How { colour, em: 1.0, bold: false, side: Side::Left, wrap: false }
+        How { colour, em: 1.0, bold: false, condensed: false, side: Side::Left, wrap: false }
     }
 
     pub(super) const fn em(self, em: f32) -> How {
@@ -47,6 +48,10 @@ impl How {
 
     pub(super) const fn bold(self) -> How {
         How { bold: true, ..self }
+    }
+
+    pub(super) const fn condensed(self) -> How {
+        How { condensed: true, ..self }
     }
 
     pub(super) const fn at(self, side: Side) -> How {
@@ -61,6 +66,9 @@ impl How {
 #[derive(Clone, Debug)]
 pub(super) enum Mark {
     Box { at: [f32; 2], size: [f32; 2], colour: Colour },
+    Outline { at: [f32; 2], size: [f32; 2], radius: f32, colour: Colour },
+    Disc { centre: [f32; 2], radius: f32, colour: Colour },
+    Cross { centre: [f32; 2], reach: f32, weight: f32, colour: Colour },
     Words { at: [f32; 2], size: [f32; 2], text: String, how: How },
     /// Numbers side by side, the last at the right, each as a column as high as it is large: one of `top` fills the room. Each of `lines` is a
     /// line across.

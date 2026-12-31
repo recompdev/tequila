@@ -3,9 +3,19 @@
 #else
 // BINDS: 22e13457db6ee132
 #endif
-// Six-target G-buffer. The quad root has a coverage word before the view shifts.
-// Keep ordered float operations and the individual half conversions at sample boundaries.
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -Fo 4b3d2c8f7a15e7a1.pixel.dxil shaders/native/4b3d2c8f7a15e7a1.pixel.hlsl
+// Build: dxc -T ps_6_6 -E main -HV 2021 -O3 -Gis -Qstrip_reflect -D QUAD_MASK=1 -Fo 4b3d2c8f7a15e7a1.quad-mask-pixel.dxil shaders/native/4b3d2c8f7a15e7a1.pixel.hlsl
+// Layered walls, six-target G-buffer. The quad root has a coverage word before the view shifts.
+// Numbered locals are those of the translation. Keep ordered float operations (-Gis) and the
+// individual half conversions at sample boundaries.
+// Values that only special surfaces need are worked out where those are packed: what is held to
+// the end costs every pixel registers.
 #include "gbuffer_words.hlsli"
+
+// Neighbouring words in one read. The title caps each address on its own, a little under 2 GiB,
+// which no table here comes near, so one cap does for all of them.
+uint2 pair(ByteAddressBuffer src, uint base, uint offset) { return src.Load2(base + min(offset, 0x7fffffc0u - base)); }
+uint3 triple(ByteAddressBuffer src, uint base, uint offset) { return src.Load3(base + min(offset, 0x7fffffc0u - base)); }
 
 cbuffer CB0 : register(b0, space0) { uint4 cb0[5]; };
 cbuffer CB129 : register(b129, space1) { uint4 cb129[4096]; };
@@ -26,15 +36,318 @@ ByteAddressBuffer t2_1 : register(t1, space2);
 ByteAddressBuffer t2_0 : register(t0, space2);
 ByteAddressBuffer t2_9 : register(t9, space2);
 
-// The layer stride and the address cap are both multiples of 64. The
-// view bias is at most 12 bytes. For rows at +0, +16 and +32, all four
-// words are therefore either contiguous or clamped to the same address.
-uint4 layerRow(uint offset, uint shift, uint row)
+// What the material layers leave behind. Both add to it with the same rules.
+struct Surface
 {
-    if (offset >= 0x7fffffc0u)
-        return t2_2.Load(0x7fffffc0u).xxxx;
-    return t2_2.Load4(offset + shift + row);
+    float3 color, glow, sheen, spark;
+    float4 wet;     // rgb and how much of it
+    float2 gloss;   // how rough, how much light it keeps
+    float lit, flake, spots, density, hue, shade, plain, sheenEdge, halo;
+    uint clear, profile, type, detail;
+};
+
+float3 low3(uint word) { return float3(float((word & 255u)), float(((word >> 8u) & 255u)), float(((word >> 16u) & 255u))); }
+float byteOf(uint word, uint at) { return float(((word >> at) & 255u)); }
+
+// How far a trait has worn in at a weight whose logarithm is l.
+float wear(float power, float from, uint whole, float l)
+{
+    float w = exp2(((power == 0.0f) ? 0.0f : (power * l)));
+    return (from < w) ? ((whole == 0u) ? w : 1.0f) : 0.0f;
 }
+
+struct Layer { uint material, flags; float weight, ramp, mask; float3 paint; bool blendAlways; };
+
+uint layerFlags(uint material, uint viewShifts)
+{
+    return t2_3.Load(min((material * 100u) + 48u, 0x7fffffc0u) + ((viewShifts >> 22u) & 12u));
+}
+
+// Light that comes through a layer: the way through it at this slant.
+float3 through(uint material, uint viewShifts, float slant)
+{
+    uint at = ((viewShifts >> 28u) & 12u) + min((material * 3u) * 76u, 0x7fffff00u);
+    uint depth0 = t2_0.Load(at + 12u);
+    uint depth1 = t2_0.Load(at + 88u);
+    uint depth2 = t2_0.Load(at + 164u);
+    float thick = max(0.0f, f16tof32((depth1 >> 16u)));
+    float bend = f16tof32(depth2);
+    float way = ((0.0f < bend) ? (1.0f / slant) : slant) * thick;
+    float lost = -1.442695f * max(0.0f, mad(abs(bend), (min(f16tof32((depth2 >> 16u)), way) - thick), thick));
+    return float3(exp2((lost * f16tof32(depth1))), exp2((lost * f16tof32((depth0 >> 16u)))), exp2((lost * f16tof32(depth0))));
+}
+
+void addLayer(inout Surface s, Layer layer, uint viewShifts, uint instance, uint rampMap, float covered, float opacity, float2 noise)
+{
+    uint shift = (viewShifts >> 28u) & 12u;
+    uint flags = layer.flags;
+    uint at = shift + min((layer.material * 3u) * 76u, 0x7fffff00u);
+    uint3 a0 = t2_0.Load3(at + 16u);        // color, ramp row, gloss
+    uint4 z0 = t2_0.Load4(at + 60u);        // hue, spark, traits, sheen
+    float4 power = asfloat(t2_1.Load4(instance + 100u));
+    float2 power2 = asfloat(t2_1.Load2(instance + 116u));
+    float4 from = asfloat(t2_1.Load4(instance + 128u));
+    float2 from2 = asfloat(t2_1.Load2(instance + 144u));
+    uint4 whole = t2_1.Load4(instance + 156u);
+    uint2 whole2 = t2_1.Load2(instance + 172u);
+
+    float3 color = 0.003921569f * low3(a0.x);
+    float free = any(0.0f < color) ? 0.0f : 1.0f;
+    s.plain = mad(free, layer.weight, s.plain);
+    float l = log2((layer.weight * (1.0f - covered)));
+
+    bool ramped = (flags & 0x10000000u) != 0u;
+    float middle = -0.5f + layer.ramp;
+    float3 part = (ramped || layer.blendAlways) ? float3(saturate(mad(layer.ramp, -2.0f, 1.0f)), saturate(mad(abs(middle), -2.0f, 1.0f)), saturate((middle + middle))) : float3(1.0f, 0.0f, 0.0f);
+
+    float strength = (0.003921569f * wear(power.x, from.x, whole.x, l)) * byteOf(z0.w, 24u);
+    if ((flags & 0x100u) != 0u) s.glow = mad(strength, color, s.glow);
+    if ((flags & 0x40000000u) != 0u) s.glow = mad(strength, layer.paint, s.glow);
+    if ((flags & 0x30000000u) != 0u) {
+        float3 blend = low3(t2_0.Load(at + 4u)) * part.x;
+        blend = mad(low3(t2_0.Load(at + 80u)), part.y, blend);
+        blend = 0.003921569f * mad(low3(t2_0.Load(at + 156u)), part.z, blend);
+        if (ramped) color = blend;
+        if ((flags & 0x20000000u) != 0u) s.glow = mad(blend, strength, s.glow);
+    }
+    [branch] if (free != 0.0f) {
+        Texture2DArray<float4> ramps = ResourceDescriptorHeap[rampMap];
+        SamplerState edge = SamplerDescriptorHeap[64u];
+        float3 looked = ramps.SampleLevel(edge, float3(layer.ramp, 0.00390625f * (0.5f + float((a0.y & 255u))), byteOf(a0.y, 8u)), 0.0f).xyz;
+        color = mad((looked - color), free, color);
+    }
+    color = mad((layer.paint - color), layer.mask, color);
+
+    if ((flags & 16u) == 0u) {
+        float4 wet = 0.0f;
+        if ((flags & 0x400u) != 0u) {
+            float3 c = 0.003921569f * low3(t2_0.Load(at + 32u));
+            wet = float4(c, any(0.0f < c) ? 1.0f : 0.0f);
+        }
+        if (ramped) {
+            float3 c1 = 0.003921569f * low3(t2_0.Load(at + 108u));
+            float3 c2 = 0.003921569f * low3(t2_0.Load(at + 184u));
+            wet = wet * part.x;
+            wet = mad(float4(c1, any(0.0f < c1) ? 1.0f : 0.0f), part.y, wet);
+            wet = mad(float4(c2, any(0.0f < c2) ? 1.0f : 0.0f), part.z, wet);
+        }
+        s.wet = mad(wet, wear(power.y, from.y, whole.y, l), s.wet);
+    }
+
+    float3 spark = low3(z0.y);
+    float flake = byteOf(z0.y, 24u);
+    float lit = byteOf(z0.z, 16u);
+    float4 gloss = float4(low3(a0.z), byteOf(a0.z, 24u));
+    float2 shine = ((z0.x & 0x1000000u) != 0u) ? (0.003921569f * byteOf(z0.x, 16u)).xx : (0.003921569f * gloss.zw);
+    float2 tone = 0.003921569f * low3(z0.x).xy;
+    float2 rough;
+    if (ramped) {
+        uint gloss1 = t2_0.Load(at + 100u);
+        uint3 z1 = t2_0.Load3(at + 136u);
+        uint gloss2 = t2_0.Load(at + 176u);
+        uint3 z2 = t2_0.Load3(at + 212u);
+        spark = mad(low3(z2.y), part.z, mad(low3(z1.y), part.y, (spark * part.x)));
+        flake = mad(byteOf(z2.y, 24u), part.z, mad(byteOf(z1.y, 24u), part.y, (flake * part.x)));
+        lit = mad(byteOf(z2.z, 16u), part.z, mad(byteOf(z1.z, 16u), part.y, (lit * part.x)));
+        float2 shine1 = ((z1.x & 0x1000000u) != 0u) ? (0.003921569f * byteOf(z1.x, 16u)).xx : (0.003921569f * float2(byteOf(gloss1, 16u), byteOf(gloss1, 24u)));
+        float2 shine2 = ((z2.x & 0x1000000u) != 0u) ? (0.003921569f * byteOf(z2.x, 16u)).xx : (0.003921569f * float2(byteOf(gloss2, 16u), byteOf(gloss2, 24u)));
+        shine = mad(shine2, part.z, mad(shine1, part.y, (shine * part.x)));
+        rough = mad(low3(gloss2).xy, part.z, mad(low3(gloss1).xy, part.y, (gloss.xy * part.x)));
+        tone = mad(0.003921569f, mad(low3(z2.x).xy, part.z, (low3(z1.x).xy * part.y)), (tone * part.x));
+        rough = float2(0.003921569f * rough.x, 0.003921569f * (rough.y - rough.x));
+        rough.x = mad(rough.y, noise.x, rough.x);
+    } else {
+        rough.x = 0.003921569f * mad((gloss.y - gloss.x), noise.x, gloss.x);
+    }
+    s.spark = mad(0.003921569f, spark, s.spark);
+    s.flake = mad((0.003921569f * flake), wear(power.z, from.z, whole.z, l), s.flake);
+    s.lit = mad((0.003921569f * lit), wear(power.w, from.w, whole.w, l), s.lit);
+    s.gloss.x = mad(layer.weight, rough.x, s.gloss.x);
+    s.gloss.y = mad(mad((shine.y - shine.x), noise.y, shine.x), layer.weight, s.gloss.y);
+    s.hue = mad(tone.x, layer.weight, s.hue);
+    s.shade = mad(tone.y, layer.weight, s.shade);
+    s.clear |= (z0.x >> 27u) & 1u;
+
+    float sheen = (0.003921569f * wear(power2.x, from2.x, whole2.x, l)) * float((z0.w & 255u));
+    if (0.01f < sheen) {
+        float3 tint = low3(t2_0.Load(at + 32u));
+        float3 root = sqrt(color);
+        float own = ((flags & 16u) != 0u) ? 1.0f : 0.0f;
+        s.sheen = mad(mad(own, mad(0.003921569f, tint, (-root)), root), sheen, s.sheen);
+        s.halo = mad(0.007843138f, byteOf(z0.w, 16u), -1.0f);
+        s.type = 8u;
+        color *= 0.003921569f * byteOf(z0.w, 8u);
+    }
+    float spots = wear(power2.y, from2.y, whole2.y, log2(layer.weight));
+    s.spots = mad((0.011764707f * spots), byteOf(z0.z, 8u), s.spots);
+    s.density = mad(mad(0.011764707f, float((z0.z & 255u)), (-s.density)), spots, s.density);
+    s.profile = z0.z >> 24u;
+    s.sheenEdge = (s.profile != 0u) ? (layer.weight * (1.0f - covered)) : 0.0f;
+    if ((flags & 0x2000u) != 0u) {
+        s.flake = mad((0.003921569f * layer.weight), byteOf(z0.y, 24u), s.flake);
+        s.detail = layer.material;
+    }
+    s.color = mad((layer.weight * opacity), color, s.color);
+}
+
+// Glints: the plane is cut into cells with one point each, and the point nearest the pixel says whether it sparkles and where it faces.
+static const uint low24 = 0xffffffu;
+static const float unit24 = 5.9604645e-08f;
+
+uint stir(uint a, uint b) { return 0xc083c5u * (a & low24) + b; }
+
+// One divided by x, rounded right for all but the smallest and largest x.
+float inverseOf(float x)
+{
+    uint bits = asuint(x);
+    uint guess = asuint((1.0f / x));
+    uint whole = (bits & 0x7fffffu) | 0x800000u;
+    float scale = (asfloat((guess & 0x7fffffffu)) * asfloat((bits & 0x7f800000u))) * 1.1920929e-07f;
+    float product = float(asint((whole * ((guess & 0x7fffffu) | 0x800000u))));
+    uint better = guess - asuint(int(round((product * scale))));
+    int rest = asint((whole * ((better & 0x7fffffu) | 0x800000u)) << 1u);
+    better = (better - ((rest > asint(whole)) ? 1u : 0u)) + ((rest < asint((0u - whole))) ? 1u : 0u);
+    return asfloat(((((bits >> 23u) & 255u) - 1u) <= 250u) ? better : guess);
+}
+
+// The nearest point's cell. Of two as near the later one in the title's order counts.
+uint2 nearestCell(float2 at)
+{
+    float2 base = floor(at);
+    float2 inside = frac(at);
+    inside = float2((inside.x >= 1.0f) ? 0.99999994f : inside.x, (inside.y >= 1.0f) ? 0.99999994f : inside.y);
+    float best = 1.0f;
+    uint2 found = 0u;
+    [loop] for (uint i = 0u; i < 9u; ++i) {
+        float2 off = float2(float(i % 3u), float(i / 3u)) - 1.0f;
+        uint2 cell = uint2(off + base);
+        uint2 seed = uint2(stir(cell.x, 0x3c6ef35fu), stir(cell.y, 0x3c6ef35fu));
+        uint a = stir(seed.y, seed.x);
+        uint b = stir(a, seed.y);
+        b ^= b >> 12u;
+        uint c = stir(b, (a >> 12u) ^ a);
+        uint d = stir(c, b);
+        float2 point_ = mad(unit24, float2(float((c & low24) ^ (c >> 12u)), float((low24 & d) ^ (d >> 12u))), off - inside);
+        float distance = mad(point_.x, point_.x, (point_.y * point_.y));
+        if (distance <= best) {
+            best = distance;
+            found = cell;
+        }
+    }
+    return found;
+}
+
+struct Glint { float hit; float3 facing; };
+
+Glint glintAt(float2 at, float density, float roughness, uint frame)
+{
+    uint2 cell = nearestCell(at);
+    uint x = stir(cell.x, 0x3c6ef35fu);
+    uint y = stir(cell.y, 0x3c6ef35fu);
+    uint a = (y & low24) * 0x4aee8au + x;
+    uint b = (a & low24) * 0x4aee8au + y;
+    uint c = (a & low24) * (b & low24) + 0xba4aee8au;
+    b ^= b >> 12u;
+    c ^= c >> 12u;
+    uint d = (b & low24) * (c & low24) + ((a >> 12u) ^ a);
+    uint e = low24 & ((d & low24) * (c & low24) + b);
+    Glint g;
+    g.hit = 0.0f;
+    g.facing = float3(0.0f, 0.0f, 1.0f);
+    if ((unit24 * float((low24 & d))) < density) {
+        float2 shape = asfloat(t1_128.Load2((0x67cu + frame)));
+        float less = -min(0.0037408713f, ((roughness * roughness) * 0.5f));
+        float u = unit24 * float(e);
+        float k = mad(shape.x, saturate((shape.y * roughness)), (1.0f - shape.x));
+        float v = float((low24 & (d * e + c)));
+        float top = mad((-u), k, 1.0f);
+        float inv = 1.0f / mad((u * k), (-1.0f + sqrt(mad(roughness, roughness, less))), 1.0f);
+        float turn = mad(unit24, v, (-trunc((unit24 * v))));
+        float angle = (turn - round(turn)) * 6.2831855f;
+        float out_ = sqrt(saturate((((-top) == 0.0f) ? 0.0f : ((-top) * inv)) + 1.0f));
+        g.hit = 1.0f;
+        g.facing = float3(cos(angle) * out_, sin(angle) * out_, sqrt(saturate(((top == 0.0f) ? 0.0f : (top * inv)))));
+    }
+    return g;
+}
+
+float3 octahedral(float3 n)
+{
+    float inv = 1.0f / ((abs(n.y) + abs(n.x)) + abs(n.z));
+    float x = (n.x == 0.0f) ? 0.0f : (n.x * inv);
+    float y = (n.y == 0.0f) ? 0.0f : (n.y * inv);
+    uint fold = asuint(saturate(((n.z == 0.0f) ? 0.0f : (n.z * (-inv)))));
+    uint unfold = fold ^ 0x80000000u;
+    uint px = uint(mad(2047.5f, mad(n.x, inv, asfloat(((0.0f <= x) ? fold : unfold))), 2047.5f));
+    uint py = uint(mad(2047.5f, mad(n.y, inv, asfloat(((0.0f <= y) ? fold : unfold))), 2047.5f));
+    uint both = (py << 12u) | px;
+    return float3(float((px & 255u)), float(((both >> 8u) & 255u)), float(((both >> 16u) & 255u)));
+}
+
+// The frame round the stored normal n. All special surfaces give their directions in it.
+struct Frame { float3 a, b, n; };
+
+Frame frameOf(float3 n)
+{
+    float side = (0.0f <= n.z) ? 1.0f : -1.0f;
+    float x = n.x * side;
+    float inv = 1.0f / (side + n.z);
+    float y = (n.y == 0.0f) ? 0.0f : (inv * n.y);
+    float xy = y * n.x;
+    Frame f;
+    f.a = float3(xy, mad(y, n.y, (-side)), n.y);
+    f.b = float3(mad((x * n.x), inv, -1.0f), xy * side, x);
+    f.n = n;
+    return f;
+}
+
+float along(float3 v, float3 axis) { return mad(v.z, axis.z, mad(v.x, axis.x, (v.y * axis.y))); }
+
+// A tangent as the smaller of its two rounded parts and which one that is.
+float2 roundedTangent(Frame f, float3 tangent, float steps, float unit, float noise)
+{
+    float a = unit * float(int((steps * min(max(mad(1.4142135f, along(tangent, f.a), noise), -1.0f), 1.0f))));
+    float b = unit * float(int((steps * min(max(mad(1.4142135f, along(tangent, f.b), noise), -1.0f), 1.0f))));
+    return float2(a, b);
+}
+
+float2 coatDirection(Frame f, float3 coat)
+{
+    float a = along(coat, f.a);
+    float b = along(coat, f.b);
+    float inv = 1.0f / ((abs(b) + along(coat, f.n)) + abs(a));
+    return float2(mad(((b - a) * 0.5f), inv, 0.5f), mad(((a + b) * 0.5f), inv, 0.5f));
+}
+
+float2 flakes(Frame f, float3 tangent, float dither, uint amount)
+{
+    float2 t = roundedTangent(f, tangent, 127.0f, 0.007874016f, mad(dither, 0.015748031f, -0.007874016f));
+    bool crossed = 0.0f > (t.y * t.x);
+    bool swapped = abs(t.x) < abs(t.y);
+    float signedAmount = asfloat(crossed ? (amount ^ 0x80000000u) : amount);
+    return float2(mad(0.5019608f, ((crossed != swapped) ? 1.0f : 0.0f), mad(0.24901961f, signedAmount, 0.24901961f)), min(abs(t.x), abs(t.y)));
+}
+
+float2 anisotropy(Frame f, float3 tangent, float dither, uint profile)
+{
+    float2 t = roundedTangent(f, tangent, 255.0f, 0.003921569f, mad(dither, 0.007843138f, -0.003921569f));
+    uint bits = profile | ((abs(t.x) < abs(t.y)) ? 1u : 0u) | ((0.0f > t.x) ? 2u : 0u) | ((0.0f > t.y) ? 4u : 0u);
+    return float2((0.003921569f * float(bits)), min(abs(t.x), abs(t.y)));
+}
+
+float toDisplay(float x)
+{
+    return (0.0031308f < x) ? mad(exp2((0.41666666f * log2(x))), 1.055f, -0.055f) : (12.92f * x);
+}
+
+float twoNibbles(float low, float high, float dither)
+{
+    float noise = mad(dither, 0.13333334f, -0.06666667f);
+    uint l = uint((15.0f * saturate((noise + low))));
+    return 0.003921569f * float((((uint((15.0f * saturate((high + noise)))) << 4u) | l) & 255u));
+}
+
+float halfToSmall(float x) { return max(min(x, 0.0f), min(max(min(6.5e+04f, x), 0.0f), 65408.0f)); }
 
 struct Input {
     noperspective float4 position : SV_Position;
@@ -52,9 +365,27 @@ struct Input {
     float4 t5 : TEXCOORD5;
     float4 t6 : TEXCOORD6;
     float3 t10 : TEXCOORD10;
-    float t22 : TEXCOORD22;
+    // The mesh also hands on TEXCOORD22, which nothing here reads. Declared, dxc puts it into another
+    // register than the mesh does and the two no longer fit.
     float4 t19 : TEXCOORD19;
 };
+
+// How high along its material's ramp a layer stands here.
+float rampAt(uint material, float seen, uint viewShifts, float3 position, float facing)
+{
+    uint flags = layerFlags(material, viewShifts);
+    if ((flags & 128u) == 0u)
+        return ((flags & 64u) != 0u) ? saturate(facing) : seen;
+    uint at = ((viewShifts >> 28u) & 12u) + min((material * 3u) * 76u, 0x7fffff00u);
+    uint way = t2_0.Load(at + 8u);
+    uint range = t2_0.Load(at + 84u);
+    float3 eye = asfloat(t1_130.Load3(((viewShifts >> 2u) & 12u)));
+    float3 up = mad(0.007874016f, low3(way), -1.0f);
+    float height = mad((eye.z + position.z), up.z, mad((eye.x + position.x), up.x, ((eye.y + position.y) * up.y)));
+    return saturate(mad(height, f16tof32(range), f16tof32((range >> 16u))));
+}
+
+float2 layerSet(uint which, Input input) { return (which == 1u) ? input.t0.xy : ((which == 2u) ? input.t0.zw : input.t1); }
 
 struct Output {
     float4 rt0 : SV_Target0;
@@ -80,14 +411,14 @@ Output main(Input input)
     uint viewShifts = cb0[rootOffset + 4u].z;
 #endif
 
-    // Fetch descriptor words in the uniform prologue. Each address still clamps separately.
+    // Fetch descriptor words in the uniform prologue.
     uint4 materialRoot = cb0[(3u + rootOffset)];
     uint v27 = t2_8.Load((20u + ((viewShifts >> 12u) & 12u)));
     uint textureShift = (viewShifts >> 20u) & 12u;
     uint textureLimit = 0x7fffffc0u - textureShift;
-    uint2 baseTextures = read2(t2_4, textureShift, materialRoot.z + 48u);
-    uint3 layerTextures = read3(t2_4, textureShift, materialRoot.z + 68u);
-    uint3 detailTextures = read3(t2_4, textureShift, materialRoot.z + 32u);
+    uint2 baseTextures = pair(t2_4, textureShift, materialRoot.z + 48u);
+    uint3 layerTextures = triple(t2_4, textureShift, materialRoot.z + 68u);
+    uint3 detailTextures = triple(t2_4, textureShift, materialRoot.z + 32u);
     uint v60 = v27 * 48u;
     uint v64 = t2_4.Load((min(materialRoot.z, textureLimit) + textureShift));
     uint v69 = (viewShifts >> 14u) & 12u;
@@ -111,7 +442,7 @@ Output main(Input input)
     float4 v132 = v131.Sample(detailSampler, float2(v102, v105));
     uint v136 = t2_4.Load((min((materialRoot.z + 84u), textureLimit) + textureShift));
     uint v148 = t2_4.Load((min((materialRoot.z + 60u), textureLimit) + textureShift));
-    uint3 overlayTextures = read3(t2_4, textureShift, materialRoot.z + 12u);
+    uint3 overlayTextures = triple(t2_4, textureShift, materialRoot.z + 12u);
     uint v170 = (input.color3.x >> 8u) & 255u;
     float v172 = mad(input.t6.w, 0.5f, (-trunc((input.t6.w * 0.5f))));
     float v176 = v172 - round(v172);
@@ -420,10 +751,10 @@ Output main(Input input)
         float v1333, v1334, v1335, v1336, v1338, v1339, v1340;
         uint v1337;
         if ((1u == (1u & materialFlags)) && (1.0f > v763)) {
-            uint3 v10936 = read3(t2_3, materialShift, materialOffset + 24u);
+            uint3 v10936 = triple(t2_3, materialShift, materialOffset + 24u);
             uint v951 = t2_3.Load((min((materialOffset + 52u), v922) + materialShift));
-            uint2 v10956 = read2(t2_3, materialShift, materialOffset + 64u);
-            uint3 v10966 = read3(t2_3, materialShift, materialOffset + 80u);
+            uint2 v10956 = pair(t2_3, materialShift, materialOffset + 64u);
+            uint3 v10966 = triple(t2_3, materialShift, materialOffset + 80u);
             uint v978 = detailTextures.z & 0x7ffffffu;
             Texture2D<float4> v981 = ResourceDescriptorHeap[min(v978, 606782u)];
             float4 v982 = v981.Sample(detailSampler, float2(v913, v914));
@@ -588,7 +919,7 @@ Output main(Input input)
         uint v1356 = 0x7fffffc0u - materialShift;
         float v1499, v1500;
         if ((1u == (1u & materialFlags)) && (1.0f > v1350)) {
-            uint3 v11370 = read3(t2_3, materialShift, materialOffset + 8u);
+            uint3 v11370 = triple(t2_3, materialShift, materialOffset + 8u);
             uint v1388 = t2_3.Load((min((materialOffset + 72u), v1356) + materialShift));
             bool v1392 = 1u == ((materialFlags >> 1u) & 1u);
             float v1395 = asfloat(t2_1.Load(((instanceOffset + 0x224u) + instanceShift)));
@@ -1148,22 +1479,12 @@ Output main(Input input)
     float v2217 = v2216 * input.t3.x;
     float v2218 = v2216 * input.t3.y;
     float v2219 = v2216 * input.t3.z;
-    float v2721, v2723, v2724, v2725, v2727, v2730, v2732;
-    uint v2722, v2726, v2728, v2729, v2731;
-    if (v2208 != 0u) {
-        v2721 = v2199;
-        v2722 = localMaterial;
-        v2723 = 1.0f;
-        v2724 = 0.0f;
-        v2725 = 0.5f;
-        v2726 = 0u;
-        v2727 = 0.0f;
-        v2728 = v874.x;
-        v2729 = 0u;
-        v2730 = 0.5f;
-        v2731 = 0u;
-        v2732 = 0.5f;
-    } else {
+    float v7559 = mad((-input.t4.z), v2219, mad(input.t4.x, (-v2217), (-(input.t4.y * v2218))));
+    // Up to two materials take the place of the wall's own: the second one's share comes off first.
+    float v2721 = v2199, v2727 = 0.0f, v2730 = 0.5f, v2732 = 0.5f;
+    uint v2722 = localMaterial, v2726 = 0u, v2728 = v874.x, v2729 = 0u, v2731 = 0u;
+    float3 paint = float3(1.0f, 0.0f, 0.5f);
+    if (v2208 == 0u) {
         uint layerA = input.color3.x >> 24u;
         uint layerB = (input.color3.x >> 16u) & 255u;
         uint layerBase = 0u;
@@ -1171,280 +1492,86 @@ Output main(Input input)
             layerBase = t2_1.Load(instanceOffset + 0x3a8u + instanceShift);
         uint primaryLayer = layerA != 255u && layerBase != 0u ? layerBase + layerA : 0u;
         uint secondaryLayer = layerB != 255u && layerBase != 0u ? layerBase + layerB : 0u;
-        float v2707, v2709, v2710, v2711, v2713, v2716, v2718;
-        uint v2708, v2712, v2714, v2715, v2717;
         if (0u != (secondaryLayer | primaryLayer)) {
-            uint primaryOffset = primaryLayer << 6u;
             uint layerShift = (viewShifts >> 24u) & 12u;
-            uint4 layerTransform = layerRow(primaryOffset, layerShift, 0u);
-            uint v2281 = 0xff00u & layerTransform.x;
-            bool v2282 = 0x200u == v2281;
-            bool v2283 = 0x100u == v2281;
-            float v2285 = v2283 ? input.t0.x : (v2282 ? input.t0.z : input.t1.x);
-            float v2287 = v2283 ? input.t0.y : (v2282 ? input.t0.w : input.t1.y);
-            float v2296 = mad(v2287, f16tof32((layerTransform.w >> 16u)), f16tof32((layerTransform.y >> 16u)));
-            float v2298 = mad(v2285, f16tof32(layerTransform.z), mad(v2287, f16tof32((layerTransform.z >> 16u)), f16tof32(layerTransform.y)));
-            float v2300 = mad(v2285, f16tof32(layerTransform.w), v2296);
-            if ((1.0f >= v2300) && ((saturate(v2298) == v2298) && (0.0f <= v2300))) {
-                uint4 layerViews = layerRow(primaryOffset, layerShift, 32u);
-                float v2333, v2334, v2335;
-                if (0u != layerViews.y) {
-                    float v2320 = asfloat(t2_2.Load(min(((primaryOffset + 48u) + layerShift), 0x7fffffc0u)));
-                    Texture2D<float4> v2327 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(layerViews.y))];
-                    float4 v2328 = v2327.Sample(detailSampler, float2((v2320 * v2298), (v2320 * v2300)));
-                    v2333 = v2328.x;
-                    v2334 = v2328.y;
-                    v2335 = v2328.z;
-                } else {
-                    v2333 = 1.0f;
-                    v2334 = 0.0f;
-                    v2335 = 0.5f;
+            uint primaryAt = min((primaryLayer << 6u), 0x7fffffc0u) + layerShift;
+            uint4 row = t2_2.Load4(primaryAt);
+            float2 set = layerSet(((row.x >> 8u) & 255u), input);
+            float2 place = mad(set.x, f16tof32(row.zw), mad(set.y, f16tof32((row.zw >> 16u)), float2(f16tof32(row.y), f16tof32((row.y >> 16u)))));
+            if ((1.0f >= place.y) && ((saturate(place.x) == place.x) && (0.0f <= place.y))) {
+                uint4 views = t2_2.Load4(primaryAt + 32u);
+                float bias = asfloat(t2_1.Load(((instanceOffset + 212u) + instanceShift)));
+                bool painted = 0u != views.y;
+                if (painted) {
+                    float scale = asfloat(t2_2.Load(primaryAt + 48u));
+                    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(views.y))];
+                    paint = tex.Sample(detailSampler, (scale * place)).xyz;
                 }
-                bool noLayerMap = 0u == layerViews.y;
-                float v2527, v2528, v2529, v2531, v2533;
-                uint v2530, v2532;
+                float2 held = 0.0f;
                 if (0u != secondaryLayer) {
-                    uint secondaryOffset = secondaryLayer << 6u;
-                    uint4 secondaryViews = layerRow(secondaryOffset, layerShift, 32u);
-                    if (0u != secondaryViews.w) {
-                        uint v2353 = t2_2.Load(min((secondaryOffset + layerShift), 0x7fffffc0u));
-                        float v2364 = asfloat(t2_2.Load((min((secondaryOffset + 56u), (0x7fffffc0u - layerShift)) + layerShift)));
-                        float v2369 = asfloat(t2_1.Load(((instanceOffset + 212u) + instanceShift)));
-                        uint v2371 = v2353 & 255u;
-                        bool v2372 = v2371 == 2u;
-                        bool v2373 = v2371 == 1u;
-                        float v2378 = v2364 * (v2373 ? input.t0.y : (v2372 ? input.t0.w : input.t1.y));
-                        float v2379 = v2364 * (v2373 ? input.t0.x : (v2372 ? input.t0.z : input.t1.x));
-                        Texture2D<float4> v2383 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(secondaryViews.w))];
-                        float4 v2384 = v2383.SampleBias(detailSampler, float2(v2379, v2378), v2369);
-                        uint v2391 = uint((16.0f * v2384.z));
-                        uint v2394 = asuint(saturate((2.084f * (-0.52f + v2384.x))));
-                        uint v2395 = (secondaryViews.x - firstMaterial) + v2391;
-                        uint v2397 = 1u << (v2391 & 31u);
-                        uint4 secondaryMasks = layerRow(secondaryOffset, layerShift, 16u);
-                        uint v2409;
-                        if (noLayerMap) {
-                            v2409 = 0u;
-                        } else {
-                            v2409 = ((0u != (secondaryMasks.x & v2397)) ? v2394 : 0u);
-                        }
-                        float v2418 = saturate((2.5f * (-0.1f + v2384.x)));
-                        uint v2421 = 1u << ((16u + v2391) & 31u);
-                        uint v2435;
-                        if (0u == (secondaryMasks.y & v2397)) {
-                            v2435 = ((0u != (secondaryMasks.w & v2421)) ? v2394 : v2409);
-                        } else {
-                            v2435 = asuint(v2418);
-                        }
-                        uint v2436 = secondaryViews.x + v2391;
-                        uint v2448 = t2_3.Load(((min(((v2436 * 100u) + 48u), (0x7fffffc0u - materialShift))) + materialShift));
-                        float v2454 = (0u != (secondaryMasks.z & v2421)) ? v2418 : 0.0f;
-                        float v2456 = (0u != (secondaryMasks.z & v2397)) ? v2418 : 0.0f;
-                        bool v2457 = 0u == (128u & v2448);
-                        float v2475;
-                        uint v2474;
-                        if (v2457) {
-                            uint v2460 = (v2448 >> 6u) & 1u;
-                            bool v2461 = 1u == v2460;
-                            float v2462 = input.t4.y * v2218;
-                            float v2472 = v2461 ? saturate(mad((-input.t4.z), v2219, mad(input.t4.x, (-v2217), (-v2462)))) : v2384.y;
-                            v2474 = asuint((v2461 ? v2462 : asfloat(v2460)));
-                            v2475 = v2472;
-                        } else {
-                            v2474 = v2436;
-                            v2475 = v2384.y;
-                        }
-                        float v2476 = asfloat(v2435);
-                        float v2478 = v2476 * v2199;
-                        float v2479 = mad(v2199, (-v2476), v2199);
-                        if (v2457) {
-                            v2527 = v2454;
-                            v2528 = v2456;
-                            v2529 = v2479;
-                            v2530 = v2395;
-                            v2531 = v2478;
-                            v2532 = v2409;
-                            v2533 = v2475;
-                        } else {
-                            uint v2482 = (v2474 << 1u) + v2474;
-                            uint v2486 = (viewShifts >> 28u) & 12u;
-                            uint v2487 = 0x7fffffc0u - v2486;
-                            uint v2490 = t2_0.Load((min(((v2482 * 76u) + 8u), v2487) + v2486));
-                            uint v2497 = t2_0.Load(((min((((1u + v2482) * 76u) + 8u), v2487)) + v2486));
-                            float3 v2501 = asfloat(t1_130.Load3(((viewShifts >> 2u) & 12u)));
-                            float v2513 = mad(0.007874016f, float(((v2490 >> 8u) & 255u)), -1.0f);
-                            float v2514 = mad(0.007874016f, float((v2490 & 255u)), -1.0f);
-                            float v2515 = mad(0.007874016f, float(((v2490 >> 16u) & 255u)), -1.0f);
-                            float v2518 = mad((v2501.x + input.t10.x), v2514, ((v2501.y + input.t10.y) * v2513));
-                            float v2523 = mad(mad((v2501.z + input.t10.z), v2515, v2518), f16tof32(v2497), f16tof32((v2497 >> 16u)));
-                            float v2524 = saturate(v2523);
-                            v2527 = v2454;
-                            v2528 = v2456;
-                            v2529 = v2479;
-                            v2530 = v2395;
-                            v2531 = v2478;
-                            v2532 = v2409;
-                            v2533 = v2524;
-                        }
-                    } else {
-                        v2527 = 0.0f;
-                        v2528 = 0.0f;
-                        v2529 = v2199;
-                        v2530 = 0u;
-                        v2531 = 0.0f;
-                        v2532 = 0u;
-                        v2533 = 0.5f;
+                    uint secondaryAt = min((secondaryLayer << 6u), 0x7fffffc0u) + layerShift;
+                    uint4 views2 = t2_2.Load4(secondaryAt + 32u);
+                    if (0u != views2.w) {
+                        uint kind = t2_2.Load(secondaryAt);
+                        float scale = asfloat(t2_2.Load(secondaryAt + 56u));
+                        Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(views2.w))];
+                        float3 seen = tex.SampleBias(detailSampler, (scale * layerSet((kind & 255u), input)), bias).xyz;
+                        uint cell = uint((16.0f * seen.z));
+                        uint4 masks = t2_2.Load4(secondaryAt + 16u);
+                        uint bit = 1u << (cell & 31u);
+                        uint high = 1u << ((16u + cell) & 31u);
+                        float narrow = saturate((2.084f * (-0.52f + seen.x)));
+                        float wide = saturate((2.5f * (-0.1f + seen.x)));
+                        float mask = (painted && (0u != (masks.x & bit))) ? narrow : 0.0f;
+                        float share = (0u == (masks.y & bit)) ? ((0u != (masks.w & high)) ? narrow : mask) : wide;
+                        held = float2((0u != (masks.z & bit)) ? wide : 0.0f, (0u != (masks.z & high)) ? wide : 0.0f);
+                        v2732 = rampAt((views2.x + cell), seen.y, viewShifts, input.t10, v7559);
+                        v2726 = (views2.x - firstMaterial) + cell;
+                        v2731 = asuint(mask);
+                        v2727 = share * v2199;
+                        v2721 = mad(v2199, (-share), v2199);
                     }
-                } else {
-                    v2527 = 0.0f;
-                    v2528 = 0.0f;
-                    v2529 = v2199;
-                    v2530 = 0u;
-                    v2531 = 0.0f;
-                    v2532 = 0u;
-                    v2533 = 0.5f;
                 }
-                if (0u != primaryLayer) {
-                    if (0u != layerViews.z) {
-                        float v2554 = asfloat(t2_2.Load((min((primaryOffset + 52u), (0x7fffffc0u - layerShift)) + layerShift)));
-                        float v2559 = asfloat(t2_1.Load(((instanceOffset + 212u) + instanceShift)));
-                        uint v2561 = layerTransform.x & 255u;
-                        bool v2562 = v2561 == 2u;
-                        bool v2563 = v2561 == 1u;
-                        float v2568 = v2554 * (v2563 ? input.t0.y : (v2562 ? input.t0.w : input.t1.y));
-                        float v2569 = v2554 * (v2563 ? input.t0.x : (v2562 ? input.t0.z : input.t1.x));
-                        Texture2D<float4> v2573 = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(layerViews.z))];
-                        float4 v2574 = v2573.SampleBias(detailSampler, float2(v2569, v2568), v2559);
-                        uint v2580 = uint((16.0f * v2574.z));
-                        uint v2581 = (layerViews.x - firstMaterial) + v2580;
-                        uint v2583 = 1u << (v2580 & 31u);
-                        uint4 layerMasks = layerRow(primaryOffset, layerShift, 16u);
-                        uint v2600;
-                        if (noLayerMap) {
-                            v2600 = 0u;
-                        } else {
-                            v2600 = asuint(((0u != (layerMasks.x & v2583)) ? (saturate((2.084f * (-0.52f + v2574.x))) - v2528) : 0.0f));
+                if (0u != primaryLayer && 0u != views.z) {
+                    float scale = asfloat(t2_2.Load(primaryAt + 52u));
+                    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(textureSlot(views.z))];
+                    float3 seen = tex.SampleBias(detailSampler, (scale * layerSet((row.x & 255u), input)), bias).xyz;
+                    uint cell = uint((16.0f * seen.z));
+                    uint4 masks = t2_2.Load4(primaryAt + 16u);
+                    uint bit = 1u << (cell & 31u);
+                    float mask = (painted && (0u != (masks.x & bit))) ? (saturate((2.084f * (-0.52f + seen.x))) - held.x) : 0.0f;
+                    float share = saturate(((0u != (masks.y & bit)) ? (saturate((2.5f * (-0.1f + seen.x))) - held.y) : mask));
+                    float ramp = rampAt((views.x + cell), seen.y, viewShifts, input.t10, v7559);
+                    uint material = (views.x - firstMaterial) + cell;
+                    float mine = share * v2721;
+                    float left = mad((-share), v2721, v2721);
+                    // The two heaviest of the three stay.
+                    if (left > v2727) {
+                        if (mine > v2727) {
+                            v2726 = material;
+                            v2731 = asuint(mask);
+                            v2732 = ramp;
                         }
-                        float v2613 = (0u != (layerMasks.y & v2583)) ? (saturate((2.5f * (-0.1f + v2574.x))) - v2527) : asfloat(v2600);
-                        uint v2614 = layerViews.x + v2580;
-                        float v2615 = saturate(v2613);
-                        uint v2622 = t2_3.Load(((min(((v2614 * 100u) + 48u), (0x7fffffc0u - materialShift))) + materialShift));
-                        float v2624 = v2615 * v2529;
-                        float v2626 = mad((-v2615), v2529, v2529);
-                        float v2686;
-                        if (0u == (128u & v2622)) {
-                            float v2683 = saturate(mad((-input.t4.z), v2219, mad(input.t4.x, (-v2217), (-(input.t4.y * v2218)))));
-                            v2686 = ((1u == ((v2622 >> 6u) & 1u)) ? v2683 : v2574.y);
-                        } else {
-                            uint v2631 = (v2614 << 1u) + v2614;
-                            uint v2635 = (viewShifts >> 28u) & 12u;
-                            uint v2636 = 0x7fffffc0u - v2635;
-                            uint v2639 = t2_0.Load((min(((v2631 * 76u) + 8u), v2636) + v2635));
-                            uint v2646 = t2_0.Load(((min((((1u + v2631) * 76u) + 8u), v2636)) + v2635));
-                            float3 v2650 = asfloat(t1_130.Load3(((viewShifts >> 2u) & 12u)));
-                            float v2662 = mad(0.007874016f, float(((v2639 >> 8u) & 255u)), -1.0f);
-                            float v2663 = mad(0.007874016f, float((v2639 & 255u)), -1.0f);
-                            float v2664 = mad(0.007874016f, float(((v2639 >> 16u) & 255u)), -1.0f);
-                            float v2667 = mad((v2650.x + input.t10.x), v2663, ((v2650.y + input.t10.y) * v2662));
-                            float v2672 = mad(mad((v2650.z + input.t10.z), v2664, v2667), f16tof32(v2646), f16tof32((v2646 >> 16u)));
-                            v2686 = saturate(v2672);
-                        }
-                        bool v2687 = v2626 > v2531;
-                        float v2690 = v2687 ? max(v2624, v2531) : v2531;
-                        bool v2691 = v2687 && (v2624 > v2531);
-                        uint v2692 = v2691 ? v2581 : v2530;
-                        float v2693 = v2691 ? v2686 : v2533;
-                        uint v2694 = v2691 ? v2600 : v2532;
-                        bool v2695 = v2624 > v2626;
-                        uint v2699 = v2687 ? localMaterial : (v2695 ? v2581 : localMaterial);
-                        float v2701 = v2687 ? 0.5f : (v2695 ? v2686 : 0.5f);
-                        uint v2703 = v2687 ? v874.x : (v2695 ? v2600 : v874.x);
-                        uint v2705 = v2687 ? 0u : (v2695 ? 1u : 0u);
-                        v2707 = (v2687 ? v2626 : max(v2624, v2626));
-                        v2708 = v2699;
-                        v2709 = v2333;
-                        v2710 = v2334;
-                        v2711 = v2335;
-                        v2712 = v2692;
-                        v2713 = v2690;
-                        v2714 = v2703;
-                        v2715 = v2705;
-                        v2716 = v2701;
-                        v2717 = v2694;
-                        v2718 = v2693;
+                        v2727 = max(mine, v2727);
+                        v2721 = left;
                     } else {
-                        v2707 = v2529;
-                        v2708 = localMaterial;
-                        v2709 = v2333;
-                        v2710 = v2334;
-                        v2711 = v2335;
-                        v2712 = v2530;
-                        v2713 = v2531;
-                        v2714 = v874.x;
-                        v2715 = 0u;
-                        v2716 = 0.5f;
-                        v2717 = v2532;
-                        v2718 = v2533;
+                        if (mine > left) {
+                            v2722 = material;
+                            v2728 = asuint(mask);
+                            v2729 = 1u;
+                            v2730 = ramp;
+                        }
+                        v2721 = max(mine, left);
                     }
-                } else {
-                    v2707 = v2529;
-                    v2708 = localMaterial;
-                    v2709 = v2333;
-                    v2710 = v2334;
-                    v2711 = v2335;
-                    v2712 = v2530;
-                    v2713 = v2531;
-                    v2714 = v874.x;
-                    v2715 = 0u;
-                    v2716 = 0.5f;
-                    v2717 = v2532;
-                    v2718 = v2533;
                 }
-            } else {
-                v2707 = v2199;
-                v2708 = localMaterial;
-                v2709 = 1.0f;
-                v2710 = 0.0f;
-                v2711 = 0.5f;
-                v2712 = 0u;
-                v2713 = 0.0f;
-                v2714 = v874.x;
-                v2715 = 0u;
-                v2716 = 0.5f;
-                v2717 = 0u;
-                v2718 = 0.5f;
             }
-        } else {
-            v2707 = v2199;
-            v2708 = localMaterial;
-            v2709 = 1.0f;
-            v2710 = 0.0f;
-            v2711 = 0.5f;
-            v2712 = 0u;
-            v2713 = 0.0f;
-            v2714 = v874.x;
-            v2715 = 0u;
-            v2716 = 0.5f;
-            v2717 = 0u;
-            v2718 = 0.5f;
         }
-        v2721 = v2707;
-        v2722 = v2708;
-        v2723 = v2709;
-        v2724 = v2710;
-        v2725 = v2711;
-        v2726 = v2712;
-        v2727 = v2713;
-        v2728 = v2714;
-        v2729 = v2715;
-        v2730 = v2716;
-        v2731 = v2717;
-        v2732 = v2718;
     }
+    float v2723 = paint.x, v2724 = paint.y, v2725 = paint.z;
     float v2821, v2822, v2823, v2824, v2825, v2826, v2827;
     if ((0.0f < v2198) && (v866 == 0u)) {
         float v2743 = v2198 * v1349;
-        uint3 v12768 = read3(t2_0, ((viewShifts >> 28u) & 12u), ((2u + ((materialIndex << 1u) + materialIndex)) * 76u) + 16u);
+        uint3 v12768 = triple(t2_0, ((viewShifts >> 28u) & 12u), ((2u + ((materialIndex << 1u) + materialIndex)) * 76u) + 16u);
         uint v2763 = t2_3.Load((min((materialOffset + 56u), (0x7fffffc0u - materialShift)) + materialShift));
         uint v2772 = (v12768.y >> 8u) & 255u;
         float v2775 = float((v12768.z & 255u));
@@ -1483,7 +1610,7 @@ Output main(Input input)
         uint v2840 = t2_3.Load((min((materialOffset + 56u), v2837) + materialShift));
         uint v2845 = t2_3.Load((min((materialOffset + 76u), v2837) + materialShift));
         float v2848 = 0.003921569f * v2200;
-        uint2 v12857 = read2(t2_0, ((viewShifts >> 28u) & 12u), ((1u + ((materialIndex << 1u) + materialIndex)) * 76u) + 20u);
+        uint2 v12857 = pair(t2_0, ((viewShifts >> 28u) & 12u), ((1u + ((materialIndex << 1u) + materialIndex)) * 76u) + 20u);
         float v2870 = mad((-0.039215688f * v2200), float((v2840 >> 24u)), v2823);
         float v2872 = mad(-0.003921569f, float((v2845 & 255u)), v1503);
         float v2881 = 0.00390625f * (0.5f + float((v12857.x & 255u)));
@@ -1510,1034 +1637,61 @@ Output main(Input input)
         v2912 = v2825;
         v2913 = v2826;
     }
-    float v3885, v3886, v3893, v3894, v3896, v3897, v3898, v3899, v3901, v3902;
-    float v3903, v3904, v3905, v3906, v3907, v3910, v3911, v3912, v3913;
-    uint v3881, v3882, v3883, v3884, v3887, v3888, v3889, v3890, v3891, v3892;
-    uint v3895, v3900, v3908, v3909, v3914;
+    Surface s = (Surface)0;
+    s.color = float3(v2912, v2913, v2911);
+    s.glow = asfloat(uint3(v2191, v2190, v2192));
+    s.lit = asfloat(v2193);
+    s.gloss = float2(v2909, v2908);
+    s.hue = v2910;
+    s.plain = v2827;
+    s.density = 1.0f;
+    s.detail = firstMaterial;
+    s.halo = asfloat(v83.z);
+    uint instance = instanceOffset + instanceShift;
+    uint rampMap = textureSlot(detailTextures.x);
     if ((0.0f < v2727) && (v2208 == 0u)) {
-        uint v2920 = firstMaterial + v2726;
-        uint v2922 = (v2920 << 1u) + v2920;
-        uint v2923 = v2922 * 76u;
-        uint v2925 = viewShifts >> 28u;
-        uint2 v12930 = read2(t2_0, (v2925 & 12u), v2923 + 16u);
-        uint v2938 = t2_3.Load(((min(((v2920 * 100u) + 48u), (0x7fffffc0u - materialShift))) + materialShift));
-        float v2946 = 0.003921569f * float((v12930.x & 255u));
-        float v2947 = 0.003921569f * float(((v12930.x >> 8u) & 255u));
-        float v2948 = 0.003921569f * float(((v12930.x >> 16u) & 255u));
-        float v2957 = ((abs(v2948) > 0.0f) || ((abs(v2947) > 0.0f) || (abs(v2946) > 0.0f))) ? 0.0f : 1.0f;
-        float v2958 = mad(v2957, v2727, v2827);
-        float v2969 = asfloat(t2_1.Load(((instanceOffset + 100u) + instanceShift)));
-        float v2971 = v2727 * (1.0f - v2197);
-        float v2972 = log2(v2971);
-        float v2976 = exp2(((v2969 == 0.0f) ? 0.0f : (v2969 * v2972)));
-        float v2982 = 0.00390625f * (0.5f + float((v12930.y & 255u)));
-        Texture2DArray<float4> v2986 = ResourceDescriptorHeap[textureSlot(detailTextures.x)];
-        float4 v2987 = v2986.SampleLevel(layerSampler, float3(v2732, v2982, float(((v12930.y >> 8u) & 255u))), 0.0f);
-        float v2993 = asfloat(t2_1.Load(((instanceOffset + 128u) + instanceShift)));
-        float v3005;
-        if (v2993 < v2976) {
-            uint v3000 = t2_1.Load(((instanceOffset + 156u) + instanceShift));
-            v3005 = ((v3000 == 0u) ? v2976 : 1.0f);
-        } else {
-            v3005 = 0.0f;
-        }
-        float v3006 = -0.5f + v2732;
-        bool v3012 = 1u == ((v2938 >> 28u) & 1u);
-        float v3016 = v3012 ? saturate(mad(v2732, -2.0f, 1.0f)) : 1.0f;
-        float v3017 = v3012 ? saturate(mad(abs(v3006), -2.0f, 1.0f)) : 0.0f;
-        float v3018 = v3012 ? saturate((v3006 + v3006)) : 0.0f;
-        uint v3020 = v2925 & 12u;
-        uint v3021 = 0x7fffffc0u - v3020;
-        uint v3024 = t2_0.Load((min((v2923 + 72u), v3021) + v3020));
-        float v3029 = float((v3024 >> 24u));
-        float v3030 = (0.003921569f * v3005) * v3029;
-        bool v3031 = 1u == ((v2938 >> 8u) & 1u);
-        float v3032 = asfloat(v2191);
-        float v3034 = v3031 ? mad(v3030, v2946, v3032) : v3032;
-        float v3035 = asfloat(v2190);
-        float v3037 = v3031 ? mad(v3030, v2947, v3035) : v3035;
-        float v3038 = asfloat(v2192);
-        float v3040 = v3031 ? mad(v3030, v2948, v3038) : v3038;
-        bool v3042 = 1u == ((v2938 >> 30u) & 1u);
-        float v3044 = v3042 ? mad(v3030, v2723, v3034) : v3034;
-        float v3046 = v3042 ? mad(v3030, v2724, v3037) : v3037;
-        float v3048 = v3042 ? mad(v3030, v2725, v3040) : v3040;
-        float v3123, v3124, v3125, v3126;
-        uint v3120, v3121, v3122;
-        if (0u != (0x30000000u & v2938)) {
-            uint v3059 = t2_0.Load((min((v2923 + 4u), v3021) + v3020));
-            uint v3067 = t2_0.Load(((min((((1u + v2922) * 76u) + 4u), v3021)) + v3020));
-            uint v3073 = t2_0.Load(((min((((2u + v2922) * 76u) + 4u), v3021)) + v3020));
-            float v3090 = mad(float((v3067 & 255u)), v3017, (float((v3059 & 255u)) * v3016));
-            float v3095 = mad(float(((v3067 >> 8u) & 255u)), v3017, (float(((v3059 >> 8u) & 255u)) * v3016));
-            float v3098 = mad(float(((v3067 >> 16u) & 255u)), v3017, (float(((v3059 >> 16u) & 255u)) * v3016));
-            float v3102 = 0.003921569f * mad(float((v3073 & 255u)), v3018, v3090);
-            float v3104 = 0.003921569f * mad(float(((v3073 >> 8u) & 255u)), v3018, v3095);
-            float v3105 = 0.003921569f * mad(float(((v3073 >> 16u) & 255u)), v3018, v3098);
-            float v3106 = v3012 ? v3102 : v2946;
-            float v3107 = v3012 ? v3104 : v2947;
-            float v3108 = v3012 ? v3105 : v2948;
-            bool v3109 = 1u == ((v2938 >> 29u) & 1u);
-            uint v3112 = asuint((v3109 ? mad(v3102, v3030, v3044) : v3044));
-            uint v3118 = asuint((v3109 ? mad(v3105, v3030, v3048) : v3048));
-            v3120 = asuint((v3109 ? mad(v3104, v3030, v3046) : v3046));
-            v3121 = v3112;
-            v3122 = v3118;
-            v3123 = v3104;
-            v3124 = v3108;
-            v3125 = v3107;
-            v3126 = v3106;
-        } else {
-            uint v3052 = asuint(v3044);
-            uint v3054 = asuint(v3048);
-            v3120 = asuint(v3046);
-            v3121 = v3052;
-            v3122 = v3054;
-            v3123 = v3029;
-            v3124 = v2948;
-            v3125 = v2947;
-            v3126 = v2946;
-        }
-        float v3131 = mad((v2987.y - v3125), v2957, v3125);
-        float v3132 = mad((v2987.x - v3126), v2957, v3126);
-        float v3133 = mad((v2987.z - v3124), v2957, v3124);
-        float v3137 = asfloat(v2731);
-        float v3138 = mad((v2724 - v3131), v3137, v3131);
-        float v3139 = mad((v2725 - v3133), v3137, v3133);
-        float v3140 = mad((v2723 - v3132), v3137, v3132);
-        float v3329, v3330, v3331, v3332;
-        if (0u == (16u & v2938)) {
-            float v3147 = asfloat(t2_1.Load(((instanceOffset + 104u) + instanceShift)));
-            float v3150 = asfloat(t2_1.Load(((instanceOffset + 132u) + instanceShift)));
-            float v3155 = exp2(((v3147 == 0.0f) ? 0.0f : (v3147 * v2972)));
-            float v3166;
-            if (v3150 < v3155) {
-                uint v3161 = t2_1.Load(((instanceOffset + 160u) + instanceShift));
-                v3166 = ((v3161 == 0u) ? v3155 : 1.0f);
-            } else {
-                v3166 = 0.0f;
-            }
-            uint v3167 = 0x400u & v2938;
-            bool v3168 = 0u == v3167;
-            float v3281, v3282, v3283;
-            uint v3280;
-            if (v3012) {
-                float v3200, v3201, v3202, v3203;
-                if (v3168) {
-                    v3200 = 0.0f;
-                    v3201 = 0.0f;
-                    v3202 = 0.0f;
-                    v3203 = 0.0f;
-                } else {
-                    uint v3175 = t2_0.Load((min((v2923 + 32u), v3021) + v3020));
-                    float v3183 = 0.003921569f * float((v3175 & 255u));
-                    float v3184 = 0.003921569f * float(((v3175 >> 8u) & 255u));
-                    float v3185 = 0.003921569f * float(((v3175 >> 16u) & 255u));
-                    bool v3193 = (abs(v3185) > 0.0f) || ((abs(v3184) > 0.0f) || (abs(v3183) > 0.0f));
-                    float v3194 = v3193 ? v3183 : 0.0f;
-                    float v3195 = v3193 ? v3184 : 0.0f;
-                    float v3197 = v3193 ? 1.0f : 0.0f;
-                    v3200 = (v3193 ? v3185 : 0.0f);
-                    v3201 = v3195;
-                    v3202 = v3194;
-                    v3203 = v3197;
-                }
-                uint v3213 = t2_0.Load(((min((((1u + v2922) * 76u) + 32u), v3021)) + v3020));
-                uint v3219 = t2_0.Load(((min((((2u + v2922) * 76u) + 32u), v3021)) + v3020));
-                float v3231 = 0.003921569f * float((v3213 & 255u));
-                float v3232 = 0.003921569f * float(((v3213 >> 8u) & 255u));
-                float v3235 = 0.003921569f * float(((v3213 >> 16u) & 255u));
-                float v3236 = 0.003921569f * float((v3219 & 255u));
-                float v3237 = 0.003921569f * float(((v3219 >> 8u) & 255u));
-                float v3244 = 0.003921569f * float(((v3219 >> 16u) & 255u));
-                bool v3247 = (0.0f < v3235) || (0.0f > v3235);
-                bool v3256 = (0.0f < v3244) || (0.0f > v3244);
-                bool v3259 = v3247 || (((0.0f < v3232) || (0.0f > v3232)) || ((0.0f < v3231) || (0.0f > v3231)));
-                bool v3265 = v3256 || (((0.0f < v3237) || (0.0f > v3237)) || ((0.0f < v3236) || (0.0f > v3236)));
-                float v3267 = mad((v3259 ? v3235 : 0.0f), v3017, (v3200 * v3016));
-                float v3271 = mad((v3265 ? v3236 : 0.0f), v3018, mad((v3259 ? v3231 : 0.0f), v3017, (v3202 * v3016)));
-                float v3273 = mad((v3265 ? v3237 : 0.0f), v3018, mad((v3259 ? v3232 : 0.0f), v3017, (v3201 * v3016)));
-                float v3278 = mad((v3265 ? 1.0f : 0.0f), v3018, mad((v3259 ? 1.0f : 0.0f), v3017, (v3203 * v3016)));
-                v3280 = asuint(mad((v3265 ? v3244 : 0.0f), v3018, v3267));
-                v3281 = v3273;
-                v3282 = v3271;
-                v3283 = v3278;
-            } else {
-                v3280 = v3167;
-                v3281 = 0.0f;
-                v3282 = 0.0f;
-                v3283 = v3123;
-            }
-            float v3320, v3321, v3322;
-            uint v3319;
-            if (v3012) {
-                v3319 = v3280;
-                v3320 = v3281;
-                v3321 = v3282;
-                v3322 = v3283;
-            } else {
-                if (v3168) {
-                    v3319 = 0u;
-                    v3320 = 0.0f;
-                    v3321 = 0.0f;
-                    v3322 = 0.0f;
-                } else {
-                    uint v3289 = t2_0.Load((min((v2923 + 32u), v3021) + v3020));
-                    float v3297 = 0.003921569f * float((v3289 & 255u));
-                    float v3298 = 0.003921569f * float(((v3289 >> 8u) & 255u));
-                    float v3299 = 0.003921569f * float(((v3289 >> 16u) & 255u));
-                    bool v3309 = (0.0f < v3299) || (0.0f > v3299);
-                    bool v3311 = v3309 || (((0.0f < v3298) || (0.0f > v3298)) || ((0.0f < v3297) || (0.0f > v3297)));
-                    float v3312 = v3311 ? v3297 : 0.0f;
-                    float v3313 = v3311 ? v3298 : 0.0f;
-                    float v3315 = v3311 ? 1.0f : 0.0f;
-                    v3319 = (v3311 ? asuint(v3299) : 0u);
-                    v3320 = v3313;
-                    v3321 = v3312;
-                    v3322 = v3315;
-                }
-            }
-            float v3323 = v3321 * v3166;
-            float v3324 = v3320 * v3166;
-            float v3326 = asfloat(v3319) * v3166;
-            v3329 = (v3322 * v3166);
-            v3330 = v3326;
-            v3331 = v3324;
-            v3332 = v3323;
-        } else {
-            v3329 = 0.0f;
-            v3330 = 0.0f;
-            v3331 = 0.0f;
-            v3332 = 0.0f;
-        }
-        uint v3336 = t2_0.Load((min((v2923 + 64u), v3021) + v3020));
-        float v3339 = float((v3336 & 255u));
-        float v3341 = float(((v3336 >> 8u) & 255u));
-        float v3343 = float(((v3336 >> 16u) & 255u));
-        float v3382, v3383, v3384;
-        if (v3012) {
-            uint v3355 = t2_0.Load(((min((((1u + v2922) * 76u) + 64u), v3021)) + v3020));
-            uint v3361 = t2_0.Load(((min((((2u + v2922) * 76u) + 64u), v3021)) + v3020));
-            uint v3374 = (v3361 >> 8u) & 255u;
-            uint v3376 = (v3361 >> 16u) & 255u;
-            float v3379 = mad(float(v3374), v3018, mad(float(((v3355 >> 8u) & 255u)), v3017, (v3341 * v3016)));
-            float v3380 = mad(float(v3376), v3018, mad(float(((v3355 >> 16u) & 255u)), v3017, (v3343 * v3016)));
-            v3382 = mad(float((v3361 & 255u)), v3018, mad(float((v3355 & 255u)), v3017, (v3339 * v3016)));
-            v3383 = v3379;
-            v3384 = v3380;
-        } else {
-            v3382 = v3339;
-            v3383 = v3341;
-            v3384 = v3343;
-        }
-        float4 v3387 = asfloat(t2_1.Load4(((instanceOffset + 108u) + instanceShift)));
-        float4 v3394 = asfloat(t2_1.Load4(((instanceOffset + 136u) + instanceShift)));
-        float v3402 = exp2(((v3387.x == 0.0f) ? 0.0f : (v3387.x * v2972)));
-        float v3413;
-        if (v3394.x < v3402) {
-            uint v3408 = t2_1.Load(((instanceOffset + 164u) + instanceShift));
-            v3413 = ((v3408 == 0u) ? v3402 : 1.0f);
-        } else {
-            v3413 = 0.0f;
-        }
-        uint v3417 = t2_0.Load((min((v2923 + 64u), v3021) + v3020));
-        float v3420 = float((v3417 >> 24u));
-        float v3445;
-        if (v3012) {
-            uint v3430 = t2_0.Load(((min((((1u + v2922) * 76u) + 64u), v3021)) + v3020));
-            uint v3436 = t2_0.Load(((min((((2u + v2922) * 76u) + 64u), v3021)) + v3020));
-            v3445 = mad(float((v3436 >> 24u)), v3018, mad(float((v3430 >> 24u)), v3017, (v3420 * v3016)));
-        } else {
-            v3445 = v3420;
-        }
-        float v3450 = exp2(((v3387.y == 0.0f) ? 0.0f : (v3387.y * v2972)));
-        float v3451 = (0.003921569f * v3445) * v3413;
-        float v3462;
-        if (v3394.y < v3450) {
-            uint v3457 = t2_1.Load(((instanceOffset + 168u) + instanceShift));
-            v3462 = ((v3457 == 0u) ? v3450 : 1.0f);
-        } else {
-            v3462 = 0.0f;
-        }
-        uint v3466 = t2_0.Load((min((v2923 + 68u), v3021) + v3020));
-        float v3469 = float(((v3466 >> 16u) & 255u));
-        float v3494;
-        if (v3012) {
-            uint v3479 = t2_0.Load(((min((((1u + v2922) * 76u) + 68u), v3021)) + v3020));
-            uint v3485 = t2_0.Load(((min((((2u + v2922) * 76u) + 68u), v3021)) + v3020));
-            uint v3490 = (v3485 >> 16u) & 255u;
-            v3494 = mad(float(v3490), v3018, mad(float(((v3479 >> 16u) & 255u)), v3017, (v3469 * v3016)));
-        } else {
-            v3494 = v3469;
-        }
-        float v3497 = mad((0.003921569f * v3494), v3462, asfloat(v2193));
-        uint v3500 = (viewShifts >> 28u) & 12u;
-        uint v3501 = 0x7fffffc0u - v3500;
-        uint v3504 = t2_0.Load((min((v2923 + 24u), v3501) + v3500));
-        uint v3509 = t2_0.Load((min((v2923 + 60u), v3501) + v3500));
-        float v3514 = float((v3504 & 255u));
-        float v3516 = float(((v3504 >> 8u) & 255u));
-        float v3519 = 0.003921569f * float(((v3504 >> 16u) & 255u));
-        float v3520 = 0.003921569f * float((v3504 >> 24u));
-        bool v3522 = 0u == (0x1000000u & v3509);
-        float v3622, v3625;
-        uint v3623, v3624;
-        if (v3012) {
-            float v3539 = 0.003921569f * float(((v3509 >> 16u) & 255u));
-            uint v3541 = 1u + v2922;
-            uint v3546 = v3541 * 76u;
-            uint v3549 = (viewShifts >> 28u) & 12u;
-            uint v3550 = 0x7fffffc0u - v3549;
-            uint v3553 = t2_0.Load((min((v3546 + 24u), v3550) + v3549));
-            uint v3558 = t2_0.Load((min((v3546 + 60u), v3550) + v3549));
-            float v3570 = 0.003921569f * float((v3553 >> 24u));
-            float v3571 = 0.003921569f * float(((v3553 >> 16u) & 255u));
-            bool v3572 = 1u == ((v3558 >> 24u) & 1u);
-            float v3575 = 0.003921569f * float(((v3558 >> 16u) & 255u));
-            uint v3577 = 2u + v2922;
-            float v3579 = mad((v3572 ? v3575 : v3571), v3017, ((v3522 ? v3519 : v3539) * v3016));
-            uint v3580 = v3577 * 76u;
-            uint v3584 = t2_0.Load((min((v3580 + 24u), v3550) + v3549));
-            uint v3589 = t2_0.Load((min((v3580 + 60u), v3550) + v3549));
-            float v3591 = mad((v3572 ? v3575 : v3570), v3017, ((v3522 ? v3520 : v3539) * v3016));
-            bool v3603 = 1u == ((v3589 >> 24u) & 1u);
-            float v3606 = 0.003921569f * float(((v3589 >> 16u) & 255u));
-            float v3609 = mad(float(((v3553 >> 8u) & 255u)), v3017, (v3516 * v3016));
-            float v3611 = mad((v3603 ? v3606 : (0.003921569f * float(((v3584 >> 16u) & 255u)))), v3018, v3579);
-            float v3613 = mad(float((v3584 & 255u)), v3018, mad(float((v3553 & 255u)), v3017, (v3514 * v3016)));
-            float v3615 = mad((v3603 ? v3606 : (0.003921569f * float((v3584 >> 24u)))), v3018, v3591) - v3611;
-            float v3619 = 0.003921569f * (mad(float(((v3584 >> 8u) & 255u)), v3018, v3609) - v3613);
-            float v3620 = mad(v3619, v115.x, (0.003921569f * v3613));
-            v3622 = mad(v3615, v115.y, v3611);
-            v3623 = v3541;
-            v3624 = v3577;
-            v3625 = v3620;
-        } else {
-            float v3526 = 0.003921569f * float(((v3509 >> 16u) & 255u));
-            float v3529 = v3522 ? v3519 : v3526;
-            uint v3531 = 2u + v2922;
-            uint v3534 = 1u + v2922;
-            float v3535 = 0.003921569f * mad((v3516 - v3514), v115.x, v3514);
-            v3622 = (mad(((v3522 ? v3520 : v3526) - v3529), v115.y, v3529));
-            v3623 = v3534;
-            v3624 = v3531;
-            v3625 = v3535;
-        }
-        uint v3628 = (viewShifts >> 28u) & 12u;
-        uint v3632 = t2_0.Load((min((v2923 + 60u), (0x7fffffc0u - v3628)) + v3628));
-        float v3634 = mad(v2727, v3625, v2909);
-        float v3635 = mad(v3622, v2727, v2908);
-        float v3640 = 0.003921569f * float((v3632 & 255u));
-        float v3641 = 0.003921569f * float(((v3632 >> 8u) & 255u));
-        float v3676, v3677;
-        if (v3012) {
-            uint v3647 = (viewShifts >> 28u) & 12u;
-            uint v3648 = 0x7fffffc0u - v3647;
-            uint v3651 = t2_0.Load((min(((v3624 * 76u) + 60u), v3648) + v3647));
-            uint v3657 = t2_0.Load((min(((v3623 * 76u) + 60u), v3648) + v3647));
-            float v3671 = mad(float((v3651 & 255u)), v3018, (float((v3657 & 255u)) * v3017));
-            float v3672 = mad(float(((v3651 >> 8u) & 255u)), v3018, (float(((v3657 >> 8u) & 255u)) * v3017));
-            float v3673 = mad(0.003921569f, v3671, (v3640 * v3016));
-            v3676 = mad(0.003921569f, v3672, (v3641 * v3016));
-            v3677 = v3673;
-        } else {
-            v3676 = v3641;
-            v3677 = v3640;
-        }
-        uint v3680 = (viewShifts >> 28u) & 12u;
-        uint v3681 = 0x7fffffc0u - v3680;
-        uint v3684 = t2_0.Load((min((v2923 + 12u), v3681) + v3680));
-        uint v3690 = t2_0.Load((min(((v3624 * 76u) + 12u), v3681) + v3680));
-        uint v3696 = t2_0.Load((min(((v3623 * 76u) + 12u), v3681) + v3680));
-        float v3698 = mad(v3677, v2727, v2910);
-        float v3702 = exp2(((v3387.z == 0.0f) ? 0.0f : (v3387.z * v2972)));
-        float v3703 = f16tof32(0u);
-        float v3708 = mad(input.t4.x, mad(v2216, input.t3.x, v3703), (input.t4.y * mad(v2216, input.t3.y, v3703)));
-        float v3711 = max(0.0001f, abs(mad(input.t4.z, mad(v2216, input.t3.z, v3703), v3708)));
-        float v3719 = max(0.0f, f16tof32((v3696 >> 16u)));
-        float v3721 = ((0.0f < f16tof32(v3690)) ? (1.0f / v3711) : v3711) * v3719;
-        float v3725 = abs(f16tof32(v3690));
-        float v3728 = -1.442695f * max(0.0f, mad(v3725, (min(f16tof32((v3690 >> 16u)), v3721) - v3719), v3719));
-        float v3730 = v3728 * f16tof32(v3684);
-        float v3733 = v3728 * f16tof32((v3684 >> 16u));
-        float v3735 = v3728 * f16tof32(v3696);
-        float v3748;
-        if (v3394.z < v3702) {
-            uint v3743 = t2_1.Load(((instanceOffset + 172u) + ((viewShifts >> 26u) & 12u)));
-            v3748 = ((v3743 == 0u) ? v3702 : 1.0f);
-        } else {
-            v3748 = 0.0f;
-        }
-        float v3752 = (0.003921569f * v3748) * float((v3024 & 255u));
-        float v3804, v3805, v3806;
-        uint v3799, v3800, v3801, v3802, v3803;
-        if (0.01f < v3752) {
-            uint v3760 = t2_0.Load((min((v2923 + 32u), v3681) + v3680));
-            float v3762 = sqrt(v3140);
-            float v3768 = sqrt(v3138);
-            float v3769 = 0.003921569f * float(((v3024 >> 8u) & 255u));
-            uint v3771 = asuint(mad(0.007843138f, float(((v3024 >> 16u) & 255u)), -1.0f));
-            float v3772 = sqrt(v3139);
-            float v3773 = v3769 * v3140;
-            float v3774 = v3769 * v3138;
-            float v3775 = v3769 * v3139;
-            float v3785 = mad(0.003921569f, float(((v3760 >> 8u) & 255u)), (-v3768));
-            float v3787 = mad(0.003921569f, float(((v3760 >> 16u) & 255u)), (-v3772));
-            float v3788 = (0u != (16u & v2938)) ? 1.0f : 0.0f;
-            uint v3793 = asuint((mad(v3788, mad(0.003921569f, float((v3760 & 255u)), (-v3762)), v3762) * v3752));
-            uint v3797 = asuint((mad(v3788, v3787, v3772) * v3752));
-            v3799 = asuint((mad(v3788, v3785, v3768) * v3752));
-            v3800 = v3793;
-            v3801 = v3797;
-            v3802 = v3771;
-            v3803 = 8u;
-            v3804 = v3775;
-            v3805 = v3774;
-            v3806 = v3773;
-        } else {
-            v3799 = 0u;
-            v3800 = 0u;
-            v3801 = 0u;
-            v3802 = v83.z;
-            v3803 = 0u;
-            v3804 = v3139;
-            v3805 = v3138;
-            v3806 = v3140;
-        }
-        float v3811 = exp2(((v3387.w == 0.0f) ? 0.0f : (v3387.w * log2(v2727))));
-        float v3824;
-        if (v3394.w < v3811) {
-            uint v3819 = t2_1.Load(((instanceOffset + 176u) + ((viewShifts >> 26u) & 12u)));
-            v3824 = ((v3819 == 0u) ? v3811 : 1.0f);
-        } else {
-            v3824 = 0.0f;
-        }
-        uint v3829 = t2_0.Load((min((v2923 + 68u), v3681) + v3680));
-        uint v3835 = v3829 >> 24u;
-        float v3840 = (0.011764707f * v3824) * float(((v3829 >> 8u) & 255u));
-        uint v3841 = (0u != v3835) ? asuint(v2971) : 0u;
-        float v3842 = mad(mad(0.011764707f, float((v3829 & 255u)), -1.0f), v3824, 1.0f);
-        uint v3858, v3859;
-        if (1u == ((v2938 >> 13u) & 1u)) {
-            uint v3850 = t2_0.Load((min((v2923 + 64u), v3681) + v3680));
-            v3858 = asuint(mad((0.003921569f * v2727), float((v3850 >> 24u)), v3451));
-            v3859 = v2726;
-        } else {
-            v3858 = asuint(v3451);
-            v3859 = 0u;
-        }
-        float v3866 = 0.003921569f * v3382;
-        float v3867 = 0.003921569f * v3384;
-        float v3868 = 0.003921569f * v3383;
-        uint v3869 = asuint(v3497);
-        uint v3870 = (v3632 >> 27u) & 1u;
-        float v3871 = v3676 * v2727;
-        float v3872 = mad((-1.0f + exp2(v3730)), v2727, 1.0f);
-        float v3873 = mad((-1.0f + exp2(v3733)), v2727, 1.0f);
-        float v3874 = mad((-1.0f + exp2(v3735)), v2727, 1.0f);
-        uint v3875 = asuint(v3840);
-        float v3876 = v2727 * v2204;
-        float v3877 = mad(v3876, v3806, v2912);
-        float v3878 = mad(v3876, v3805, v2913);
-        float v3879 = mad(v3876, v3804, v2911);
-        v3881 = v3120;
-        v3882 = v3121;
-        v3883 = v3122;
-        v3884 = v3869;
-        v3885 = v3635;
-        v3886 = v3634;
-        v3887 = v3858;
-        v3888 = v3799;
-        v3889 = v3875;
-        v3890 = v3800;
-        v3891 = v3870;
-        v3892 = v3801;
-        v3893 = v3842;
-        v3894 = v3698;
-        v3895 = v3841;
-        v3896 = v3329;
-        v3897 = v3330;
-        v3898 = v3331;
-        v3899 = v3332;
-        v3900 = v3835;
-        v3901 = v3879;
-        v3902 = v3877;
-        v3903 = v3878;
-        v3904 = v3871;
-        v3905 = v3874;
-        v3906 = v3873;
-        v3907 = v3872;
-        v3908 = v3802;
-        v3909 = v3803;
-        v3910 = v3867;
-        v3911 = v3866;
-        v3912 = v3868;
-        v3913 = v2958;
-        v3914 = v3859;
-    } else {
-        v3881 = v2190;
-        v3882 = v2191;
-        v3883 = v2192;
-        v3884 = v2193;
-        v3885 = v2908;
-        v3886 = v2909;
-        v3887 = 0u;
-        v3888 = 0u;
-        v3889 = 0u;
-        v3890 = 0u;
-        v3891 = 0u;
-        v3892 = 0u;
-        v3893 = 1.0f;
-        v3894 = v2910;
-        v3895 = 0u;
-        v3896 = 0.0f;
-        v3897 = 0.0f;
-        v3898 = 0.0f;
-        v3899 = 0.0f;
-        v3900 = 0u;
-        v3901 = v2911;
-        v3902 = v2912;
-        v3903 = v2913;
-        v3904 = 0.0f;
-        v3905 = 1.0f;
-        v3906 = 1.0f;
-        v3907 = 1.0f;
-        v3908 = v83.z;
-        v3909 = 0u;
-        v3910 = 0.0f;
-        v3911 = 0.0f;
-        v3912 = 0.0f;
-        v3913 = v2827;
-        v3914 = 0u;
+        Layer b;
+        b.material = firstMaterial + v2726;
+        b.flags = layerFlags(b.material, viewShifts);
+        b.weight = v2727;
+        b.ramp = v2732;
+        b.mask = asfloat(v2731);
+        b.paint = float3(v2723, v2724, v2725);
+        b.blendAlways = false;
+        addLayer(s, b, viewShifts, instance, rampMap, v2197, v2204, v115.xy);
     }
-    float v4943, v4944, v4951, v4952, v4954, v4955, v4956, v4957, v4959, v4960;
-    float v4961, v4962, v4963, v4964, v4965, v4968, v4969, v4970, v4971;
-    uint v4939, v4940, v4941, v4942, v4945, v4946, v4947, v4948, v4949, v4950;
-    uint v4953, v4958, v4966, v4967, v4972;
     if (0.0f < v2721) {
-        float v3956;
+        Layer a;
+        a.material = firstMaterial + v2722;
+        a.flags = layerFlags(a.material, viewShifts);
+        a.weight = v2721;
+        a.ramp = v2730;
         if (0u == v2729) {
-            uint v3925 = (viewShifts >> 22u) & 12u;
-            uint v3929 = t2_3.Load((min((((firstMaterial + v2722) * 100u) + 48u), (0x7fffffc0u - v3925)) + v3925));
-            float v3953;
-            if (1u == ((v3929 >> 27u) & 1u)) {
-                uint v3937 = (viewShifts >> 26u) & 12u;
-                float3 v3939 = asfloat(t2_1.Load3(((instanceOffset + 64u) + v3937)));
-                float2 v3945 = asfloat(t2_1.Load2(((instanceOffset + 56u) + v3937)));
+            a.ramp = v124.y;
+            if ((a.flags & 0x8000000u) != 0u) {
+                float3 v3939 = asfloat(t2_1.Load3(instance + 64u));
+                float2 v3945 = asfloat(t2_1.Load2(instance + 56u));
                 float v3949 = mad(v3939.x, input.t10.x, (v3939.y * input.t10.y));
-                v3953 = mad(v3945.x, mad(v3939.z, input.t10.z, v3949), v3945.y);
-            } else {
-                v3953 = v124.y;
+                a.ramp = mad(v3945.x, mad(v3939.z, input.t10.z, v3949), v3945.y);
             }
-            v3956 = saturate(v3953);
-        } else {
-            v3956 = v2730;
+            a.ramp = saturate(a.ramp);
         }
-        uint v3957 = firstMaterial + v2722;
-        uint v3959 = (v3957 << 1u) + v3957;
-        uint v3963 = (viewShifts >> 22u) & 12u;
-        uint v3967 = t2_3.Load(((min(((v3957 * 100u) + 48u), (0x7fffffc0u - v3963))) + v3963));
-        uint v3969 = v3959 * 76u;
-        uint v3971 = viewShifts >> 28u;
-        uint2 v13981 = read2(t2_0, (v3971 & 12u), v3969 + 16u);
-        float v3990 = 0.00390625f * (0.5f + float((v13981.y & 255u)));
-        Texture2DArray<float4> v3994 = ResourceDescriptorHeap[textureSlot(detailTextures.x)];
-        float4 v3995 = v3994.SampleLevel(layerSampler, float3(v3956, v3990, float(((v13981.y >> 8u) & 255u))), 0.0f);
-        uint v4006 = (viewShifts >> 26u) & 12u;
-        float v4008 = asfloat(t2_1.Load(((instanceOffset + 100u) + v4006)));
-        float v4010 = 0.003921569f * float((v13981.x & 255u));
-        float v4012 = 0.003921569f * float(((v13981.x >> 8u) & 255u));
-        float v4013 = 0.003921569f * float(((v13981.x >> 16u) & 255u));
-        float v4016 = v2721 * (1.0f - v2197);
-        float v4021 = log2(v4016);
-        bool v4022 = 0u != v2729;
-        float v4024 = asfloat(t2_1.Load(((instanceOffset + 128u) + v4006)));
-        float v4028 = v4022 ? v2723 : v124.x;
-        float v4029 = v4022 ? v2724 : v124.y;
-        float v4033 = v4022 ? v2725 : v124.z;
-        float v4034 = ((abs(v4013) > 0.0f) || ((abs(v4012) > 0.0f) || (abs(v4010) > 0.0f))) ? 0.0f : 1.0f;
-        float v4035 = mad(v4034, v2721, v3913);
-        float v4036 = exp2(((v4008 == 0.0f) ? 0.0f : (v4008 * v4021)));
-        float v4047;
-        if (v4024 < v4036) {
-            uint v4042 = t2_1.Load(((instanceOffset + 156u) + v4006));
-            v4047 = ((v4042 == 0u) ? v4036 : 1.0f);
-        } else {
-            v4047 = 0.0f;
-        }
-        float v4048 = -0.5f + v3956;
-        float v4054 = saturate(mad(v3956, -2.0f, 1.0f));
-        bool v4055 = 1u == ((v3967 >> 28u) & 1u);
-        float v4056 = saturate(mad(abs(v4048), -2.0f, 1.0f));
-        float v4057 = saturate((v4048 + v4048));
-        uint v4059 = v3971 & 12u;
-        uint v4063 = t2_0.Load((min((v3969 + 72u), (0x7fffffc0u - v4059)) + v4059));
-        float v4069 = (0.003921569f * v4047) * float((v4063 >> 24u));
-        bool v4070 = 1u == ((v3967 >> 8u) & 1u);
-        float v4071 = asfloat(v3882);
-        float v4073 = v4070 ? mad(v4069, v4010, v4071) : v4071;
-        float v4074 = asfloat(v3881);
-        float v4076 = v4070 ? mad(v4069, v4012, v4074) : v4074;
-        float v4077 = asfloat(v3883);
-        float v4079 = v4070 ? mad(v4069, v4013, v4077) : v4077;
-        bool v4081 = 1u == ((v3967 >> 30u) & 1u);
-        float v4083 = v4081 ? mad(v4069, v4028, v4073) : v4073;
-        float v4085 = v4081 ? mad(v4069, v4029, v4076) : v4076;
-        float v4087 = v4081 ? mad(v4069, v4033, v4079) : v4079;
-        float v4165, v4166, v4167;
-        uint v4162, v4163, v4164;
-        if (0u != (0x30000000u & v3967)) {
-            uint v4097 = (viewShifts >> 28u) & 12u;
-            uint v4098 = 0x7fffffc0u - v4097;
-            uint v4101 = t2_0.Load((min((v3969 + 4u), v4098) + v4097));
-            uint v4109 = t2_0.Load(((min((((1u + v3959) * 76u) + 4u), v4098)) + v4097));
-            uint v4115 = t2_0.Load(((min((((2u + v3959) * 76u) + 4u), v4098)) + v4097));
-            float v4132 = mad(float((v4109 & 255u)), v4056, (float((v4101 & 255u)) * v4054));
-            float v4137 = mad(float(((v4109 >> 8u) & 255u)), v4056, (float(((v4101 >> 8u) & 255u)) * v4054));
-            float v4140 = mad(float(((v4109 >> 16u) & 255u)), v4056, (float(((v4101 >> 16u) & 255u)) * v4054));
-            float v4144 = 0.003921569f * mad(float((v4115 & 255u)), v4057, v4132);
-            float v4146 = 0.003921569f * mad(float(((v4115 >> 8u) & 255u)), v4057, v4137);
-            float v4147 = 0.003921569f * mad(float(((v4115 >> 16u) & 255u)), v4057, v4140);
-            float v4148 = v4055 ? v4144 : v4010;
-            float v4149 = v4055 ? v4146 : v4012;
-            float v4150 = v4055 ? v4147 : v4013;
-            bool v4151 = 1u == ((v3967 >> 29u) & 1u);
-            uint v4154 = asuint((v4151 ? mad(v4144, v4069, v4083) : v4083));
-            uint v4160 = asuint((v4151 ? mad(v4147, v4069, v4087) : v4087));
-            v4162 = asuint((v4151 ? mad(v4146, v4069, v4085) : v4085));
-            v4163 = v4154;
-            v4164 = v4160;
-            v4165 = v4148;
-            v4166 = v4150;
-            v4167 = v4149;
-        } else {
-            uint v4091 = asuint(v4083);
-            uint v4093 = asuint(v4087);
-            v4162 = asuint(v4085);
-            v4163 = v4091;
-            v4164 = v4093;
-            v4165 = v4010;
-            v4166 = v4013;
-            v4167 = v4012;
-        }
-        float v4170 = v3995.z - v4166;
-        float v4171 = mad((v3995.x - v4165), v4034, v4165);
-        float v4172 = mad((v3995.y - v4167), v4034, v4167);
-        float v4173 = mad(v4170, v4034, v4166);
-        float v4175 = v4029 - v4172;
-        float v4176 = v4033 - v4173;
-        float v4178 = asfloat(v2728);
-        float v4179 = mad((v4028 - v4171), v4178, v4171);
-        float v4180 = mad(v4175, v4178, v4172);
-        float v4181 = mad(v4176, v4178, v4173);
-        float v4381, v4382, v4383, v4384;
-        if (0u == (16u & v3967)) {
-            uint v4188 = (viewShifts >> 26u) & 12u;
-            float v4190 = asfloat(t2_1.Load(((instanceOffset + 104u) + v4188)));
-            float v4193 = asfloat(t2_1.Load(((instanceOffset + 132u) + v4188)));
-            float v4198 = exp2(((v4190 == 0.0f) ? 0.0f : (v4190 * v4021)));
-            float v4209;
-            if (v4193 < v4198) {
-                uint v4204 = t2_1.Load(((instanceOffset + 160u) + v4188));
-                v4209 = ((v4204 == 0u) ? v4198 : 1.0f);
-            } else {
-                v4209 = 0.0f;
-            }
-            uint v4210 = 0x400u & v3967;
-            bool v4211 = 0u == v4210;
-            float v4330, v4331, v4332;
-            uint v4329;
-            if (v4055) {
-                float v4246, v4247, v4248, v4249;
-                if (v4211) {
-                    v4246 = 0.0f;
-                    v4247 = 0.0f;
-                    v4248 = 0.0f;
-                    v4249 = 0.0f;
-                } else {
-                    uint v4217 = (viewShifts >> 28u) & 12u;
-                    uint v4221 = t2_0.Load((min((v3969 + 32u), (0x7fffffc0u - v4217)) + v4217));
-                    float v4229 = 0.003921569f * float((v4221 & 255u));
-                    float v4230 = 0.003921569f * float(((v4221 >> 8u) & 255u));
-                    float v4231 = 0.003921569f * float(((v4221 >> 16u) & 255u));
-                    bool v4239 = (abs(v4231) > 0.0f) || ((abs(v4230) > 0.0f) || (abs(v4229) > 0.0f));
-                    float v4240 = v4239 ? v4229 : 0.0f;
-                    float v4241 = v4239 ? v4230 : 0.0f;
-                    float v4243 = v4239 ? 1.0f : 0.0f;
-                    v4246 = (v4239 ? v4231 : 0.0f);
-                    v4247 = v4241;
-                    v4248 = v4240;
-                    v4249 = v4243;
-                }
-                uint v4258 = (viewShifts >> 28u) & 12u;
-                uint v4259 = 0x7fffffc0u - v4258;
-                uint v4262 = t2_0.Load(((min((((1u + v3959) * 76u) + 32u), v4259)) + v4258));
-                uint v4268 = t2_0.Load(((min((((2u + v3959) * 76u) + 32u), v4259)) + v4258));
-                float v4281 = 0.003921569f * float((v4262 & 255u));
-                float v4282 = 0.003921569f * float(((v4262 >> 8u) & 255u));
-                float v4285 = 0.003921569f * float(((v4262 >> 16u) & 255u));
-                float v4286 = 0.003921569f * float((v4268 & 255u));
-                float v4287 = 0.003921569f * float(((v4268 >> 8u) & 255u));
-                float v4294 = 0.003921569f * float(((v4268 >> 16u) & 255u));
-                bool v4297 = (0.0f < v4285) || (0.0f > v4285);
-                bool v4306 = (0.0f < v4294) || (0.0f > v4294);
-                bool v4308 = v4297 || (((0.0f < v4282) || (0.0f > v4282)) || ((0.0f < v4281) || (0.0f > v4281)));
-                bool v4314 = v4306 || (((0.0f < v4287) || (0.0f > v4287)) || ((0.0f < v4286) || (0.0f > v4286)));
-                float v4316 = mad((v4308 ? v4285 : 0.0f), v4056, (v4246 * v4054));
-                float v4320 = mad((v4314 ? v4286 : 0.0f), v4057, mad((v4308 ? v4281 : 0.0f), v4056, (v4248 * v4054)));
-                float v4322 = mad((v4314 ? v4287 : 0.0f), v4057, mad((v4308 ? v4282 : 0.0f), v4056, (v4247 * v4054)));
-                float v4327 = mad((v4314 ? 1.0f : 0.0f), v4057, mad((v4308 ? 1.0f : 0.0f), v4056, (v4249 * v4054)));
-                v4329 = asuint(mad((v4314 ? v4294 : 0.0f), v4057, v4316));
-                v4330 = v4322;
-                v4331 = v4320;
-                v4332 = v4327;
-            } else {
-                v4329 = v4210;
-                v4330 = v4175;
-                v4331 = v4176;
-                v4332 = v4170;
-            }
-            float v4372, v4373, v4374;
-            uint v4371;
-            if (v4055) {
-                v4371 = v4329;
-                v4372 = v4330;
-                v4373 = v4331;
-                v4374 = v4332;
-            } else {
-                if (v4211) {
-                    v4371 = 0u;
-                    v4372 = 0.0f;
-                    v4373 = 0.0f;
-                    v4374 = 0.0f;
-                } else {
-                    uint v4337 = (viewShifts >> 28u) & 12u;
-                    uint v4341 = t2_0.Load((min((v3969 + 32u), (0x7fffffc0u - v4337)) + v4337));
-                    float v4349 = 0.003921569f * float((v4341 & 255u));
-                    float v4350 = 0.003921569f * float(((v4341 >> 8u) & 255u));
-                    float v4351 = 0.003921569f * float(((v4341 >> 16u) & 255u));
-                    bool v4361 = (0.0f < v4351) || (0.0f > v4351);
-                    bool v4363 = v4361 || (((0.0f < v4350) || (0.0f > v4350)) || ((0.0f < v4349) || (0.0f > v4349)));
-                    float v4364 = v4363 ? v4349 : 0.0f;
-                    float v4365 = v4363 ? v4350 : 0.0f;
-                    float v4367 = v4363 ? 1.0f : 0.0f;
-                    v4371 = (v4363 ? asuint(v4351) : 0u);
-                    v4372 = v4365;
-                    v4373 = v4364;
-                    v4374 = v4367;
-                }
-            }
-            float v4375 = mad(v4373, v4209, v3899);
-            float v4376 = mad(v4372, v4209, v3898);
-            float v4378 = mad(asfloat(v4371), v4209, v3897);
-            v4381 = mad(v4374, v4209, v3896);
-            v4382 = v4378;
-            v4383 = v4376;
-            v4384 = v4375;
-        } else {
-            v4381 = v3896;
-            v4382 = v3897;
-            v4383 = v3898;
-            v4384 = v3899;
-        }
-        uint v4387 = (viewShifts >> 28u) & 12u;
-        uint v4388 = 0x7fffffc0u - v4387;
-        uint v4391 = t2_0.Load((min((v3969 + 64u), v4388) + v4387));
-        float v4394 = float((v4391 & 255u));
-        float v4396 = float(((v4391 >> 8u) & 255u));
-        float v4398 = float(((v4391 >> 16u) & 255u));
-        float v4437, v4438, v4439;
-        if (v4055) {
-            uint v4410 = t2_0.Load(((min((((1u + v3959) * 76u) + 64u), v4388)) + v4387));
-            uint v4416 = t2_0.Load(((min((((2u + v3959) * 76u) + 64u), v4388)) + v4387));
-            uint v4429 = (v4416 >> 8u) & 255u;
-            uint v4431 = (v4416 >> 16u) & 255u;
-            float v4433 = mad(float((v4416 & 255u)), v4057, mad(float((v4410 & 255u)), v4056, (v4394 * v4054)));
-            float v4434 = mad(float(v4429), v4057, mad(float(((v4410 >> 8u) & 255u)), v4056, (v4396 * v4054)));
-            v4437 = mad(float(v4431), v4057, mad(float(((v4410 >> 16u) & 255u)), v4056, (v4398 * v4054)));
-            v4438 = v4434;
-            v4439 = v4433;
-        } else {
-            v4437 = v4398;
-            v4438 = v4396;
-            v4439 = v4394;
-        }
-        float v4441 = mad(0.003921569f, v4437, v3910);
-        uint v4443 = (viewShifts >> 26u) & 12u;
-        float4 v4445 = asfloat(t2_1.Load4(((instanceOffset + 108u) + v4443)));
-        float v4451 = mad(0.003921569f, v4439, v3911);
-        float4 v4453 = asfloat(t2_1.Load4(((instanceOffset + 136u) + v4443)));
-        float v4458 = mad(0.003921569f, v4438, v3912);
-        float v4462 = exp2(((v4445.x == 0.0f) ? 0.0f : (v4445.x * v4021)));
-        float v4473;
-        if (v4453.x < v4462) {
-            uint v4468 = t2_1.Load(((instanceOffset + 164u) + v4443));
-            v4473 = ((v4468 == 0u) ? v4462 : 1.0f);
-        } else {
-            v4473 = 0.0f;
-        }
-        uint v4477 = t2_0.Load((min((v3969 + 64u), v4388) + v4387));
-        float v4480 = float((v4477 >> 24u));
-        float v4505;
-        if (v4055) {
-            uint v4490 = t2_0.Load(((min((((1u + v3959) * 76u) + 64u), v4388)) + v4387));
-            uint v4496 = t2_0.Load(((min((((2u + v3959) * 76u) + 64u), v4388)) + v4387));
-            v4505 = mad(float((v4496 >> 24u)), v4057, mad(float((v4490 >> 24u)), v4056, (v4480 * v4054)));
-        } else {
-            v4505 = v4480;
-        }
-        float v4510 = exp2(((v4445.y == 0.0f) ? 0.0f : (v4445.y * v4021)));
-        float v4512 = mad((0.003921569f * v4505), v4473, asfloat(v3887));
-        float v4523;
-        if (v4453.y < v4510) {
-            uint v4518 = t2_1.Load(((instanceOffset + 168u) + v4443));
-            v4523 = ((v4518 == 0u) ? v4510 : 1.0f);
-        } else {
-            v4523 = 0.0f;
-        }
-        uint v4527 = t2_0.Load((min((v3969 + 68u), v4388) + v4387));
-        float v4530 = float(((v4527 >> 16u) & 255u));
-        float v4555;
-        if (v4055) {
-            uint v4540 = t2_0.Load(((min((((1u + v3959) * 76u) + 68u), v4388)) + v4387));
-            uint v4546 = t2_0.Load(((min((((2u + v3959) * 76u) + 68u), v4388)) + v4387));
-            uint v4551 = (v4546 >> 16u) & 255u;
-            v4555 = mad(float(v4551), v4057, mad(float(((v4540 >> 16u) & 255u)), v4056, (v4530 * v4054)));
-        } else {
-            v4555 = v4530;
-        }
-        float v4558 = mad((0.003921569f * v4555), v4523, asfloat(v3884));
-        uint v4561 = (viewShifts >> 28u) & 12u;
-        uint v4562 = 0x7fffffc0u - v4561;
-        uint v4565 = t2_0.Load((min((v3969 + 24u), v4562) + v4561));
-        uint v4570 = t2_0.Load((min((v3969 + 60u), v4562) + v4561));
-        float v4576 = 0.003921569f * float((v4565 >> 24u));
-        float v4578 = 0.003921569f * float(((v4565 >> 16u) & 255u));
-        bool v4579 = 0u == (0x1000000u & v4570);
-        float v4581 = float((v4565 & 255u));
-        float v4583 = float(((v4565 >> 8u) & 255u));
-        float v4683, v4686;
-        uint v4684, v4685;
-        if (v4055) {
-            float v4600 = 0.003921569f * float(((v4570 >> 16u) & 255u));
-            uint v4602 = 1u + v3959;
-            uint v4607 = v4602 * 76u;
-            uint v4610 = (viewShifts >> 28u) & 12u;
-            uint v4611 = 0x7fffffc0u - v4610;
-            uint v4614 = t2_0.Load((min((v4607 + 24u), v4611) + v4610));
-            uint v4619 = t2_0.Load((min((v4607 + 60u), v4611) + v4610));
-            float v4631 = 0.003921569f * float((v4614 >> 24u));
-            float v4632 = 0.003921569f * float(((v4614 >> 16u) & 255u));
-            bool v4633 = 1u == ((v4619 >> 24u) & 1u);
-            float v4636 = 0.003921569f * float(((v4619 >> 16u) & 255u));
-            uint v4638 = 2u + v3959;
-            float v4640 = mad((v4633 ? v4636 : v4632), v4056, ((v4579 ? v4578 : v4600) * v4054));
-            uint v4641 = v4638 * 76u;
-            uint v4645 = t2_0.Load((min((v4641 + 24u), v4611) + v4610));
-            uint v4650 = t2_0.Load((min((v4641 + 60u), v4611) + v4610));
-            float v4652 = mad((v4633 ? v4636 : v4631), v4056, ((v4579 ? v4576 : v4600) * v4054));
-            bool v4664 = 1u == ((v4650 >> 24u) & 1u);
-            float v4667 = 0.003921569f * float(((v4650 >> 16u) & 255u));
-            float v4670 = mad(float(((v4614 >> 8u) & 255u)), v4056, (v4583 * v4054));
-            float v4672 = mad((v4664 ? v4667 : (0.003921569f * float(((v4645 >> 16u) & 255u)))), v4057, v4640);
-            float v4674 = mad(float((v4645 & 255u)), v4057, mad(float((v4614 & 255u)), v4056, (v4581 * v4054)));
-            float v4676 = mad((v4664 ? v4667 : (0.003921569f * float((v4645 >> 24u)))), v4057, v4652) - v4672;
-            float v4680 = 0.003921569f * (mad(float(((v4645 >> 8u) & 255u)), v4057, v4670) - v4674);
-            float v4681 = mad(v4680, v115.x, (0.003921569f * v4674));
-            v4683 = mad(v4676, v115.y, v4672);
-            v4684 = v4602;
-            v4685 = v4638;
-            v4686 = v4681;
-        } else {
-            float v4587 = 0.003921569f * float(((v4570 >> 16u) & 255u));
-            float v4590 = v4579 ? v4578 : v4587;
-            uint v4592 = 2u + v3959;
-            uint v4595 = 1u + v3959;
-            float v4596 = 0.003921569f * mad((v4583 - v4581), v115.x, v4581);
-            v4683 = (mad(((v4579 ? v4576 : v4587) - v4590), v115.y, v4590));
-            v4684 = v4595;
-            v4685 = v4592;
-            v4686 = v4596;
-        }
-        uint v4689 = (viewShifts >> 28u) & 12u;
-        uint v4690 = 0x7fffffc0u - v4689;
-        uint v4693 = t2_0.Load((min((v3969 + 60u), v4690) + v4689));
-        float v4695 = mad(v2721, v4686, v3886);
-        float v4696 = mad(v4683, v2721, v3885);
-        float v4701 = 0.003921569f * float((v4693 & 255u));
-        float v4702 = 0.003921569f * float(((v4693 >> 8u) & 255u));
-        float v4734, v4735;
-        if (v4055) {
-            uint v4709 = t2_0.Load((min(((v4685 * 76u) + 60u), v4690) + v4689));
-            uint v4715 = t2_0.Load((min(((v4684 * 76u) + 60u), v4690) + v4689));
-            float v4729 = mad(float((v4709 & 255u)), v4057, (float((v4715 & 255u)) * v4056));
-            float v4730 = mad(float(((v4709 >> 8u) & 255u)), v4057, (float(((v4715 >> 8u) & 255u)) * v4056));
-            float v4731 = mad(0.003921569f, v4729, (v4701 * v4054));
-            v4734 = mad(0.003921569f, v4730, (v4702 * v4054));
-            v4735 = v4731;
-        } else {
-            v4734 = v4702;
-            v4735 = v4701;
-        }
-        float v4736 = mad(v4735, v2721, v3894);
-        uint v4740 = t2_0.Load((min((v3969 + 12u), v4690) + v4689));
-        uint v4746 = t2_0.Load((min(((v4685 * 76u) + 12u), v4690) + v4689));
-        uint v4752 = t2_0.Load((min(((v4684 * 76u) + 12u), v4690) + v4689));
-        float v4754 = mad(v4734, v2721, v3904);
-        uint v4759 = ((v4693 >> 27u) & 1u) | v3891;
-        float v4760 = exp2(((v4445.z == 0.0f) ? 0.0f : (v4445.z * v4021)));
-        float v4761 = f16tof32(0u);
-        float v4766 = mad(input.t4.x, mad(v2216, input.t3.x, v4761), (input.t4.y * mad(v2216, input.t3.y, v4761)));
-        float v4769 = max(0.0001f, abs(mad(input.t4.z, mad(v2216, input.t3.z, v4761), v4766)));
-        float v4777 = max(0.0f, f16tof32((v4752 >> 16u)));
-        float v4779 = ((0.0f < f16tof32(v4746)) ? (1.0f / v4769) : v4769) * v4777;
-        float v4783 = abs(f16tof32(v4746));
-        float v4786 = -1.442695f * max(0.0f, mad(v4783, (min(f16tof32((v4746 >> 16u)), v4779) - v4777), v4777));
-        float v4799 = mad((exp2((v4786 * f16tof32(v4740))) - v3907), v2721, v3907);
-        float v4801 = mad((exp2((v4786 * f16tof32((v4740 >> 16u)))) - v3906), v2721, v3906);
-        float v4802 = mad((exp2((v4786 * f16tof32(v4752))) - v3905), v2721, v3905);
-        float v4815;
-        if (v4453.z < v4760) {
-            uint v4810 = t2_1.Load(((instanceOffset + 172u) + ((viewShifts >> 26u) & 12u)));
-            v4815 = ((v4810 == 0u) ? v4760 : 1.0f);
-        } else {
-            v4815 = 0.0f;
-        }
-        float v4819 = (0.003921569f * v4815) * float((v4063 & 255u));
-        float v4874, v4875, v4876;
-        uint v4869, v4870, v4871, v4872, v4873;
-        if (0.01f < v4819) {
-            uint v4827 = t2_0.Load((min((v3969 + 32u), v4690) + v4689));
-            float v4829 = sqrt(v4179);
-            float v4835 = sqrt(v4180);
-            float v4836 = 0.003921569f * float(((v4063 >> 8u) & 255u));
-            uint v4838 = asuint(mad(0.007843138f, float(((v4063 >> 16u) & 255u)), -1.0f));
-            float v4839 = sqrt(v4181);
-            float v4840 = v4836 * v4179;
-            float v4841 = v4836 * v4180;
-            float v4842 = v4836 * v4181;
-            float v4850 = mad(0.003921569f, float((v4827 & 255u)), (-v4829));
-            float v4852 = mad(0.003921569f, float(((v4827 >> 8u) & 255u)), (-v4835));
-            float v4854 = mad(0.003921569f, float(((v4827 >> 16u) & 255u)), (-v4839));
-            float v4855 = (0u != (16u & v3967)) ? 1.0f : 0.0f;
-            uint v4861 = asuint(mad(mad(v4855, v4850, v4829), v4819, asfloat(v3890)));
-            uint v4867 = asuint(mad(mad(v4855, v4854, v4839), v4819, asfloat(v3892)));
-            v4869 = asuint(mad(mad(v4855, v4852, v4835), v4819, asfloat(v3888)));
-            v4870 = v4861;
-            v4871 = v4867;
-            v4872 = v4838;
-            v4873 = 8u;
-            v4874 = v4840;
-            v4875 = v4842;
-            v4876 = v4841;
-        } else {
-            v4869 = v3888;
-            v4870 = v3890;
-            v4871 = v3892;
-            v4872 = v3908;
-            v4873 = v3909;
-            v4874 = v4179;
-            v4875 = v4181;
-            v4876 = v4180;
-        }
-        float v4881 = exp2(((v4445.w == 0.0f) ? 0.0f : (v4445.w * log2(v2721))));
-        float v4894;
-        if (v4453.w < v4881) {
-            uint v4889 = t2_1.Load(((instanceOffset + 176u) + ((viewShifts >> 26u) & 12u)));
-            v4894 = ((v4889 == 0u) ? v4881 : 1.0f);
-        } else {
-            v4894 = 0.0f;
-        }
-        uint v4899 = t2_0.Load((min((v3969 + 68u), v4690) + v4689));
-        uint v4904 = v4899 >> 24u;
-        float v4912 = mad((0.011764707f * v4894), float(((v4899 >> 8u) & 255u)), asfloat(v3889));
-        float v4913 = mad(mad(0.011764707f, float((v4899 & 255u)), (-v3893)), v4894, v3893);
-        uint v4914 = (0u != v4904) ? asuint(v4016) : 0u;
-        uint v4930, v4931;
-        if (1u == ((v3967 >> 13u) & 1u)) {
-            uint v4922 = t2_0.Load((min((v3969 + 64u), v4690) + v4689));
-            v4930 = asuint(mad((0.003921569f * v2721), float((v4922 >> 24u)), v4512));
-            v4931 = v2722;
-        } else {
-            v4930 = asuint(v4512);
-            v4931 = v3914;
-        }
-        uint v4932 = asuint(v4558);
-        uint v4933 = asuint(v4912);
-        float v4934 = v2721 * v2204;
-        float v4935 = mad(v4934, v4874, v3902);
-        float v4936 = mad(v4934, v4876, v3903);
-        float v4937 = mad(v4934, v4875, v3901);
-        v4939 = v4162;
-        v4940 = v4163;
-        v4941 = v4164;
-        v4942 = v4932;
-        v4943 = v4696;
-        v4944 = v4695;
-        v4945 = v4930;
-        v4946 = v4869;
-        v4947 = v4933;
-        v4948 = v4870;
-        v4949 = v4759;
-        v4950 = v4871;
-        v4951 = v4913;
-        v4952 = v4736;
-        v4953 = v4914;
-        v4954 = v4381;
-        v4955 = v4382;
-        v4956 = v4383;
-        v4957 = v4384;
-        v4958 = v4904;
-        v4959 = v4937;
-        v4960 = v4935;
-        v4961 = v4936;
-        v4962 = v4754;
-        v4963 = v4802;
-        v4964 = v4801;
-        v4965 = v4799;
-        v4966 = v4872;
-        v4967 = v4873;
-        v4968 = v4441;
-        v4969 = v4451;
-        v4970 = v4458;
-        v4971 = v4035;
-        v4972 = v4931;
-    } else {
-        v4939 = v3881;
-        v4940 = v3882;
-        v4941 = v3883;
-        v4942 = v3884;
-        v4943 = v3885;
-        v4944 = v3886;
-        v4945 = v3887;
-        v4946 = v3888;
-        v4947 = v3889;
-        v4948 = v3890;
-        v4949 = v3891;
-        v4950 = v3892;
-        v4951 = v3893;
-        v4952 = v3894;
-        v4953 = v3895;
-        v4954 = v3896;
-        v4955 = v3897;
-        v4956 = v3898;
-        v4957 = v3899;
-        v4958 = v3900;
-        v4959 = v3901;
-        v4960 = v3902;
-        v4961 = v3903;
-        v4962 = v3904;
-        v4963 = v3905;
-        v4964 = v3906;
-        v4965 = v3907;
-        v4966 = v3908;
-        v4967 = v3909;
-        v4968 = v3910;
-        v4969 = v3911;
-        v4970 = v3912;
-        v4971 = v3913;
-        v4972 = v3914;
+        a.mask = asfloat(v2728);
+        a.paint = (0u != v2729) ? float3(v2723, v2724, v2725) : v124.xyz;
+        a.blendAlways = true;
+        addLayer(s, a, viewShifts, instance, rampMap, v2197, v2204, v115.xy);
     }
+    uint v4939 = asuint(s.glow.y), v4940 = asuint(s.glow.x), v4941 = asuint(s.glow.z), v4942 = asuint(s.lit);
+    float v4943 = s.gloss.y, v4944 = s.gloss.x;
+    uint v4945 = asuint(s.flake), v4946 = asuint(s.sheen.y), v4947 = asuint(s.spots), v4948 = asuint(s.sheen.x), v4949 = s.clear, v4950 = asuint(s.sheen.z);
+    float v4951 = s.density, v4952 = s.hue;
+    uint v4953 = asuint(s.sheenEdge);
+    float v4954 = s.wet.w, v4955 = s.wet.z, v4956 = s.wet.y, v4957 = s.wet.x;
+    uint v4958 = s.profile;
+    float v4959 = s.color.z, v4960 = s.color.x, v4961 = s.color.y, v4962 = s.shade;
+    uint v4966 = asuint(s.halo), v4967 = s.type;
+    float v4968 = s.spark.z, v4969 = s.spark.x, v4970 = s.spark.y, v4971 = s.plain;
+    uint v4972 = s.detail;
     float v5122, v5123, v5124, v5125;
     if ((v78.x & 64u) != 0u) {
         v5122 = 0.0f;
@@ -2554,7 +1708,7 @@ Output main(Input input)
         float v4996 = mad(v4994, input.t0.w, v4988.y);
         Texture2D<float4> v5000 = ResourceDescriptorHeap[textureSlot(v136)];
         float4 v5001 = v5000.Sample(detailSampler, float2(mad(v4994, input.t0.z, v4988.x), v4996));
-        uint2 v15007 = read2(t2_3, v4978, materialOffset);
+        uint2 v15007 = pair(t2_3, v4978, materialOffset);
         uint v5022 = t2_3.Load((min((materialOffset + 60u), v4979) + v4978));
         float2 v5026 = asfloat(t2_1.Load2(((instanceOffset + 44u) + v4986)));
         float v5037 = -v5026.x;
@@ -2606,44 +1760,21 @@ Output main(Input input)
     float v5172 = mad((-(v5140 * v5123)), v5158, v4952);
     float v5173 = mad((v5140 * v5125), v5158, v4962);
     float v5176 = mad((0.003921569f * mad(v5158, v2199, mad(v5156, v2200, v5162))), v5124, v4943);
-    float v5242, v5243;
-    if (0.0f > v5166) {
-        uint v5216 = (viewShifts >> 28u) & 12u;
-        uint v5217 = 0x7fffffc0u - v5216;
-        uint v5220 = t2_0.Load(((min((((2u + v5165) * 76u) + 28u), v5217)) + v5216));
-        uint v5226 = t2_0.Load((min(((v5165 * 76u) + 28u), v5217) + v5216));
-        float v5234 = float(((v5220 >> 16u) & 255u)) * v2198;
-        float v5235 = mad(float(((v5226 >> 16u) & 255u)), (v2200 + v2199), v5234);
-        float v5237 = mad((-0.003921569f * v5235), saturate((-v5166)), 1.0f);
-        float v5239 = mad((-v5237), (1.0f - v5170), 1.0f);
-        v5242 = (v5237 * v5138);
-        v5243 = v5239;
-    } else {
-        uint v5184 = (viewShifts >> 28u) & 12u;
-        uint v5185 = 0x7fffffc0u - v5184;
-        uint v5188 = t2_0.Load(((min((((2u + v5165) * 76u) + 28u), v5185)) + v5184));
-        uint v5194 = t2_0.Load((min(((v5165 * 76u) + 28u), v5185) + v5184));
-        float v5204 = -0.003921569f * mad(float((v5194 >> 24u)), (v2200 + v2199), (float((v5188 >> 24u)) * v2198));
-        float v5205 = mad(v5204, saturate(v5166), 1.0f);
-        float v5208 = v5205 * v5170;
-        v5242 = mad((-v5205), (1.0f - v5138), 1.0f);
-        v5243 = v5208;
-    }
-    float v5285, v5286;
+    // Lighter above the middle of the mask, darker below, and once more by the brush.
+    uint toneAt = ((viewShifts >> 28u) & 12u) + min((v5165 * 76u), 0x7fffff00u) + 28u;
+    uint tone0 = t2_0.Load(toneAt);
+    uint tone2 = t2_0.Load(toneAt + 152u);
+    bool darker = 0.0f > v5166;
+    float reach = darker ? mad(byteOf(tone0, 16u), (v2200 + v2199), (byteOf(tone2, 16u) * v2198)) : mad(byteOf(tone0, 24u), (v2200 + v2199), (byteOf(tone2, 24u) * v2198));
+    float keep = mad((-0.003921569f * reach), saturate(abs(v5166)), 1.0f);
+    float v5285 = darker ? (keep * v5138) : mad((-keep), (1.0f - v5138), 1.0f);
+    float v5286 = darker ? mad((-keep), (1.0f - v5170), 1.0f) : (keep * v5170);
     if ((0.0f < v5122) || (0.0f > v5122)) {
-        uint v5256 = (viewShifts >> 28u) & 12u;
-        uint v5257 = 0x7fffffc0u - v5256;
-        uint v5260 = t2_0.Load(((min((((2u + v5165) * 76u) + 28u), v5257)) + v5256));
-        uint v5266 = t2_0.Load((min(((v5165 * 76u) + 28u), v5257) + v5256));
         float v5270 = (v5162 + (v5158 * v2199)) + (v5156 * v2200);
-        float v5278 = mad(float(((v5260 >> 8u) & 255u)), v2198, (float(((v5266 >> 8u) & 255u)) * (v2199 + v2200)));
+        float v5278 = mad(byteOf(tone2, 8u), v2198, (byteOf(tone0, 8u) * (v2199 + v2200)));
         float v5280 = mad(mad(-0.003921569f, v5278, -0.0f), ((0.003921569f * v5122) * v5270), 1.0f);
-        float v5283 = v5280 * v5243;
-        v5285 = mad((-v5280), (1.0f - v5242), 1.0f);
-        v5286 = v5283;
-    } else {
-        v5285 = v5242;
-        v5286 = v5243;
+        v5286 = v5280 * v5286;
+        v5285 = mad((-v5280), (1.0f - v5285), 1.0f);
     }
     float v5288 = saturate(v5172);
     float v5289 = saturate(v5173);
@@ -3010,7 +2141,7 @@ Output main(Input input)
         float v5912, v5913;
         uint v5911, v5914;
         if ((0.0f < asfloat(v4953)) || v5874) {
-            uint v5880 = firstMaterial + v4972;
+            uint v5880 = v4972;
             uint v5886 = (viewShifts >> 28u) & 12u;
             uint v5890 = t2_0.Load((min(((((v5880 << 1u) + v5880) * 76u) + 44u), (0x7fffffc0u - v5886)) + v5886));
             float v5893 = instanceScale * f16tof32(v5890);
@@ -3034,672 +2165,59 @@ Output main(Input input)
         v5919 = v5913;
         v5920 = v5914;
     }
-    float v7267, v7268, v7269;
-    uint v7270;
+    float v7267 = v5851, v7268 = v5852, v7269 = v5856;
+    uint v7270 = v5920;
+    // The size of a pixel in cells. Taken for the whole quad, before pixels part ways.
+    float2 cellSpan = 0.0f;
+    [branch] if ((v78.x & 128u) == 0u) {
+        float2 place = mad(instanceScale, input.t0.zw, 256.0f);
+        cellSpan = abs(ddy_coarse(place)) + abs(ddx_coarse(place));
+    }
     if (((v78.x & 128u) == 0u) && (0.0f < v4969)) {
-        uint v5932 = (viewShifts >> 26u) & 12u;
-        float v5934 = asfloat(t2_1.Load(((instanceOffset + 96u) + v5932)));
-        float v5938 = asfloat(t2_1.Load(((instanceOffset + 124u) + v5932)));
-        float v5943 = exp2(((v5934 == 0.0f) ? 0.0f : (v5934 * log2(v5866))));
-        float v5954;
-        if (v5938 < v5943) {
-            uint v5949 = t2_1.Load(((instanceOffset + 152u) + v5932));
-            v5954 = ((v5949 == 0u) ? v5943 : 1.0f);
-        } else {
-            v5954 = 0.0f;
+        float power = asfloat(t2_1.Load(instance + 96u));
+        float from = asfloat(t2_1.Load(instance + 124u));
+        uint whole = t2_1.Load(instance + 152u);
+        float strength = wear(power, from, whole, log2(v5866));
+        uint frame = (viewShifts & 3u) << 2u;
+        float detail = asfloat(t1_128.Load((0x678u + frame)));
+        float size = 1.0f / float(uint(ceil(sqrt(max(1.0f, (7698.0044f * (1.0f / max(0.0001f, (v4970 * v4970)))))))));
+        float2 span = float2((cellSpan.x == 0.0f) ? 0.0f : (cellSpan.x * (1.0f / size)), (cellSpan.y == 0.0f) ? 0.0f : (cellSpan.y * (1.0f / size)));
+        float level = max(0.0f, log2(max(0.0001f, (detail * max(span.x, span.y)))));
+        float density = (v4969 * v4969) * v4969;
+        float roughness = v4968 * v4968;
+        bool near = 0.0001f > level;
+        if (!near) {
+            float left = exp2((-level));
+            v7269 = sqrt(mad((roughness * density), (1.0f - left), (v5856 * v5856)));
+            roughness = (v4968 == 0.0f) ? 0.0f : (left * v4968);
+            roughness = roughness * roughness;
         }
-        float v5956 = mad(instanceScale, input.t0.z, 256.0f);
-        uint v5957 = asuint(v5956);
-        uint v5959 = (viewShifts & 3u) << 2u;
-        float v5961 = asfloat(t1_128.Load((0x678u + v5959)));
-        uint v5964 = QuadReadLaneAt(v5957, 1u);
-        uint v5965 = QuadReadLaneAt(v5957, 0u);
-        uint v5966 = QuadReadLaneAt(v5957, 2u);
-        float v5971 = asfloat(v5965);
-        float v5976 = mad(instanceScale, input.t0.w, 256.0f);
-        uint v5977 = asuint(v5976);
-        float v5980 = abs((asfloat(v5966) - v5971)) + (abs((asfloat(v5964) - v5971)));
-        uint v5981 = QuadReadLaneAt(v5977, 1u);
-        uint v5982 = QuadReadLaneAt(v5977, 0u);
-        uint v5983 = QuadReadLaneAt(v5977, 2u);
-        uint v5985 = uint(ceil(sqrt(max(1.0f, (7698.0044f * (1.0f / max(0.0001f, (v4970 * v4970))))))));
-        float v5987 = 1.0f / float(v5985);
-        uint v5988 = asuint(v5987);
-        float v5990 = asfloat(v5982);
-        float v5991 = asfloat(v5981) - v5990;
-        float v5996 = abs((asfloat(v5983) - v5990)) + abs(v5991);
-        float v5997 = 1.0f / v5987;
-        float v6003 = (v5980 == 0.0f) ? 0.0f : (v5980 * v5997);
-        float v6006 = v5961 * max(v6003, ((v5996 == 0.0f) ? 0.0f : (v5996 * v5997)));
-        float v6009 = max(0.0f, log2(max(0.0001f, v6006)));
-        float v6010 = (v4969 * v4969) * v4969;
-        float v6011 = v4968 * v4968;
-        bool v6012 = 0.0001f > v6009;
-        float v6409, v6410, v6414, v6415, v6416, v6418;
-        uint v6411, v6412, v6413, v6417;
-        if (v6012) {
-            uint v6015 = asuint(v5997);
-            uint v6017 = (v5988 & 0x7fffffu) | 0x800000u;
-            float v6029 = (asfloat((v6015 & 0x7fffffffu)) * asfloat((v5988 & 0x7f800000u))) * 1.1920929e-07f;
-            float v6030 = float(asint((v6017 * ((v6015 & 0x7fffffu) | 0x800000u))));
-            uint v6034 = v6015 - asuint(int(round((v6030 * v6029))));
-            uint v6038 = (v6017 * ((v6034 & 0x7fffffu) | 0x800000u)) << 1u;
-            uint v6044 = (asint(v6038) < asint((0u - v6017))) ? 1u : 0u;
-            uint v6045 = (v6034 - ((asint(v6038) > asint(v6017)) ? 1u : 0u)) + v6044;
-            float v6047 = asfloat((((((v5988 >> 23u) & 255u) - 1u) <= 250u) ? v6045 : v6015));
-            float v6050 = (v5976 == 0.0f) ? 0.0f : (v5976 * v6047);
-            float v6053 = (v5956 == 0.0f) ? 0.0f : (v5956 * v6047);
-            float v6054 = floor(v6050);
-            float v6055 = floor(v6053);
-            float v6056 = frac(v6050);
-            float v6058 = (v6056 >= 1.0f) ? 0.99999994f : v6056;
-            float v6059 = frac(v6053);
-            float v6061 = (v6059 >= 1.0f) ? 0.99999994f : v6059;
-            uint v6064 = uint(v6055);
-            uint v6066 = uint(v6054);
-            uint v6067 = uint((-1.0f + v6054));
-            uint v6068 = uint((-1.0f + v6055));
-            uint v6070 = 0xc083c5u * (v6064 & 0xffffffu) + 0x3c6ef35fu;
-            uint v6071 = uint((1.0f + v6055));
-            uint v6073 = 0xc083c5u * (v6066 & 0xffffffu) + 0x3c6ef35fu;
-            uint v6075 = 0xc083c5u * (v6067 & 0xffffffu) + 0x3c6ef35fu;
-            uint v6077 = 0xc083c5u * (v6068 & 0xffffffu) + 0x3c6ef35fu;
-            float v6078 = -1.0f - v6058;
-            uint v6080 = 0xc083c5u * (v6071 & 0xffffffu) + 0x3c6ef35fu;
-            uint v6081 = v6073 & 0xffffffu;
-            uint v6082 = 0xc083c5u * v6081 + v6070;
-            uint v6083 = v6075 & 0xffffffu;
-            uint v6084 = 0xc083c5u * v6083 + v6070;
-            uint v6085 = 0xc083c5u * v6083 + v6077;
-            uint v6086 = 0xc083c5u * v6081 + v6077;
-            uint v6087 = 0xc083c5u * v6083 + v6080;
-            uint v6090 = 0xc083c5u * (v6084 & 0xffffffu) + v6075;
-            uint v6092 = 0xc083c5u * (v6085 & 0xffffffu) + v6075;
-            uint v6096 = 0xc083c5u * (v6087 & 0xffffffu) + v6075;
-            uint v6098 = 0xc083c5u * (v6082 & 0xffffffu) + v6073;
-            uint v6104 = (v6092 >> 12u) ^ v6092;
-            uint v6106 = (v6090 >> 12u) ^ v6090;
-            uint v6108 = (v6096 >> 12u) ^ v6096;
-            uint v6110 = 0xc083c5u * (v6104 & 0xffffffu) + ((v6085 >> 12u) ^ v6085);
-            uint v6112 = 0xc083c5u * (v6086 & 0xffffffu) + v6073;
-            uint v6114 = 0xc083c5u * (v6106 & 0xffffffu) + ((v6084 >> 12u) ^ v6084);
-            float v6116 = -1.0f - v6061;
-            uint v6117 = v6110 & 0xffffffu;
-            uint v6118 = 0xc083c5u * v6117 + v6104;
-            uint v6120 = v6114 & 0xffffffu;
-            uint v6121 = 0xc083c5u * v6120 + v6106;
-            uint v6123 = 0xc083c5u * (v6108 & 0xffffffu) + ((v6087 >> 12u) ^ v6087);
-            uint v6131 = (v6112 >> 12u) ^ v6112;
-            uint v6135 = v6123 & 0xffffffu;
-            uint v6136 = 0xc083c5u * v6135 + v6108;
-            float v6138 = mad(5.9604645e-08f, float(((0xffffffu & v6118) ^ (v6118 >> 12u))), v6078);
-            float v6143 = mad(5.9604645e-08f, float((v6117 ^ (v6110 >> 12u))), v6116);
-            float v6149 = mad(v6143, v6143, (v6138 * v6138));
-            float v6150 = mad(5.9604645e-08f, float(((0xffffffu & v6121) ^ (v6121 >> 12u))), v6078);
-            float v6152 = 1.0f - v6061;
-            bool v6153 = 1.0f >= v6149;
-            uint v6155 = 0xc083c5u * (v6131 & 0xffffffu) + ((v6086 >> 12u) ^ v6086);
-            float v6158 = -v6061;
-            float v6159 = mad(5.9604645e-08f, float((v6120 ^ (v6114 >> 12u))), v6158);
-            uint v6161 = v6155 & 0xffffffu;
-            uint v6162 = 0xc083c5u * v6161 + v6131;
-            float v6163 = mad(5.9604645e-08f, float(((0xffffffu & v6136) ^ (v6136 >> 12u))), v6078);
-            float v6165 = mad(v6159, v6159, (v6150 * v6150));
-            float v6166 = v6153 ? v6149 : 1.0f;
-            float v6169 = mad(5.9604645e-08f, float((v6135 ^ (v6123 >> 12u))), v6152);
-            bool v6171 = v6165 <= v6166;
-            float v6175 = mad(v6169, v6169, (v6163 * v6163));
-            float v6176 = v6171 ? v6165 : v6166;
-            uint v6178 = (v6098 >> 12u) ^ v6098;
-            uint v6180 = 0xc083c5u * v6081 + v6080;
-            bool v6181 = v6175 <= v6176;
-            uint v6183 = 0xc083c5u * (v6178 & 0xffffffu) + ((v6082 >> 12u) ^ v6082);
-            float v6185 = -v6058;
-            float v6186 = mad(5.9604645e-08f, float(((0xffffffu & v6162) ^ (v6162 >> 12u))), v6185);
-            float v6187 = v6181 ? v6175 : v6176;
-            uint v6189 = 0xc083c5u * (v6180 & 0xffffffu) + v6073;
-            uint v6190 = v6183 & 0xffffffu;
-            uint v6191 = 0xc083c5u * v6190 + v6178;
-            float v6192 = mad(5.9604645e-08f, float((v6161 ^ (v6155 >> 12u))), v6116);
-            uint v6200 = (v6189 >> 12u) ^ v6189;
-            uint v6201 = uint((1.0f + v6054));
-            uint v6205 = 0xc083c5u * (v6200 & 0xffffffu) + ((v6180 >> 12u) ^ v6180);
-            uint v6207 = 0xc083c5u * (v6201 & 0xffffffu) + 0x3c6ef35fu;
-            float v6208 = mad(v6192, v6192, (v6186 * v6186));
-            uint v6211 = v6205 & 0xffffffu;
-            uint v6212 = 0xc083c5u * v6211 + v6200;
-            bool v6214 = v6208 <= v6187;
-            float v6216 = mad(5.9604645e-08f, float(((0xffffffu & v6191) ^ (v6191 >> 12u))), v6185);
-            uint v6219 = v6207 & 0xffffffu;
-            uint v6220 = 0xc083c5u * v6219 + v6077;
-            float v6222 = v6214 ? v6208 : v6187;
-            uint v6226 = 0xc083c5u * (v6220 & 0xffffffu) + v6207;
-            float v6227 = mad(5.9604645e-08f, float((v6190 ^ (v6183 >> 12u))), v6158);
-            float v6233 = mad(v6227, v6227, (v6216 * v6216));
-            float v6234 = mad(5.9604645e-08f, float(((0xffffffu & v6212) ^ (v6212 >> 12u))), v6185);
-            uint v6236 = (v6226 >> 12u) ^ v6226;
-            bool v6237 = v6233 <= v6222;
-            float v6240 = mad(5.9604645e-08f, float((v6211 ^ (v6205 >> 12u))), v6152);
-            uint v6242 = 0xc083c5u * v6219 + v6070;
-            float v6243 = v6237 ? v6233 : v6222;
-            uint v6245 = 0xc083c5u * (v6236 & 0xffffffu) + ((v6220 >> 12u) ^ v6220);
-            float v6246 = mad(v6240, v6240, (v6234 * v6234));
-            uint v6247 = v6214 ? v6068 : (v6181 ? v6071 : (v6171 ? v6064 : (v6153 ? v6068 : 0u)));
-            uint v6249 = 0xc083c5u * (v6242 & 0xffffffu) + v6207;
-            uint v6251 = v6245 & 0xffffffu;
-            uint v6252 = 0xc083c5u * v6251 + v6236;
-            bool v6253 = v6246 <= v6243;
-            uint v6254 = 0xc083c5u * v6219 + v6080;
-            float v6259 = v6253 ? v6246 : v6243;
-            uint v6261 = (v6249 >> 12u) ^ v6249;
-            uint v6263 = 0xc083c5u * (v6254 & 0xffffffu) + v6207;
-            uint v6268 = 0xc083c5u * (v6261 & 0xffffffu) + ((v6242 >> 12u) ^ v6242);
-            float v6270 = 1.0f - v6058;
-            uint v6273 = v6268 & 0xffffffu;
-            uint v6274 = 0xc083c5u * v6273 + v6261;
-            uint v6275 = (v6263 >> 12u) ^ v6263;
-            uint v6280 = 0xc083c5u * (v6275 & 0xffffffu) + ((v6254 >> 12u) ^ v6254);
-            float v6281 = mad(5.9604645e-08f, float(((0xffffffu & v6252) ^ (v6252 >> 12u))), v6270);
-            float v6283 = mad(5.9604645e-08f, float((v6251 ^ (v6245 >> 12u))), v6116);
-            uint v6286 = v6280 & 0xffffffu;
-            uint v6287 = 0xc083c5u * v6286 + v6275;
-            float v6290 = mad(v6283, v6283, (v6281 * v6281));
-            float v6294 = mad(5.9604645e-08f, float(((0xffffffu & v6274) ^ (v6274 >> 12u))), v6270);
-            bool v6297 = v6290 <= v6259;
-            float v6298 = mad(5.9604645e-08f, float((v6273 ^ (v6268 >> 12u))), v6158);
-            float v6303 = v6297 ? v6290 : v6259;
-            float v6304 = mad(v6298, v6298, (v6294 * v6294));
-            float v6306 = mad(5.9604645e-08f, float(((0xffffffu & v6287) ^ (v6287 >> 12u))), v6270);
-            bool v6311 = v6304 <= v6303;
-            float v6312 = mad(5.9604645e-08f, float((v6286 ^ (v6280 >> 12u))), v6152);
-            uint v6317 = v6311 ? v6064 : (v6297 ? v6068 : (v6253 ? v6071 : (v6237 ? v6064 : v6247)));
-            bool v6318 = mad(v6312, v6312, (v6306 * v6306)) <= (v6311 ? v6304 : v6303);
-            uint v6321 = (v6253 || (v6237 || v6214)) ? v6066 : ((v6181 || (v6171 || v6153)) ? v6067 : 0u);
-            uint v6329 = 0xc083c5u * (((v6318 || (v6311 || v6297)) ? v6201 : v6321) & 0xffffffu) + 0x3c6ef35fu;
-            uint v6330 = v6329 & 0xffffffu;
-            uint v6331 = v6330 * 0x4aee8au + (0xc083c5u * ((v6318 ? v6071 : v6317) & 0xffffffu) + 0x3c6ef35fu);
-            uint v6332 = v6331 & 0xffffffu;
-            uint v6333 = v6332 * 0x4aee8au + v6329;
-            uint v6336 = v6332 * (v6333 & 0xffffffu) + 0xba4aee8au;
-            uint v6340 = (v6333 >> 12u) ^ v6333;
-            uint v6341 = (v6336 >> 12u) ^ v6336;
-            uint v6343 = v6341 & 0xffffffu;
-            uint v6344 = (v6340 & 0xffffffu) * v6343 + ((v6331 >> 12u) ^ v6331);
-            uint v6345 = 0xffffffu & v6344;
-            uint v6347 = v6345 * v6343 + v6340;
-            float v6348 = 5.9604645e-08f * float(v6345);
-            float v6400, v6401, v6404, v6405, v6406;
-            uint v6402, v6403, v6407;
-            if (v6348 < v6010) {
-                float2 v6353 = asfloat(t1_128.Load2((0x67cu + v5959)));
-                uint v6358 = 0xffffffu & v6347;
-                float v6361 = float(v6358);
-                float v6362 = -min(0.0037408713f, ((v6011 * v6011) * 0.5f));
-                float v6364 = 5.9604645e-08f * v6361;
-                float v6369 = mad(v6353.x, saturate((v6353.y * v6011)), (1.0f - v6353.x));
-                float v6373 = float((0xffffffu & (v6344 * v6358 + v6341)));
-                float v6375 = mad((-v6364), v6369, 1.0f);
-                uint v6376 = asuint(v6375);
-                float v6377 = mad((v6364 * v6369), (-1.0f + sqrt(mad(v6011, v6011, v6362))), 1.0f);
-                float v6382 = mad(5.9604645e-08f, v6373, (-trunc((5.9604645e-08f * v6373))));
-                float v6383 = -v6375;
-                float v6391 = (v6382 - round(v6382)) * 6.2831855f;
-                float v6392 = cos(v6391);
-                uint v6393 = asuint(v6392);
-                float v6394 = sqrt(saturate((((v6383 == 0.0f) ? 0.0f : (v6383 * (1.0f / v6377))) + 1.0f)));
-                float v6395 = sin(v6391);
-                uint v6397 = asuint((v6392 * v6394));
-                float v6398 = v6395 * v6394;
-                v6400 = v6394;
-                v6401 = v6395;
-                v6402 = v6393;
-                v6403 = v6376;
-                v6404 = v6361;
-                v6405 = 1.0f;
-                v6406 = v6398;
-                v6407 = v6397;
-            } else {
-                v6400 = v6010;
-                v6401 = v6011;
-                v6402 = v6341;
-                v6403 = v6344;
-                v6404 = v6348;
-                v6405 = 0.0f;
-                v6406 = 0.0f;
-                v6407 = 0u;
+        // At no strength, or seen from too far for a single glint, the normal stays.
+        if (0.0f < strength && (near || (0.0001f <= roughness))) {
+            float2 place = mad(instanceScale, input.t0.zw, 256.0f);
+            float floor_ = near ? 0.0f : floor(level);
+            float share = frac(level);
+            share = near ? 0.0f : ((share >= 1.0f) ? 0.99999994f : share);
+            Glint g = (Glint)0;
+            [loop] for (uint i = 0u; i < (near ? 1u : 2u); ++i) {
+                float grow = exp2((float(i) + floor_));
+                float cells = ((grow == 0.0f) || (size == 0.0f)) ? 0.0f : (grow * size);
+                float inv = inverseOf(cells);
+                Glint one = glintAt(float2((place.x == 0.0f) ? 0.0f : (place.x * inv), (place.y == 0.0f) ? 0.0f : (place.y * inv)), density, roughness, frame);
+                if (i == 0u) {
+                    g = one;
+                } else {
+                    g.facing = mad((one.facing - g.facing), share, g.facing);
+                    g.hit = (0.5f > share) ? g.hit : one.hit;
+                    g.facing *= rsqrt(max(mad(g.facing.z, g.facing.z, mad(g.facing.x, g.facing.x, (g.facing.y * g.facing.y))), 1.1754944e-38f));
+                }
             }
-            v6409 = v6400;
-            v6410 = v6401;
-            v6411 = v6402;
-            v6412 = v6403;
-            v6413 = v6347;
-            v6414 = v6404;
-            v6415 = v6405;
-            v6416 = v6406;
-            v6417 = v6407;
-            v6418 = v6294;
-        } else {
-            v6409 = v6010;
-            v6410 = v6011;
-            v6411 = v5977;
-            v6412 = v5957;
-            v6413 = v5988;
-            v6414 = v6009;
-            v6415 = v5997;
-            v6416 = v5991;
-            v6417 = v5982;
-            v6418 = v4968;
-        }
-        float v7255, v7256, v7257;
-        uint v7258;
-        if (v6012) {
-            v7255 = v5856;
-            v7256 = v6415;
-            v7257 = v6416;
-            v7258 = v6417;
-        } else {
-            float v6421 = exp2((-v6414));
-            float v6428 = (v6418 == 0.0f) ? 0.0f : (v6421 * v6418);
-            float v6429 = sqrt(mad((v6410 * v6409), (1.0f - v6421), (v5856 * v5856)));
-            float v6430 = v6428 * v6428;
-            if (0.0001f <= v6430) {
-                float v6434 = floor(v6414);
-                float v6435 = frac(v6414);
-                float v6437 = (v6435 >= 1.0f) ? 0.99999994f : v6435;
-                float v6438 = exp2(v6434);
-                float v6439 = asfloat(v6413);
-                bool v6442 = v6439 == 0.0f;
-                float v6444 = ((v6438 == 0.0f) || v6442) ? 0.0f : (v6438 * v6439);
-                uint v6445 = asuint(v6444);
-                uint v6447 = asuint((1.0f / v6444));
-                uint v6449 = (v6445 & 0x7fffffu) | 0x800000u;
-                float v6461 = (asfloat((v6447 & 0x7fffffffu)) * asfloat((v6445 & 0x7f800000u))) * 1.1920929e-07f;
-                float v6462 = float(asint((v6449 * ((v6447 & 0x7fffffu) | 0x800000u))));
-                uint v6466 = v6447 - asuint(int(round((v6462 * v6461))));
-                uint v6470 = (v6449 * ((v6466 & 0x7fffffu) | 0x800000u)) << 1u;
-                uint v6476 = (asint(v6470) < asint((0u - v6449))) ? 1u : 0u;
-                uint v6477 = (v6466 - ((asint(v6470) > asint(v6449)) ? 1u : 0u)) + v6476;
-                float v6479 = asfloat((((((v6445 >> 23u) & 255u) - 1u) <= 250u) ? v6477 : v6447));
-                float v6480 = asfloat(v6412);
-                bool v6482 = v6480 == 0.0f;
-                float v6483 = v6482 ? 0.0f : (v6480 * v6479);
-                float v6484 = asfloat(v6411);
-                bool v6486 = v6484 == 0.0f;
-                float v6487 = v6486 ? 0.0f : (v6484 * v6479);
-                float v6488 = floor(v6483);
-                float v6489 = floor(v6487);
-                float v6490 = frac(v6487);
-                float v6492 = (v6490 >= 1.0f) ? 0.99999994f : v6490;
-                float v6493 = frac(v6483);
-                float v6495 = (v6493 >= 1.0f) ? 0.99999994f : v6493;
-                uint v6498 = uint(v6488);
-                uint v6500 = uint(v6489);
-                uint v6501 = uint((-1.0f + v6488));
-                uint v6502 = uint((-1.0f + v6489));
-                uint v6504 = 0xc083c5u * (v6498 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6505 = uint((1.0f + v6488));
-                uint v6507 = 0xc083c5u * (v6500 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6509 = 0xc083c5u * (v6501 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6511 = 0xc083c5u * (v6502 & 0xffffffu) + 0x3c6ef35fu;
-                float v6512 = -1.0f - v6492;
-                uint v6514 = 0xc083c5u * (v6505 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6515 = v6507 & 0xffffffu;
-                uint v6516 = 0xc083c5u * v6515 + v6504;
-                uint v6517 = 0xc083c5u * v6515 + v6509;
-                uint v6518 = v6511 & 0xffffffu;
-                uint v6519 = 0xc083c5u * v6518 + v6509;
-                uint v6520 = 0xc083c5u * v6518 + v6504;
-                uint v6521 = 0xc083c5u * v6515 + v6514;
-                uint v6524 = 0xc083c5u * (v6516 & 0xffffffu) + v6507;
-                uint v6526 = 0xc083c5u * (v6519 & 0xffffffu) + v6511;
-                uint v6528 = 0xc083c5u * v6518 + v6514;
-                uint v6533 = 0xc083c5u * (v6520 & 0xffffffu) + v6511;
-                uint v6535 = 0xc083c5u * (v6517 & 0xffffffu) + v6507;
-                uint v6538 = 0xc083c5u * (v6521 & 0xffffffu) + v6507;
-                uint v6540 = (v6526 >> 12u) ^ v6526;
-                uint v6545 = 0xc083c5u * (v6528 & 0xffffffu) + v6511;
-                uint v6547 = 0xc083c5u * (v6540 & 0xffffffu) + ((v6519 >> 12u) ^ v6519);
-                uint v6549 = (v6533 >> 12u) ^ v6533;
-                uint v6552 = v6547 & 0xffffffu;
-                uint v6553 = 0xc083c5u * v6552 + v6540;
-                uint v6556 = 0xc083c5u * (v6549 & 0xffffffu) + ((v6520 >> 12u) ^ v6520);
-                float v6557 = -1.0f - v6495;
-                uint v6558 = (v6535 >> 12u) ^ v6535;
-                uint v6561 = (v6545 >> 12u) ^ v6545;
-                uint v6563 = v6556 & 0xffffffu;
-                uint v6564 = 0xc083c5u * v6563 + v6549;
-                uint v6567 = 0xc083c5u * (v6561 & 0xffffffu) + ((v6528 >> 12u) ^ v6528);
-                float v6574 = mad(5.9604645e-08f, float(((0xffffffu & v6553) ^ (v6553 >> 12u))), v6512);
-                uint v6576 = v6567 & 0xffffffu;
-                uint v6577 = 0xc083c5u * v6576 + v6561;
-                float v6584 = mad(5.9604645e-08f, float((v6552 ^ (v6547 >> 12u))), v6557);
-                uint v6589 = 0xc083c5u * (v6558 & 0xffffffu) + ((v6517 >> 12u) ^ v6517);
-                uint v6591 = (v6538 >> 12u) ^ v6538;
-                float v6592 = mad(5.9604645e-08f, float(((0xffffffu & v6564) ^ (v6564 >> 12u))), v6512);
-                float v6595 = mad(v6584, v6584, (v6574 * v6574));
-                uint v6596 = (v6524 >> 12u) ^ v6524;
-                uint v6597 = v6589 & 0xffffffu;
-                uint v6598 = 0xc083c5u * v6597 + v6558;
-                float v6599 = 1.0f - v6495;
-                bool v6601 = 1.0f >= v6595;
-                float v6603 = -v6495;
-                float v6604 = mad(5.9604645e-08f, float((v6563 ^ (v6556 >> 12u))), v6603);
-                uint v6607 = 0xc083c5u * (v6596 & 0xffffffu) + ((v6516 >> 12u) ^ v6516);
-                float v6608 = mad(5.9604645e-08f, float(((0xffffffu & v6577) ^ (v6577 >> 12u))), v6512);
-                float v6613 = mad(v6604, v6604, (v6592 * v6592));
-                float v6614 = v6601 ? v6595 : 1.0f;
-                uint v6616 = v6607 & 0xffffffu;
-                uint v6617 = 0xc083c5u * v6616 + v6596;
-                float v6619 = mad(5.9604645e-08f, float((v6576 ^ (v6567 >> 12u))), v6599);
-                bool v6621 = v6613 <= v6614;
-                float v6624 = mad(v6619, v6619, (v6608 * v6608));
-                float v6625 = v6621 ? v6613 : v6614;
-                float v6629 = -v6492;
-                float v6630 = mad(5.9604645e-08f, float(((0xffffffu & v6598) ^ (v6598 >> 12u))), v6629);
-                bool v6631 = v6624 <= v6625;
-                float v6632 = mad(5.9604645e-08f, float((v6597 ^ (v6589 >> 12u))), v6557);
-                uint v6636 = 0xc083c5u * (v6591 & 0xffffffu) + ((v6521 >> 12u) ^ v6521);
-                uint v6639 = uint((1.0f + v6489));
-                float v6640 = v6631 ? v6624 : v6625;
-                uint v6642 = v6636 & 0xffffffu;
-                uint v6643 = 0xc083c5u * v6642 + v6591;
-                float v6644 = mad(v6632, v6632, (v6630 * v6630));
-                float v6645 = mad(5.9604645e-08f, float(((0xffffffu & v6617) ^ (v6617 >> 12u))), v6629);
-                uint v6647 = 0xc083c5u * (v6639 & 0xffffffu) + 0x3c6ef35fu;
-                bool v6652 = v6644 <= v6640;
-                float v6653 = mad(5.9604645e-08f, float((v6616 ^ (v6607 >> 12u))), v6603);
-                uint v6658 = v6647 & 0xffffffu;
-                uint v6659 = 0xc083c5u * v6658 + v6509;
-                float v6660 = v6652 ? v6644 : v6640;
-                float v6661 = mad(v6653, v6653, (v6645 * v6645));
-                uint v6665 = 0xc083c5u * (v6659 & 0xffffffu) + v6647;
-                bool v6666 = v6661 <= v6660;
-                float v6668 = mad(5.9604645e-08f, float(((0xffffffu & v6643) ^ (v6643 >> 12u))), v6629);
-                uint v6671 = 0xc083c5u * v6658 + v6504;
-                float v6672 = mad(5.9604645e-08f, float((v6642 ^ (v6636 >> 12u))), v6599);
-                uint v6675 = (v6665 >> 12u) ^ v6665;
-                uint v6676 = v6631 ? v6505 : (v6621 ? v6498 : (v6601 ? v6501 : 0u));
-                float v6677 = v6666 ? v6661 : v6660;
-                float v6678 = mad(v6672, v6672, (v6668 * v6668));
-                uint v6680 = 0xc083c5u * (v6671 & 0xffffffu) + v6647;
-                uint v6682 = 0xc083c5u * (v6675 & 0xffffffu) + ((v6659 >> 12u) ^ v6659);
-                float v6684 = 1.0f - v6492;
-                bool v6685 = v6678 <= v6677;
-                uint v6687 = v6682 & 0xffffffu;
-                uint v6688 = 0xc083c5u * v6687 + v6675;
-                uint v6690 = 0xc083c5u * v6658 + v6514;
-                uint v6694 = (v6680 >> 12u) ^ v6680;
-                float v6695 = v6685 ? v6678 : v6677;
-                uint v6697 = 0xc083c5u * (v6690 & 0xffffffu) + v6647;
-                uint v6701 = 0xc083c5u * (v6694 & 0xffffffu) + ((v6671 >> 12u) ^ v6671);
-                uint v6705 = v6701 & 0xffffffu;
-                uint v6706 = 0xc083c5u * v6705 + v6694;
-                uint v6708 = (v6697 >> 12u) ^ v6697;
-                float v6710 = mad(5.9604645e-08f, float(((0xffffffu & v6688) ^ (v6688 >> 12u))), v6684);
-                uint v6714 = 0xc083c5u * (v6708 & 0xffffffu) + ((v6690 >> 12u) ^ v6690);
-                float v6716 = mad(5.9604645e-08f, float((v6687 ^ (v6682 >> 12u))), v6557);
-                uint v6719 = v6714 & 0xffffffu;
-                uint v6720 = 0xc083c5u * v6719 + v6708;
-                float v6723 = mad(v6716, v6716, (v6710 * v6710));
-                bool v6728 = v6723 <= v6695;
-                float v6729 = mad(5.9604645e-08f, float(((0xffffffu & v6706) ^ (v6706 >> 12u))), v6684);
-                float v6732 = mad(5.9604645e-08f, float((v6705 ^ (v6701 >> 12u))), v6603);
-                float v6734 = v6728 ? v6723 : v6695;
-                float v6738 = mad(v6732, v6732, (v6729 * v6729));
-                float v6739 = mad(5.9604645e-08f, float(((0xffffffu & v6720) ^ (v6720 >> 12u))), v6684);
-                bool v6742 = v6738 <= v6734;
-                float v6744 = mad(5.9604645e-08f, float((v6719 ^ (v6714 >> 12u))), v6599);
-                uint v6745 = v6728 ? v6501 : (v6685 ? v6505 : (v6666 ? v6498 : (v6652 ? v6501 : v6676)));
-                bool v6752 = mad(v6744, v6744, (v6739 * v6739)) <= (v6742 ? v6738 : v6734);
-                uint v6755 = (v6685 || (v6666 || v6652)) ? v6500 : ((v6631 || (v6621 || v6601)) ? v6502 : 0u);
-                uint v6761 = 0xc083c5u * ((v6752 ? v6505 : (v6742 ? v6498 : v6745)) & 0xffffffu) + 0x3c6ef35fu;
-                uint v6763 = 0xc083c5u * (((v6752 || (v6742 || v6728)) ? v6639 : v6755) & 0xffffffu) + 0x3c6ef35fu;
-                uint v6765 = (v6763 & 0xffffffu) * 0x4aee8au + v6761;
-                uint v6766 = v6765 & 0xffffffu;
-                uint v6767 = v6766 * 0x4aee8au + v6763;
-                uint v6770 = v6766 * (v6767 & 0xffffffu) + 0xba4aee8au;
-                uint v6774 = (v6767 >> 12u) ^ v6767;
-                uint v6775 = (v6770 >> 12u) ^ v6770;
-                uint v6777 = v6775 & 0xffffffu;
-                uint v6778 = (v6774 & 0xffffffu) * v6777 + ((v6765 >> 12u) ^ v6765);
-                uint v6779 = 0xffffffu & v6778;
-                uint v6780 = v6779 * v6777 + v6774;
-                float v6836, v6837, v6838, v6839;
-                if ((5.9604645e-08f * float(v6779)) < v6409) {
-                    float2 v6787 = asfloat(t1_128.Load2((0x67cu + v5959)));
-                    uint v6792 = 0xffffffu & v6780;
-                    float v6796 = -min(0.0037408713f, ((v6430 * v6430) * 0.5f));
-                    float v6798 = 5.9604645e-08f * float(v6792);
-                    float v6803 = mad(v6787.x, saturate((v6787.y * v6430)), (1.0f - v6787.x));
-                    float v6807 = float((0xffffffu & (v6778 * v6792 + v6775)));
-                    float v6809 = mad((-v6798), v6803, 1.0f);
-                    float v6812 = 1.0f / mad((v6798 * v6803), (-1.0f + sqrt(mad(v6430, v6430, v6796))), 1.0f);
-                    float v6815 = mad(5.9604645e-08f, v6807, (-trunc((5.9604645e-08f * v6807))));
-                    float v6816 = -v6809;
-                    float v6828 = (v6815 - round(v6815)) * 6.2831855f;
-                    float v6830 = sqrt(saturate((((v6816 == 0.0f) ? 0.0f : (v6816 * v6812)) + 1.0f)));
-                    float v6832 = sqrt(saturate(((v6809 == 0.0f) ? 0.0f : (v6809 * v6812))));
-                    float v6833 = cos(v6828) * v6830;
-                    float v6834 = sin(v6828) * v6830;
-                    v6836 = 1.0f;
-                    v6837 = v6832;
-                    v6838 = v6834;
-                    v6839 = v6833;
-                } else {
-                    v6836 = 0.0f;
-                    v6837 = 1.0f;
-                    v6838 = 0.0f;
-                    v6839 = 0.0f;
-                }
-                float v6841 = exp2((1.0f + v6434));
-                float v6845 = ((v6841 == 0.0f) || v6442) ? 0.0f : (v6841 * v6439);
-                uint v6846 = asuint(v6845);
-                uint v6848 = asuint((1.0f / v6845));
-                uint v6850 = (v6846 & 0x7fffffu) | 0x800000u;
-                float v6862 = (asfloat((v6848 & 0x7fffffffu)) * asfloat((v6846 & 0x7f800000u))) * 1.1920929e-07f;
-                float v6863 = float(asint((v6850 * ((v6848 & 0x7fffffu) | 0x800000u))));
-                uint v6867 = v6848 - asuint(int(round((v6863 * v6862))));
-                uint v6871 = (v6850 * ((v6867 & 0x7fffffu) | 0x800000u)) << 1u;
-                uint v6877 = (asint(v6871) < asint((0u - v6850))) ? 1u : 0u;
-                uint v6878 = (v6867 - ((asint(v6871) > asint(v6850)) ? 1u : 0u)) + v6877;
-                float v6880 = asfloat((((((v6846 >> 23u) & 255u) - 1u) <= 250u) ? v6878 : v6848));
-                float v6882 = v6486 ? 0.0f : (v6484 * v6880);
-                float v6884 = v6482 ? 0.0f : (v6480 * v6880);
-                float v6885 = floor(v6882);
-                float v6886 = floor(v6884);
-                float v6887 = frac(v6882);
-                float v6889 = (v6887 >= 1.0f) ? 0.99999994f : v6887;
-                float v6890 = frac(v6884);
-                float v6892 = (v6890 >= 1.0f) ? 0.99999994f : v6890;
-                uint v6895 = uint(v6886);
-                uint v6897 = uint(v6885);
-                uint v6898 = uint((-1.0f + v6885));
-                uint v6899 = uint((-1.0f + v6886));
-                uint v6901 = 0xc083c5u * (v6895 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6902 = uint((1.0f + v6886));
-                uint v6904 = 0xc083c5u * (v6897 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6906 = 0xc083c5u * (v6898 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6908 = 0xc083c5u * (v6899 & 0xffffffu) + 0x3c6ef35fu;
-                float v6909 = -1.0f - v6889;
-                uint v6911 = 0xc083c5u * (v6902 & 0xffffffu) + 0x3c6ef35fu;
-                uint v6912 = v6904 & 0xffffffu;
-                uint v6913 = 0xc083c5u * v6912 + v6901;
-                uint v6914 = v6906 & 0xffffffu;
-                uint v6915 = 0xc083c5u * v6914 + v6901;
-                uint v6916 = 0xc083c5u * v6914 + v6908;
-                uint v6917 = 0xc083c5u * v6912 + v6908;
-                uint v6918 = 0xc083c5u * v6912 + v6911;
-                uint v6921 = 0xc083c5u * (v6913 & 0xffffffu) + v6904;
-                uint v6923 = 0xc083c5u * (v6916 & 0xffffffu) + v6906;
-                uint v6925 = 0xc083c5u * v6914 + v6911;
-                uint v6930 = 0xc083c5u * (v6915 & 0xffffffu) + v6906;
-                uint v6932 = 0xc083c5u * (v6917 & 0xffffffu) + v6904;
-                uint v6935 = 0xc083c5u * (v6918 & 0xffffffu) + v6904;
-                uint v6937 = (v6923 >> 12u) ^ v6923;
-                uint v6942 = 0xc083c5u * (v6925 & 0xffffffu) + v6906;
-                uint v6944 = 0xc083c5u * (v6937 & 0xffffffu) + ((v6916 >> 12u) ^ v6916);
-                uint v6946 = (v6930 >> 12u) ^ v6930;
-                uint v6949 = v6944 & 0xffffffu;
-                uint v6950 = 0xc083c5u * v6949 + v6937;
-                uint v6953 = 0xc083c5u * (v6946 & 0xffffffu) + ((v6915 >> 12u) ^ v6915);
-                float v6954 = -1.0f - v6892;
-                uint v6955 = (v6932 >> 12u) ^ v6932;
-                uint v6958 = (v6942 >> 12u) ^ v6942;
-                uint v6960 = v6953 & 0xffffffu;
-                uint v6961 = 0xc083c5u * v6960 + v6946;
-                uint v6964 = 0xc083c5u * (v6958 & 0xffffffu) + ((v6925 >> 12u) ^ v6925);
-                float v6971 = mad(5.9604645e-08f, float(((0xffffffu & v6950) ^ (v6950 >> 12u))), v6909);
-                uint v6972 = v6964 & 0xffffffu;
-                uint v6973 = 0xc083c5u * v6972 + v6958;
-                float v6981 = mad(5.9604645e-08f, float((v6949 ^ (v6944 >> 12u))), v6954);
-                uint v6985 = (v6935 >> 12u) ^ v6935;
-                float v6987 = mad(5.9604645e-08f, float(((0xffffffu & v6961) ^ (v6961 >> 12u))), v6909);
-                float v6989 = mad(v6981, v6981, (v6971 * v6971));
-                uint v6991 = 0xc083c5u * (v6955 & 0xffffffu) + ((v6917 >> 12u) ^ v6917);
-                float v6994 = 1.0f - v6892;
-                bool v6995 = 1.0f >= v6989;
-                float v6997 = -v6892;
-                float v6998 = mad(5.9604645e-08f, float((v6960 ^ (v6953 >> 12u))), v6997);
-                uint v7000 = v6991 & 0xffffffu;
-                uint v7001 = 0xc083c5u * v7000 + v6955;
-                uint v7002 = (v6921 >> 12u) ^ v6921;
-                float v7003 = mad(5.9604645e-08f, float(((0xffffffu & v6973) ^ (v6973 >> 12u))), v6909);
-                float v7005 = mad(v6998, v6998, (v6987 * v6987));
-                float v7006 = v6995 ? v6989 : 1.0f;
-                uint v7008 = 0xc083c5u * (v7002 & 0xffffffu) + ((v6913 >> 12u) ^ v6913);
-                bool v7011 = v7005 <= v7006;
-                float v7013 = mad(5.9604645e-08f, float((v6972 ^ (v6964 >> 12u))), v6994);
-                uint v7015 = v7008 & 0xffffffu;
-                uint v7016 = 0xc083c5u * v7015 + v7002;
-                float v7019 = v7011 ? v7005 : v7006;
-                float v7020 = mad(v7013, v7013, (v7003 * v7003));
-                bool v7024 = v7020 <= v7019;
-                float v7027 = -v6889;
-                float v7028 = mad(5.9604645e-08f, float(((0xffffffu & v7001) ^ (v7001 >> 12u))), v7027);
-                float v7029 = mad(5.9604645e-08f, float((v7000 ^ (v6991 >> 12u))), v6954);
-                float v7030 = v7024 ? v7020 : v7019;
-                uint v7033 = 0xc083c5u * (v6985 & 0xffffffu) + ((v6918 >> 12u) ^ v6918);
-                uint v7037 = uint((1.0f + v6885));
-                uint v7038 = v7033 & 0xffffffu;
-                uint v7039 = 0xc083c5u * v7038 + v6985;
-                float v7041 = mad(v7029, v7029, (v7028 * v7028));
-                float v7042 = mad(5.9604645e-08f, float(((0xffffffu & v7016) ^ (v7016 >> 12u))), v7027);
-                uint v7044 = 0xc083c5u * (v7037 & 0xffffffu) + 0x3c6ef35fu;
-                bool v7048 = v7041 <= v7030;
-                float v7050 = mad(5.9604645e-08f, float((v7015 ^ (v7008 >> 12u))), v6997);
-                uint v7053 = v7044 & 0xffffffu;
-                uint v7054 = 0xc083c5u * v7053 + v6908;
-                float v7055 = v7048 ? v7041 : v7030;
-                float v7057 = mad(v7050, v7050, (v7042 * v7042));
-                uint v7060 = 0xc083c5u * (v7054 & 0xffffffu) + v7044;
-                float v7064 = mad(5.9604645e-08f, float(((0xffffffu & v7039) ^ (v7039 >> 12u))), v7027);
-                bool v7066 = v7057 <= v7055;
-                uint v7069 = (v7060 >> 12u) ^ v7060;
-                float v7070 = mad(5.9604645e-08f, float((v7038 ^ (v7033 >> 12u))), v6994);
-                uint v7072 = 0xc083c5u * v7053 + v6901;
-                uint v7073 = v7024 ? v6902 : (v7011 ? v6895 : (v6995 ? v6899 : 0u));
-                float v7074 = v7066 ? v7057 : v7055;
-                uint v7076 = 0xc083c5u * (v7069 & 0xffffffu) + ((v7054 >> 12u) ^ v7054);
-                float v7077 = mad(v7070, v7070, (v7064 * v7064));
-                uint v7079 = 0xc083c5u * (v7072 & 0xffffffu) + v7044;
-                float v7081 = 1.0f - v6889;
-                uint v7082 = v7076 & 0xffffffu;
-                uint v7083 = 0xc083c5u * v7082 + v7069;
-                bool v7084 = v7077 <= v7074;
-                uint v7087 = 0xc083c5u * v7053 + v6911;
-                uint v7091 = (v7079 >> 12u) ^ v7079;
-                float v7092 = v7084 ? v7077 : v7074;
-                uint v7094 = 0xc083c5u * (v7087 & 0xffffffu) + v7044;
-                uint v7098 = 0xc083c5u * (v7091 & 0xffffffu) + ((v7072 >> 12u) ^ v7072);
-                uint v7102 = v7098 & 0xffffffu;
-                uint v7103 = 0xc083c5u * v7102 + v7091;
-                uint v7105 = (v7094 >> 12u) ^ v7094;
-                float v7107 = mad(5.9604645e-08f, float(((0xffffffu & v7083) ^ (v7083 >> 12u))), v7081);
-                uint v7111 = 0xc083c5u * (v7105 & 0xffffffu) + ((v7087 >> 12u) ^ v7087);
-                float v7113 = mad(5.9604645e-08f, float((v7082 ^ (v7076 >> 12u))), v6954);
-                uint v7116 = v7111 & 0xffffffu;
-                uint v7117 = 0xc083c5u * v7116 + v7105;
-                float v7120 = mad(v7113, v7113, (v7107 * v7107));
-                bool v7125 = v7120 <= v7092;
-                float v7126 = mad(5.9604645e-08f, float(((0xffffffu & v7103) ^ (v7103 >> 12u))), v7081);
-                float v7129 = mad(5.9604645e-08f, float((v7102 ^ (v7098 >> 12u))), v6997);
-                float v7134 = v7125 ? v7120 : v7092;
-                float v7135 = mad(v7129, v7129, (v7126 * v7126));
-                float v7136 = mad(5.9604645e-08f, float(((0xffffffu & v7117) ^ (v7117 >> 12u))), v7081);
-                bool v7139 = v7135 <= v7134;
-                float v7141 = mad(5.9604645e-08f, float((v7116 ^ (v7111 >> 12u))), v6994);
-                uint v7142 = v7125 ? v6899 : (v7084 ? v6902 : (v7066 ? v6895 : (v7048 ? v6899 : v7073)));
-                bool v7149 = mad(v7141, v7141, (v7136 * v7136)) <= (v7139 ? v7135 : v7134);
-                uint v7152 = (v7084 || (v7066 || v7048)) ? v6897 : ((v7024 || (v7011 || v6995)) ? v6898 : 0u);
-                uint v7158 = 0xc083c5u * ((v7149 ? v6902 : (v7139 ? v6895 : v7142)) & 0xffffffu) + 0x3c6ef35fu;
-                uint v7160 = 0xc083c5u * (((v7149 || (v7139 || v7125)) ? v7037 : v7152) & 0xffffffu) + 0x3c6ef35fu;
-                uint v7162 = (v7160 & 0xffffffu) * 0x4aee8au + v7158;
-                uint v7163 = v7162 & 0xffffffu;
-                uint v7164 = v7163 * 0x4aee8au + v7160;
-                uint v7167 = v7163 * (v7164 & 0xffffffu) + 0xba4aee8au;
-                uint v7171 = (v7164 >> 12u) ^ v7164;
-                uint v7172 = (v7167 >> 12u) ^ v7167;
-                uint v7174 = v7172 & 0xffffffu;
-                uint v7175 = (v7171 & 0xffffffu) * v7174 + ((v7162 >> 12u) ^ v7162);
-                uint v7176 = 0xffffffu & v7175;
-                uint v7177 = v7176 * v7174 + v7171;
-                float v7233, v7234, v7235, v7236;
-                if ((5.9604645e-08f * float(v7176)) < v6409) {
-                    float2 v7184 = asfloat(t1_128.Load2((0x67cu + v5959)));
-                    uint v7189 = 0xffffffu & v7177;
-                    float v7193 = -min(0.0037408713f, ((v6430 * v6430) * 0.5f));
-                    float v7195 = 5.9604645e-08f * float(v7189);
-                    float v7200 = mad(v7184.x, saturate((v7184.y * v6430)), (1.0f - v7184.x));
-                    float v7204 = float((0xffffffu & (v7175 * v7189 + v7172)));
-                    float v7206 = mad((-v7195), v7200, 1.0f);
-                    float v7209 = 1.0f / mad((v7195 * v7200), (-1.0f + sqrt(mad(v6430, v6430, v7193))), 1.0f);
-                    float v7212 = mad(5.9604645e-08f, v7204, (-trunc((5.9604645e-08f * v7204))));
-                    float v7213 = -v7206;
-                    float v7225 = (v7212 - round(v7212)) * 6.2831855f;
-                    float v7227 = sqrt(saturate((((v7213 == 0.0f) ? 0.0f : (v7213 * v7209)) + 1.0f)));
-                    float v7229 = sqrt(saturate(((v7206 == 0.0f) ? 0.0f : (v7206 * v7209))));
-                    float v7230 = cos(v7225) * v7227;
-                    float v7231 = sin(v7225) * v7227;
-                    v7233 = 1.0f;
-                    v7234 = v7229;
-                    v7235 = v7230;
-                    v7236 = v7231;
-                } else {
-                    v7233 = 0.0f;
-                    v7234 = 1.0f;
-                    v7235 = 0.0f;
-                    v7236 = 0.0f;
-                }
-                float v7240 = mad((v7236 - v6838), v6437, v6838);
-                float v7242 = mad((v7235 - v6839), v6437, v6839);
-                float v7243 = (0.5f > v6437) ? v6836 : v7233;
-                float v7245 = mad((v7234 - v6837), v6437, v6837);
-                float v7249 = rsqrt(max(mad(v7245, v7245, mad(v7242, v7242, (v7240 * v7240))), 1.1754944e-38f));
-                uint v7251 = asuint((v7249 * v7242));
-                float v7252 = v7249 * v7240;
-                v7255 = v6429;
-                v7256 = v7243;
-                v7257 = v7252;
-                v7258 = v7251;
-            } else {
-                v7255 = v6429;
-                v7256 = 1.0f;
-                v7257 = 0.0f;
-                v7258 = 0u;
+            if (0.0f < g.hit) {
+                v7267 = mad(g.facing.y, strength, v5851);
+                v7268 = mad(g.facing.x, strength, v5852);
             }
         }
-        uint v7259 = 0x100u | v5920;
-        bool v7260 = 0.0f < v7256;
-        float v7263 = v7260 ? mad(asfloat(v7258), v5954, v5852) : v5852;
-        v7267 = (v7260 ? mad(v7257, v5954, v5851) : v5851);
-        v7268 = v7263;
-        v7269 = v7255;
-        v7270 = v7259;
-    } else {
-        v7267 = v5851;
-        v7268 = v5852;
-        v7269 = v5856;
-        v7270 = v5920;
+        v7270 = 0x100u | v5920;
     }
     float v7271 = v176 * 6.2831855f;
     float v7272 = cos(v7271);
@@ -3749,16 +2267,13 @@ Output main(Input input)
     uint v7364 = v7362 ? 64u : v7356;
     float v7365 = sqrt(max(0.0001f, mad((-v7340), v7340, mad((-v7328), v7328, 1.0f))));
     bool v7367 = 0u != v7363;
-    float v7369 = v7367 ? v4964 : 1.0f;
     float v7370 = mad(v7365, input.t4.x, mad(v7340, input.t5.x, (v7328 * input.t6.x)));
     uint v7371 = v7367 ? v5865 : 0u;
     float v7372 = mad(v7365, input.t4.z, mad(v7340, input.t5.z, (v7328 * input.t6.z)));
     float v7374 = mad(v7365, input.t4.y, mad(v7340, input.t5.y, (v7328 * input.t6.y)));
     uint v7375 = v7367 ? v5867 : 0u;
     float v7376 = asfloat(v7371);
-    float v7378 = v7367 ? v4965 : 1.0f;
     uint v7379 = v7367 ? v7364 : (0x183feu & v7364);
-    float v7380 = v7367 ? v4963 : 1.0f;
     uint v7410, v7411, v7412, v7413;
     if ((!(0.0f < v7376)) || (0u == v7363)) {
         v7410 = v7379;
@@ -3815,7 +2330,6 @@ Output main(Input input)
         v7513 = v7508;
     }
     float v7516 = saturate(v357);
-    uint v7519 = asuint(v7516);
     float v7521 = saturate(v7505);
     float v7523 = (v7481.y - v7521) * v7513;
     float v7526 = v7481.y * v7521;
@@ -3825,7 +2339,6 @@ Output main(Input input)
     float v7545 = mad((v7475.y - v7475.x), saturate(((v7481.y > v7521) ? v7530 : v7537)), v7475.x);
     float v7547 = v7545 * (-0.49411765f + ((asfloat(v5855) + 1.0f) * 0.5f));
     float2 v7554 = asfloat(t2_9.Load2((68u + ((viewShifts >> 10u) & 12u))));
-    float v7559 = mad((-input.t4.z), v2219, mad(input.t4.x, (-v2217), (-(input.t4.y * v2218))));
     float v7561 = float(((v7540 + 19u) & 63u));
     float v7566 = 0.00583715f * mad(5.588238f, v7561, input.position.y);
     float v7568 = frac(mad(0.06711056f, mad(5.588238f, v7561, input.position.x), v7566));
@@ -3834,1129 +2347,164 @@ Output main(Input input)
     float v7576 = (v7574 >= 1.0f) ? 0.99999994f : v7574;
     float v7580 = (input.t19.x == 0.0f) ? 0.0f : (input.t19.x * v7573);
     float v7584 = (input.t19.y == 0.0f) ? 0.0f : (input.t19.y * v7573);
-    uint v7585 = QuadReadAcrossX(v7519);
-    uint v7587 = QuadReadAcrossX(v4942);
-    uint v7588 = QuadReadAcrossX(v7371);
-    float v7590 = asfloat(v7585) + v7516;
-    uint v7592 = QuadReadAcrossX((0x7fffffffu & v4945));
-    float v7594 = asfloat(v7587) + v7345;
-    float v7597 = asfloat(v7588) + v7376;
-    uint v7599 = QuadReadAcrossY(asuint(v7590));
-    float v7603 = asfloat(v7592) + abs(asfloat(v4945));
-    uint v7605 = QuadReadAcrossY(asuint(v7594));
-    uint v7606 = QuadReadAcrossY(asuint(v7597));
-    float v7608 = v7590 + asfloat(v7599);
-    uint v7609 = QuadReadAcrossY(asuint(v7603));
-    float v7611 = v7594 + asfloat(v7605);
-    uint v7612 = QuadReadAcrossX(v4940);
-    uint v7613 = QuadReadAcrossX(v4939);
-    float v7615 = v7603 + asfloat(v7609);
-    float v7617 = v7597 + asfloat(v7606);
-    float v7619 = asfloat(v7612) + v7352;
-    uint v7621 = QuadReadAcrossX(v4958);
-    uint v7622 = v7621 + v4958;
-    uint v7623 = QuadReadAcrossX(v4941);
-    uint v7624 = QuadReadAcrossX(v4947);
-    float v7626 = asfloat(v7613) + v7331;
-    float v7629 = asfloat(v7623) + v7334;
-    uint v7631 = QuadReadAcrossY(asuint(v7619));
-    float v7633 = asfloat(v7624) + v7338;
-    uint v7635 = QuadReadAcrossY(asuint(v7626));
-    uint v7636 = QuadReadAcrossY(asuint(v7629));
-    uint v7639 = QuadReadAcrossY(asuint(v7633));
-    uint v7640 = QuadReadAcrossY(v7622);
-    float v7647 = v7633 + asfloat(v7639);
-    bool v7651 = v7622 != (0u - v7640);
-    bool v7652 = (0.0f < (asfloat(v7635) + v7626)) || (0.0f < (asfloat(v7631) + v7619));
-    bool v7653 = (0.0f < (asfloat(v7636) + v7629)) || v7652;
-    uint v7654 = 1u & v7410;
-    uint v7703, v7704;
-    if (1u == v7654) {
-        uint v7658 = QuadReadLaneAt(v7413, 0u);
-        uint v7659 = QuadReadLaneAt(v7413, 1u);
-        uint v7660 = QuadReadLaneAt(v7413, 2u);
-        uint v7661 = QuadReadLaneAt(v7411, 0u);
-        uint v7662 = QuadReadLaneAt(v7411, 1u);
-        uint v7663 = QuadReadLaneAt(v7411, 2u);
-        uint v7664 = QuadReadLaneAt(v7412, 0u);
-        uint v7665 = QuadReadLaneAt(v7412, 1u);
-        uint v7666 = QuadReadLaneAt(v7412, 2u);
-        float v7668 = asfloat(t1_128.Load((0x620u + v7415)));
-        float v7671 = asfloat(v7658);
-        float v7672 = asfloat(v7659) - v7671;
-        float v7674 = asfloat(v7660) - v7671;
-        float v7676 = asfloat(v7661);
-        float v7677 = asfloat(v7662) - v7676;
-        float v7679 = asfloat(v7663) - v7676;
-        float v7683 = asfloat(v7664);
-        float v7684 = asfloat(v7665) - v7683;
-        float v7686 = asfloat(v7666) - v7683;
-        float v7691 = mad(v7686, v7686, mad(v7679, v7679, (v7674 * v7674)));
-        float v7692 = v7691 + mad(v7684, v7684, mad(v7677, v7677, (v7672 * v7672)));
-        float v7699 = sqrt(min(0.18f, ((0.15915494f * v7692) * (v7668 + 1.0f)))) + asfloat(v7375);
-        uint v7701 = asuint(saturate(v7699));
-        v7703 = asuint(v7686);
-        v7704 = v7701;
-    } else {
-        v7703 = v7635;
-        v7704 = v7375;
+    // One word a pixel, one for the quad: what the sums over the quad were asked for is whether any of the four has it.
+    uint type = v7410;
+    uint word = type | ((0.0f < v7516) ? 0x80000000u : 0u) | ((0.0f < v7376) ? 0x40000000u : 0u) | ((0.0f < abs(asfloat(v4945))) ? 0x20000000u : 0u)
+        | ((0u != v4958) ? 0x10000000u : 0u) | ((0.0f < v7338) ? 0x8000000u : 0u);
+    word |= QuadReadAcrossX(word);
+    word |= QuadReadAcrossY(word);
+    bool anyClear = (word & 0x80000000u) != 0u;
+    bool anyCoat = (word & 0x40000000u) != 0u;
+    bool anyFlake = (word & 0x20000000u) != 0u;
+    bool anyProfile = (word & 0x10000000u) != 0u;
+    bool anyGlow = (word & 0x8000000u) != 0u;
+    bool anyLit = false;
+    bool anyGlowing = false;
+    // These two may have parts below nought, so they stay sums.
+    [branch] if ((word & 0x240u) != 0u) {
+        float4 sum = float4(v7331, v7352, v7334, v7345);
+        sum += QuadReadAcrossX(sum);
+        sum += QuadReadAcrossY(sum);
+        anyGlowing = any(0.0f < sum.xyz);
+        anyLit = 0.0f < sum.w;
     }
-    bool v7706 = 0u == (8u & v7410);
-    float v7761;
-    uint v7762;
-    if (v7706) {
-        float v7758;
-        if (0u == (128u & v7410)) {
-            uint v7713 = asuint(v7370);
-            uint v7714 = asuint(v7372);
-            uint v7715 = asuint(v7374);
-            uint v7716 = QuadReadLaneAt(v7715, 0u);
-            uint v7717 = QuadReadLaneAt(v7715, 1u);
-            uint v7718 = QuadReadLaneAt(v7715, 2u);
-            uint v7719 = QuadReadLaneAt(v7713, 0u);
-            uint v7720 = QuadReadLaneAt(v7713, 1u);
-            uint v7721 = QuadReadLaneAt(v7713, 2u);
-            uint v7722 = QuadReadLaneAt(v7714, 0u);
-            uint v7723 = QuadReadLaneAt(v7714, 1u);
-            uint v7724 = QuadReadLaneAt(v7714, 2u);
-            float v7726 = asfloat(t1_128.Load((0x620u + v7415)));
-            float v7729 = asfloat(v7716);
-            float v7730 = asfloat(v7717) - v7729;
-            float v7732 = asfloat(v7718) - v7729;
-            float v7734 = asfloat(v7719);
-            float v7735 = asfloat(v7720) - v7734;
-            float v7737 = asfloat(v7721) - v7734;
-            float v7741 = asfloat(v7722);
-            float v7742 = asfloat(v7723) - v7741;
-            float v7744 = asfloat(v7724) - v7741;
-            float v7748 = mad(v7744, v7744, mad(v7737, v7737, (v7732 * v7732)));
-            float v7749 = v7748 + mad(v7742, v7742, mad(v7735, v7735, (v7730 * v7730)));
-            v7758 = (saturate((sqrt(min(0.18f, ((0.15915494f * v7749) * (v7726 + 1.0f)))) + v7269)));
-        } else {
-            v7758 = v7269;
-        }
-        uint v7759 = asuint(v362);
-        v7761 = v7758;
-        v7762 = v7759;
-    } else {
-        v7761 = v7269;
-        v7762 = v7703;
+    // How far the normal turns within the quad widens the roughness of the layer on top: the sheen's if there is one.
+    // The translation asked the quad's lanes for this inside the branch of the pixels that need it, so where only some
+    // of the four do it read lanes that were not running. Here, for the coat below and for the glints above, all four are.
+    float curvature = asfloat(t1_128.Load((0x620u + v7415))) + 1.0f;
+    float3 normal = float3(v7370, v7374, v7372);
+    float3 turnX = ddx_coarse(normal);
+    float3 turnY = ddy_coarse(normal);
+    float turn = mad(turnY.z, turnY.z, mad(turnY.x, turnY.x, (turnY.y * turnY.y)));
+    turn += mad(turnX.z, turnX.z, mad(turnX.x, turnX.x, (turnX.y * turnX.y)));
+    float widened = sqrt(min(0.18f, ((0.15915494f * turn) * curvature)));
+    bool sheen = (type & 8u) != 0u;
+    float v7761 = sheen ? v7269 : saturate((widened + v7269));
+    float sheenRoughness = sheen ? saturate((widened + v362)) : v362;
+    float3 coat = asfloat(uint3(v7411, v7413, v7412));
+    float coatRoughness = asfloat(v7375);
+    [branch] if ((word & 1u) != 0u) {
+        float3 coatX = ddx_coarse(coat);
+        float3 coatY = ddy_coarse(coat);
+        float coatTurn = mad(coatY.z, coatY.z, mad(coatY.x, coatY.x, (coatY.y * coatY.y)));
+        coatTurn += mad(coatX.z, coatX.z, mad(coatX.x, coatX.x, (coatX.y * coatX.y)));
+        if ((type & 1u) != 0u)
+            coatRoughness = saturate((sqrt(min(0.18f, ((0.15915494f * coatTurn) * curvature))) + coatRoughness));
     }
-    uint v7811;
-    if (v7706) {
-        v7811 = v7762;
-    } else {
-        uint v7764 = asuint(v7370);
-        uint v7765 = asuint(v7372);
-        uint v7766 = asuint(v7374);
-        uint v7767 = QuadReadLaneAt(v7766, 0u);
-        uint v7768 = QuadReadLaneAt(v7766, 1u);
-        uint v7769 = QuadReadLaneAt(v7766, 2u);
-        uint v7770 = QuadReadLaneAt(v7764, 0u);
-        uint v7771 = QuadReadLaneAt(v7764, 1u);
-        uint v7772 = QuadReadLaneAt(v7764, 2u);
-        uint v7773 = QuadReadLaneAt(v7765, 0u);
-        uint v7774 = QuadReadLaneAt(v7765, 1u);
-        uint v7775 = QuadReadLaneAt(v7765, 2u);
-        float v7777 = asfloat(t1_128.Load((0x620u + v7415)));
-        float v7780 = asfloat(v7767);
-        float v7781 = asfloat(v7768) - v7780;
-        float v7783 = asfloat(v7769) - v7780;
-        float v7785 = asfloat(v7770);
-        float v7786 = asfloat(v7771) - v7785;
-        float v7788 = asfloat(v7772) - v7785;
-        float v7792 = asfloat(v7773);
-        float v7793 = asfloat(v7774) - v7792;
-        float v7795 = asfloat(v7775) - v7792;
-        float v7799 = mad(v7795, v7795, mad(v7788, v7788, (v7783 * v7783)));
-        float v7800 = v7799 + mad(v7793, v7793, mad(v7786, v7786, (v7781 * v7781)));
-        v7811 = asuint(saturate((sqrt(min(0.18f, ((0.15915494f * v7800) * (v7777 + 1.0f)))) + v362)));
-    }
-    bool v7812 = 0.0f < v7608;
-    bool v7813 = 0.0f < v7611;
-    bool v7814 = 0.0f < v7615;
-    bool v7815 = 0.0f < v7617;
-    float v7821 = 1.0f / ((abs(v7374) + abs(v7370)) + abs(v7372));
-    float v7824 = (v7370 == 0.0f) ? 0.0f : (v7370 * v7821);
-    float v7827 = (v7374 == 0.0f) ? 0.0f : (v7374 * v7821);
-    uint v7833 = asuint(saturate(((v7372 == 0.0f) ? 0.0f : (v7372 * (-v7821)))));
-    uint v7836 = v7833 ^ 0x80000000u;
-    float v7842 = mad(v7374, v7821, asfloat(((0.0f <= v7827) ? v7833 : v7836)));
-    uint v7845 = uint(mad(2047.5f, mad(v7370, v7821, asfloat(((0.0f <= v7824) ? v7833 : v7836))), 2047.5f));
-    float v7848 = float((v7845 & 255u));
-    uint v7850 = (uint(mad(2047.5f, v7842, 2047.5f)) << 12u) | v7845;
-    float v7852 = float(((v7850 >> 8u) & 255u));
-    float v7854 = float(((v7850 >> 16u) & 255u));
-    uint v7858 = (uint(v7852) << 8u) | uint(v7848);
-    float v7866 = mad(0.0004884005f, float((0xfffu & v7858)), -1.0f);
-    float v7867 = mad(0.0004884005f, float(((((uint(v7854) << 16u) | v7858) >> 12u) & 0xfffu)), -1.0f);
-    float v7873 = (1.0f - abs(v7866)) - abs(v7867);
-    uint v7876 = asuint(saturate((-v7873)));
-    uint v7877 = v7876 ^ 0x80000000u;
-    float v7882 = asfloat(((0.0f <= v7866) ? v7877 : v7876)) + v7866;
-    float v7884 = asfloat(((0.0f <= v7867) ? v7877 : v7876)) + v7867;
-    float v7889 = rsqrt(max(mad(v7873, v7873, mad(v7882, v7882, (v7884 * v7884))), 1.1754944e-38f));
-    float v7890 = v7882 * v7889;
-    float v7891 = v7884 * v7889;
-    float v7892 = v7889 * v7873;
-    bool v7898 = (1u == ((v7410 >> 9u) & 1u)) && v7813;
-    uint v7900 = v7898 ? v4942 : (v7812 ? v7519 : ((0u == v7410) ? 0x3f000000u : 0u));
-    uint v7903 = v7898 ? (((v7410 >> 11u) & 16u) | 9u) : (v7812 ? 5u : 0u);
-    uint v7904 = 5u & v7410;
-    bool v7905 = 5u == v7904;
-    bool v7907 = v7905 && (v7814 && v7815);
-    uint v8000, v8001, v8002, v8003, v8004, v8005, v8006, v8007, v8008, v8009;
-    uint v8010;
-    if (v7907) {
-        float v7915 = mad(v7576, 0.031746034f, -0.015873017f);
-        float v7916 = (0.0f <= v7892) ? 1.0f : -1.0f;
-        float v7918 = v7890 * v7916;
-        float v7919 = 1.0f / (v7916 + v7892);
-        float v7923 = (v7891 == 0.0f) ? 0.0f : (v7919 * v7891);
-        float v7924 = mad((v7918 * v7890), v7919, -1.0f);
-        float v7925 = v7923 * v7890;
-        float v7927 = mad(v7923, v7891, (-v7916));
-        float v7928 = v7925 * v7916;
-        float v7930 = asfloat(v7413);
-        float v7935 = asfloat(v7411);
-        float v7940 = asfloat(v7412);
-        float v7941 = mad(v7940, v7891, mad(v7935, v7925, (v7930 * v7927)));
-        float v7943 = mad(1.4142135f, mad(v7316, v7891, mad(v7318, v7925, (v7317 * v7927))), v7915);
-        float v7944 = mad(v7940, v7918, mad(v7935, v7924, (v7930 * v7928)));
-        float v7945 = mad(1.4142135f, mad(v7316, v7918, mad(v7318, v7924, (v7317 * v7928))), v7915);
-        float v7957 = mad(v7940, v7892, mad(v7935, v7890, (v7930 * v7891)));
-        uint v7958 = asuint(v7957);
-        float v7960 = 0.015873017f * float(asint(asuint(int((63.0f * min(max(v7943, -1.0f), 1.0f))))));
-        float v7963 = 0.015873017f * float(asint(asuint(int((63.0f * min(max(v7945, -1.0f), 1.0f))))));
-        float v7965 = abs(v7960);
-        float v7966 = abs(v7963);
-        bool v7967 = v7965 < v7966;
-        float v7970 = (v7941 + v7944) * 0.5f;
-        uint v7971 = asuint(v7970);
-        bool v7974 = 0.0f > (v7963 * v7960);
-        bool v7982 = 0u != v4949;
-        float v7983 = 1.0f / ((abs(v7944) + v7957) + abs(v7941));
-        uint v7984 = asuint(v7983);
-        uint v7985 = ((v7974 ? (!v7967) : v7967) ? 1u : 0u) | (v7974 ? 2u : 0u);
-        uint v7986 = v7982 ? 0x3f800000u : 0u;
-        float v7987 = float(v7985);
-        uint v7988 = asuint(v7987);
-        uint v7992 = asuint(mad(v7970, v7983, 0.5f));
-        uint v7996 = asuint(mad(0.2509804f, v7987, (0.24705882f * min(v7965, v7966))));
-        uint v7998 = asuint(mad(0.49803922f, v7376, (0.5019608f * (v7982 ? 1.0f : 0.0f))));
-        v8000 = (asuint(mad(((v7944 - v7941) * 0.5f), v7983, 0.5f)));
-        v8001 = v7992;
-        v8002 = v7988;
-        v8003 = v7984;
-        v8004 = v7985;
-        v8005 = v7971;
-        v8006 = v7998;
-        v8007 = v7986;
-        v8008 = v7958;
-        v8009 = 13u;
-        v8010 = v7996;
-    } else {
-        uint v7911 = v7653 ? 1u : 0u;
-        uint v7912 = asuint(v7892);
-        v8000 = asuint((1.0f - v115.w));
-        v8001 = v7904;
-        v8002 = v4939;
-        v8003 = v4940;
-        v8004 = v4941;
-        v8005 = v4942;
-        v8006 = v7900;
-        v8007 = v7912;
-        v8008 = v7811;
-        v8009 = v7911;
-        v8010 = v4953;
-    }
-    uint v9368, v9369, v9370, v9371, v9372, v9373;
-    if (v7907) {
-        v9368 = v8000;
-        v9369 = v8001;
-        v9370 = v8006;
-        v9371 = v8009;
-        v9372 = v7704;
-        v9373 = v8010;
-    } else {
-        uint v8012 = 0x8001u & v7410;
-        bool v8013 = 0x8001u == v8012;
-        bool v8015 = v7905 && v7814;
-        bool v8016 = v8015 || (!v7815);
-        bool v8017 = v8013 && v7651;
-        uint v8150, v8151, v8152, v8153, v8154, v8155, v8156, v8157, v8158, v8159;
-        if (v8017 ? v8016 : true) {
-            v8150 = v8000;
-            v8151 = v8012;
-            v8152 = v8002;
-            v8153 = v8003;
-            v8154 = v8004;
-            v8155 = v8005;
-            v8156 = v8006;
-            v8157 = v8008;
-            v8158 = v8009;
-            v8159 = v7704;
-        } else {
-            float v8020 = asfloat(v8007);
-            uint v8022 = 0x10000u & v7410;
-            bool v8023 = 0u != v4949;
-            float v8024 = (0.0f <= v8020) ? 1.0f : -1.0f;
-            float v8026 = v7890 * v8024;
-            float v8027 = 1.0f / (v8024 + v8020);
-            float v8033 = (v7891 == 0.0f) ? 0.0f : (v8027 * v7891);
-            uint v8034 = 248u & ((v4958 << 3u) + 248u);
-            float v8035 = mad((v8026 * v7890), v8027, -1.0f);
-            float v8036 = v8033 * v7890;
-            float v8037 = v8036 * v8024;
-            float v8039 = mad(v8033, v7891, (-v8024));
-            uint v8138, v8139, v8140, v8141, v8142, v8143, v8144, v8145, v8146, v8147;
-            if (0u != v8022) {
-                float v8086 = asfloat(v7413);
-                float v8089 = mad(v7576, 0.13333334f, -0.06666667f);
-                uint v8090 = asuint(v8089);
-                float v8091 = asfloat(v7411);
-                float v8097 = asfloat(v7412);
-                float v8099 = mad(v8097, v8026, mad(v8091, v8035, (v8086 * v8037)));
-                float v8107 = mad(v8097, v7891, mad(v8091, v8036, (v8086 * v8039)));
-                uint v8110 = uint((15.0f * saturate((v8089 + v7376))));
-                float v8115 = 1.0f / ((abs(v8099) + mad(v8097, v8020, mad(v8091, v7890, (v8086 * v7891)))) + abs(v8107));
-                float v8119 = (v8107 + v8099) * 0.5f;
-                uint v8120 = asuint(v8119);
-                float v8122 = (v8099 - v8107) * 0.5f;
-                uint v8123 = asuint(v8122);
-                float v8124 = float((v8034 | (v8023 ? 1u : 0u)));
-                float v8127 = float((((uint((15.0f * saturate((asfloat(v7704) + v8089)))) << 4u) | v8110) & 255u));
-                uint v8128 = asuint(v8127);
-                uint v8130 = asuint((0.003921569f * v8124));
-                uint v8132 = asuint(mad(v8122, v8115, 0.5f));
-                uint v8134 = asuint(mad(v8119, v8115, 0.5f));
-                uint v8136 = asuint((0.003921569f * v8127));
-                v8138 = asuint(v8124);
-                v8139 = v8134;
-                v8140 = v8130;
-                v8141 = v8123;
-                v8142 = v8120;
-                v8143 = v8128;
-                v8144 = v8136;
-                v8145 = v8090;
-                v8146 = 15u;
-                v8147 = v8132;
+    float3 bytes = octahedral(normal);
+    uint both = (uint(bytes.y) << 8u) | uint(bytes.x);
+    float2 folded = float2(mad(0.0004884005f, float((0xfffu & both)), -1.0f), mad(0.0004884005f, float(((((uint(bytes.z) << 16u) | both) >> 12u) & 0xfffu)), -1.0f));
+    float3 stored;
+    stored.z = (1.0f - abs(folded.x)) - abs(folded.y);
+    uint under = asuint(saturate((-stored.z)));
+    uint over = under ^ 0x80000000u;
+    stored.x = asfloat(((0.0f <= folded.x) ? over : under)) + folded.x;
+    stored.y = asfloat(((0.0f <= folded.y) ? over : under)) + folded.y;
+    stored *= rsqrt(max(mad(stored.z, stored.z, mad(stored.x, stored.x, (stored.y * stored.y))), 1.1754944e-38f));
+    float3 tangent = float3(v7318, v7317, v7316);
+    // The type word is 0x40 or 0x8200, or one of 2, 0x8000, 0x18000 and any of 4, 8 and 0x100 together,
+    // each with or without the coat's bit 0. No other can arise above. The title's own tests, for all bits
+    // in all orders, come down to this list for those words.
+    bool coated = (type & 1u) != 0u && anyCoat;
+    bool lit = (type & 0x200u) != 0u && anyLit;
+    float extra = lit ? asfloat(v4942) : (anyClear ? v7516 : 0.0f);
+    uint mode = lit ? 25u : (anyClear ? 5u : 0u);
+    float4 special = 0.0f;
+    if (type != 0u) {
+        float clearBit = 0.5019608f * ((0u != v4949) ? 1.0f : 0.0f);
+        uint profile = 248u & ((v4958 << 3u) + 248u);
+        Frame frame = frameOf(stored);
+        if ((type & 5u) == 5u && anyFlake && coated) {
+            float2 t = roundedTangent(frame, tangent, 63.0f, 0.015873017f, mad(v7576, 0.031746034f, -0.015873017f));
+            float2 s = abs(t);
+            bool crossed = 0.0f > (t.y * t.x);
+            float order = float((((crossed != (s.x < s.y)) ? 1u : 0u) | (crossed ? 2u : 0u)));
+            float2 coatAt = coatDirection(frame, coat);
+            special = float4(mad(0.2509804f, order, (0.24705882f * min(s.x, s.y))), coatRoughness, coatAt.y, coatAt.x);
+            extra = mad(0.49803922f, v7376, clearBit);
+            mode = 13u;
+        } else if ((type & 0x8001u) == 0x8001u && anyProfile && coated) {
+            if ((type & 0x10000u) != 0u) {
+                float2 coatAt = coatDirection(frame, coat);
+                special = float4(asfloat(v4953), (0.003921569f * float((profile | ((0u != v4949) ? 1u : 0u)))), coatAt.y, coatAt.x);
+                extra = twoNibbles(v7376, coatRoughness, v7576);
+                mode = 15u;
             } else {
-                float v8044 = mad(v7576, 0.007843138f, -0.003921569f);
-                float v8049 = mad(1.4142135f, mad(v7316, v7891, mad(v7318, v8036, (v7317 * v8039))), v8044);
-                float v8050 = mad(1.4142135f, mad(v7316, v8026, mad(v7318, v8035, (v7317 * v8037))), v8044);
-                float v8061 = 0.003921569f * float(asint(asuint(int((255.0f * min(max(v8049, -1.0f), 1.0f))))));
-                float v8062 = 0.003921569f * float(asint(asuint(int((255.0f * min(max(v8050, -1.0f), 1.0f))))));
-                float v8063 = abs(v8061);
-                float v8064 = abs(v8062);
-                uint v8069 = asuint(min(v8063, v8064));
-                uint v8071 = (0.0f > v8061) ? 2u : 0u;
-                uint v8073 = v8023 ? 0x3f800000u : 0u;
-                uint v8074 = (0.0f > v8062) ? 4u : 0u;
-                uint v8080 = asuint(mad(0.49803922f, v7376, (0.5019608f * (v8023 ? 1.0f : 0.0f))));
-                float v8081 = float((((((v8063 < v8064) ? 1u : 0u) | v8034) | v8071) | v8074));
-                uint v8084 = asuint((0.003921569f * v8081));
-                v8138 = asuint(v8081);
-                v8139 = v8069;
-                v8140 = v8084;
-                v8141 = v8073;
-                v8142 = v8071;
-                v8143 = v8074;
-                v8144 = v8080;
-                v8145 = v8022;
-                v8146 = 14u;
-                v8147 = v7704;
+                float2 t = anisotropy(frame, tangent, v7576, profile);
+                special = float4(asfloat(v4953), t.x, t.y, coatRoughness);
+                extra = mad(0.49803922f, v7376, clearBit);
+                mode = 14u;
             }
-            v8150 = v8138;
-            v8151 = v8139;
-            v8152 = v8140;
-            v8153 = v8141;
-            v8154 = v8142;
-            v8155 = v8143;
-            v8156 = v8144;
-            v8157 = v8145;
-            v8158 = v8146;
-            v8159 = v8147;
-        }
-        uint v9360, v9361, v9362, v9363, v9364, v9365;
-        if (v8013 && (v7651 && v7815)) {
-            v9360 = v8151;
-            v9361 = v8152;
-            v9362 = v8156;
-            v9363 = v8158;
-            v9364 = v8159;
-            v9365 = v8010;
-        } else {
-            bool v8163 = 0.0f < v7647;
-            uint v8164 = 3u & v7410;
-            bool v8165 = 3u == v8164;
-            bool v8167 = v8165 && v8163;
-            uint v8243, v8244, v8245, v8246, v8247, v8248, v8249, v8250, v8251, v8252;
-            uint v8253;
-            if (v8167 ? (v8017 || v8016) : true) {
-                v8243 = v8150;
-                v8244 = v8164;
-                v8245 = v8152;
-                v8246 = v8153;
-                v8247 = v8154;
-                v8248 = v8155;
-                v8249 = v8156;
-                v8250 = v8157;
-                v8251 = v8158;
-                v8252 = v8159;
-                v8253 = v8010;
+        } else if ((type & 3u) == 3u && anyGlow && coated) {
+            float2 coatAt = coatDirection(frame, coat);
+            special = float4((0.33333334f * v7338), mad(0.49803922f, saturate(((v4951 + -1.0f) * 0.5f)), clearBit), coatAt.y, coatAt.x);
+            extra = twoNibbles(v7376, coatRoughness, v7576);
+            mode = 16u;
+        } else if ((type & 12u) == 12u) {
+            float2 t = flakes(frame, tangent, v7576, v4945);
+            float noise = mad(v7576, 0.019354839f, -0.009677419f);
+            uint g = uint((31.0f * toDisplay(saturate((noise + asfloat(v5862))))));
+            uint r = uint((31.0f * toDisplay(saturate((noise + asfloat(v5863))))));
+            uint b = uint((31.0f * toDisplay(saturate((noise + asfloat(v5864))))));
+            uint both = (g << 5u) | r;
+            special = float4(t.y, t.x, (0.003921569f * float((both & 255u))), (0.003921569f * float(((((b << 10u) | both) >> 8u) & 255u))));
+            mode = 18u;
+        } else if (coated) {
+            float3 bytes = octahedral(coat);
+            special = float4(coatRoughness, (0.003921569f * bytes.x), (0.003921569f * bytes.y), (0.003921569f * bytes.z));
+            extra = mad(0.49803922f, v7376, clearBit);
+            mode = 1u;
+        } else if ((type & 8u) != 0u) {
+            special = float4(asfloat(v5863), asfloat(v5862), asfloat(v5864), sheenRoughness);
+            mode = 7u;
+        } else if ((type & 4u) != 0u && anyFlake) {
+            float2 t = flakes(frame, tangent, v7576, v4945);
+            special = float4(t.y, t.x, 0.0f, 0.0f);
+            mode = 2u;
+        } else if ((type & 2u) != 0u && anyGlow) {
+            special = float4(1.0f, (0.33333334f * v7338), saturate(((v4951 + -1.0f) * 0.5f)), 1.0f);
+            mode = 3u;
+        } else if ((type & 0x8000u) != 0u && anyProfile) {
+            if ((type & 0x10000u) == 0u) {
+                float2 t = anisotropy(frame, tangent, v7576, profile);
+                special = float4(asfloat(v4953), t.x, t.y, sheenRoughness);
+                mode = 11u;
             } else {
-                float v8170 = asfloat(v8007);
-                float v8172 = asfloat(v7413);
-                uint v8176 = asuint((0.33333334f * v7338));
-                float v8177 = asfloat(v7411);
-                float v8179 = (0.0f <= v8170) ? 1.0f : -1.0f;
-                float v8181 = v7890 * v8179;
-                float v8182 = asfloat(v7412);
-                float v8183 = mad(v8182, v8170, mad(v8177, v7890, (v8172 * v7891)));
-                uint v8184 = asuint(v8183);
-                float v8185 = 1.0f / (v8179 + v8170);
-                float v8188 = (v7891 == 0.0f) ? 0.0f : (v8185 * v7891);
-                float v8190 = v8188 * v7890;
-                float v8194 = mad(v7576, 0.13333334f, -0.06666667f);
-                float v8208 = mad(v8182, v8181, mad(v8177, mad((v8181 * v7890), v8185, -1.0f), (v8172 * (v8190 * v8179))));
-                uint v8209 = asuint(v8208);
-                float v8212 = mad(v8182, v7891, mad(v8177, v8190, (v8172 * mad(v8188, v7891, (-v8179)))));
-                uint v8215 = uint((15.0f * saturate((v8194 + v7376))));
-                float v8221 = 1.0f / ((abs(v8208) + v8183) + abs(v8212));
-                uint v8222 = asuint(v8221);
-                float v8224 = 0.5019608f * ((0u != v4949) ? 1.0f : 0.0f);
-                float v8226 = (v8212 + v8208) * 0.5f;
-                uint v8227 = asuint(v8226);
-                float v8229 = (v8208 - v8212) * 0.5f;
-                uint v8231 = ((uint((15.0f * saturate((asfloat(v8159) + v8194)))) << 4u) | v8215) & 255u;
-                uint v8234 = asuint((mad(0.49803922f, saturate(((v4951 + -1.0f) * 0.5f)), v8224)));
-                uint v8236 = asuint((0.003921569f * float(v8231)));
-                uint v8238 = asuint(mad(v8226, v8221, 0.5f));
-                uint v8240 = asuint(mad(v8229, v8221, 0.5f));
-                v8243 = asuint(v8229);
-                v8244 = v8238;
-                v8245 = v8234;
-                v8246 = v8222;
-                v8247 = v8227;
-                v8248 = v8209;
-                v8249 = v8236;
-                v8250 = v8184;
-                v8251 = 16u;
-                v8252 = v8240;
-                v8253 = v8176;
+                special = float4(asfloat(v4953), (0.003921569f * float(profile)), asfloat(v5864), sheenRoughness);
+                mode = 12u;
             }
-            if (v8165 && (v8163 && v7815)) {
-                v9360 = v8244;
-                v9361 = v8245;
-                v9362 = v8249;
-                v9363 = v8251;
-                v9364 = v8252;
-                v9365 = v8253;
-            } else {
-                uint v8257 = 12u & v7410;
-                bool v8258 = 12u == v8257;
-                uint v8383, v8384, v8385, v8386, v8387, v8388, v8389, v8390, v8391, v8392;
-                if (v8258) {
-                    float v8261 = asfloat(v8007);
-                    bool v8264 = (v8167 || v8017) && v7815;
-                    bool v8265 = true != v8264;
-                    float v8267 = ((0.0f <= v8261) && v8265) ? 1.0f : -1.0f;
-                    float v8269 = v7890 * v8267;
-                    float v8270 = 1.0f / (v8267 + v8261);
-                    float v8274 = (v7891 == 0.0f) ? 0.0f : (v8270 * v7891);
-                    float v8276 = mad(v7576, 0.015748031f, -0.007874016f);
-                    float v8277 = v8274 * v7890;
-                    float v8283 = mad(v7318, v8277, (v7317 * mad(v8274, v7891, (-v8267))));
-                    float v8286 = mad(v7316, v8269, mad(v7318, mad((v8269 * v7890), v8270, -1.0f), (v7317 * (v8277 * v8267))));
-                    float v8290 = min(max(mad(1.4142135f, mad(v7316, v7891, v8283), v8276), -1.0f), 1.0f);
-                    float v8293 = mad(v7576, 0.019354839f, -0.009677419f);
-                    uint v8294 = asuint(v8293);
-                    float v8296 = 127.0f * min(max(mad(1.4142135f, v8286, v8276), -1.0f), 1.0f);
-                    float v8299 = saturate((v8293 + asfloat(v5862)));
-                    float v8304 = 0.007874016f * float(asint(asuint(int((127.0f * v8290)))));
-                    uint v8305 = asuint(v8304);
-                    float v8306 = 0.007874016f * float(asint(asuint(int(v8296))));
-                    uint v8307 = asuint(v8306);
-                    float v8310 = saturate((v8293 + asfloat(v5863)));
-                    float v8312 = abs(v8304);
-                    float v8313 = abs(v8306);
-                    bool v8314 = v8312 < v8313;
-                    uint v8316 = asuint(min(v8312, v8313));
-                    bool v8317 = 0.0f > (v8306 * v8304);
-                    uint v8320 = (v8317 && v8265) ? (v4945 ^ 0x80000000u) : v4945;
-                    bool v8324 = v8317 ? (!(v8314 || v8264)) : (v8314 && v8265);
-                    uint v8325 = v8324 ? 0x3f800000u : 0u;
-                    float v8330 = saturate((v8293 + asfloat(v5864)));
-                    float v8332 = mad(0.5019608f, (v8324 ? 1.0f : 0.0f), mad(0.24901961f, asfloat(v8320), 0.24901961f));
-                    uint v8333 = asuint(v8332);
-                    bool v8334 = 0.0031308f < v8310;
-                    float v8339 = mad(exp2((0.41666666f * log2(v8310))), 1.055f, -0.055f);
-                    float v8343 = (v8334 || v8264) ? ((v8334 && v8265) ? v8339 : v8310) : (12.92f * v8310);
-                    bool v8344 = 0.0031308f < v8299;
-                    float v8349 = mad(exp2((0.41666666f * log2(v8299))), 1.055f, -0.055f);
-                    bool v8354 = 0.0031308f < v8330;
-                    float v8359 = mad(exp2((0.41666666f * log2(v8330))), 1.055f, -0.055f);
-                    float v8363 = (v8354 || v8264) ? ((v8354 && v8265) ? v8359 : v8330) : (12.92f * v8330);
-                    uint v8368 = uint((31.0f * ((v8344 || v8264) ? ((v8344 && v8265) ? v8349 : v8299) : (12.92f * v8299))));
-                    uint v8371 = (v8368 << 5u) | uint((31.0f * v8343));
-                    uint v8379 = asuint((0.003921569f * float((v8371 & 255u))));
-                    v8383 = asuint((0.003921569f * float(((((uint((31.0f * v8363)) << 10u) | v8371) >> 8u) & 255u))));
-                    v8384 = v8379;
-                    v8385 = v8368;
-                    v8386 = v8305;
-                    v8387 = v8307;
-                    v8388 = v8294;
-                    v8389 = v8325;
-                    v8390 = 18u;
-                    v8391 = v8333;
-                    v8392 = v8316;
-                } else {
-                    v8383 = v8243;
-                    v8384 = v8257;
-                    v8385 = v8245;
-                    v8386 = v8246;
-                    v8387 = v8247;
-                    v8388 = v8248;
-                    v8389 = v8007;
-                    v8390 = v8251;
-                    v8391 = v8252;
-                    v8392 = v8253;
-                }
-                uint v9351, v9352, v9353, v9354, v9355, v9356;
-                if (v8258) {
-                    v9351 = v8383;
-                    v9352 = v8384;
-                    v9353 = v8249;
-                    v9354 = v8390;
-                    v9355 = v8391;
-                    v9356 = v8392;
-                } else {
-                    uint v8394 = 10u & v7410;
-                    bool v8395 = 10u == v8394;
-                    bool v8396 = v8017 && v7815;
-                    bool v8397 = v8167 ? v7815 : v8396;
-                    bool v8399 = v8395 && (true != v8397);
-                    float v8400 = 0.33333334f * v7338;
-                    uint v8403 = asuint((v8399 ? v8400 : asfloat(v8391)));
-                    float v8406 = saturate(((v4951 + -1.0f) * 0.5f));
-                    uint v8409 = asuint((v8399 ? v8406 : asfloat(v8394)));
-                    uint v8410 = v8399 ? 0x3f800000u : v8392;
-                    uint v8411 = v8399 ? 20u : v8390;
-                    if (v8395) {
-                        v9351 = v8383;
-                        v9352 = v8409;
-                        v9353 = v8249;
-                        v9354 = v8411;
-                        v9355 = v8403;
-                        v9356 = v8410;
-                    } else {
-                        uint v8415 = 0x240u & v7410;
-                        bool v8416 = 0u != v8411;
-                        bool v8417 = 0x240u == v8415;
-                        bool v8419 = v8417 && (v7813 && v8416);
-                        uint v8488, v8489, v8490, v8491, v8492, v8493, v8494;
-                        if (v8419) {
-                            float v8424 = asfloat(t1_129.Load((4u + (viewShifts & 12u))));
-                            float v8427 = v8424 * asfloat(v8385);
-                            float v8429 = v8424 * asfloat(v8386);
-                            float v8431 = v8424 * asfloat(v8387);
-                            float v8438 = max(min(v8427, 0.0f), min(max(min(6.5e+04f, v8427), 0.0f), 65408.0f));
-                            float v8442 = max(min(v8429, 0.0f), min(max(min(6.5e+04f, v8429), 0.0f), 65408.0f));
-                            float v8446 = max(min(v8431, 0.0f), min(max(min(6.5e+04f, v8431), 0.0f), 65408.0f));
-                            uint v8452 = 0x7f800000u & (0x7804000u + asuint(max(max(max(1.5258789e-05f, v8442), v8438), v8446)));
-                            float v8453 = asfloat(v8452);
-                            uint v8465 = (asuint((v8453 + v8446)) << 18u) | ((v8452 << 4u) + 0x10000000u);
-                            uint v8467 = (v8465 | (asuint((v8453 + v8438)) << 9u)) & 0xfffbfc00u;
-                            uint v8468 = v8467 | (0x1feu & asuint((v8453 + v8442)));
-                            float v8472 = float(((v8468 >> 8u) & 255u));
-                            uint v8473 = asuint(v8472);
-                            float v8475 = float(((v8468 >> 16u) & 255u));
-                            uint v8476 = asuint(v8475);
-                            uint v8480 = asuint((0.003921569f * float((v8468 & 255u))));
-                            uint v8482 = asuint((0.003921569f * v8472));
-                            uint v8484 = asuint((0.003921569f * v8475));
-                            v8488 = asuint((0.003921569f * float((v8468 >> 24u))));
-                            v8489 = v8484;
-                            v8490 = v8473;
-                            v8491 = v8476;
-                            v8492 = 23u;
-                            v8493 = v8482;
-                            v8494 = v8480;
-                        } else {
-                            v8488 = v8415;
-                            v8489 = v8409;
-                            v8490 = v8385;
-                            v8491 = v8386;
-                            v8492 = v8411;
-                            v8493 = v8403;
-                            v8494 = v8410;
-                        }
-                        uint v9342, v9343, v9344, v9345, v9346, v9347;
-                        if (v8419) {
-                            v9342 = v8488;
-                            v9343 = v8489;
-                            v9344 = v8388;
-                            v9345 = v8492;
-                            v9346 = v8493;
-                            v9347 = v8494;
-                        } else {
-                            uint v8496 = 0x8040u & v7410;
-                            bool v8497 = 0x8040u == v8496;
-                            bool v8498 = !v7651;
-                            bool v8499 = v7651 ? v7815 : true;
-                            bool v8500 = v8167 || v8013;
-                            uint v8646, v8647, v8648, v8649, v8650, v8651, v8652, v8653, v8654, v8655;
-                            uint v8656, v8657, v8658, v8659;
-                            if (v8497 ? (v8500 ? v8499 : v8498) : true) {
-                                uint v8643 = asuint(v7890);
-                                uint v8644 = asuint(v7891);
-                                v8646 = v8496;
-                                v8647 = v8489;
-                                v8648 = v8490;
-                                v8649 = v8491;
-                                v8650 = v8387;
-                                v8651 = v8388;
-                                v8652 = v8249;
-                                v8653 = v8389;
-                                v8654 = v8643;
-                                v8655 = v8644;
-                                v8656 = v8250;
-                                v8657 = v8492;
-                                v8658 = v8493;
-                                v8659 = v8494;
-                            } else {
-                                float v8504 = asfloat(v8389);
-                                float v8508 = asfloat(t1_129.Load((4u + (viewShifts & 12u))));
-                                bool v8513 = v7651 && (true != (v8500 && v7815));
-                                float v8516 = mad(v7576, 0.06451613f, -0.032258064f);
-                                float v8517 = ((0.0f <= v8504) && v8513) ? 1.0f : -1.0f;
-                                float v8519 = v7890 * v8517;
-                                float v8521 = 1.0f / (v8517 + v8504);
-                                uint v8523 = uint(float((7u & (0xffffffffu + v4958))));
-                                float v8525 = v8508 * asfloat(v8491);
-                                float v8527 = v8508 * asfloat(v8490);
-                                float v8529 = v8508 * asfloat(v8387);
-                                float v8532 = (v7891 == 0.0f) ? 0.0f : (v8521 * v7891);
-                                float v8537 = v8532 * v7890;
-                                float v8543 = max(min(v8525, 0.0f), min(max(min(6.5e+04f, v8525), 0.0f), 65408.0f));
-                                float v8547 = max(min(v8527, 0.0f), min(max(min(6.5e+04f, v8527), 0.0f), 65408.0f));
-                                float v8551 = max(min(v8529, 0.0f), min(max(min(6.5e+04f, v8529), 0.0f), 65408.0f));
-                                float v8561 = mad(v7316, v7891, mad(v7318, v8537, (v7317 * mad(v8532, v7891, (-v8517)))));
-                                uint v8562 = asuint(v8561);
-                                float v8564 = mad(v7316, v8519, mad(v7318, mad((v8519 * v7890), v8521, -1.0f), (v7317 * (v8537 * v8517))));
-                                uint v8567 = 1u & v8523;
-                                uint v8569 = 0x7f800000u & (0x7804000u + asuint(max(max(max(1.5258789e-05f, v8543), v8547), v8551)));
-                                uint v8573 = 0x200u & (v8523 << 8u);
-                                float v8576 = asfloat(v8569);
-                                float v8581 = 31.0f * min(max(mad(1.4142135f, v8561, v8516), -1.0f), 1.0f);
-                                uint v8583 = (v8569 << 4u) + 0x10000000u;
-                                float v8584 = 31.0f * min(max(mad(1.4142135f, v8564, v8516), -1.0f), 1.0f);
-                                uint v8595 = ((asuint((v8576 + v8551)) << 18u) | v8583) | (asuint((v8576 + v8547)) << 9u);
-                                float v8599 = 0.032258064f * float(asint(asuint(int(v8581))));
-                                float v8601 = 0.032258064f * float(asint(asuint(int(v8584))));
-                                uint v8603 = ((v8573 | v8567) | (0x40000u & (v8523 << 16u))) | (0x1feu & asuint((v8576 + v8543)));
-                                uint v8604 = v8603 | (0xfffbfc00u & v8595);
-                                float v8607 = abs(v8599);
-                                float v8608 = abs(v8601);
-                                float v8612 = float((v8604 & 255u));
-                                uint v8613 = asuint(v8612);
-                                float v8618 = float(((v8604 >> 16u) & 255u));
-                                uint v8619 = asuint(v8618);
-                                uint v8621 = asuint((0.003921569f * v8612));
-                                uint v8624 = (((0.0f > v8599) && v8513) ? 2u : 0u) | (((v8607 < v8608) && v8513) ? 1u : 0u);
-                                float v8627 = float(((v8604 >> 8u) & 255u));
-                                uint v8628 = asuint(v8627);
-                                float v8632 = float((v8624 | (((0.0f > v8601) && v8513) ? 4u : 0u)));
-                                uint v8633 = asuint(v8632);
-                                uint v8635 = asuint((0.003921569f * v8627));
-                                uint v8637 = asuint((0.003921569f * v8618));
-                                uint v8641 = asuint(mad(0.1254902f, v8632, (0.12156863f * min(v8607, v8608))));
-                                v8646 = asuint((0.003921569f * float((v8604 >> 24u))));
-                                v8647 = v8637;
-                                v8648 = v8628;
-                                v8649 = v8633;
-                                v8650 = v8619;
-                                v8651 = v8641;
-                                v8652 = v8613;
-                                v8653 = v8567;
-                                v8654 = v8573;
-                                v8655 = v8583;
-                                v8656 = v8562;
-                                v8657 = 24u;
-                                v8658 = v8635;
-                                v8659 = v8621;
-                            }
-                            bool v8660 = v7651 || v7815;
-                            bool v8661 = v8167 ? v8660 : v7651;
-                            if (v8497 && v8661) {
-                                v9342 = v8646;
-                                v9343 = v8647;
-                                v9344 = v8651;
-                                v9345 = v8657;
-                                v9346 = v8658;
-                                v9347 = v8659;
-                            } else {
-                                bool v8664 = 0u != v7654;
-                                uint v8729, v8730, v8731, v8732, v8733, v8734, v8735, v8736;
-                                if (v8664 ? (v8167 || (((v8497 || v8013) && v7651) || v8016)) : true) {
-                                    v8729 = 0u;
-                                    v8730 = 0u;
-                                    v8731 = v8648;
-                                    v8732 = v8649;
-                                    v8733 = v8650;
-                                    v8734 = 0u;
-                                    v8735 = v8652;
-                                    v8736 = 8u;
-                                } else {
-                                    float v8671 = asfloat(v7413);
-                                    float v8673 = asfloat(v7411);
-                                    float v8676 = asfloat(v7412);
-                                    float v8679 = 1.0f / ((abs(v8671) + abs(v8673)) + abs(v8676));
-                                    uint v8680 = asuint(v8679);
-                                    float v8683 = (v8673 == 0.0f) ? 0.0f : (v8673 * v8679);
-                                    uint v8689 = asuint(saturate(((v8676 == 0.0f) ? 0.0f : (v8676 * (-v8679)))));
-                                    float v8692 = (v8671 == 0.0f) ? 0.0f : (v8671 * v8679);
-                                    uint v8694 = v8689 ^ 0x80000000u;
-                                    float v8702 = mad(v8671, v8679, asfloat(((0.0f <= v8692) ? v8689 : v8694)));
-                                    uint v8703 = uint(mad(2047.5f, mad(v8673, v8679, asfloat(((0.0f <= v8683) ? v8689 : v8694))), 2047.5f));
-                                    uint v8708 = (uint(mad(2047.5f, v8702, 2047.5f)) << 12u) | v8703;
-                                    float v8714 = float(((v8708 >> 8u) & 255u));
-                                    uint v8715 = asuint(v8714);
-                                    float v8717 = float(((v8708 >> 16u) & 255u));
-                                    uint v8718 = asuint(v8717);
-                                    uint v8720 = asuint((0.003921569f * float((v8703 & 255u))));
-                                    uint v8722 = asuint(mad(0.49803922f, v7376, (0.5019608f * ((0u != v4949) ? 1.0f : 0.0f))));
-                                    uint v8724 = asuint((0.003921569f * v8714));
-                                    v8729 = asuint((0.003921569f * v8717));
-                                    v8730 = v8724;
-                                    v8731 = v8715;
-                                    v8732 = v8718;
-                                    v8733 = v8680;
-                                    v8734 = v8720;
-                                    v8735 = v8722;
-                                    v8736 = 1u;
-                                }
-                                bool v8737 = v8497 ? v8660 : v7815;
-                                uint v9334, v9335, v9336, v9337, v9338;
-                                if (v8664 && v8737) {
-                                    v9334 = v8729;
-                                    v9335 = v8730;
-                                    v9336 = v8734;
-                                    v9337 = v8736;
-                                    v9338 = v8658;
-                                } else {
-                                    bool v8740 = !v7706;
-                                    bool v8741 = v7815 || v8740;
-                                    bool v8742 = v8015 ? v8741 : v8740;
-                                    bool v8743 = v8167 || v8017;
-                                    bool v8747 = v8497 ? (v7651 || (v8167 ? v8741 : v8742)) : (v8743 ? v8741 : v8742);
-                                    bool v8748 = v8497 && v7651;
-                                    uint v9327, v9328, v9329, v9330, v9331;
-                                    if (v8664 ? (v8748 || v8741) : v8747) {
-                                        v9327 = v8656;
-                                        v9328 = 7u;
-                                        v9329 = v5862;
-                                        v9330 = v5863;
-                                        v9331 = v5864;
-                                    } else {
-                                        bool v8753 = 1u == ((v7410 >> 2u) & 1u);
-                                        bool v8755 = v7814 ? v7815 : true;
-                                        bool v8756 = v7905 ? v8755 : (!v7814);
-                                        bool v8760 = v8497 ? (v7651 || (v8167 ? v8755 : v8756)) : (v8743 ? v8755 : v8756);
-                                        uint v8837, v8838, v8839, v8840, v8841, v8842, v8843, v8844;
-                                        if (v8753 ? (v8664 ? (v8748 || v8755) : v8760) : true) {
-                                            v8837 = v8731;
-                                            v8838 = v8732;
-                                            v8839 = v8733;
-                                            v8840 = v8656;
-                                            v8841 = 7u;
-                                            v8842 = v5862;
-                                            v8843 = v5863;
-                                            v8844 = v5864;
-                                        } else {
-                                            float v8765 = asfloat(v8653);
-                                            bool v8767 = v7815 ? false : v7706;
-                                            bool v8768 = v7814 && v8767;
-                                            bool v8770 = v7814 && (v7905 ? v8767 : v7706);
-                                            bool v8774 = v8497 ? (v7651 ? false : (v8167 ? v8768 : v8770)) : (v8743 ? v8768 : v8770);
-                                            bool v8776 = v8664 ? (v8748 ? false : v8768) : v8774;
-                                            float v8778 = ((0.0f <= v8765) && v8776) ? 1.0f : -1.0f;
-                                            float v8780 = asfloat(v8654);
-                                            float v8781 = v8780 * v8778;
-                                            float v8782 = 1.0f / (v8778 + v8765);
-                                            float v8784 = asfloat(v8655);
-                                            float v8787 = (v8784 == 0.0f) ? 0.0f : (v8782 * v8784);
-                                            float v8789 = v8787 * v8780;
-                                            float v8794 = mad(v7318, v8789, (v7317 * mad(v8787, v8784, (-v8778))));
-                                            float v8798 = mad(v7576, 0.015748031f, -0.007874016f);
-                                            float v8799 = mad(v7316, v8781, mad(v7318, mad((v8781 * v8780), v8782, -1.0f), (v7317 * (v8789 * v8778))));
-                                            uint v8800 = asuint(v8799);
-                                            float v8802 = mad(1.4142135f, mad(v7316, v8784, v8794), v8798);
-                                            uint v8803 = asuint(v8802);
-                                            float v8808 = 127.0f * min(max(mad(1.4142135f, v8799, v8798), -1.0f), 1.0f);
-                                            float v8814 = 0.007874016f * float(asint(asuint(int(v8808))));
-                                            float v8815 = 0.007874016f * float(asint(asuint(int((127.0f * min(max(v8802, -1.0f), 1.0f))))));
-                                            float v8816 = v8814 * v8815;
-                                            float v8818 = abs(v8815);
-                                            float v8819 = abs(v8814);
-                                            bool v8820 = v8818 < v8819;
-                                            uint v8822 = asuint(min(v8818, v8819));
-                                            bool v8823 = 0.0f > v8816;
-                                            uint v8826 = (v8823 && v8776) ? (v4945 ^ 0x80000000u) : v4945;
-                                            bool v8831 = v8823 ? (v8820 ? false : v8776) : (v8820 && v8776);
-                                            float v8833 = mad(0.5019608f, (v8831 ? 1.0f : 0.0f), mad(0.24901961f, asfloat(v8826), 0.24901961f));
-                                            uint v8834 = asuint(v8833);
-                                            v8837 = asuint(v8816);
-                                            v8838 = v8800;
-                                            v8839 = v8803;
-                                            v8840 = 0u;
-                                            v8841 = 2u;
-                                            v8842 = v8834;
-                                            v8843 = v8822;
-                                            v8844 = 0u;
-                                        }
-                                        bool v8845 = v7814 || v7815;
-                                        bool v8846 = v8017 ? v8845 : v7814;
-                                        bool v8847 = v8167 ? v8845 : v8846;
-                                        bool v8848 = v7651 || v7814;
-                                        bool v8849 = v7651 || v8845;
-                                        bool v8850 = v8167 ? v8849 : v8848;
-                                        bool v8852 = v8497 ? v8849 : v8845;
-                                        bool v8853 = v8664 ? v8852 : (v8497 ? v8850 : v8847);
-                                        if (v8753 && v8853) {
-                                            v9327 = v8840;
-                                            v9328 = v8841;
-                                            v9329 = v8842;
-                                            v9330 = v8843;
-                                            v9331 = v8844;
-                                        } else {
-                                            bool v8857 = 1u == ((v7410 >> 1u) & 1u);
-                                            bool v8860 = v8497 ? (v8165 ? v8660 : v7651) : (v8165 ? v7815 : v8396);
-                                            bool v8864 = v8497 ? (v8165 ? v8849 : v8848) : (v8165 ? v8845 : v8846);
-                                            bool v8869 = v8857 && (v8163 && (true != (v8753 ? (v8664 ? v8852 : v8864) : (v8664 ? v8737 : v8860))));
-                                            uint v8870 = v8869 ? 0x3f800000u : v8840;
-                                            float v8872 = v8869 ? v8400 : asfloat(v8842);
-                                            uint v8873 = asuint(v8872);
-                                            uint v8876 = asuint((v8869 ? v8406 : asfloat(v8844)));
-                                            uint v8877 = v8869 ? 3u : v8841;
-                                            uint v8878 = v8869 ? 0x3f800000u : v8843;
-                                            bool v8879 = v8163 || v7651;
-                                            bool v8881 = v8163 || v7815;
-                                            bool v8882 = v8163 || v8660;
-                                            bool v8885 = v8163 || v8846;
-                                            bool v8886 = v8163 || v8848;
-                                            bool v8888 = v8163 || v8845;
-                                            bool v8889 = v8163 || v8849;
-                                            bool v8891 = v8664 ? (v8497 ? v8889 : v8888) : (v8497 ? v8886 : v8885);
-                                            bool v8892 = v8753 ? v8891 : (v8664 ? (v8497 ? v8882 : v8881) : (v8497 ? v8879 : v8163));
-                                            if (v8857 && v8892) {
-                                                v9327 = v8870;
-                                                v9328 = v8877;
-                                                v9329 = v8873;
-                                                v9330 = v8878;
-                                                v9331 = v8876;
-                                            } else {
-                                                bool v8896 = 1u == ((v7410 >> 15u) & 1u);
-                                                bool v8897 = v8013 ? v8499 : v8498;
-                                                bool v8898 = v8664 || v8167;
-                                                bool v8900 = v7651 ? v8845 : true;
-                                                bool v8901 = v8013 ? v8845 : v7814;
-                                                bool v8902 = v7651 ? v8901 : true;
-                                                bool v8904 = v8753 ? (v8898 ? v8900 : v8902) : (v8898 ? v8499 : v8897);
-                                                bool v8907 = v8753 ? (v8664 ? v8900 : v8902) : (v8664 ? v8499 : v8897);
-                                                uint v9024, v9025, v9026, v9027, v9028, v9029;
-                                                if (v8896 ? (v8497 || (v8857 ? (v8163 || v8907) : v8904)) : true) {
-                                                    v9024 = v8837;
-                                                    v9025 = v8838;
-                                                    v9026 = v8839;
-                                                    v9027 = v8877;
-                                                    v9028 = v8873;
-                                                    v9029 = v8876;
-                                                } else {
-                                                    uint v8916 = 248u & ((v4958 << 3u) + 248u);
-                                                    bool v8917 = 0u == (0x10000u & v7410);
-                                                    bool v8918 = v8013 && v7815;
-                                                    bool v8924 = v8753 ? (v8664 ? v8845 : v8901) : (v8664 ? v7815 : v8918);
-                                                    bool v8926 = v8857 ? (v8163 || v8924) : (v8753 ? (v8898 ? v8845 : v8901) : (v8898 ? v7815 : v8918));
-                                                    float v9013;
-                                                    uint v9008, v9009, v9010, v9011, v9012, v9014;
-                                                    if (v8917 ? v8926 : true) {
-                                                        v9008 = v8916;
-                                                        v9009 = v8837;
-                                                        v9010 = v8838;
-                                                        v9011 = v8839;
-                                                        v9012 = v8877;
-                                                        v9013 = v8872;
-                                                        v9014 = v8876;
-                                                    } else {
-                                                        float v8929 = asfloat(v8653);
-                                                        bool v8931 = v7815 ? false : v7706;
-                                                        bool v8932 = v7651 && v8931;
-                                                        bool v8935 = v7651 && ((v8013 || v8015) ? v8931 : v7706);
-                                                        bool v8938 = v7651 && (v7814 ? false : v8931);
-                                                        bool v8941 = v7651 && (v7814 ? false : (v8013 ? v8931 : v7706));
-                                                        bool v8946 = v8753 ? (v8664 ? v8938 : v8941) : (v8664 ? v8932 : v8935);
-                                                        bool v8948 = v8857 ? (v8163 ? false : v8946) : (v8753 ? (v8898 ? v8938 : v8941) : (v8898 ? v8932 : v8935));
-                                                        float v8950 = ((0.0f <= v8929) && v8948) ? 1.0f : -1.0f;
-                                                        float v8952 = asfloat(v8654);
-                                                        float v8953 = v8952 * v8950;
-                                                        float v8954 = 1.0f / (v8950 + v8929);
-                                                        float v8956 = asfloat(v8655);
-                                                        float v8959 = (v8956 == 0.0f) ? 0.0f : (v8954 * v8956);
-                                                        float v8961 = mad(v7576, 0.007843138f, -0.003921569f);
-                                                        float v8962 = v8959 * v8952;
-                                                        float v8968 = mad(v7318, v8962, (v7317 * mad(v8959, v8956, (-v8950))));
-                                                        float v8971 = mad(v7316, v8953, mad(v7318, mad((v8953 * v8952), v8954, -1.0f), (v7317 * (v8962 * v8950))));
-                                                        float v8975 = min(max(mad(1.4142135f, mad(v7316, v8956, v8968), v8961), -1.0f), 1.0f);
-                                                        float v8979 = 255.0f * min(max(mad(1.4142135f, v8971, v8961), -1.0f), 1.0f);
-                                                        float v8984 = 0.003921569f * float(asint(asuint(int((255.0f * v8975)))));
-                                                        float v8985 = 0.003921569f * float(asint(asuint(int(v8979))));
-                                                        uint v8986 = asuint(v8985);
-                                                        float v8987 = abs(v8984);
-                                                        float v8988 = abs(v8985);
-                                                        uint v8991 = asuint(min(v8987, v8988));
-                                                        uint v8993 = ((v8987 < v8988) && v8948) ? 1u : 0u;
-                                                        uint v8997 = ((0.0f > v8984) && v8948) ? 2u : 0u;
-                                                        float v9003 = float((((v8993 | v8916) | v8997) | (((0.0f > v8985) && v8948) ? 4u : 0u)));
-                                                        float v9005 = 0.003921569f * v9003;
-                                                        v9008 = asuint(v9003);
-                                                        v9009 = v8986;
-                                                        v9010 = v8993;
-                                                        v9011 = v8997;
-                                                        v9012 = 11u;
-                                                        v9013 = v9005;
-                                                        v9014 = v8991;
-                                                    }
-                                                    bool v9015 = v8917 || v8926;
-                                                    uint v9018 = v9015 ? v9012 : 12u;
-                                                    uint v9021 = asuint((v9015 ? v9013 : (0.003921569f * float((v9008 & 255u)))));
-                                                    v9024 = v9009;
-                                                    v9025 = v9010;
-                                                    v9026 = v9011;
-                                                    v9027 = v9018;
-                                                    v9028 = v9021;
-                                                    v9029 = v9014;
-                                                }
-                                                bool v9035 = v8753 ? (v8664 ? v8889 : v8886) : (v8664 ? v8882 : v8879);
-                                                bool v9036 = v8857 ? v9035 : (v8753 ? (v8664 ? v8849 : v8850) : (v8664 ? v8660 : v8661));
-                                                uint v9318, v9319, v9320, v9321, v9322;
-                                                if (v8896 && v9036) {
-                                                    v9318 = v8870;
-                                                    v9319 = v9027;
-                                                    v9320 = v9028;
-                                                    v9321 = v9029;
-                                                    v9322 = v8659;
-                                                } else {
-                                                    bool v9040 = 1u == ((v7410 >> 6u) & 1u);
-                                                    bool v9042 = v8417 && v7813;
-                                                    bool v9044 = v8497 ? (v8416 ? v8661 : true) : (!v8416);
-                                                    bool v9048 = v8753 ? (v8416 ? v8853 : true) : (v8664 ? (v8416 ? v8737 : true) : v9044);
-                                                    bool v9052 = v8896 ? (v8416 ? v9036 : true) : (v8857 ? (v8416 ? v8892 : true) : v9048);
-                                                    uint v9121, v9122, v9123, v9124, v9125;
-                                                    if (v9040 ? (v9042 || v9052) : true) {
-                                                        v9121 = v8870;
-                                                        v9122 = v9027;
-                                                        v9123 = v9028;
-                                                        v9124 = v9029;
-                                                        v9125 = v8659;
-                                                    } else {
-                                                        float v9058 = asfloat(t1_129.Load((4u + (viewShifts & 12u))));
-                                                        float v9061 = v9058 * asfloat(v9024);
-                                                        float v9063 = v9058 * asfloat(v9025);
-                                                        float v9065 = v9058 * asfloat(v9026);
-                                                        float v9072 = max(min(v9061, 0.0f), min(max(min(6.5e+04f, v9061), 0.0f), 65408.0f));
-                                                        float v9076 = max(min(v9063, 0.0f), min(max(min(6.5e+04f, v9063), 0.0f), 65408.0f));
-                                                        float v9080 = max(min(v9065, 0.0f), min(max(min(6.5e+04f, v9065), 0.0f), 65408.0f));
-                                                        uint v9086 = 0x7f800000u & (0x7804000u + asuint(max(max(max(1.5258789e-05f, v9076), v9072), v9080)));
-                                                        float v9087 = asfloat(v9086);
-                                                        uint v9099 = (asuint((v9087 + v9080)) << 18u) | ((v9086 << 4u) + 0x10000000u);
-                                                        uint v9101 = (v9099 | (asuint((v9087 + v9072)) << 9u)) & 0xfffbfc00u;
-                                                        uint v9102 = v9101 | (0x1feu & asuint((v9087 + v9076)));
-                                                        uint v9112 = asuint((0.003921569f * float((v9102 & 255u))));
-                                                        uint v9114 = asuint((0.003921569f * float(((v9102 >> 8u) & 255u))));
-                                                        uint v9116 = asuint((0.003921569f * float(((v9102 >> 16u) & 255u))));
-                                                        v9121 = asuint((0.003921569f * float((v9102 >> 24u))));
-                                                        v9122 = 4u;
-                                                        v9123 = v9114;
-                                                        v9124 = v9116;
-                                                        v9125 = v9112;
-                                                    }
-                                                    bool v9126 = v8416 || v8397;
-                                                    bool v9128 = v8416 || v8661;
-                                                    bool v9129 = v9042 ? v9128 : v8661;
-                                                    bool v9131 = v8416 || v7815;
-                                                    bool v9133 = v8416 || v8660;
-                                                    bool v9134 = v9042 ? v9133 : v8660;
-                                                    bool v9135 = v8497 ? v9134 : (v9042 ? v9131 : v7815);
-                                                    bool v9137 = v8416 || v8847;
-                                                    bool v9139 = v8416 || v8850;
-                                                    bool v9140 = v9042 ? v9139 : v8850;
-                                                    bool v9142 = v8416 || v8845;
-                                                    bool v9144 = v8416 || v8849;
-                                                    bool v9145 = v9042 ? v9144 : v8849;
-                                                    bool v9147 = v8664 ? (v8497 ? v9145 : (v9042 ? v9142 : v8845)) : (v8497 ? v9140 : (v9042 ? v9137 : v8847));
-                                                    bool v9148 = v8753 ? v9147 : (v8664 ? v9135 : (v8497 ? v9129 : (v9042 ? v9126 : v8397)));
-                                                    bool v9149 = v8163 || v8396;
-                                                    bool v9150 = v8416 || v9149;
-                                                    bool v9152 = v8416 || v8879;
-                                                    bool v9153 = v9042 ? v9152 : v8879;
-                                                    bool v9155 = v8416 || v8881;
-                                                    bool v9157 = v8416 || v8882;
-                                                    bool v9158 = v9042 ? v9157 : v8882;
-                                                    bool v9159 = v8497 ? v9158 : (v9042 ? v9155 : v8881);
-                                                    bool v9161 = v8416 || v8885;
-                                                    bool v9163 = v8416 || v8886;
-                                                    bool v9164 = v9042 ? v9163 : v8886;
-                                                    bool v9166 = v8416 || v8888;
-                                                    bool v9168 = v8416 || v8889;
-                                                    bool v9169 = v9042 ? v9168 : v8889;
-                                                    bool v9171 = v8664 ? (v8497 ? v9169 : (v9042 ? v9166 : v8888)) : (v8497 ? v9164 : (v9042 ? v9161 : v8885));
-                                                    bool v9172 = v8753 ? v9171 : (v8664 ? v9159 : (v8497 ? v9153 : (v9042 ? v9150 : v9149)));
-                                                    bool v9176 = v8753 ? (v8664 ? v9145 : v9140) : (v8664 ? v9134 : v9129);
-                                                    bool v9179 = v8753 ? (v8664 ? v9169 : v9164) : (v8664 ? v9158 : v9153);
-                                                    bool v9181 = v8896 ? (v8857 ? v9179 : v9176) : (v8857 ? v9172 : v9148);
-                                                    bool v9184 = v8664 ? (v8497 ? v9133 : v9131) : (v8497 ? v9128 : v9126);
-                                                    bool v9187 = v8664 ? (v8497 ? v9144 : v9142) : (v8497 ? v9139 : v9137);
-                                                    bool v9191 = v8664 ? (v8497 ? v9157 : v9155) : (v8497 ? v9152 : v9150);
-                                                    bool v9194 = v8664 ? (v8497 ? v9168 : v9166) : (v8497 ? v9163 : v9161);
-                                                    bool v9196 = v8857 ? (v8753 ? v9194 : v9191) : (v8753 ? v9187 : v9184);
-                                                    bool v9199 = v8753 ? (v8664 ? v9144 : v9139) : (v8664 ? v9133 : v9128);
-                                                    bool v9202 = v8753 ? (v8664 ? v9168 : v9163) : (v8664 ? v9157 : v9152);
-                                                    bool v9205 = v9040 ? (v8896 ? (v8857 ? v9202 : v9199) : v9196) : v9181;
-                                                    uint v9207 = v9205 ? v9121 : 0u;
-                                                    bool v9208 = 0u == (0x40000u & v7410);
-                                                    uint v9209 = v9205 ? v9124 : 0u;
-                                                    uint v9210 = v9205 ? v9123 : 0u;
-                                                    uint v9211 = v9205 ? v9125 : 0u;
-                                                    bool v9212 = v7815 ? false : v7706;
-                                                    bool v9213 = v8015 ? v9212 : v7706;
-                                                    bool v9214 = v8017 ? v9212 : v9213;
-                                                    bool v9215 = v8167 ? v9212 : v9214;
-                                                    bool v9216 = v8416 ? false : v9215;
-                                                    bool v9218 = v7651 ? false : v9213;
-                                                    bool v9219 = v7651 ? false : v9212;
-                                                    bool v9220 = v8167 ? v9219 : v9218;
-                                                    bool v9221 = v8416 ? false : v9220;
-                                                    bool v9222 = v9042 ? v9221 : v9220;
-                                                    bool v9224 = v8416 ? false : v9212;
-                                                    bool v9226 = v8416 ? false : v9219;
-                                                    bool v9227 = v9042 ? v9226 : v9219;
-                                                    bool v9228 = v8497 ? v9227 : (v9042 ? v9224 : v9212);
-                                                    bool v9230 = v7814 ? false : v7706;
-                                                    bool v9231 = v7814 ? false : v9212;
-                                                    bool v9232 = v8017 ? v9231 : v9230;
-                                                    bool v9233 = v8167 ? v9231 : v9232;
-                                                    bool v9234 = v8416 ? false : v9233;
-                                                    bool v9236 = v7651 ? false : v9230;
-                                                    bool v9237 = v7651 ? false : v9231;
-                                                    bool v9238 = v8167 ? v9237 : v9236;
-                                                    bool v9239 = v8416 ? false : v9238;
-                                                    bool v9240 = v9042 ? v9239 : v9238;
-                                                    bool v9242 = v8416 ? false : v9231;
-                                                    bool v9244 = v8416 ? false : v9237;
-                                                    bool v9245 = v9042 ? v9244 : v9237;
-                                                    bool v9247 = v8664 ? (v8497 ? v9245 : (v9042 ? v9242 : v9231)) : (v8497 ? v9240 : (v9042 ? v9234 : v9233));
-                                                    bool v9248 = v8753 ? v9247 : (v8664 ? v9228 : (v8497 ? v9222 : (v9042 ? v9216 : v9215)));
-                                                    bool v9249 = v8163 ? false : v9214;
-                                                    bool v9250 = v8416 ? false : v9249;
-                                                    bool v9252 = v8163 ? false : v9218;
-                                                    bool v9253 = v8416 ? false : v9252;
-                                                    bool v9254 = v9042 ? v9253 : v9252;
-                                                    bool v9256 = v8163 ? false : v9212;
-                                                    bool v9257 = v8416 ? false : v9256;
-                                                    bool v9259 = v8163 ? false : v9219;
-                                                    bool v9260 = v8416 ? false : v9259;
-                                                    bool v9261 = v9042 ? v9260 : v9259;
-                                                    bool v9262 = v8497 ? v9261 : (v9042 ? v9257 : v9256);
-                                                    bool v9264 = v8163 ? false : v9232;
-                                                    bool v9265 = v8416 ? false : v9264;
-                                                    bool v9267 = v8163 ? false : v9236;
-                                                    bool v9268 = v8416 ? false : v9267;
-                                                    bool v9269 = v9042 ? v9268 : v9267;
-                                                    bool v9271 = v8163 ? false : v9231;
-                                                    bool v9272 = v8416 ? false : v9271;
-                                                    bool v9274 = v8163 ? false : v9237;
-                                                    bool v9275 = v8416 ? false : v9274;
-                                                    bool v9276 = v9042 ? v9275 : v9274;
-                                                    bool v9278 = v8664 ? (v8497 ? v9276 : (v9042 ? v9272 : v9271)) : (v8497 ? v9269 : (v9042 ? v9265 : v9264));
-                                                    bool v9279 = v8753 ? v9278 : (v8664 ? v9262 : (v8497 ? v9254 : (v9042 ? v9250 : v9249)));
-                                                    bool v9283 = v8753 ? (v8664 ? v9245 : v9240) : (v8664 ? v9227 : v9222);
-                                                    bool v9286 = v8753 ? (v8664 ? v9276 : v9269) : (v8664 ? v9261 : v9254);
-                                                    bool v9288 = v8896 ? (v8857 ? v9286 : v9283) : (v8857 ? v9279 : v9248);
-                                                    bool v9291 = v8664 ? (v8497 ? v9226 : v9224) : (v8497 ? v9221 : v9216);
-                                                    bool v9294 = v8664 ? (v8497 ? v9244 : v9242) : (v8497 ? v9239 : v9234);
-                                                    bool v9298 = v8664 ? (v8497 ? v9260 : v9257) : (v8497 ? v9253 : v9250);
-                                                    bool v9301 = v8664 ? (v8497 ? v9275 : v9272) : (v8497 ? v9268 : v9265);
-                                                    bool v9303 = v8857 ? (v8753 ? v9301 : v9298) : (v8753 ? v9294 : v9291);
-                                                    bool v9306 = v8753 ? (v8664 ? v9244 : v9239) : (v8664 ? v9226 : v9221);
-                                                    bool v9309 = v8753 ? (v8664 ? v9275 : v9268) : (v8664 ? v9260 : v9253);
-                                                    bool v9313 = v9208 && (v9040 ? (v8896 ? (v8857 ? v9309 : v9306) : v9303) : v9288);
-                                                    uint v9315 = v9205 ? v9122 : (v9313 ? v7903 : 28u);
-                                                    v9318 = v9207;
-                                                    v9319 = v9315;
-                                                    v9320 = v9210;
-                                                    v9321 = v9209;
-                                                    v9322 = v9211;
-                                                }
-                                                v9327 = v9318;
-                                                v9328 = v9319;
-                                                v9329 = v9320;
-                                                v9330 = v9322;
-                                                v9331 = v9321;
-                                            }
-                                        }
-                                    }
-                                    v9334 = v9327;
-                                    v9335 = v9331;
-                                    v9336 = v9329;
-                                    v9337 = v9328;
-                                    v9338 = v9330;
-                                }
-                                v9342 = v9334;
-                                v9343 = v9335;
-                                v9344 = v8735;
-                                v9345 = v9337;
-                                v9346 = v9336;
-                                v9347 = v9338;
-                            }
-                        }
-                        v9351 = v9342;
-                        v9352 = v9343;
-                        v9353 = v9344;
-                        v9354 = v9345;
-                        v9355 = v9346;
-                        v9356 = v9347;
-                    }
-                }
-                v9360 = v9352;
-                v9361 = v9355;
-                v9362 = v9353;
-                v9363 = v9354;
-                v9364 = v9351;
-                v9365 = v9356;
-            }
+        } else if ((type & 64u) != 0u && anyGlowing) {
+            float gain = asfloat(t1_129.Load((4u + (viewShifts & 12u))));
+            float r = halfToSmall(gain * asfloat(v4940));
+            float g = halfToSmall(gain * asfloat(v4939));
+            float b = halfToSmall(gain * asfloat(v4941));
+            uint top = 0x7f800000u & (0x7804000u + asuint(max(max(max(1.5258789e-05f, r), g), b)));
+            float step = asfloat(top);
+            uint word = ((((asuint((step + b)) << 18u) | ((top << 4u) + 0x10000000u)) | (asuint((step + g)) << 9u)) & 0xfffbfc00u) | (0x1feu & asuint((step + r)));
+            special = float4((0.003921569f * float((word & 255u))), (0.003921569f * float(((word >> 8u) & 255u))), (0.003921569f * float(((word >> 16u) & 255u))), (0.003921569f * float((word >> 24u))));
+            mode = 4u;
         }
-        v9368 = v9364;
-        v9369 = v9360;
-        v9370 = v9362;
-        v9371 = v9363;
-        v9372 = v9361;
-        v9373 = v9365;
     }
-    uint v9378 = ((0u != v7410) && (0u == v9371)) ? 0x3f000000u : v9370;
+    if (mode == 0u)
+        extra = 0.5f;
     float v9405, v9406, v9407, v9408, v9409, v9410;
-    if ((0u != v7654) && v7815) {
+    if (coated) {
+        float slant = max(0.0001f, abs(v7559));
+        float3 trans = 1.0f;
+        if ((0.0f < v2727) && (v2208 == 0u))
+            trans = mad((through((firstMaterial + v2726), viewShifts, slant) - trans), v2727, trans);
+        if (0.0f < v2721)
+            trans = mad((through((firstMaterial + v2722), viewShifts, slant) - trans), v2721, trans);
         float v9382 = mad(v7576, 2.0f, -1.0f);
-        float v9389 = (0.003921569f * (1.0f - v7378)) * v9382;
-        float v9390 = (0.003921569f * (1.0f - v7369)) * v9382;
-        float v9391 = (0.003921569f * (1.0f - v7380)) * v9382;
-        float v9395 = saturate(mad(v7487, v7378, v9389));
-        float v9397 = saturate(mad(v7369, v7490, v9390));
-        float v9399 = saturate(mad(v7488, v7369, v9390));
-        float v9401 = saturate(mad(v7380, v7489, v9391));
-        float v9403 = saturate(mad(v7492, v7380, v9391));
-        v9405 = saturate(mad(v7378, v7491, v9389));
+        float v9389 = (0.003921569f * (1.0f - trans.z)) * v9382;
+        float v9390 = (0.003921569f * (1.0f - trans.y)) * v9382;
+        float v9391 = (0.003921569f * (1.0f - trans.x)) * v9382;
+        float v9395 = saturate(mad(v7487, trans.z, v9389));
+        float v9397 = saturate(mad(trans.y, v7490, v9390));
+        float v9399 = saturate(mad(v7488, trans.y, v9390));
+        float v9401 = saturate(mad(trans.x, v7489, v9391));
+        float v9403 = saturate(mad(v7492, trans.x, v9391));
+        v9405 = saturate(mad(trans.z, v7491, v9389));
         v9406 = v9397;
         v9407 = v9401;
         v9408 = v9403;
@@ -4971,7 +2519,7 @@ Output main(Input input)
         v9410 = v7487;
     }
     uint v9416 = t1_128.Load((0x70cu + v7415));
-    float v9423 = float((v9371 & 255u));
+    float v9423 = float((mode & 255u));
     float v9424 = (v7580 - input.position.x) + (v7554.x * 0.5f);
     float v9427 = (v7547 == 0.0f) ? 0.0f : (v7547 * (1.0f / (v7475.y * (2.879521f * max(0.17364f, v7559)))));
     float v9437 = asfloat(((0x80000000u & asuint(v9427)) | (0x7fffffffu & asuint(sqrt(abs(v9427))))));
@@ -4995,22 +2543,22 @@ Output main(Input input)
     output.rt0.z = v9407;
     output.rt0.w = (0.003921569f * v9466);
     output.rt1.x = (1.0f - v7761);
-    output.rt1.y = (0.003921569f * v7848);
-    output.rt1.z = (0.003921569f * v7852);
-    output.rt1.w = (0.003921569f * v7854);
+    output.rt1.y = (0.003921569f * bytes.x);
+    output.rt1.z = (0.003921569f * bytes.y);
+    output.rt1.w = (0.003921569f * bytes.z);
     output.rt2.x = sqrt((1.0f - sqrt((1.0f - v9410))));
     output.rt2.y = sqrt((1.0f - sqrt((1.0f - v9409))));
     output.rt2.z = sqrt((1.0f - sqrt((1.0f - v9408))));
-    output.rt2.w = asfloat(v9378);
+    output.rt2.w = extra;
     output.rt3.x = (saturate((saturate(mad(v9437, 0.5f, 0.5f)) + v9473)));
     output.rt3.y = saturate(v9473);
     output.rt3.z = (0.003921569f * float((v27 & 255u)));
     output.rt3.w = (0.003921569f * float(((v27 >> 8u) & 255u)));
     output.rt4.x = v9424;
     output.rt4.y = v9438;
-    output.rt5.x = asfloat(v9373);
-    output.rt5.y = asfloat(v9372);
-    output.rt5.z = asfloat(v9369);
-    output.rt5.w = asfloat(v9368);
+    output.rt5.x = special.x;
+    output.rt5.y = special.y;
+    output.rt5.z = special.z;
+    output.rt5.w = special.w;
     return output;
 }

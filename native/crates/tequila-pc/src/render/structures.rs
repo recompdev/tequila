@@ -2,6 +2,8 @@
 use super::super::dlss_inputs::vram_trim;
 use super::super::fast::Map;
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Edge, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{MAX_GEOMETRIES, Prebuild};
+pub(super) use super::super::rays::structures_opt;
 use super::super::records;
 use super::super::space::{BenchQueue, IdleBuildBuffer};
 use super::*;
@@ -10,14 +12,152 @@ use crate::system::pieces;
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
 const IDLE_BENCHES: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchMode {
+    Off,
+    Trace,
+    Trim,
+}
+
+fn wanted_scratch_mode(value: Option<&str>) -> ScratchMode {
+    let value = value.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("trace") {
+        ScratchMode::Trace
+    } else if value.eq_ignore_ascii_case("trim") || rays::enabled(value) {
+        ScratchMode::Trim
+    } else {
+        ScratchMode::Off
+    }
+}
+
+/// `LARP_PC_RT_SCRATCH_TRIM=trim`: spare room for builds of ray tracing structures goes back when memory stays short; `trace` only says what would. Off by
+/// default.
+fn scratch_mode() -> ScratchMode {
+    static MODE: std::sync::OnceLock<ScratchMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| wanted_scratch_mode(std::env::var("LARP_PC_RT_SCRATCH_TRIM").ok().as_deref()))
+}
+
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+const SCRATCH_TIGHT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pipeline worker alone samples this policy, not the recorders that take benches.
+#[derive(Default)]
+pub(in crate::render) struct ScratchSweep {
+    tight_since: Option<Instant>,
+    // A persistent spare may be observed in many ticks; count observations, not allocations.
+    eligible_samples: u64,
+    max_eligible_bytes: u64,
+}
+
+impl ScratchSweep {
+    fn observe_eligible(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.eligible_samples = self.eligible_samples.saturating_add(1);
+            self.max_eligible_bytes = self.max_eligible_bytes.max(bytes);
+        }
+    }
+
+    fn cutoff(&mut self, now: Instant, tight: bool) -> Option<Instant> {
+        if !tight {
+            self.tight_since = None;
+            return None;
+        }
+        let since = *self.tight_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SCRATCH_TIGHT {
+            now.checked_sub(SCRATCH_IDLE)
+        } else {
+            None
+        }
+    }
+}
+
+/// A return can precede the submission of the list which used a bench. Only retire after ALL
+/// lists begun by the cutoff are through, and not after device removal.
+fn completed_cutoff(cutoff: Option<Instant>, through: impl FnOnce(Instant) -> bool, healthy: impl FnOnce() -> bool) -> Option<Instant> {
+    cutoff.filter(|&when| through(when) && healthy())
+}
+
+/// Preserve the newest bench for recurring work. A recorder can take and return a bench
+/// while completion is being checked; its actual return time must be rechecked under the pool lock.
+fn cold_bench<T>(pool: &[T], cutoff: Instant, returned: impl Fn(&T) -> Instant) -> Option<usize> {
+    if pool.len() <= 1 {
+        return None;
+    }
+    pool.iter().enumerate().filter(|(_, b)| returned(b) <= cutoff).min_by_key(|(_, b)| returned(b)).map(|(i, _)| i)
+}
+
+#[test]
+fn rt_scratch_transient_eligibility_survives_report_intervals() {
+    let mut sweep = ScratchSweep::default();
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (0, 0));
+    // An eligible spare appears between log ticks, then disappears again.
+    // The same spare observed twice is two samples, not twice its bytes saved.
+    for bytes in [0, BENCH, BENCH, 0, 0] {
+        sweep.observe_eligible(bytes);
+    }
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (2, BENCH));
+    for bytes in [BENCH * 2, 0, BENCH, 0, 0] {
+        sweep.observe_eligible(bytes);
+    }
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (4, BENCH * 2));
+}
+
+#[test]
+fn rt_scratch_trim_is_explicitly_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("unknown")] {
+        assert_eq!(wanted_scratch_mode(value), ScratchMode::Off);
+    }
+    assert_eq!(wanted_scratch_mode(Some(" TRACE ")), ScratchMode::Trace);
+    for value in ["trim", "1", "yes", "on", "true"] {
+        assert_eq!(wanted_scratch_mode(Some(value)), ScratchMode::Trim);
+    }
+}
+
+#[test]
+fn rt_scratch_pressure_must_be_sustained_and_restarts_after_relief() {
+    use std::time::Duration;
+    let now = Instant::now() + SCRATCH_IDLE;
+    let mut sweep = ScratchSweep::default();
+    assert_eq!(sweep.cutoff(now, false), None);
+    assert_eq!(sweep.cutoff(now, true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(1), true), None);
+    assert_eq!(sweep.cutoff(now + SCRATCH_TIGHT, true), Some(now + SCRATCH_TIGHT - SCRATCH_IDLE));
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(3), false), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(4), true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(5), true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(6), true), Some(now + Duration::from_secs(6) - SCRATCH_IDLE));
+}
+
+#[test]
+fn rt_scratch_retirement_requires_completed_lists_and_a_healthy_device() {
+    let now = Instant::now();
+    assert_eq!(completed_cutoff(None, |_| panic!("nothing to check"), || panic!("nothing to check")), None);
+    assert_eq!(completed_cutoff(Some(now), |at| { assert_eq!(at, now); false }, || panic!("old work is still pending")), None);
+    assert_eq!(completed_cutoff(Some(now), |_| true, || false), None);
+    assert_eq!(completed_cutoff(Some(now), |at| at == now, || true), Some(now));
+}
+
+#[test]
+fn rt_scratch_trim_preserves_a_warm_bench_and_rechecks_its_return_time() {
+    use std::time::Duration;
+    let now = Instant::now() + SCRATCH_IDLE;
+    let cutoff = now - SCRATCH_IDLE;
+    let old = cutoff - Duration::from_millis(1);
+    let warm = cutoff + Duration::from_millis(1);
+    let returned = |when: &Instant| *when;
+    assert_eq!(cold_bench(&[], cutoff, returned), None);
+    assert_eq!(cold_bench(&[old], cutoff, returned), None);
+    assert_eq!(cold_bench(&[warm, now], cutoff, returned), None);
+    assert_eq!(cold_bench(&[warm, cutoff], cutoff, returned), Some(1));
+    assert_eq!(cold_bench(&[old, cutoff], cutoff, returned), Some(0));
+    // A return racing the completion check has a newer timestamp and is ineligible.
+    assert_eq!(cold_bench(&[now, warm], cutoff, returned), None);
+}
+
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
-
-fn structures_opt() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PC_STRUCTURES_OPT").map_or(true, |v| rays::enabled(&v)))
-}
 
 /// Keep the previous decode table, scratch reservations and position/build ordering with LARP_PC_RT_BATCH_OPT=0.
 fn batch_opt() -> bool {
@@ -32,7 +172,6 @@ const SIZE_SLOTS: usize = 256;
 /// Shapes a slot remembers, the last one asked for first. With one each, two of a few hundred structures that are brought up to date every
 /// frame often come to the same slot, and the driver is asked for both every time.
 const SIZE_WAYS: usize = 4;
-const MAX_GEOMETRIES: usize = 32;
 
 /// `LARP_PC_STRUCTURES_OPT2=0`: a shape for each slot, and lists of descriptions and builds are kept only if they are short.
 #[derive(Clone, Copy)]
@@ -42,24 +181,6 @@ impl Default for Opt2 {
     fn default() -> Opt2 {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         Opt2(*ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_STRUCTURES_OPT2")))
-    }
-}
-
-#[derive(Default)]
-struct Prebuild {
-    key: Option<(u32, u32, u32)>,
-    shapes: Vec<[u64; 5]>,
-    sizes: [u64; 3],
-}
-
-fn shape(g: &Geometry) -> [u64; 5] {
-    let [kind_flags, transform_or_count, formats, counts, ..] = g.0;
-    if g.of_triangles() {
-        // Rays::sizes substitutes fixed addresses. Only transform presence matters, and
-        // index-buffer presence is determined by formats and counts.
-        [kind_flags, u64::from(transform_or_count != 0), formats, counts, g.stride()]
-    } else {
-        [kind_flags, transform_or_count, 0, 0, g.stride()]
     }
 }
 
@@ -82,7 +203,7 @@ impl SizeCache {
         let first = (sum as usize ^ of.count as usize) % SIZE_SLOTS * ways;
         let slot = &mut self.slots[first..first + ways];
         let key = (of.kind, of.wanted(), of.count);
-        if let Some(i) = slot.iter().position(|s| s.key == Some(key) && s.shapes.iter().copied().eq(geometry.iter().map(shape))) {
+        if let Some(i) = slot.iter().position(|s| s.matches(key, geometry)) {
             slot[..=i].rotate_right(1);
             return slot[0].sizes;
         }
@@ -93,11 +214,7 @@ impl SizeCache {
         let sizes = ask();
         // The one that was not asked for the longest makes room, and lends its list.
         slot.rotate_right(1);
-        let slot = &mut slot[0];
-        slot.shapes.clear();
-        slot.shapes.extend(geometry.iter().map(shape));
-        slot.key = Some(key);
-        slot.sizes = sizes;
+        slot[0].remember(key, geometry, sizes);
         sizes
     }
 }
@@ -271,13 +388,14 @@ struct Run {
 /// Keep only indices into the current unpacking list, never GPU addresses across
 /// flushes. Even on a refit the same address can contain different bytes next time.
 struct Decodes {
-    slots: [[u32; 256]; 2],
+    slots: [[[u32; 2]; 256]; 2],
     batch: bool,
+    v2: bool,
 }
 
 impl Default for Decodes {
     fn default() -> Self {
-        Self { slots: [[0; 256]; 2], batch: batch_opt() }
+        Self { slots: [[[0; 2]; 256]; 2], batch: batch_opt(), v2: rays::rt_v2() }
     }
 }
 
@@ -289,18 +407,25 @@ impl Decodes {
         if opt {
             // A collision or an old slot is harmless. Only an exact match against
             // a live producer in this batch can supply the output.
-            // More high bits split collisions between interleaved meshes without a second probe.
             let index = (from.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> if self.batch { 56 } else { 59 }) as usize;
             let slot = &mut self.slots[usize::from(step == Step::Corners)][index];
-            if let Some(run) = runs.get(*slot as usize)
-                && run.step == step && run.from[0] == from && *run.words == words
-            {
+            let find = |i: u32| runs.get(i as usize).filter(|run| run.step == step && run.from[0] == from && *run.words == words);
+            if let Some(run) = find(slot[0]) {
                 if !self.batch {
                     reserve();
                 }
                 return (run.to, true);
             }
-            *slot = runs.len() as u32;
+            // Alternating meshes (including two offsets in one aligned SRV)
+            // used to displace one another on every visit.
+            if self.v2 && self.batch {
+                if slot[1] != slot[0] && let Some(run) = find(slot[1]) {
+                    slot.swap(0, 1);
+                    return (run.to, true);
+                }
+                slot[1] = slot[0];
+            }
+            slot[0] = runs.len() as u32;
         }
         let to = reserve();
         let per_group = if step == Step::Triangles { THREADS * TRIANGLES_A_THREAD } else { THREADS };
@@ -324,8 +449,9 @@ fn by_program(runs: &[Run], grouped: bool, kind: impl Fn(&Run) -> u32 + Copy) ->
 ///
 /// # Safety
 /// An open list; buffers that live as long as it runs, and whose outputs do not overlap.
-unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool) {
+unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &[Run], wide: Option<&ID3D12PipelineState>, opt: bool, v2: bool) {
     let bind_changes = rays::rt_opt();
+    let used_only = bind_changes && v2;
     let mut inputs = [None; 2];
     let kind = |run: &Run| (run.step as u32) << 1 | u32::from(wide.is_some() && run.step == Step::Corners && four_corners(&run.words));
     let (mut last, mut outputs) = (None, [0; 2]);
@@ -339,13 +465,22 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList7, rays: &rays::Rays, runs: &
             }
             list.SetComputeRoot32BitConstants(0, run.words.len() as u32, run.words.as_ptr().cast(), 0);
             // All PSOs here share the bound root signature. Start afresh for each phase.
+            // Both decode kernels (also vector and four-corner) use only t0 and u0.
+            // Positions needs t1 for indices. Only Instances writes u1. Keep the
+            // last *bound* values so a later change of program sees the right VA.
             for (i, from) in run.from.into_iter().enumerate() {
+                if used_only && i == 1 && matches!(run.step, Step::Triangles | Step::Corners) {
+                    continue;
+                }
                 if !bind_changes || inputs[i] != Some(from) {
                     inputs[i] = Some(from);
                     list.SetComputeRootShaderResourceView(1 + i as u32, from);
                 }
             }
             for (i, to) in [run.to, if run.beside != 0 { run.beside } else { run.to }].into_iter().enumerate() {
+                if used_only && i == 1 && run.step != Step::Instances {
+                    continue;
+                }
                 if !opt || outputs[i] != to {
                     outputs[i] = to;
                     list.SetComputeRootUnorderedAccessView(3 + i as u32, to);
@@ -407,7 +542,16 @@ pub(super) struct Build {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
-    size: Option<(u64, usize)>,
+    size: Option<(Size, usize)>,
+}
+
+/// The size the engine is told for a smaller copy.
+#[derive(Clone, Copy)]
+enum Size {
+    /// The card's answer, at this address on the bench.
+    Asked(u64),
+    /// Its full one, at this place in the tables' buffer ([`rays::Rays::kept_whole`]).
+    Whole(u64),
 }
 
 #[cfg(test)]
@@ -574,17 +718,89 @@ fn split(va: u64) -> (u64, u32) {
 
 impl Renderer {
     fn build_bench(&self, bytes: u64, queue: BenchQueue) -> Result<Bench, String> {
+        let trace = scratch_mode() != ScratchMode::Off;
+        let counts = &self.rays.counts;
+        if trace {
+            counts.bench_requested_max.fetch_max(bytes, Relaxed);
+        }
         if vram_trim() {
             let mut pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bench) = take_bench(&mut pool, bytes, queue, |when| self.lists.through(when)) {
+                if trace {
+                    counts.bench_hits.fetch_add(1, Relaxed);
+                }
                 return Ok(bench);
             }
         }
+        if trace {
+            counts.bench_misses.fetch_add(1, Relaxed);
+        }
         let bytes = bytes.next_power_of_two().max(BENCH);
         let buffer = rays::own_buffer(&self.device, bytes)?;
+        if trace {
+            counts.bench_allocated.fetch_add(1, Relaxed);
+            counts.bench_allocated_bytes.fetch_add(bytes, Relaxed);
+        }
         // SAFETY: a plain query.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
         Ok(Bench { buffer, va, bytes, used: 0 })
+    }
+
+    /// Examine the shared pool once a second, on the existing pipeline worker. The default path
+    /// does no work here. Trace mode observes the same candidates without retiring resources.
+    pub(in crate::render) fn sweep_scratch(&self, sweep: &mut ScratchSweep, turn: u64) {
+        let mode = scratch_mode();
+        if mode == ScratchMode::Off {
+            return;
+        }
+        let now = Instant::now();
+        let tight = super::super::limit::pressure() == super::super::limit::Pressure::Tight;
+        let cutoff = sweep.cutoff(now, vram_trim() && tight);
+        let cutoff = completed_cutoff(cutoff, |when| self.lists.through(when), || {
+            // SAFETY: a plain query of the renderer's device. A removed device may signal fences without finishing work.
+            unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        });
+        let (mut eligible_bytes, mut retired) = (0, None);
+        if let Some(cutoff) = cutoff {
+            let mut pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = cold_bench(&pool, cutoff, |b| b.returned) {
+                eligible_bytes = pool[i].bytes;
+                if mode == ScratchMode::Trim {
+                    retired = Some(pool.swap_remove(i));
+                }
+            }
+        }
+        // Observe every enabled sweep, even when no report is due.
+        sweep.observe_eligible(eligible_bytes);
+        let counts = &self.rays.counts;
+        if let Some(retired) = retired {
+            counts.bench_trimmed.fetch_add(1, Relaxed);
+            counts.bench_trimmed_bytes.fetch_add(retired.bytes, Relaxed);
+            // Never release the COM resource while holding the pool lock.
+            drop(retired);
+        }
+        // Cumulative allocation metrics, not a measurement of physical residency. No per-build logging.
+        if turn.is_multiple_of(5) {
+            let (count, capacity, oldest) = {
+                let pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
+                (pool.len(), pool.iter().map(|b| b.bytes).sum::<u64>(), pool.iter().map(|b| now.saturating_duration_since(b.returned).as_millis()).max().unwrap_or(0))
+            };
+            let n = |v: &AtomicU64| v.load(Relaxed);
+            let (eligible_samples, max_eligible_bytes) = (sweep.eligible_samples, sweep.max_eligible_bytes);
+            tracing::info!(
+                "PC renderer: RT scratch {mode:?}: tight={tight} pool_buffers={count} pool_bytes={capacity} oldest_return_ms={oldest} eligible_bytes={eligible_bytes} eligible_samples={eligible_samples} max_eligible_bytes={max_eligible_bytes}; \
+                 max_pool_request_bytes={} pool_hits={} pool_misses={} allocations={} allocated_bytes={} returns={} returned_bytes={} trims={} trimmed_bytes={}",
+                n(&counts.bench_requested_max),
+                n(&counts.bench_hits),
+                n(&counts.bench_misses),
+                n(&counts.bench_allocated),
+                n(&counts.bench_allocated_bytes),
+                n(&counts.bench_returns),
+                n(&counts.bench_returned_bytes),
+                n(&counts.bench_trimmed),
+                n(&counts.bench_trimmed_bytes),
+            );
+        }
     }
 
     /// Native structure records normally contain the GPU address directly. A
@@ -608,6 +824,10 @@ impl Recorder {
     fn return_bench(&mut self, queue: BenchQueue) {
         if vram_trim() && self.apart.is_empty() && let Some(bench) = self.bench.take() {
             let r = self.shared();
+            if scratch_mode() != ScratchMode::Off {
+                r.rays.counts.bench_returns.fetch_add(1, Relaxed);
+                r.rays.counts.bench_returned_bytes.fetch_add(bench.bytes, Relaxed);
+            }
             let excess = put_bench(&mut r.space.benches.lock().unwrap_or_else(|e| e.into_inner()), bench, queue);
             if let Some(buffer) = excess {
                 // The list can still be open. Use the same delayed retirement as a grown bench.
@@ -686,7 +906,13 @@ impl Recorder {
                     continue;
                 }
                 debug_assert!(room != 0);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                // (Told the full size, the engine makes that much room. Should it ever be less, a whole copy would write past it.)
+                let asked = r.rays.kept_whole(source.flags);
+                let whole = asked && r.rays.at(from).is_some_and(|(full, _)| full <= room);
+                let mode = if whole { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT };
+                list.CopyRaytracingAccelerationStructure(to, from, mode);
+                r.rays.counts.kept_whole.fetch_add(whole.into(), Relaxed);
+                r.rays.counts.no_room.fetch_add((asked && !whole).into(), Relaxed);
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
@@ -867,13 +1093,21 @@ impl Recorder {
         let geometries = &geometries[..];
         let sum = job.of.sum(geometries);
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
-        // (Asked now: what the engine was told once may have been for fewer instances.)
-        let ask = || all.sizes(&job.of, geometries);
-        let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
-        if !again && sizes[0] > room {
-            return Err("a structure that takes more than its memory".into());
-        }
-        let notes = sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256);
+        // Skip `GetRaytracingAccelerationStructurePrebuildInfo` on identical bottom-level `PERFORM_UPDATE` refits:
+        // for `!top`, `before.sum == sum` guarantees geometry count, flags, formats, and vertex/index counts match.
+        // (`top` ignores `job.of.count` in `Inputs::sum`, so it always re-queries.)
+        let cached_scratch = if !top && again { all.update_scratch(job.to) } else { 0 };
+        let (update_scratch, notes) = if cached_scratch != 0 {
+            (cached_scratch, cached_scratch.max(256).next_multiple_of(256))
+        } else {
+            // (Asked now: what the engine was told once may have been for fewer instances.)
+            let ask = || all.sizes(&job.of, geometries);
+            let sizes = if structures_opt() { self.spare.sizes.get(self.spare.opt2, &job.of, geometries, sum, ask) } else { ask() };
+            if !again && sizes[0] > room {
+                return Err("a structure that takes more than its memory".into());
+            }
+            (if top { 0 } else { sizes[2] }, sizes[if again { 2 } else { 1 }].max(256).next_multiple_of(256))
+        };
 
         // Where everything is, before anything is written down of it.
         let instances = if top { self.on_card(job.of.at, 64 * u64::from(job.of.count)) } else { 0 };
@@ -932,20 +1166,43 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        if is.small {
+            all.counts.small_updated.fetch_add(1, Relaxed);
+        }
         let same = before == Some(is);
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
+        all.set_update_scratch(job.to, update_scratch);
+        // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
+        let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
+        if !top && (!again || !use_ib_cache) {
+            all.clear_cached_ibs(job.to);
+        }
 
         let mut first = 0;
         for (i, g) in geometries.iter().enumerate() {
             let [mut numbers_at, mut corners_at] = batch.places[i];
             let [numbers, corners] = g.unpacked();
             if numbers != 0 {
-                let (from, at) = split(numbers_at);
-                let end = Self::end_of(&r.space, g.numbers_at(), at);
-                let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, || bench.reserve(numbers), opt);
-                numbers_at = output;
-                batch.indices_reused[usize::from(again)] += u64::from(shared);
+                let key = (g.numbers_at(), g.triangles(), g.counts().1, g.turned());
+                let hit = (use_ib_cache && again).then(|| all.cached_ib_hit(job.to, i, key, numbers, self.number)).flatten();
+                if let Some(va) = hit {
+                    numbers_at = va;
+                } else {
+                    let (from, at) = split(numbers_at);
+                    let end = Self::end_of(&r.space, g.numbers_at(), at);
+                    let words = [g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
+                    // Its own place is taken only when the batch has no output of the same numbers to share.
+                    let reserve = || {
+                        let own = use_ib_cache.then(|| all.cached_ib(job.to, i, key, numbers, false, self.number)).flatten();
+                        own.map_or_else(|| bench.reserve(numbers), |(va, _)| va)
+                    };
+                    let (output, shared) = self.spare.decodes.output(&mut batch.unpacking, Step::Triangles, from, words, reserve, opt);
+                    if shared && use_ib_cache {
+                        all.forget_cached_ib(job.to, i);
+                    }
+                    numbers_at = output;
+                    batch.indices_reused[usize::from(again)] += u64::from(shared);
+                }
             } else {
                 if g.turned() {
                     r.why("a geometry whose triangles are turned and not packed");
@@ -1002,7 +1259,15 @@ impl Recorder {
         }
         build.notes = bench.reserve(notes);
         if job.size_to != 0 {
-            build.size = Some((bench.reserve(8), job.size_to));
+            let size = if all.kept_whole(is.flags) {
+                let (at, to) = Self::room_in(r, &mut self.piece, 8, 8);
+                // SAFETY: room for it. The list copies it, so it still comes after what was in the engine's buffer before.
+                unsafe { to.cast::<u64>().write_unaligned(room) };
+                Size::Whole(at)
+            } else {
+                Size::Asked(bench.reserve(8))
+            };
+            build.size = Some((size, job.size_to));
         }
         batch.builds.push(build);
         if rays::cpu_opt2() && !opt {
@@ -1226,7 +1491,10 @@ impl Recorder {
         // Positions and BLAS both read the decoded inputs. Positions writes only
         // the separate triangle pool. BeforeBuild covers Unpacked for both readers,
         // and Built waits for both writers. Keep RDNA2's explicit serialization.
-        let together = batched && reuse_list && !has_top && !batch.unpacking.is_empty() && !batch.beside.is_empty() && r.rays.at_once().is_none();
+        // With plain geometry there is no producer at all. Move the same explicit
+        // AS wait ahead of Positions so the builder needn't wait for pool writes.
+        let together = batched && reuse_list && !has_top && !batch.beside.is_empty() && r.rays.at_once().is_none()
+            && (!batch.unpacking.is_empty() || rays::rt_v2() && batch.taken.is_empty());
         if !batch.unpacking.is_empty() || !batch.beside.is_empty() || !batch.taken.is_empty() {
             self.mark(clock::UNPACKING, || "structures for rays: unpacking".into());
         }
@@ -1250,7 +1518,7 @@ impl Recorder {
         };
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
-            let run = |runs: &[Run]| dispatch(&list, &r.rays, runs, corners, rays::cpu_opt2());
+            let run = |runs: &[Run]| dispatch(&list, &r.rays, runs, corners, rays::cpu_opt2(), rays::rt_v2());
             if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
                 list.SetComputeRootSignature(&r.rays.signature);
                 self.state = 0;
@@ -1275,13 +1543,18 @@ impl Recorder {
             if dispatch {
                 run(&batch.unpacking);
             }
+            if together {
+                rays::build_barrier(&list, Edge::BeforeBuild, self.compute_queue);
+            }
             if dispatch || copy {
                 // With no position pass (notably TLAS), BeforeBuild on this very
                 // list covers all of Unpacked. Deferred builds still need both.
-                if together {
-                    rays::build_barrier(&list, Edge::BeforeBuild, self.compute_queue);
-                } else if !reuse_list || !batch.beside.is_empty() {
-                    rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
+                if !together && (!reuse_list || !batch.beside.is_empty()) {
+                    if dispatch && !copy {
+                        rays::barrier_after_unpack(&list);
+                    } else {
+                        rays::build_barrier(&list, Edge::Unpacked { dispatch, copy }, self.compute_queue);
+                    }
                 }
                 let unpacked = if batched && !has_top {
                     batch.unpacking.len()
@@ -1386,9 +1659,12 @@ impl Recorder {
                     SourceAccelerationStructureData: if b.again { b.to } else { 0 },
                     ScratchAccelerationStructureData: b.notes,
                 };
-                let size = b.size.map(|(at, _)| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                let size = b.size.and_then(|(size, _)| match size {
+                    Size::Asked(at) => Some(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    }),
+                    Size::Whole(_) => None,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
             }
@@ -1401,7 +1677,7 @@ impl Recorder {
             }
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.
             let mut copied = false;
-            for (at, object) in builds.iter().filter_map(|b| b.size) {
+            for (size, object) in builds.iter().filter_map(|b| b.size) {
                 let address = r.space.title_address(self.arguments_in(object, 0));
                 self.reach("a ray structure's size", address, 8);
                 self.answers_at(address, 8);
@@ -1412,7 +1688,10 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
-                list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
+                match size {
+                    Size::Asked(at) => list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8),
+                    Size::Whole(at) => list.CopyBufferRegion(buffer, to, &r.views.tables.resource, at, 8),
+                }
                 copied = true;
             }
             if copied {
@@ -1476,6 +1755,89 @@ mod tests {
         Bench { buffer, va, bytes, used: 256 }
     }
 
+    /// ABBA on the recording thread. Use an optimized tequila-pc test build
+    /// without the debug layer. No command list is submitted.
+    #[test]
+    #[ignore = "manual D3D12 CPU microbenchmark"]
+    fn rt_v2_recording_cycles() {
+        use crate::render::mapper::Mapper;
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+        fn cycles() -> u64 {
+            let mut value = 0;
+            // SAFETY: the current thread, with space for its answer.
+            assert_ne!(unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut value) }, 0);
+            value
+        }
+        const N: u64 = 2048;
+        let measure = |name: &str, run: &mut dyn FnMut(bool) -> u64| {
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..13 {
+                for v2 in [false, true, true, false] {
+                    let elapsed = run(v2);
+                    if round > 0 {
+                        samples[usize::from(v2)].push(elapsed);
+                    }
+                }
+            }
+            let [old, new] = samples.map(|mut s| {
+                s.sort_unstable();
+                s[s.len() / 2] as f64 / N as f64
+            });
+            println!("{name}, median cycles/op, RC2 {old:.1}, v2 {new:.1}");
+        };
+        let gpu = gpu().expect("requires D3D12");
+        let rays = rays::Rays::new(&gpu.device, &Mapper::new(&gpu.device).unwrap()).unwrap();
+        assert!(rays::rt_opt() && rays::rt_v2() && structures_opt());
+        // Recurring shapes and a streaming control. Count actual driver
+        // requests and compare all three sizes, including update scratch.
+        for distinct in [64, N] {
+            let queries: Vec<_> = (0..distinct).map(|i| {
+                let n = 1 + i;
+                let g = Geometry([0, 0, 53 | 16 << 32, 3 * n | (n + 2) << 32, 256, 512, 8]);
+                let count = [1, 8, 40, 0][i as usize % 4];
+                let of = if count == 0 { Inputs::new(TOP, 4, n as u32, 0) } else { Inputs::new(1, 5, count, 0) };
+                (of, vec![g; count as usize])
+            }).collect();
+            for (of, gs) in &queries {
+                assert_eq!(rays.raw_sizes(of, gs), rays.sizes(of, gs));
+            }
+            let mut asked = [0; 2];
+            measure(&format!("prebuild ({distinct} shapes)"), &mut |v2| {
+                let before = rays.counts.asked.load(Relaxed);
+                let start = cycles();
+                for (of, gs) in queries.iter().cycle().take(N as usize) {
+                    std::hint::black_box(if v2 { rays.sizes(of, gs) } else { rays.raw_sizes(of, gs) });
+                }
+                let elapsed = cycles() - start;
+                asked[usize::from(v2)] = rays.counts.asked.load(Relaxed) - before;
+                elapsed
+            });
+            println!("driver queries per {N} (RC2, v2) {asked:?}");
+        }
+        let buffer = rays::own_buffer(&gpu.device, N * 8192).unwrap();
+        // SAFETY: a plain query. Disjoint input and output halves.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        let runs: Vec<_> = (0..N).map(|i| Run {
+            step: if i % 2 == 0 { Step::Triangles } else { Step::Corners },
+            words: RunWords::new([64, 0, 4096, 8, 0], true),
+            from: [va + 4096 * i; 2], to: va + 4096 * (N + i), beside: 0, groups: 1,
+        }).collect();
+        let kind = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        // SAFETY: the allocator and buffers live through recording each list.
+        measure("record decode dispatch", &mut |v2| unsafe {
+            let a: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
+            list.SetComputeRootSignature(&rays.signature);
+            let start = cycles();
+            dispatch(&list, &rays, &runs, None, true, v2);
+            let elapsed = cycles() - start;
+            list.Close().unwrap();
+            elapsed
+        });
+        assert!(gpu.complaints().is_empty());
+    }
+
     #[test]
     fn decode_reuse_needs_a_live_producer_and_every_shader_input() {
         let mut cache = Decodes::default();
@@ -1508,8 +1870,8 @@ mod tests {
     fn interleaved_decodes_share_only_live_outputs_and_their_scratch() {
         // Three passes over 64 meshes. Count actual dispatches and bytes reserved,
         // including the unique-input case where there is nothing to share.
-        let measure = |batch: bool, distinct: u64| {
-            let mut cache = Decodes { batch, ..Default::default() };
+        let measure = |batch: bool, v2: bool, distinct: u64| {
+            let mut cache = Decodes { batch, v2, ..Default::default() };
             let mut runs = Vec::new();
             let mut used = 0;
             for i in 0..192 {
@@ -1526,13 +1888,38 @@ mod tests {
             }
             (runs.len(), used)
         };
-        let [old, new] = [false, true].map(|batch| measure(batch, 64));
-        println!("192 packed inputs (dispatches, scratch bytes): {old:?} -> {new:?}");
+        let [old, new, v2] = [(false, false), (true, false), (true, true)].map(|(batch, v2)| measure(batch, v2, 64));
+        println!("192 packed inputs (dispatches, scratch bytes): {old:?} -> RC2 {new:?} -> v2 {v2:?}");
         assert!(new.0 < old.0 && new.1 < old.1);
         assert_eq!(old.1, 192 * 6144);
         assert_eq!(new.1, new.0 as u64 * 6144);
-        assert_eq!(measure(false, 192), (192, 192 * 6144));
-        assert_eq!(measure(true, 192), (192, 192 * 6144));
+        assert!(v2.0 < new.0);
+        assert_eq!(v2, (64, 64 * 6144));
+        for (batch, v2) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(measure(batch, v2, 192), (192, 192 * 6144));
+        }
+    }
+
+    #[test]
+    fn a_second_decode_requires_every_word_and_a_live_producer_after_flush() {
+        let mut cache = Decodes { batch: true, v2: true, ..Default::default() };
+        let mut runs = Vec::new();
+        for step in [Step::Triangles, Step::Corners] {
+            for i in 0..5 {
+                let a = [129, 4, 4096, 8, 0];
+                let mut b = a;
+                b[i] ^= 1;
+                runs.clear();
+                assert_eq!(cache.output(&mut runs, step, 16, a, || 256, true), (256, false));
+                assert_eq!(cache.output(&mut runs, step, 16, b, || 512, true), (512, false));
+                for (words, address) in [(a, 256), (b, 512)] {
+                    assert_eq!(cache.output(&mut runs, step, 16, words, || panic!("extra scratch"), true), (address, true));
+                }
+                runs.clear();
+                assert_eq!(cache.output(&mut runs, step, 16, b, || 768, true), (768, false));
+                assert_eq!(cache.output(&mut runs, step, 16, a, || 1024, true), (1024, false));
+            }
+        }
     }
 
     #[test]
@@ -1588,6 +1975,62 @@ mod tests {
         let reused = take_bench(&mut pool, 256, BenchQueue::Graphics, through).unwrap();
         assert_eq!((reused.va, reused.used), (va, 0));
         assert_eq!(gpu.read_buffer(&reused.buffer, 0, 256), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+
+    #[test]
+    fn idle_scratch_retirement_checks_recorded_and_submitted_work_on_every_queue() {
+        use crate::render::mapper::Mapper;
+        use crate::render::submit::{Order, Submission, Word};
+        use std::time::Duration;
+
+        let Some(gpu) = gpu() else { return };
+        let lists = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        for queue in [BenchQueue::Graphics, BenchQueue::Compute(1), BenchQueue::Beside] {
+            let bench = scratch(&gpu, 4096);
+            let va = bench.va;
+            let source = rays::own_buffer(&gpu.device, 256).unwrap();
+            let bytes = [0x5a; 256];
+            gpu.write_buffer(&source, 0, &bytes);
+            let open = lists.open(queue != BenchQueue::Graphics).unwrap();
+            // SAFETY: both buffers cover the copy, and the test keeps them through list completion.
+            unsafe { open.list.CopyBufferRegion(&bench.buffer, 0, &source, 0, 256) };
+            let mut pool = Vec::new();
+            assert!(put_bench(&mut pool, bench, queue).is_none());
+            let returned = pool[0].returned;
+            assert!(put_bench(&mut pool, scratch(&gpu, 4096), BenchQueue::Graphics).is_none());
+            // Give the warm bench a distinguishable timestamp without waiting.
+            pool[1].returned = returned + Duration::from_secs(1);
+            let completed = || completed_cutoff(Some(returned), |at| lists.through(at), || unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok());
+            assert_eq!(completed(), None, "recording work on {queue:?}");
+            // SAFETY: the test's own, now fully recorded.
+            unsafe { open.list.Close().unwrap() };
+            let (which, order) = match queue {
+                BenchQueue::Graphics => (0, Order::Run(open)),
+                BenchQueue::Compute(which) => (which, Order::Run(open)),
+                BenchQueue::Beside => (0, Order::Beside(open)),
+            };
+            lists.go(which, vec![order]);
+            assert_eq!(completed(), None, "unretired work on {queue:?}");
+            // Signal the batch: Run can be queued without a fence until the engine ends it.
+            let done: Arc<Word> = Arc::default();
+            lists.signal(which, &done, 1);
+            assert_eq!(completed(), None, "submitted work on {queue:?}");
+            let began = Instant::now();
+            while completed().is_none() || done.now() != 1 {
+                assert!(began.elapsed() < Duration::from_secs(5), "scratch on {queue:?} did not retire");
+                lists.land();
+                std::thread::yield_now();
+            }
+            let i = cold_bench(&pool, completed().unwrap(), |b| b.returned).unwrap();
+            let idle = pool.swap_remove(i);
+            assert_eq!(idle.va, va);
+            assert_eq!(gpu.read_buffer(&idle.buffer, 0, 256), bytes);
+            drop(idle);
+            assert_eq!(pool.len(), 1);
+            assert!(cold_bench(&pool, Instant::now() + SCRATCH_IDLE, |b| b.returned).is_none());
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -1674,7 +2117,7 @@ mod tests {
             // SAFETY: outputs beside each other, alive through the readback.
             gpu.run(|list| unsafe {
                 list.SetComputeRootSignature(&rays.signature);
-                dispatch(list, &rays, &runs, Some(&wide), opt);
+                dispatch(list, &rays, &runs, Some(&wide), opt, opt && rays::rt_v2());
             });
             found.push(gpu.read_buffer(&output, 0, 24 * ROOM));
         }

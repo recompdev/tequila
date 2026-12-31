@@ -44,18 +44,18 @@ static const uint materialFlags[32] = {
     0x8040u, 0x8200u, 0x21000u, 0x21010u, 0x40000u, 0x2020u, 0u, 0u
 };
 
-float scale(float x, float k) { return x == 0.0f ? 0.0f : x * k; }
+float scale(float x, float k) { return select(x == 0.0f, 0.0f, x * k); }
 float dot3(float3 a, float3 b) { return mad(a.z, b.z, mad(a.x, b.x, a.y * b.y)); }
 float3 unitVector(float3 v) { return v * rsqrt(max(dot3(v, v), asfloat(0x00800000u))); }
 
 float linearChannel(float c)
 {
-    return 0.04045f >= c ? 0.07739938f * c : exp2(2.4f * log2(0.94786733f * (0.055f + c)));
+    return select(0.04045f >= c, 0.07739938f * c, exp2(2.4f * log2(0.94786733f * (0.055f + c))));
 }
 
 float srgbChannel(float c)
 {
-    return c > 0.0031308f ? mad(exp2(0.41666666f * log2(c)), 1.055f, -0.055f) : 12.92f * c;
+    return select(c > 0.0031308f, mad(exp2(0.41666666f * log2(c)), 1.055f, -0.055f), 12.92f * c);
 }
 
 float3 unpackOct(uint bits, bool quantized)
@@ -221,7 +221,7 @@ float encodeResponse(float value) { return sqrt(1.0f - sqrt(1.0f - value)); }
 float inverseRange(float width)
 {
     float k = 1.0f / width;
-    return isinf(k) ? abs(k) : k;
+    return select(isinf(k), abs(k), k);
 }
 
 float ramp(float value, uint packed)
@@ -414,6 +414,16 @@ float3 depthNormal(Camera camera, uint2 pixel)
     return -unitVector(n);
 }
 
+// Whether applySurface can accept a pixel with this facing at all. Its weight is
+// limits.z * limits.x times two factors in [0, 1], so it never exceeds the bound
+// here. Most pixels fail on that alone, before the noise and the nine depths are
+// read. The bound is a little wide: the exact test decides on what remains.
+bool reachesSurface(float facing, float weight, float limit)
+{
+    float bound = min(1.0001f * abs(weight), 1.0f);
+    return !(facing > max(1.0001f * (limit * bound), 0.0f));
+}
+
 bool applySurface(Camera camera, uint2 pixel, uint sceneBias, uint motionBias, float3 local,
                   float3 albedo, float3 response, float3 view, float facing, inout float3 normal)
 {
@@ -459,9 +469,6 @@ void main(noperspective float4 position : SV_Position)
     float2 ndc = mad(camera.viewport.zw * center, float2(2, -2), float2(-1, 1));
     float3 ray = camera.origin + mad(camera.x, ndc.x, camera.y * ndc.y);
     float3 view = ray * -rsqrt(dot3(ray, ray));
-    float depth = camera.numerator * (1.0f / (camera.offset - T2.Load(int3(pixel, 0)).x));
-    float3 world = ray * depth;
-    float3 local = world - asfloat(rootData[base + 12u].xyz);
 
     float4 source = U2[pixel];
     float4 encodedNormal = U0[pixel];
@@ -475,31 +482,9 @@ void main(noperspective float4 position : SV_Position)
     uint flags = materialFlags[material];
     float2 strength = T0.Load<float2>(1208u + sceneBias);
     float4 tint = T0.Load<float4>(1080u + 16u * layer + sceneBias);
-    float3 rgb = float3(linearChannel(source.x), linearChannel(source.y), linearChannel(source.z));
-    precise float3 mixed = (tint.w * (tint.xyz - rgb)) + rgb;
-    float3 color = mixed;
 
-    bool applyLayer = (surfaceBits & 136u) == 0 && (surfaceBits & 3u) != 1u && layer != 3u;
-    float4 stored = 0;
-    float3 response = 0;
-    if (strength.x > 0 || applyLayer)
-    {
-        stored = U1[pixel];
-        response = (stored.xyz * stored.xyz) * mad(-stored.xyz, stored.xyz, 2.0f);
-        if ((flags & 44u) == 44u) response = response.xxx;
-    }
-    if (strength.x > 0)
-    {
-        float3 combined = saturate(mixed + response);
-        response = strength.x * combined;
-        color = saturate(1.0f - strength.x) * combined;
-    }
-    if (strength.y > 0)
-        response = applyRamps(response, strength.y, facing, encodedNormal.x, sceneBias, frameBias);
-
-    float amount = 0, flatten = 0, bias = 0;
-    if (applyLayer) layerParameters(flags, stored.w, amount, flatten, bias);
-    float3 layerNormal = unitVector(mad(-original, flatten, original));
+    // The coverage is the same for the whole draw. With the reach of the surface
+    // it decides which of the reads and terms below a pixel needs.
     float gain = 0.50392157f - f16tof32(T128.Load(504u + frameBias) >> 16);
     float strengthBase = saturate(-0.02f * inverseRange(gain - 0.02f));
     float2 size = T0.Load<float2>(304u + sceneBias);
@@ -509,8 +494,45 @@ void main(noperspective float4 position : SV_Position)
     float floorValue = f16tof32(T128.Load(376u + frameBias));
     float fade = saturate(1.25f * ((-max(-edge, 0.0f) * inverse) + 1.0f));
     precise float coverage = saturate(strengthBase * mad(fade, 1.0f - floorValue, floorValue));
+    bool covered = coverage > 0.02f;
+
+    bool applyLayer = (surfaceBits & 136u) == 0 && (surfaceBits & 3u) != 1u && layer != 3u;
+    float3 limits = T0.Load<float3>(1684u + sceneBias);
+    bool eligible = applyLayer && ((material | layer) != 0u || !(materialByte & 128u) || layer == 2u)
+                 && reachesSurface(facing, limits.z * limits.x, limits.y);
+    bool writeColor = strength.x > 0 || tint.w > 0 || covered;
+    bool writeResponse = strength.x > 0 || strength.y > 0;
+
+    float depth = camera.numerator * (1.0f / (camera.offset - T2.Load(int3(pixel, 0)).x));
+    float3 world = ray * depth;
+    float3 local = world - asfloat(rootData[base + 12u].xyz);
+    float3 rgb = float3(linearChannel(source.x), linearChannel(source.y), linearChannel(source.z));
+    precise float3 mixed = (tint.w * (tint.xyz - rgb)) + rgb;
+    float3 color = mixed;
+
+    float4 stored = 0;
+    float3 response = 0;
+    [branch] if (strength.x > 0 || (applyLayer && (strength.y > 0 || covered || eligible)))
+    {
+        stored = U1[pixel];
+        response = (stored.xyz * stored.xyz) * mad(-stored.xyz, stored.xyz, 2.0f);
+        if ((flags & 44u) == 44u) response = response.xxx;
+    }
+    if (strength.x > 0)
+    {
+        float3 combined = saturate(color + response);
+        response = strength.x * combined;
+        color = saturate(1.0f - strength.x) * combined;
+    }
+    if (strength.y > 0)
+        response = applyRamps(response, strength.y, facing, encodedNormal.x, sceneBias, frameBias);
+
+    float amount = 0, flatten = 0, bias = 0;
+    [branch] if (applyLayer && (covered || eligible)) layerParameters(flags, stored.w, amount, flatten, bias);
+    float3 layerNormal = original;
     float alpha = 0;
-    if (coverage > 0.02f && layer != 2u)
+    [branch] if (covered) layerNormal = unitVector(mad(-original, flatten, original));
+    [branch] if (covered && layer != 2u)
     {
         float3 limits = T128.Load<float3>(432u + frameBias);
         uint packedLimit = asuint(limits.z);
@@ -565,13 +587,10 @@ void main(noperspective float4 position : SV_Position)
         }
     }
 
-    bool writeColor = strength.x > 0 || tint.w > 0 || coverage > 0.02f;
-    bool writeResponse = strength.x > 0 || strength.y > 0;
-    bool eligible = applyLayer && (!(amount > 0) || layer != 4u)
-                 && ((material | layer) != 0u || !(materialByte & 128u) || layer == 2u);
+    eligible = eligible && (!(amount > 0) || layer != 4u);
     float3 normal = original;
     bool changed = false;
-    if (eligible)
+    [branch] if (eligible)
         changed = applySurface(camera, pixel, sceneBias, (shifts >> 2) & 12u, local, color, response, view, facing, normal);
     float extra = stored.w;
     float normalAlpha = encodedNormal.x;
@@ -596,8 +615,6 @@ void main(noperspective float4 position : SV_Position)
         U3[pixel] = updateMaterial(U3[pixel], flags, original, unpackOct(bits, true), extra);
         U0[pixel] = float4(normalAlpha, normalBytes(bits));
     }
-    else if ((flags & 0x2000u) && coverage > 0.02f)
-        U0[pixel] = float4(normalAlpha, U0[pixel].yzw);
 
     if (!(flags & 0x2480u) && (writeResponse || changed))
     {
@@ -607,6 +624,6 @@ void main(noperspective float4 position : SV_Position)
     float4 mask = U4[pixel];
     mask.y = changed ? 1.0f : 0.0f;
     U4[pixel] = mask;
-    if (!changed && coverage > 0.02f)
+    if (!changed && covered)
         U5[pixel] = float4(normalBytes(packOct(layerNormal)), 1.0f - alpha);
 }

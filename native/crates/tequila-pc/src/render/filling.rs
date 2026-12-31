@@ -52,6 +52,11 @@ impl Memory {
     pub(super) fn is_too_much(&self) -> bool {
         self.own >= ENDLESS || self.own >= self.all / 2 && (self.free < self.all / 8 || self.promise < PROMISE)
     }
+
+    /// Windows has plenty to give: who is refused memory now is not refused it for want of any.
+    pub(super) fn is_there(&self) -> bool {
+        self.promise >= 2 * PROMISE
+    }
 }
 
 /// From now on this process ends when `too_much` says so of its memory.
@@ -93,6 +98,8 @@ mod tests {
         // A PC with much more is not filled first.
         let large = |own| Memory { own: own * GB, all: 128 * GB, free: 90 * GB, promise: 100 * GB }.is_too_much();
         assert!(large(16) && !large(15));
+        let there = |promise| Memory { own: GB, all: 16 * GB, free: GB, promise: promise * GB }.is_there();
+        assert!(there(4) && !there(3));
     }
 
     #[test]

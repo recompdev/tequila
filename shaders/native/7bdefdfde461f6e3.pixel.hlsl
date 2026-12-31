@@ -295,6 +295,17 @@ Targets main(Varyings input) {
     uint v310 = min((ids.c.y & 0x7ffffffu), 0x9423eu);
     Texture2D<float4> v312 = ResourceDescriptorHeap[v310];
     precise float4 v313 = v312.Sample(sampler67, float2(v276, v277));
+    // The overlay and the light's mask start with the material's samples.
+    precise float4 v3963 = asfloat(material[(12u + zero)]);
+    precise float4 v3967 = asfloat(material[(13u + zero)]);
+    precise float v3973 = v3967.y + mad((-v3963.w), (1.0f - input.uv0.w), 1.0f);
+    uint v3975 = min((ids.c.x & 0x7ffffffu), 0x9423eu);
+    Texture2D<float4> v3977 = ResourceDescriptorHeap[v3975];
+    precise float4 v3978 = v3977.Sample(sampler75, float2(v276, v277));
+    uint v3985 = min((ids.b.z & 0x7ffffffu), 0x9423eu);
+    Texture2D<float4> v3987 = ResourceDescriptorHeap[v3985];
+    precise float4 v3988 = v3987.Sample(sampler75, float2(mad(v3963.z, input.uv0.z, v3967.x), v3973));
+
     precise float v316 = 1.0f - v285.w;
     precise float v319 = saturate((v316 - v268.w)) + v291.z;
     uint v354;
@@ -962,185 +973,8 @@ Targets main(Varyings input) {
         v1637 = 0.0f;
     }
 
-    // Environment projection.
     precise float4 v1640 = asfloat(material[(20u + zero)]);
-    precise float v1642 = -v1252.z;
-    precise float v1643 = v1642 - v1354;
-    precise float v1644 = v1634 - v1319;
-    precise float v1648 = v1635 - v1321;
-    precise float v1649 = v1631 - v1323;
-    precise float v1650 = -v1252.y;
-    precise float v1651 = v1650 - v1353;
-    precise float v1653 = (-v1252.x) - v1355;
-    precise float v1655 = mad((-v1355), v1377, mad((-v1353), v1381, (-(v1354 * v1379))));
-    precise float v1662 = mad((-v1648), input.uv23.y, (-(input.uv23.z * v1649)));
-    precise float v1666 = v1637 - v1636;
-    precise float v1668 = mad(v1649, input.uv22.z, mad(v1648, input.uv22.y, (v1644 * input.uv22.x)));
-    precise float v1669 = mad(v1649, input.uv4.z, mad(v1648, input.uv4.y, (v1644 * input.uv4.x)));
-    precise float v1671 = mad(v1377, v1252.x, (-mad(v1650, v1381, mad(v1642, v1379, v1655))));
-    precise float v1673 = mad((-v1644), input.uv23.x, v1662);
-    uint v1674 = asuint(int(round(v1640.z)));
-    precise float v1677 = select((v1671 == 0.0f), 0.0f, (v1671 * v1422));
-    precise float v1684 = mad(v1369, v1653, mad(v1371, v1651, mad(v1373, v1643, (v1419 * v1677))));
-    precise float v1685 = mad(v1393, v1653, mad(v1395, v1651, mad(v1397, v1643, (v1420 * v1677))));
-    bool v1686 = asint(v1674) < asint(1u);
-    uint v1694;
-    if (v1686) {
-        uint v1692 = asuint(max(asint(1u), asint(((v1674 + v1256) + 0xffffffffu))));
-        v1694 = v1692;
-    } else {
-        uint v1688 = v1256 * v1674;
-        v1694 = v1688;
-    }
     uint4 v1696 = material[(21u + zero)];
-    precise float v1700 = select((0u != v1694), float(asint(v1694)), 1.0f);
-    precise float v1706 = asfloat(select(v1218, v1331, v1696.y));
-    precise float v1708 = (v1264 * v1706) * 0.5f;
-    precise float v1711 = select((v1708 == 0.0f), 0.0f, (v1708 * (1.0f / v1700)));
-    bool v1712 = 0.0f == mad(-2.0f, trunc((0.5f * v1700)), v1700);
-    precise float v1782;
-    if (v1712) {
-        precise float v1734 = v1711 + v1711;
-        uint v1735 = asuint(v1734);
-        uint v1738 = asuint((1.0f / v1734));
-        uint v1740 = (v1735 & 0x7fffffu) | 0x800000u;
-        precise float v1751 = asfloat((v1738 & 0x7fffffffu)) * asfloat((v1735 & 0x7f800000u));
-        precise float v1753 = float(asint((v1740 * ((v1738 & 0x7fffffu) | 0x800000u))));
-        uint v1756 = asuint(int(round((v1753 * (v1751 * 1.1920929e-07f)))));
-        uint v1757 = v1738 - v1756;
-        uint v1761 = (v1740 * ((v1757 & 0x7fffffu) | 0x800000u)) << 1u;
-        uint v1768 = (v1757 - uint((asint(v1761) > asint(v1740)))) + uint((asint(v1761) < asint((0u - v1740))));
-        uint v1769 = select(((((v1735 >> 23u) & 255u) - 1u) <= 250u), v1768, v1738);
-        precise float v1770 = asfloat(v1769);
-        precise float v1774 = mad((-trunc((v1668 * v1770))), v1734, v1668);
-        precise float v1779 = select((0.0f > v1668), mad(v1774, v1770, 1.0f), select((v1774 == 0.0f), 0.0f, (v1774 * v1770)));
-        precise float v1780 = mad(v1779, 2.0f, -1.0f);
-        v1782 = v1780;
-    } else {
-        precise float v1717 = select((v1668 == 0.0f), 0.0f, (v1668 * (1.0f / v1711)));
-        uint v1723 = select((1.0f < v1717), asuint(int(floor(((v1717 + 1.0f) * 0.5f)))), 0u);
-        uint v1729 = select((-1.0f > v1717), asuint(int(ceil(((v1717 + -1.0f) * 0.5f)))), v1723);
-        precise float v1732 = v1717 - float(asint((v1729 << 1u)));
-        v1782 = v1732;
-    }
-    precise float v1786 = select((4u != v1629), select((5u != v1629), v1782, -1.0f), 1.0f);
-    precise float v1799;
-    if (v1218) {
-        uint v1795 = asuint(asint(asuint(int(round((255.0f * input.color3.x))))) >> 2u);
-        precise float v1797 = float(asint((1u + v1795)));
-        v1799 = v1797;
-    } else {
-        precise float v1790 = 1.0f + round((31.875f * input.color3.x));
-        v1799 = v1790;
-    }
-    uint v1800 = asuint(int(v1799));
-    precise float v1803 = select((0u != v1800), float(asint(v1800)), 1.0f);
-    bool v1807 = 0.0f == mad(-2.0f, trunc((0.5f * v1803)), v1803);
-    precise float v1879;
-    if (v1807) {
-        precise float v1831 = v1356 * v1706;
-        uint v1832 = asuint(v1831);
-        uint v1835 = asuint((1.0f / v1831));
-        uint v1837 = (v1832 & 0x7fffffu) | 0x800000u;
-        precise float v1848 = asfloat((v1835 & 0x7fffffffu)) * asfloat((v1832 & 0x7f800000u));
-        precise float v1850 = float(asint((v1837 * ((v1835 & 0x7fffffu) | 0x800000u))));
-        uint v1853 = asuint(int(round((v1850 * (v1848 * 1.1920929e-07f)))));
-        uint v1854 = v1835 - v1853;
-        uint v1858 = (v1837 * ((v1854 & 0x7fffffu) | 0x800000u)) << 1u;
-        uint v1865 = (v1854 - uint((asint(v1858) > asint(v1837)))) + uint((asint(v1858) < asint((0u - v1837))));
-        uint v1866 = select(((((v1832 >> 23u) & 255u) - 1u) <= 250u), v1865, v1835);
-        precise float v1867 = asfloat(v1866);
-        precise float v1871 = mad((-trunc((v1669 * v1867))), v1831, v1669);
-        precise float v1876 = select((0.0f > v1669), mad(v1871, v1867, 1.0f), select((v1871 == 0.0f), 0.0f, (v1871 * v1867)));
-        precise float v1877 = mad(v1876, 2.0f, -1.0f);
-        v1879 = v1877;
-    } else {
-        precise float v1814 = select((v1669 == 0.0f), 0.0f, (v1669 * (1.0f / ((0.5f * v1706) * v1356))));
-        uint v1820 = select((1.0f < v1814), asuint(int(floor(((v1814 + 1.0f) * 0.5f)))), 0u);
-        uint v1826 = select((-1.0f > v1814), asuint(int(ceil(((v1814 + -1.0f) * 0.5f)))), v1820);
-        precise float v1829 = v1814 - float(asint((v1826 << 1u)));
-        v1879 = v1829;
-    }
-    uint v1880 = asuint(int(v1284));
-    precise float v1881 = float(asint(v1880));
-    precise float4 v1884 = asfloat(material[(21u + zero)]);
-    precise float v1889 = select((0u != v1880), v1881, 1.0f);
-    precise float v1893 = select((1u != v1629), select((0u != v1629), v1879, -1.0f), 1.0f);
-    precise float v1895 = v1884.y * v1884.z;
-    bool v1897 = abs(mad(-2.0f, trunc((0.5f * v1889)), v1889)) > 0.0f;
-    precise float v1969;
-    if (v1897) {
-        precise float v1950 = v1673 * (1.0f / (0.5f * select(v1218, v1361, v1895)));
-        precise float v1952 = select((v1673 == 0.0f), 0.0f, v1950);
-        uint v1958 = select((1.0f < v1952), asuint(int(floor(((v1952 + 1.0f) * 0.5f)))), 0u);
-        uint v1964 = select((-1.0f > v1952), asuint(int(ceil(((v1952 + -1.0f) * 0.5f)))), v1958);
-        precise float v1967 = v1952 - float(asint((v1964 << 1u)));
-        v1969 = v1967;
-    } else {
-        precise float v1899 = select(v1218, v1361, v1895);
-        uint v1901 = asuint(v1899);
-        uint v1902 = asuint((1.0f / v1899));
-        uint v1904 = (v1901 & 0x7fffffu) | 0x800000u;
-        precise float v1915 = asfloat((v1902 & 0x7fffffffu)) * asfloat((v1901 & 0x7f800000u));
-        precise float v1917 = float(asint((v1904 * ((v1902 & 0x7fffffu) | 0x800000u))));
-        uint v1920 = asuint(int(round((v1917 * (v1915 * 1.1920929e-07f)))));
-        uint v1921 = v1902 - v1920;
-        uint v1925 = (v1904 * ((v1921 & 0x7fffffu) | 0x800000u)) << 1u;
-        uint v1932 = (v1921 - uint((asint(v1925) > asint(v1904)))) + uint((asint(v1925) < asint((0u - v1904))));
-        uint v1933 = select(((((v1901 >> 23u) & 255u) - 1u) <= 250u), v1932, v1902);
-        precise float v1934 = asfloat(v1933);
-        precise float v1939 = mad((-trunc((v1673 * v1934))), v1899, v1673);
-        precise float v1944 = select((0.0f > v1673), mad(v1939, v1934, 1.0f), select((v1939 == 0.0f), 0.0f, (v1939 * v1934)));
-        precise float v1945 = mad(v1944, 2.0f, -1.0f);
-        v1969 = v1945;
-    }
-    precise float v1973 = select((3u != v1629), select((2u != v1629), v1969, 1.0f), -1.0f);
-    precise float v1984;
-    if (v1218) {
-        precise float v1982 = float((3u & asuint(int(round((255.0f * input.color3.x))))));
-        v1984 = v1982;
-    } else {
-        precise float v1976 = round((3.0f * input.color3.y));
-        v1984 = v1976;
-    }
-
-    // Decode the painted layer selector.
-    uint v1988 = asuint(int(v1984));
-    precise float v1990 = v1881 * (0.5f - v1685);
-    precise float v1991 = float(asint(v1988));
-    precise float v1992 = frac((float(asint(v1694)) * (0.5f + v1684)));
-    precise float v1994 = select((v1992 >= 1.0f), 0.99999994f, v1992);
-    precise float v1998 = mad(0.25f, v1991, (-trunc((0.25f * v1991))));
-    precise float v2001 = (v1998 - round(v1998)) * 6.2831855f;
-    precise float v2002 = sin(v2001);
-    precise float v2005 = frac(v1990);
-    precise float v2007 = select((v2005 >= 1.0f), 0.99999994f, v2005);
-    precise float v2008 = cos(v2001);
-    uint v2011 = asuint(int(round((255.0f * input.color3.z))));
-    precise float v2016 = mad(v2008, v1893, (-(v2002 * v1786)));
-    precise float v2017 = mad(v2002, v1893, (v2008 * v1786));
-    precise float v2019 = mad(v2008, v1669, (-(v2002 * v1668)));
-    precise float v2020 = mad(v2002, v1669, (v2008 * v1668));
-    bool v2021 = 255u != v2011;
-    uint v2046;
-    uint v2047;
-    uint v2048;
-    if (v2021) {
-        // Signed divide by 15 (0x88888889 multiply-high and sign correction).
-        uint v2030 = asuint(asint(v2011) / 15);
-        precise float v2032 = select((asint(151u) > asint(v2011)), float(asint(v2030)), 9.0f);
-        uint v2034 = asuint(int(floor(v2032)));
-        uint v2036 = v2034 + (v2034 >> 31u);
-        uint v2043 = asuint(int((1.0f + float(asint(asuint(asint(v2036) >> 1u))))));
-        uint v2044 = uint((1u == (v2034 - (0xfffffffeu & v2036))));
-        v2046 = 0u;
-        v2047 = v2043;
-        v2048 = v2044;
-    } else {
-        v2046 = 0xffffffffu;
-        v2047 = 0u;
-        v2048 = 0u;
-    }
     bool v2051 = v1063 == 1.0f;
     precise float v2225;
     precise float v2226;
@@ -1213,119 +1047,6 @@ Targets main(Varyings input) {
         v2225 = 0.0f;
         v2226 = 0.0f;
     }
-
-    // Fine gradients, mip floor and visibility.
-    precise float v2229 = float(asint(v1694)) * (0.5f + v1684);
-    precise float v2230 = v2007 * 0.5f;
-    precise float v2236 = mad(float((1u ^ v2048)), v1994, (float(v2048) * (1.0f - v1994)));
-    precise float v2237 = v2236 * 0.5f;
-    // Only lane zero's fine derivatives are consumed. Read its right and
-    // lower neighbors directly, including when those lanes are helpers.
-    precise float2 grid = float2(v2229, v1990);
-    precise float2 origin = QuadReadLaneAt(grid, 0);
-    precise float2 gx = QuadReadLaneAt(grid, 1) - origin;
-    precise float2 gy = QuadReadLaneAt(grid, 2) - origin;
-    bool v2246 = 2u == v2047;
-    precise float v2248 = select(v2246, (0.5f + v2237), v2237);
-    precise float v2260;
-    precise float v2261;
-    if (v2246) {
-        v2260 = v2248;
-        v2261 = v2230;
-    } else {
-        bool v2250 = 3u == v2047;
-        precise float v2251 = 0.5f + v2230;
-        bool v2252 = asint(3u) < asint(v2047);
-        precise float v2255 = select(v2250, v2248, select(v2252, (0.5f + v2248), v2248));
-        precise float v2257 = select(v2250, v2251, select(v2252, v2251, v2230));
-        v2260 = v2255;
-        v2261 = v2257;
-    }
-    precise float v2283;
-    precise float v2284;
-    precise float v2285;
-    precise float v2286;
-    if (v2051) {
-        uint v2274 = min((ids.a.w & 0x7ffffffu), 0x9423eu);
-        Texture2D<float4> v2276 = ResourceDescriptorHeap[v2274];
-        precise float4 v2277 = v2276.SampleGrad(sampler67, float2(v2260, v2261), float2(gx.x, gx.y), float2(gy.x, gy.y), int2(0, 0), v2226);
-        v2283 = v2277.x;
-        v2284 = v2277.y;
-        v2285 = v2277.z;
-        v2286 = v2277.w;
-    } else {
-        uint v2264 = min((ids.a.w & 0x7ffffffu), 0x9423eu);
-        Texture2D<float4> v2266 = ResourceDescriptorHeap[v2264];
-        precise float4 v2267 = v2266.SampleGrad(sampler67, float2(v2260, v2261), float2(gx.x, gx.y), float2(gy.x, gy.y));
-        v2283 = v2267.x;
-        v2284 = v2267.y;
-        v2285 = v2267.z;
-        v2286 = v2267.w;
-    }
-    bool v2291 = (abs(v1685) < 0.5f) & (abs(v1684) < 0.5f);
-    bool v2296 = (!v2291) | (0xffffffffu == v2046);
-    precise float v2297 = select(v2296, 0.0f, v2286);
-    uint v2298 = ids.a.x & 0x7ffffffu;
-    uint v2299 = min(v2298, 0x9423eu);
-    TextureCube<float4> v2301 = ResourceDescriptorHeap[v2299];
-    uint v2302 = uint(5.0f);
-    bool v2303 = v2302 == 1u;
-    bool v2305 = v2302 == 2u;
-    bool v2306 = v2302 == 3u;
-    bool v2308 = v2302 == 4u;
-    precise float v2310 = select((v2308 | (v2306 | v2305)), 0.99f, select(v2303, -1.0f, 1.0f));
-    bool v2311 = v2302 == 5u;
-    precise float v2317 = select(v2306, -0.99f, select((v2305 | v2303), 0.99f, -0.99f));
-    precise float4 v2320 = v2301.SampleLevel(pointSampler, float3(select(v2311, -0.99f, v2310), select(v2306, -1.0f, select(v2305, 1.0f, -0.99f)), select(v2311, -1.0f, select(v2308, 1.0f, v2317))), 0.0f);
-    precise float v2333 = select(v2296, 0.0f, v2283);
-    precise float v2334 = select(v2296, 0.0f, v2284);
-    precise float v2335 = select(v2296, 0.0f, v2285);
-    bool v2336 = (0.01f > abs((-0.4335f + v2320.y))) & (0.01f > abs((-0.4335f + v2320.x)));
-    bool v2337 = (0.01f > abs((-0.4335f + v2320.z))) & v2336;
-    uint v2378;
-    if (v2337) {
-        v2378 = 0u;
-    } else {
-        bool v2348 = (0.01f > abs((-0.20898f + v2320.y))) & (0.01f > abs((-0.20898f + v2320.x)));
-        bool v2349 = (0.01f > abs((-0.20898f + v2320.z))) & v2348;
-        uint v2372;
-        if (v2349) {
-            v2372 = 0xffffffffu;
-        } else {
-            bool v2360 = (0.01f > abs((-0.03f + v2320.y))) & (0.01f > abs((-0.03f + v2320.x)));
-            bool v2361 = (0.01f > abs((-0.03f + v2320.z))) & v2360;
-            if (v2361) {
-                v2372 = 0xfffffffeu;
-            } else {
-                bool v2367 = (0.01f > v2320.z) & ((0.01f > v2320.y) & (0.01f > v2320.x));
-                uint v2368 = select(v2367, 0xfffffffdu, 0u);
-                v2372 = v2368;
-            }
-        }
-        uint v2373 = WaveReadLaneFirst(v2372);
-        bool v2374 = IsHelperLane();
-        uint v2375 = select(v2374, v2372, v2373);
-        v2378 = v2375;
-    }
-
-    // Probe selection and seam filtering.
-    // Project the same lane-zero fine derivatives for both cube maps.
-    precise float3 axis = float3(v2019, v2020, v1673);
-    precise float3 anchor = QuadReadLaneAt(axis, 0);
-    precise float3 axisX = QuadReadLaneAt(axis, 1) - anchor;
-    precise float3 axisY = QuadReadLaneAt(axis, 2) - anchor;
-    Face dx = projectFace(axisX);
-    Face dy = projectFace(axisY);
-    precise float3 dir = float3(v2016, v2017, v1973);
-    precise float mip = float(asint(v2378)) + v2226;
-    TextureCube<float4> probeA = ResourceDescriptorHeap[min(ids.b.w & 0x7ffffffu, 606782u)];
-#if LARP_PC_7BDE_PAIR_PROBES
-    ProbeColor probes = filterProbes(probeA, v2301, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706);
-#else
-    ProbeColor probes;
-    probes.a = filterProbes(probeA, probeA, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706).a;
-    probes.b = filterProbes(v2301, v2301, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706).b;
-#endif
 
     // Combine reflected and sampled detail.
     precise float4 v3575 = asfloat(material[(35u + zero)]);
@@ -1579,15 +1300,6 @@ Targets main(Varyings input) {
     }
 
     // Resolve the layer maps.
-    precise float4 v3963 = asfloat(material[(12u + zero)]);
-    precise float4 v3967 = asfloat(material[(13u + zero)]);
-    precise float v3973 = v3967.y + mad((-v3963.w), (1.0f - input.uv0.w), 1.0f);
-    uint v3975 = min((ids.c.x & 0x7ffffffu), 0x9423eu);
-    Texture2D<float4> v3977 = ResourceDescriptorHeap[v3975];
-    precise float4 v3978 = v3977.Sample(sampler75, float2(v276, v277));
-    uint v3985 = min((ids.b.z & 0x7ffffffu), 0x9423eu);
-    Texture2D<float4> v3987 = ResourceDescriptorHeap[v3985];
-    precise float4 v3988 = v3987.Sample(sampler75, float2(mad(v3963.z, input.uv0.z, v3967.x), v3973));
     precise float v3993 = 0.003921569f * float(((v222 >> 16u) & 255u));
     bool v3994 = 1.0f > v3993;
     precise float v3995 = v180.z * v3978.z;
@@ -1759,8 +1471,6 @@ Targets main(Varyings input) {
     precise float v4302 = max(0.0001f, abs(v4300));
     precise float v4306 = v4290.y * v4097;
     precise float v4307 = max(0.0f, mad(v4290.z, v4097, v4290.x));
-    precise float v4314 = 1.0f / v1199.y;
-    uint v4315 = asuint(v4314);
     precise float v4318 = select((v1640.y < 0.0f), v4307, mad((v4307 - v1640.y), input.color0.w, v1640.y));
     precise float v4319 = select((v1640.x > 0.0f), (1.0f / v4302), v4302) * v4318;
     precise float v4324 = mad(abs(v1640.x), (min(v4290.w, v4319) - v4318), v4318);
@@ -1768,365 +1478,674 @@ Targets main(Varyings input) {
     precise float v4329 = ((-1.442695f * v4169.x) * mad(v4280, v4208, 1.0f)) * v4326;
     precise float v4330 = ((-1.442695f * v4169.y) * mad(v4280, v4183, 1.0f)) * v4326;
     precise float v4331 = ((-1.442695f * v4169.z) * mad(v4280, v4212, 1.0f)) * v4326;
-    precise float v4333 = asfloat(select(isinf(v4314), (0x7fffffffu & v4315), v4315));
-    precise float v4337 = saturate(select((v2297 == 0.0f), 0.0f, (v4333 * v2297)));
-    precise float v4341 = mad(exp2((22.9598f * v2297)), 1.156223e-05f, 0.9661614f);
-    precise float v4343 = 1.0f / v1199.z;
-    uint v4344 = asuint(v4343);
-    precise float v4345 = 1.0f - v4337;
-    precise float v4347 = v4337 * v2333;
-    precise float v4348 = v4337 * v2334;
-    precise float v4349 = v4337 * v2335;
-    precise float v4357 = weather.Load<float>((996u + v4188));
-    precise float4 v4360 = asfloat(material[(23u + zero)]);
     bool v4364 = 0.0f < v3951;
-    precise float v4365 = asfloat(select(isinf(v4343), (0x7fffffffu & v4344), v4344));
-    precise float v4368 = saturate(mad((-v4365), v1666, 1.0f));
-    precise float v4369 = -(asfloat(v1696.w) * v1706);
-    precise float v4373 = select((v4369 == 0.0f), 0.0f, (v4369 * v4365)) + 1.0f;
-    precise float v4374 = saturate(v4373);
-    precise float v4377 = -0.025f + v4357;
-    precise float v4378 = v4360.y * (select((v1199.y < v2297), v4341, 1.0f) * v4337);
-    precise float v4379 = mad((v4374 * v4374), v4377, 0.025f);
-    precise float v4380 = mad((v4368 * v4368), v4377, 0.025f);
-    precise float v4381 = mad(v4345, probes.a.x, v4378);
-    precise float v4382 = mad(v4345, probes.a.y, v4378);
-    precise float v4383 = mad(v4345, probes.a.z, v4378);
-    precise float v4384 = v4347 * v4379;
-    precise float v4385 = v4348 * v4379;
-    precise float v4386 = v4349 * v4379;
-    precise float v4387 = (v4345 * probes.b.x) * v4380;
-    precise float v4388 = (v4345 * probes.b.y) * v4380;
-    precise float v4389 = (v4345 * probes.b.z) * v4380;
-    precise float v4390 = mad(v4345, probes.b.x, v4347);
-    precise float v4391 = mad(v4345, probes.b.y, v4348);
-    precise float v4392 = mad(v4345, probes.b.z, v4349);
-    bool v4393 = v4364 & v2291;
-    precise float v4671;
-    precise float v4672;
-    precise float v4673;
-    precise float v4674;
-    precise float v4675;
-    precise float v4676;
-    if (v4393) {
-        bool v4398 = 0.1f > (0.5f - v1685);
-        bool v4399 = 0.1f > (0.5f + v1684);
-        bool v4400 = v4399 & v4398;
-        precise float v4432;
-        precise float v4433;
-        precise float v4434;
-        precise float v4435;
-        precise float v4436;
-        precise float v4437;
-        if (v4400) {
-            precise float v4405 = mad(-10.0f, (0.5f + v1684), 1.0f);
-            precise float v4409 = mad(-10.0f, (0.5f - v1685), 1.0f);
-            precise float v4410 = mad((probes.a.x - v4381), v4405, v4381);
-            precise float v4411 = mad((probes.a.y - v4382), v4405, v4382);
-            precise float v4414 = mad((probes.a.z - v4383), v4405, v4383);
-            precise float v4417 = mad((probes.b.x - v4390), v4405, v4390);
-            precise float v4418 = mad((probes.b.y - v4391), v4405, v4391);
-            precise float v4420 = mad((probes.b.z - v4392), v4405, v4392);
-            precise float v4424 = mad((probes.a.x - v4410), v4409, v4410);
-            precise float v4426 = mad((probes.a.y - v4411), v4409, v4411);
-            precise float v4427 = mad((probes.a.z - v4414), v4409, v4414);
-            precise float v4428 = mad((probes.b.x - v4417), v4409, v4417);
-            precise float v4429 = mad((probes.b.y - v4418), v4409, v4418);
-            precise float v4430 = mad((probes.b.z - v4420), v4409, v4420);
-            v4432 = v4428;
-            v4433 = v4429;
-            v4434 = v4430;
-            v4435 = v4424;
-            v4436 = v4426;
-            v4437 = v4427;
+
+    // All that the room behind the glass gives is multiplied by v4711 below, which
+    // is zero for an opaque texel. So the room is looked up and lit here, where that
+    // is known. Its slopes come from the other lanes of the quad, so a quad leaves
+    // it out only where none of its four lanes needs it.
+    uint opens = uint((0.02f <= (1.0f - v701.w)) & (saturate((1.0f - v3951)) > 0.0f));
+    opens |= QuadReadAcrossX(opens);
+    opens |= QuadReadAcrossY(opens);
+    precise float v4384 = 0.0f;
+    precise float v4385 = 0.0f;
+    precise float v4386 = 0.0f;
+    precise float v4387 = 0.0f;
+    precise float v4388 = 0.0f;
+    precise float v4389 = 0.0f;
+    precise float v4671 = 0.0f;
+    precise float v4672 = 0.0f;
+    precise float v4673 = 0.0f;
+    precise float v4674 = 0.0f;
+    precise float v4675 = 0.0f;
+    precise float v4676 = 0.0f;
+    [branch] if (opens != 0u) {
+        // Environment projection.
+        precise float v1642 = -v1252.z;
+        precise float v1643 = v1642 - v1354;
+        precise float v1644 = v1634 - v1319;
+        precise float v1648 = v1635 - v1321;
+        precise float v1649 = v1631 - v1323;
+        precise float v1650 = -v1252.y;
+        precise float v1651 = v1650 - v1353;
+        precise float v1653 = (-v1252.x) - v1355;
+        precise float v1655 = mad((-v1355), v1377, mad((-v1353), v1381, (-(v1354 * v1379))));
+        precise float v1662 = mad((-v1648), input.uv23.y, (-(input.uv23.z * v1649)));
+        precise float v1666 = v1637 - v1636;
+        precise float v1668 = mad(v1649, input.uv22.z, mad(v1648, input.uv22.y, (v1644 * input.uv22.x)));
+        precise float v1669 = mad(v1649, input.uv4.z, mad(v1648, input.uv4.y, (v1644 * input.uv4.x)));
+        precise float v1671 = mad(v1377, v1252.x, (-mad(v1650, v1381, mad(v1642, v1379, v1655))));
+        precise float v1673 = mad((-v1644), input.uv23.x, v1662);
+        uint v1674 = asuint(int(round(v1640.z)));
+        precise float v1677 = select((v1671 == 0.0f), 0.0f, (v1671 * v1422));
+        precise float v1684 = mad(v1369, v1653, mad(v1371, v1651, mad(v1373, v1643, (v1419 * v1677))));
+        precise float v1685 = mad(v1393, v1653, mad(v1395, v1651, mad(v1397, v1643, (v1420 * v1677))));
+        bool v1686 = asint(v1674) < asint(1u);
+        uint v1694;
+        if (v1686) {
+            uint v1692 = asuint(max(asint(1u), asint(((v1674 + v1256) + 0xffffffffu))));
+            v1694 = v1692;
         } else {
-            v4432 = v4390;
-            v4433 = v4391;
-            v4434 = v4392;
-            v4435 = v4381;
-            v4436 = v4382;
-            v4437 = v4383;
+            uint v1688 = v1256 * v1674;
+            v1694 = v1688;
         }
-        if (v4400) {
-            v4671 = v4432;
-            v4672 = v4433;
-            v4673 = v4434;
-            v4674 = v4435;
-            v4675 = v4436;
-            v4676 = v4437;
+        precise float v1700 = select((0u != v1694), float(asint(v1694)), 1.0f);
+        precise float v1706 = asfloat(select(v1218, v1331, v1696.y));
+        precise float v1708 = (v1264 * v1706) * 0.5f;
+        precise float v1711 = select((v1708 == 0.0f), 0.0f, (v1708 * (1.0f / v1700)));
+        bool v1712 = 0.0f == mad(-2.0f, trunc((0.5f * v1700)), v1700);
+        precise float v1782;
+        if (v1712) {
+            precise float v1734 = v1711 + v1711;
+            uint v1735 = asuint(v1734);
+            uint v1738 = asuint((1.0f / v1734));
+            uint v1740 = (v1735 & 0x7fffffu) | 0x800000u;
+            precise float v1751 = asfloat((v1738 & 0x7fffffffu)) * asfloat((v1735 & 0x7f800000u));
+            precise float v1753 = float(asint((v1740 * ((v1738 & 0x7fffffu) | 0x800000u))));
+            uint v1756 = asuint(int(round((v1753 * (v1751 * 1.1920929e-07f)))));
+            uint v1757 = v1738 - v1756;
+            uint v1761 = (v1740 * ((v1757 & 0x7fffffu) | 0x800000u)) << 1u;
+            uint v1768 = (v1757 - uint((asint(v1761) > asint(v1740)))) + uint((asint(v1761) < asint((0u - v1740))));
+            uint v1769 = select(((((v1735 >> 23u) & 255u) - 1u) <= 250u), v1768, v1738);
+            precise float v1770 = asfloat(v1769);
+            precise float v1774 = mad((-trunc((v1668 * v1770))), v1734, v1668);
+            precise float v1779 = select((0.0f > v1668), mad(v1774, v1770, 1.0f), select((v1774 == 0.0f), 0.0f, (v1774 * v1770)));
+            precise float v1780 = mad(v1779, 2.0f, -1.0f);
+            v1782 = v1780;
         } else {
-            bool v4441 = 0.9f < (0.5f - v1685);
-            bool v4442 = 0.9f < (0.5f + v1684);
-            bool v4443 = v4442 & v4441;
-            precise float v4475;
-            precise float v4476;
-            precise float v4477;
-            precise float v4478;
-            precise float v4479;
-            precise float v4480;
-            if (v4443) {
-                precise float v4451 = mad(-10.0f, (0.5f - v1684), 1.0f);
-                precise float v4455 = mad(-10.0f, (0.5f + v1685), 1.0f);
-                precise float v4456 = mad((probes.a.x - v4435), v4451, v4435);
-                precise float v4457 = mad((probes.a.y - v4436), v4451, v4436);
-                precise float v4458 = mad((probes.a.z - v4437), v4451, v4437);
-                precise float v4459 = mad((probes.b.x - v4432), v4451, v4432);
-                precise float v4460 = mad((probes.b.z - v4434), v4451, v4434);
-                precise float v4462 = mad((probes.b.y - v4433), v4451, v4433);
-                precise float v4467 = mad((probes.a.x - v4456), v4455, v4456);
-                precise float v4469 = mad((probes.a.y - v4457), v4455, v4457);
-                precise float v4470 = mad((probes.a.z - v4458), v4455, v4458);
-                precise float v4471 = mad((probes.b.x - v4459), v4455, v4459);
-                precise float v4472 = mad((probes.b.z - v4460), v4455, v4460);
-                precise float v4473 = mad((probes.b.y - v4462), v4455, v4462);
-                v4475 = v4471;
-                v4476 = v4473;
-                v4477 = v4472;
-                v4478 = v4467;
-                v4479 = v4469;
-                v4480 = v4470;
+            precise float v1717 = select((v1668 == 0.0f), 0.0f, (v1668 * (1.0f / v1711)));
+            uint v1723 = select((1.0f < v1717), asuint(int(floor(((v1717 + 1.0f) * 0.5f)))), 0u);
+            uint v1729 = select((-1.0f > v1717), asuint(int(ceil(((v1717 + -1.0f) * 0.5f)))), v1723);
+            precise float v1732 = v1717 - float(asint((v1729 << 1u)));
+            v1782 = v1732;
+        }
+        precise float v1786 = select((4u != v1629), select((5u != v1629), v1782, -1.0f), 1.0f);
+        precise float v1799;
+        if (v1218) {
+            uint v1795 = asuint(asint(asuint(int(round((255.0f * input.color3.x))))) >> 2u);
+            precise float v1797 = float(asint((1u + v1795)));
+            v1799 = v1797;
+        } else {
+            precise float v1790 = 1.0f + round((31.875f * input.color3.x));
+            v1799 = v1790;
+        }
+        uint v1800 = asuint(int(v1799));
+        precise float v1803 = select((0u != v1800), float(asint(v1800)), 1.0f);
+        bool v1807 = 0.0f == mad(-2.0f, trunc((0.5f * v1803)), v1803);
+        precise float v1879;
+        if (v1807) {
+            precise float v1831 = v1356 * v1706;
+            uint v1832 = asuint(v1831);
+            uint v1835 = asuint((1.0f / v1831));
+            uint v1837 = (v1832 & 0x7fffffu) | 0x800000u;
+            precise float v1848 = asfloat((v1835 & 0x7fffffffu)) * asfloat((v1832 & 0x7f800000u));
+            precise float v1850 = float(asint((v1837 * ((v1835 & 0x7fffffu) | 0x800000u))));
+            uint v1853 = asuint(int(round((v1850 * (v1848 * 1.1920929e-07f)))));
+            uint v1854 = v1835 - v1853;
+            uint v1858 = (v1837 * ((v1854 & 0x7fffffu) | 0x800000u)) << 1u;
+            uint v1865 = (v1854 - uint((asint(v1858) > asint(v1837)))) + uint((asint(v1858) < asint((0u - v1837))));
+            uint v1866 = select(((((v1832 >> 23u) & 255u) - 1u) <= 250u), v1865, v1835);
+            precise float v1867 = asfloat(v1866);
+            precise float v1871 = mad((-trunc((v1669 * v1867))), v1831, v1669);
+            precise float v1876 = select((0.0f > v1669), mad(v1871, v1867, 1.0f), select((v1871 == 0.0f), 0.0f, (v1871 * v1867)));
+            precise float v1877 = mad(v1876, 2.0f, -1.0f);
+            v1879 = v1877;
+        } else {
+            precise float v1814 = select((v1669 == 0.0f), 0.0f, (v1669 * (1.0f / ((0.5f * v1706) * v1356))));
+            uint v1820 = select((1.0f < v1814), asuint(int(floor(((v1814 + 1.0f) * 0.5f)))), 0u);
+            uint v1826 = select((-1.0f > v1814), asuint(int(ceil(((v1814 + -1.0f) * 0.5f)))), v1820);
+            precise float v1829 = v1814 - float(asint((v1826 << 1u)));
+            v1879 = v1829;
+        }
+        uint v1880 = asuint(int(v1284));
+        precise float v1881 = float(asint(v1880));
+        precise float4 v1884 = asfloat(material[(21u + zero)]);
+        precise float v1889 = select((0u != v1880), v1881, 1.0f);
+        precise float v1893 = select((1u != v1629), select((0u != v1629), v1879, -1.0f), 1.0f);
+        precise float v1895 = v1884.y * v1884.z;
+        bool v1897 = abs(mad(-2.0f, trunc((0.5f * v1889)), v1889)) > 0.0f;
+        precise float v1969;
+        if (v1897) {
+            precise float v1950 = v1673 * (1.0f / (0.5f * select(v1218, v1361, v1895)));
+            precise float v1952 = select((v1673 == 0.0f), 0.0f, v1950);
+            uint v1958 = select((1.0f < v1952), asuint(int(floor(((v1952 + 1.0f) * 0.5f)))), 0u);
+            uint v1964 = select((-1.0f > v1952), asuint(int(ceil(((v1952 + -1.0f) * 0.5f)))), v1958);
+            precise float v1967 = v1952 - float(asint((v1964 << 1u)));
+            v1969 = v1967;
+        } else {
+            precise float v1899 = select(v1218, v1361, v1895);
+            uint v1901 = asuint(v1899);
+            uint v1902 = asuint((1.0f / v1899));
+            uint v1904 = (v1901 & 0x7fffffu) | 0x800000u;
+            precise float v1915 = asfloat((v1902 & 0x7fffffffu)) * asfloat((v1901 & 0x7f800000u));
+            precise float v1917 = float(asint((v1904 * ((v1902 & 0x7fffffu) | 0x800000u))));
+            uint v1920 = asuint(int(round((v1917 * (v1915 * 1.1920929e-07f)))));
+            uint v1921 = v1902 - v1920;
+            uint v1925 = (v1904 * ((v1921 & 0x7fffffu) | 0x800000u)) << 1u;
+            uint v1932 = (v1921 - uint((asint(v1925) > asint(v1904)))) + uint((asint(v1925) < asint((0u - v1904))));
+            uint v1933 = select(((((v1901 >> 23u) & 255u) - 1u) <= 250u), v1932, v1902);
+            precise float v1934 = asfloat(v1933);
+            precise float v1939 = mad((-trunc((v1673 * v1934))), v1899, v1673);
+            precise float v1944 = select((0.0f > v1673), mad(v1939, v1934, 1.0f), select((v1939 == 0.0f), 0.0f, (v1939 * v1934)));
+            precise float v1945 = mad(v1944, 2.0f, -1.0f);
+            v1969 = v1945;
+        }
+        precise float v1973 = select((3u != v1629), select((2u != v1629), v1969, 1.0f), -1.0f);
+        precise float v1984;
+        if (v1218) {
+            precise float v1982 = float((3u & asuint(int(round((255.0f * input.color3.x))))));
+            v1984 = v1982;
+        } else {
+            precise float v1976 = round((3.0f * input.color3.y));
+            v1984 = v1976;
+        }
+
+        // Decode the painted layer selector.
+        uint v1988 = asuint(int(v1984));
+        precise float v1990 = v1881 * (0.5f - v1685);
+        precise float v1991 = float(asint(v1988));
+        precise float v1992 = frac((float(asint(v1694)) * (0.5f + v1684)));
+        precise float v1994 = select((v1992 >= 1.0f), 0.99999994f, v1992);
+        precise float v1998 = mad(0.25f, v1991, (-trunc((0.25f * v1991))));
+        precise float v2001 = (v1998 - round(v1998)) * 6.2831855f;
+        precise float v2002 = sin(v2001);
+        precise float v2005 = frac(v1990);
+        precise float v2007 = select((v2005 >= 1.0f), 0.99999994f, v2005);
+        precise float v2008 = cos(v2001);
+        uint v2011 = asuint(int(round((255.0f * input.color3.z))));
+        precise float v2016 = mad(v2008, v1893, (-(v2002 * v1786)));
+        precise float v2017 = mad(v2002, v1893, (v2008 * v1786));
+        precise float v2019 = mad(v2008, v1669, (-(v2002 * v1668)));
+        precise float v2020 = mad(v2002, v1669, (v2008 * v1668));
+        bool v2021 = 255u != v2011;
+        uint v2046;
+        uint v2047;
+        uint v2048;
+        if (v2021) {
+            // Signed divide by 15 (0x88888889 multiply-high and sign correction).
+            uint v2030 = asuint(asint(v2011) / 15);
+            precise float v2032 = select((asint(151u) > asint(v2011)), float(asint(v2030)), 9.0f);
+            uint v2034 = asuint(int(floor(v2032)));
+            uint v2036 = v2034 + (v2034 >> 31u);
+            uint v2043 = asuint(int((1.0f + float(asint(asuint(asint(v2036) >> 1u))))));
+            uint v2044 = uint((1u == (v2034 - (0xfffffffeu & v2036))));
+            v2046 = 0u;
+            v2047 = v2043;
+            v2048 = v2044;
+        } else {
+            v2046 = 0xffffffffu;
+            v2047 = 0u;
+            v2048 = 0u;
+        }
+        // Fine gradients, mip floor and visibility.
+        precise float v2229 = float(asint(v1694)) * (0.5f + v1684);
+        precise float v2230 = v2007 * 0.5f;
+        precise float v2236 = mad(float((1u ^ v2048)), v1994, (float(v2048) * (1.0f - v1994)));
+        precise float v2237 = v2236 * 0.5f;
+        // Only lane zero's fine derivatives are consumed. Read its right and
+        // lower neighbors directly, including when those lanes are helpers.
+        precise float2 grid = float2(v2229, v1990);
+        precise float2 origin = QuadReadLaneAt(grid, 0);
+        precise float2 gx = QuadReadLaneAt(grid, 1) - origin;
+        precise float2 gy = QuadReadLaneAt(grid, 2) - origin;
+        bool v2246 = 2u == v2047;
+        precise float v2248 = select(v2246, (0.5f + v2237), v2237);
+        precise float v2260;
+        precise float v2261;
+        if (v2246) {
+            v2260 = v2248;
+            v2261 = v2230;
+        } else {
+            bool v2250 = 3u == v2047;
+            precise float v2251 = 0.5f + v2230;
+            bool v2252 = asint(3u) < asint(v2047);
+            precise float v2255 = select(v2250, v2248, select(v2252, (0.5f + v2248), v2248));
+            precise float v2257 = select(v2250, v2251, select(v2252, v2251, v2230));
+            v2260 = v2255;
+            v2261 = v2257;
+        }
+        precise float v2283;
+        precise float v2284;
+        precise float v2285;
+        precise float v2286;
+        if (v2051) {
+            uint v2274 = min((ids.a.w & 0x7ffffffu), 0x9423eu);
+            Texture2D<float4> v2276 = ResourceDescriptorHeap[v2274];
+            precise float4 v2277 = v2276.SampleGrad(sampler67, float2(v2260, v2261), float2(gx.x, gx.y), float2(gy.x, gy.y), int2(0, 0), v2226);
+            v2283 = v2277.x;
+            v2284 = v2277.y;
+            v2285 = v2277.z;
+            v2286 = v2277.w;
+        } else {
+            uint v2264 = min((ids.a.w & 0x7ffffffu), 0x9423eu);
+            Texture2D<float4> v2266 = ResourceDescriptorHeap[v2264];
+            precise float4 v2267 = v2266.SampleGrad(sampler67, float2(v2260, v2261), float2(gx.x, gx.y), float2(gy.x, gy.y));
+            v2283 = v2267.x;
+            v2284 = v2267.y;
+            v2285 = v2267.z;
+            v2286 = v2267.w;
+        }
+        bool v2291 = (abs(v1685) < 0.5f) & (abs(v1684) < 0.5f);
+        bool v2296 = (!v2291) | (0xffffffffu == v2046);
+        precise float v2297 = select(v2296, 0.0f, v2286);
+        uint v2298 = ids.a.x & 0x7ffffffu;
+        uint v2299 = min(v2298, 0x9423eu);
+        TextureCube<float4> v2301 = ResourceDescriptorHeap[v2299];
+        uint v2302 = uint(5.0f);
+        bool v2303 = v2302 == 1u;
+        bool v2305 = v2302 == 2u;
+        bool v2306 = v2302 == 3u;
+        bool v2308 = v2302 == 4u;
+        precise float v2310 = select((v2308 | (v2306 | v2305)), 0.99f, select(v2303, -1.0f, 1.0f));
+        bool v2311 = v2302 == 5u;
+        precise float v2317 = select(v2306, -0.99f, select((v2305 | v2303), 0.99f, -0.99f));
+        precise float4 v2320 = v2301.SampleLevel(pointSampler, float3(select(v2311, -0.99f, v2310), select(v2306, -1.0f, select(v2305, 1.0f, -0.99f)), select(v2311, -1.0f, select(v2308, 1.0f, v2317))), 0.0f);
+        precise float v2333 = select(v2296, 0.0f, v2283);
+        precise float v2334 = select(v2296, 0.0f, v2284);
+        precise float v2335 = select(v2296, 0.0f, v2285);
+        bool v2336 = (0.01f > abs((-0.4335f + v2320.y))) & (0.01f > abs((-0.4335f + v2320.x)));
+        bool v2337 = (0.01f > abs((-0.4335f + v2320.z))) & v2336;
+        uint v2378;
+        if (v2337) {
+            v2378 = 0u;
+        } else {
+            bool v2348 = (0.01f > abs((-0.20898f + v2320.y))) & (0.01f > abs((-0.20898f + v2320.x)));
+            bool v2349 = (0.01f > abs((-0.20898f + v2320.z))) & v2348;
+            uint v2372;
+            if (v2349) {
+                v2372 = 0xffffffffu;
             } else {
-                v4475 = v4432;
-                v4476 = v4433;
-                v4477 = v4434;
-                v4478 = v4435;
-                v4479 = v4436;
-                v4480 = v4437;
-            }
-            if (v4443) {
-                v4671 = v4475;
-                v4672 = v4476;
-                v4673 = v4477;
-                v4674 = v4478;
-                v4675 = v4479;
-                v4676 = v4480;
-            } else {
-                bool v4483 = v4399 | (!v4398);
-                bool v4485 = select(v4442, (v4441 | v4483), true);
-                precise float v4517;
-                precise float v4518;
-                precise float v4519;
-                precise float v4520;
-                precise float v4521;
-                precise float v4522;
-                if (v4485) {
-                    v4517 = v4475;
-                    v4518 = v4476;
-                    v4519 = v4477;
-                    v4520 = v4478;
-                    v4521 = v4479;
-                    v4522 = v4480;
+                bool v2360 = (0.01f > abs((-0.03f + v2320.y))) & (0.01f > abs((-0.03f + v2320.x)));
+                bool v2361 = (0.01f > abs((-0.03f + v2320.z))) & v2360;
+                if (v2361) {
+                    v2372 = 0xfffffffeu;
                 } else {
-                    precise float v4493 = mad(-10.0f, (0.5f - v1684), 1.0f);
-                    precise float v4496 = mad(-10.0f, (0.5f - v1685), 1.0f);
-                    precise float v4497 = mad((probes.a.x - v4478), v4493, v4478);
-                    precise float v4498 = mad((probes.a.y - v4479), v4493, v4479);
-                    precise float v4499 = mad((probes.a.z - v4480), v4493, v4480);
-                    precise float v4500 = mad((probes.b.x - v4475), v4493, v4475);
-                    precise float v4501 = mad((probes.b.y - v4476), v4493, v4476);
-                    precise float v4502 = mad((probes.b.z - v4477), v4493, v4477);
-                    precise float v4508 = mad((probes.a.x - v4497), v4496, v4497);
-                    precise float v4510 = mad((probes.a.y - v4498), v4496, v4498);
-                    precise float v4511 = mad((probes.a.z - v4499), v4496, v4499);
-                    precise float v4512 = mad((probes.b.x - v4500), v4496, v4500);
-                    precise float v4513 = mad((probes.b.y - v4501), v4496, v4501);
-                    precise float v4514 = mad((probes.b.z - v4502), v4496, v4502);
-                    v4517 = v4512;
-                    v4518 = v4513;
-                    v4519 = v4514;
-                    v4520 = v4508;
-                    v4521 = v4510;
-                    v4522 = v4511;
+                    bool v2367 = (0.01f > v2320.z) & ((0.01f > v2320.y) & (0.01f > v2320.x));
+                    uint v2368 = select(v2367, 0xfffffffdu, 0u);
+                    v2372 = v2368;
                 }
-                bool v4523 = v4441 | v4398;
-                bool v4524 = v4442 & v4523;
-                if (v4524) {
-                    v4671 = v4517;
-                    v4672 = v4518;
-                    v4673 = v4519;
-                    v4674 = v4520;
-                    v4675 = v4521;
-                    v4676 = v4522;
+            }
+            uint v2373 = WaveReadLaneFirst(v2372);
+            bool v2374 = IsHelperLane();
+            uint v2375 = select(v2374, v2372, v2373);
+            v2378 = v2375;
+        }
+
+        // Probe selection and seam filtering.
+        // Project the same lane-zero fine derivatives for both cube maps.
+        precise float3 axis = float3(v2019, v2020, v1673);
+        precise float3 anchor = QuadReadLaneAt(axis, 0);
+        precise float3 axisX = QuadReadLaneAt(axis, 1) - anchor;
+        precise float3 axisY = QuadReadLaneAt(axis, 2) - anchor;
+        Face dx = projectFace(axisX);
+        Face dy = projectFace(axisY);
+        precise float3 dir = float3(v2016, v2017, v1973);
+        precise float mip = float(asint(v2378)) + v2226;
+        TextureCube<float4> probeA = ResourceDescriptorHeap[min(ids.b.w & 0x7ffffffu, 606782u)];
+#if LARP_PC_7BDE_PAIR_PROBES
+        ProbeColor probes = filterProbes(probeA, v2301, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706);
+#else
+        ProbeColor probes;
+        probes.a = filterProbes(probeA, probeA, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706).a;
+        probes.b = filterProbes(v2301, v2301, sampler67, dir, axis, dx, dy, v2051, mip, v1988, v1694, v1706).b;
+#endif
+
+        // The light of the room.
+        precise float v4314 = 1.0f / v1199.y;
+        uint v4315 = asuint(v4314);
+        precise float v4333 = asfloat(select(isinf(v4314), (0x7fffffffu & v4315), v4315));
+        precise float v4337 = saturate(select((v2297 == 0.0f), 0.0f, (v4333 * v2297)));
+        precise float v4341 = mad(exp2((22.9598f * v2297)), 1.156223e-05f, 0.9661614f);
+        precise float v4343 = 1.0f / v1199.z;
+        uint v4344 = asuint(v4343);
+        precise float v4345 = 1.0f - v4337;
+        precise float v4347 = v4337 * v2333;
+        precise float v4348 = v4337 * v2334;
+        precise float v4349 = v4337 * v2335;
+        precise float v4357 = weather.Load<float>((996u + v4188));
+        precise float4 v4360 = asfloat(material[(23u + zero)]);
+        precise float v4365 = asfloat(select(isinf(v4343), (0x7fffffffu & v4344), v4344));
+        precise float v4368 = saturate(mad((-v4365), v1666, 1.0f));
+        precise float v4369 = -(asfloat(v1696.w) * v1706);
+        precise float v4373 = select((v4369 == 0.0f), 0.0f, (v4369 * v4365)) + 1.0f;
+        precise float v4374 = saturate(v4373);
+        precise float v4377 = -0.025f + v4357;
+        precise float v4378 = v4360.y * (select((v1199.y < v2297), v4341, 1.0f) * v4337);
+        precise float v4379 = mad((v4374 * v4374), v4377, 0.025f);
+        precise float v4380 = mad((v4368 * v4368), v4377, 0.025f);
+        precise float v4381 = mad(v4345, probes.a.x, v4378);
+        precise float v4382 = mad(v4345, probes.a.y, v4378);
+        precise float v4383 = mad(v4345, probes.a.z, v4378);
+        v4384 = v4347 * v4379;
+        v4385 = v4348 * v4379;
+        v4386 = v4349 * v4379;
+        v4387 = (v4345 * probes.b.x) * v4380;
+        v4388 = (v4345 * probes.b.y) * v4380;
+        v4389 = (v4345 * probes.b.z) * v4380;
+        precise float v4390 = mad(v4345, probes.b.x, v4347);
+        precise float v4391 = mad(v4345, probes.b.y, v4348);
+        precise float v4392 = mad(v4345, probes.b.z, v4349);
+        bool v4393 = v4364 & v2291;
+        if (v4393) {
+            bool v4398 = 0.1f > (0.5f - v1685);
+            bool v4399 = 0.1f > (0.5f + v1684);
+            bool v4400 = v4399 & v4398;
+            precise float v4432;
+            precise float v4433;
+            precise float v4434;
+            precise float v4435;
+            precise float v4436;
+            precise float v4437;
+            if (v4400) {
+                precise float v4405 = mad(-10.0f, (0.5f + v1684), 1.0f);
+                precise float v4409 = mad(-10.0f, (0.5f - v1685), 1.0f);
+                precise float v4410 = mad((probes.a.x - v4381), v4405, v4381);
+                precise float v4411 = mad((probes.a.y - v4382), v4405, v4382);
+                precise float v4414 = mad((probes.a.z - v4383), v4405, v4383);
+                precise float v4417 = mad((probes.b.x - v4390), v4405, v4390);
+                precise float v4418 = mad((probes.b.y - v4391), v4405, v4391);
+                precise float v4420 = mad((probes.b.z - v4392), v4405, v4392);
+                precise float v4424 = mad((probes.a.x - v4410), v4409, v4410);
+                precise float v4426 = mad((probes.a.y - v4411), v4409, v4411);
+                precise float v4427 = mad((probes.a.z - v4414), v4409, v4414);
+                precise float v4428 = mad((probes.b.x - v4417), v4409, v4417);
+                precise float v4429 = mad((probes.b.y - v4418), v4409, v4418);
+                precise float v4430 = mad((probes.b.z - v4420), v4409, v4420);
+                v4432 = v4428;
+                v4433 = v4429;
+                v4434 = v4430;
+                v4435 = v4424;
+                v4436 = v4426;
+                v4437 = v4427;
+            } else {
+                v4432 = v4390;
+                v4433 = v4391;
+                v4434 = v4392;
+                v4435 = v4381;
+                v4436 = v4382;
+                v4437 = v4383;
+            }
+            if (v4400) {
+                v4671 = v4432;
+                v4672 = v4433;
+                v4673 = v4434;
+                v4674 = v4435;
+                v4675 = v4436;
+                v4676 = v4437;
+            } else {
+                bool v4441 = 0.9f < (0.5f - v1685);
+                bool v4442 = 0.9f < (0.5f + v1684);
+                bool v4443 = v4442 & v4441;
+                precise float v4475;
+                precise float v4476;
+                precise float v4477;
+                precise float v4478;
+                precise float v4479;
+                precise float v4480;
+                if (v4443) {
+                    precise float v4451 = mad(-10.0f, (0.5f - v1684), 1.0f);
+                    precise float v4455 = mad(-10.0f, (0.5f + v1685), 1.0f);
+                    precise float v4456 = mad((probes.a.x - v4435), v4451, v4435);
+                    precise float v4457 = mad((probes.a.y - v4436), v4451, v4436);
+                    precise float v4458 = mad((probes.a.z - v4437), v4451, v4437);
+                    precise float v4459 = mad((probes.b.x - v4432), v4451, v4432);
+                    precise float v4460 = mad((probes.b.z - v4434), v4451, v4434);
+                    precise float v4462 = mad((probes.b.y - v4433), v4451, v4433);
+                    precise float v4467 = mad((probes.a.x - v4456), v4455, v4456);
+                    precise float v4469 = mad((probes.a.y - v4457), v4455, v4457);
+                    precise float v4470 = mad((probes.a.z - v4458), v4455, v4458);
+                    precise float v4471 = mad((probes.b.x - v4459), v4455, v4459);
+                    precise float v4472 = mad((probes.b.z - v4460), v4455, v4460);
+                    precise float v4473 = mad((probes.b.y - v4462), v4455, v4462);
+                    v4475 = v4471;
+                    v4476 = v4473;
+                    v4477 = v4472;
+                    v4478 = v4467;
+                    v4479 = v4469;
+                    v4480 = v4470;
                 } else {
-                    bool v4526 = v4441 & v4399;
-                    bool v4528 = v4442 | select(v4526, v4398, true);
-                    precise float v4560;
-                    precise float v4561;
-                    precise float v4562;
-                    precise float v4563;
-                    precise float v4564;
-                    precise float v4565;
-                    if (v4528) {
-                        v4560 = v4517;
-                        v4561 = v4518;
-                        v4562 = v4519;
-                        v4563 = v4520;
-                        v4564 = v4521;
-                        v4565 = v4522;
+                    v4475 = v4432;
+                    v4476 = v4433;
+                    v4477 = v4434;
+                    v4478 = v4435;
+                    v4479 = v4436;
+                    v4480 = v4437;
+                }
+                if (v4443) {
+                    v4671 = v4475;
+                    v4672 = v4476;
+                    v4673 = v4477;
+                    v4674 = v4478;
+                    v4675 = v4479;
+                    v4676 = v4480;
+                } else {
+                    bool v4483 = v4399 | (!v4398);
+                    bool v4485 = select(v4442, (v4441 | v4483), true);
+                    precise float v4517;
+                    precise float v4518;
+                    precise float v4519;
+                    precise float v4520;
+                    precise float v4521;
+                    precise float v4522;
+                    if (v4485) {
+                        v4517 = v4475;
+                        v4518 = v4476;
+                        v4519 = v4477;
+                        v4520 = v4478;
+                        v4521 = v4479;
+                        v4522 = v4480;
                     } else {
-                        precise float v4531 = mad(-10.0f, (0.5f + v1684), 1.0f);
-                        precise float v4536 = mad((probes.a.x - v4520), v4531, v4520);
-                        precise float v4537 = mad((probes.a.y - v4521), v4531, v4521);
-                        precise float v4540 = mad((probes.a.z - v4522), v4531, v4522);
-                        precise float v4542 = mad(-10.0f, (0.5f + v1685), 1.0f);
-                        precise float v4543 = mad((probes.b.x - v4517), v4531, v4517);
-                        precise float v4544 = mad((probes.b.y - v4518), v4531, v4518);
-                        precise float v4546 = mad((probes.b.z - v4519), v4531, v4519);
-                        precise float v4552 = mad((probes.a.x - v4536), v4542, v4536);
-                        precise float v4553 = mad((probes.a.y - v4537), v4542, v4537);
-                        precise float v4554 = mad((probes.a.z - v4540), v4542, v4540);
-                        precise float v4555 = mad((probes.b.x - v4543), v4542, v4543);
-                        precise float v4556 = mad((probes.b.y - v4544), v4542, v4544);
-                        precise float v4557 = mad((probes.b.z - v4546), v4542, v4546);
-                        v4560 = v4555;
-                        v4561 = v4556;
-                        v4562 = v4557;
-                        v4563 = v4552;
-                        v4564 = v4553;
-                        v4565 = v4554;
+                        precise float v4493 = mad(-10.0f, (0.5f - v1684), 1.0f);
+                        precise float v4496 = mad(-10.0f, (0.5f - v1685), 1.0f);
+                        precise float v4497 = mad((probes.a.x - v4478), v4493, v4478);
+                        precise float v4498 = mad((probes.a.y - v4479), v4493, v4479);
+                        precise float v4499 = mad((probes.a.z - v4480), v4493, v4480);
+                        precise float v4500 = mad((probes.b.x - v4475), v4493, v4475);
+                        precise float v4501 = mad((probes.b.y - v4476), v4493, v4476);
+                        precise float v4502 = mad((probes.b.z - v4477), v4493, v4477);
+                        precise float v4508 = mad((probes.a.x - v4497), v4496, v4497);
+                        precise float v4510 = mad((probes.a.y - v4498), v4496, v4498);
+                        precise float v4511 = mad((probes.a.z - v4499), v4496, v4499);
+                        precise float v4512 = mad((probes.b.x - v4500), v4496, v4500);
+                        precise float v4513 = mad((probes.b.y - v4501), v4496, v4501);
+                        precise float v4514 = mad((probes.b.z - v4502), v4496, v4502);
+                        v4517 = v4512;
+                        v4518 = v4513;
+                        v4519 = v4514;
+                        v4520 = v4508;
+                        v4521 = v4510;
+                        v4522 = v4511;
                     }
-                    bool v4566 = select(v4442, v4523, v4526);
-                    if (v4566) {
-                        v4671 = v4560;
-                        v4672 = v4561;
-                        v4673 = v4562;
-                        v4674 = v4563;
-                        v4675 = v4564;
-                        v4676 = v4565;
+                    bool v4523 = v4441 | v4398;
+                    bool v4524 = v4442 & v4523;
+                    if (v4524) {
+                        v4671 = v4517;
+                        v4672 = v4518;
+                        v4673 = v4519;
+                        v4674 = v4520;
+                        v4675 = v4521;
+                        v4676 = v4522;
                     } else {
-                        bool v4568 = v4442 | v4483;
-                        precise float v4586;
-                        precise float v4587;
-                        precise float v4588;
-                        precise float v4589;
-                        precise float v4590;
-                        precise float v4591;
-                        if (v4568) {
-                            v4586 = v4560;
-                            v4587 = v4561;
-                            v4588 = v4562;
-                            v4589 = v4563;
-                            v4590 = v4564;
-                            v4591 = v4565;
+                        bool v4526 = v4441 & v4399;
+                        bool v4528 = v4442 | select(v4526, v4398, true);
+                        precise float v4560;
+                        precise float v4561;
+                        precise float v4562;
+                        precise float v4563;
+                        precise float v4564;
+                        precise float v4565;
+                        if (v4528) {
+                            v4560 = v4517;
+                            v4561 = v4518;
+                            v4562 = v4519;
+                            v4563 = v4520;
+                            v4564 = v4521;
+                            v4565 = v4522;
                         } else {
-                            precise float v4571 = mad(-10.0f, (0.5f - v1685), 1.0f);
-                            precise float v4577 = mad((probes.a.x - v4563), v4571, v4563);
-                            precise float v4579 = mad((probes.a.y - v4564), v4571, v4564);
-                            precise float v4580 = mad((probes.a.z - v4565), v4571, v4565);
-                            precise float v4581 = mad((probes.b.x - v4560), v4571, v4560);
-                            precise float v4582 = mad((probes.b.z - v4562), v4571, v4562);
-                            precise float v4583 = mad((probes.b.y - v4561), v4571, v4561);
-                            v4586 = v4581;
-                            v4587 = v4583;
-                            v4588 = v4582;
-                            v4589 = v4577;
-                            v4590 = v4579;
-                            v4591 = v4580;
+                            precise float v4531 = mad(-10.0f, (0.5f + v1684), 1.0f);
+                            precise float v4536 = mad((probes.a.x - v4520), v4531, v4520);
+                            precise float v4537 = mad((probes.a.y - v4521), v4531, v4521);
+                            precise float v4540 = mad((probes.a.z - v4522), v4531, v4522);
+                            precise float v4542 = mad(-10.0f, (0.5f + v1685), 1.0f);
+                            precise float v4543 = mad((probes.b.x - v4517), v4531, v4517);
+                            precise float v4544 = mad((probes.b.y - v4518), v4531, v4518);
+                            precise float v4546 = mad((probes.b.z - v4519), v4531, v4519);
+                            precise float v4552 = mad((probes.a.x - v4536), v4542, v4536);
+                            precise float v4553 = mad((probes.a.y - v4537), v4542, v4537);
+                            precise float v4554 = mad((probes.a.z - v4540), v4542, v4540);
+                            precise float v4555 = mad((probes.b.x - v4543), v4542, v4543);
+                            precise float v4556 = mad((probes.b.y - v4544), v4542, v4544);
+                            precise float v4557 = mad((probes.b.z - v4546), v4542, v4546);
+                            v4560 = v4555;
+                            v4561 = v4556;
+                            v4562 = v4557;
+                            v4563 = v4552;
+                            v4564 = v4553;
+                            v4565 = v4554;
                         }
-                        bool v4593 = v4398 | select(v4442, v4441, v4526);
-                        if (v4593) {
-                            v4671 = v4586;
-                            v4672 = v4587;
-                            v4673 = v4588;
-                            v4674 = v4589;
-                            v4675 = v4590;
-                            v4676 = v4591;
+                        bool v4566 = select(v4442, v4523, v4526);
+                        if (v4566) {
+                            v4671 = v4560;
+                            v4672 = v4561;
+                            v4673 = v4562;
+                            v4674 = v4563;
+                            v4675 = v4564;
+                            v4676 = v4565;
                         } else {
-                            bool v4596 = v4441 | (!v4399);
-                            precise float v4614;
-                            precise float v4615;
-                            precise float v4616;
-                            precise float v4617;
-                            precise float v4618;
-                            precise float v4619;
-                            if (v4596) {
-                                v4614 = v4586;
-                                v4615 = v4587;
-                                v4616 = v4588;
-                                v4617 = v4589;
-                                v4618 = v4590;
-                                v4619 = v4591;
+                            bool v4568 = v4442 | v4483;
+                            precise float v4586;
+                            precise float v4587;
+                            precise float v4588;
+                            precise float v4589;
+                            precise float v4590;
+                            precise float v4591;
+                            if (v4568) {
+                                v4586 = v4560;
+                                v4587 = v4561;
+                                v4588 = v4562;
+                                v4589 = v4563;
+                                v4590 = v4564;
+                                v4591 = v4565;
                             } else {
-                                precise float v4599 = mad(-10.0f, (0.5f + v1684), 1.0f);
-                                precise float v4605 = mad((probes.a.x - v4589), v4599, v4589);
-                                precise float v4607 = mad((probes.a.y - v4590), v4599, v4590);
-                                precise float v4608 = mad((probes.a.z - v4591), v4599, v4591);
-                                precise float v4609 = mad((probes.b.x - v4586), v4599, v4586);
-                                precise float v4610 = mad((probes.b.z - v4588), v4599, v4588);
-                                precise float v4611 = mad((probes.b.y - v4587), v4599, v4587);
-                                v4614 = v4609;
-                                v4615 = v4611;
-                                v4616 = v4610;
-                                v4617 = v4605;
-                                v4618 = v4607;
-                                v4619 = v4608;
+                                precise float v4571 = mad(-10.0f, (0.5f - v1685), 1.0f);
+                                precise float v4577 = mad((probes.a.x - v4563), v4571, v4563);
+                                precise float v4579 = mad((probes.a.y - v4564), v4571, v4564);
+                                precise float v4580 = mad((probes.a.z - v4565), v4571, v4565);
+                                precise float v4581 = mad((probes.b.x - v4560), v4571, v4560);
+                                precise float v4582 = mad((probes.b.z - v4562), v4571, v4562);
+                                precise float v4583 = mad((probes.b.y - v4561), v4571, v4561);
+                                v4586 = v4581;
+                                v4587 = v4583;
+                                v4588 = v4582;
+                                v4589 = v4577;
+                                v4590 = v4579;
+                                v4591 = v4580;
                             }
-                            if (v4399) {
-                                v4671 = v4614;
-                                v4672 = v4615;
-                                v4673 = v4616;
-                                v4674 = v4617;
-                                v4675 = v4618;
-                                v4676 = v4619;
+                            bool v4593 = v4398 | select(v4442, v4441, v4526);
+                            if (v4593) {
+                                v4671 = v4586;
+                                v4672 = v4587;
+                                v4673 = v4588;
+                                v4674 = v4589;
+                                v4675 = v4590;
+                                v4676 = v4591;
                             } else {
-                                bool v4622 = v4442 | (!v4441);
-                                precise float v4640;
-                                precise float v4641;
-                                precise float v4642;
-                                precise float v4643;
-                                precise float v4644;
-                                precise float v4645;
-                                if (v4622) {
-                                    v4640 = v4614;
-                                    v4641 = v4615;
-                                    v4642 = v4616;
-                                    v4643 = v4617;
-                                    v4644 = v4618;
-                                    v4645 = v4619;
+                                bool v4596 = v4441 | (!v4399);
+                                precise float v4614;
+                                precise float v4615;
+                                precise float v4616;
+                                precise float v4617;
+                                precise float v4618;
+                                precise float v4619;
+                                if (v4596) {
+                                    v4614 = v4586;
+                                    v4615 = v4587;
+                                    v4616 = v4588;
+                                    v4617 = v4589;
+                                    v4618 = v4590;
+                                    v4619 = v4591;
                                 } else {
-                                    precise float v4629 = mad(-10.0f, (0.5f + v1685), 1.0f);
-                                    precise float v4632 = mad((probes.a.x - v4617), v4629, v4617);
-                                    precise float v4633 = mad((probes.a.y - v4618), v4629, v4618);
-                                    precise float v4634 = mad((probes.a.z - v4619), v4629, v4619);
-                                    precise float v4635 = mad((probes.b.x - v4614), v4629, v4614);
-                                    precise float v4636 = mad((probes.b.y - v4615), v4629, v4615);
-                                    precise float v4637 = mad((probes.b.z - v4616), v4629, v4616);
-                                    v4640 = v4635;
-                                    v4641 = v4636;
-                                    v4642 = v4637;
-                                    v4643 = v4632;
-                                    v4644 = v4633;
-                                    v4645 = v4634;
+                                    precise float v4599 = mad(-10.0f, (0.5f + v1684), 1.0f);
+                                    precise float v4605 = mad((probes.a.x - v4589), v4599, v4589);
+                                    precise float v4607 = mad((probes.a.y - v4590), v4599, v4590);
+                                    precise float v4608 = mad((probes.a.z - v4591), v4599, v4591);
+                                    precise float v4609 = mad((probes.b.x - v4586), v4599, v4586);
+                                    precise float v4610 = mad((probes.b.z - v4588), v4599, v4588);
+                                    precise float v4611 = mad((probes.b.y - v4587), v4599, v4587);
+                                    v4614 = v4609;
+                                    v4615 = v4611;
+                                    v4616 = v4610;
+                                    v4617 = v4605;
+                                    v4618 = v4607;
+                                    v4619 = v4608;
                                 }
-                                if (v4441) {
-                                    v4671 = v4640;
-                                    v4672 = v4641;
-                                    v4673 = v4642;
-                                    v4674 = v4643;
-                                    v4675 = v4644;
-                                    v4676 = v4645;
+                                if (v4399) {
+                                    v4671 = v4614;
+                                    v4672 = v4615;
+                                    v4673 = v4616;
+                                    v4674 = v4617;
+                                    v4675 = v4618;
+                                    v4676 = v4619;
                                 } else {
-                                    if (v4442) {
-                                        precise float v4654 = mad(-10.0f, (0.5f - v1684), 1.0f);
-                                        precise float v4657 = mad((probes.a.x - v4643), v4654, v4643);
-                                        precise float v4658 = mad((probes.a.y - v4644), v4654, v4644);
-                                        precise float v4659 = mad((probes.a.z - v4645), v4654, v4645);
-                                        precise float v4660 = mad((probes.b.x - v4640), v4654, v4640);
-                                        precise float v4661 = mad((probes.b.y - v4641), v4654, v4641);
-                                        precise float v4662 = mad((probes.b.z - v4642), v4654, v4642);
-                                        v4671 = v4660;
-                                        v4672 = v4661;
-                                        v4673 = v4662;
-                                        v4674 = v4657;
-                                        v4675 = v4658;
-                                        v4676 = v4659;
+                                    bool v4622 = v4442 | (!v4441);
+                                    precise float v4640;
+                                    precise float v4641;
+                                    precise float v4642;
+                                    precise float v4643;
+                                    precise float v4644;
+                                    precise float v4645;
+                                    if (v4622) {
+                                        v4640 = v4614;
+                                        v4641 = v4615;
+                                        v4642 = v4616;
+                                        v4643 = v4617;
+                                        v4644 = v4618;
+                                        v4645 = v4619;
                                     } else {
+                                        precise float v4629 = mad(-10.0f, (0.5f + v1685), 1.0f);
+                                        precise float v4632 = mad((probes.a.x - v4617), v4629, v4617);
+                                        precise float v4633 = mad((probes.a.y - v4618), v4629, v4618);
+                                        precise float v4634 = mad((probes.a.z - v4619), v4629, v4619);
+                                        precise float v4635 = mad((probes.b.x - v4614), v4629, v4614);
+                                        precise float v4636 = mad((probes.b.y - v4615), v4629, v4615);
+                                        precise float v4637 = mad((probes.b.z - v4616), v4629, v4616);
+                                        v4640 = v4635;
+                                        v4641 = v4636;
+                                        v4642 = v4637;
+                                        v4643 = v4632;
+                                        v4644 = v4633;
+                                        v4645 = v4634;
+                                    }
+                                    if (v4441) {
                                         v4671 = v4640;
                                         v4672 = v4641;
                                         v4673 = v4642;
                                         v4674 = v4643;
                                         v4675 = v4644;
                                         v4676 = v4645;
+                                    } else {
+                                        if (v4442) {
+                                            precise float v4654 = mad(-10.0f, (0.5f - v1684), 1.0f);
+                                            precise float v4657 = mad((probes.a.x - v4643), v4654, v4643);
+                                            precise float v4658 = mad((probes.a.y - v4644), v4654, v4644);
+                                            precise float v4659 = mad((probes.a.z - v4645), v4654, v4645);
+                                            precise float v4660 = mad((probes.b.x - v4640), v4654, v4640);
+                                            precise float v4661 = mad((probes.b.y - v4641), v4654, v4641);
+                                            precise float v4662 = mad((probes.b.z - v4642), v4654, v4642);
+                                            v4671 = v4660;
+                                            v4672 = v4661;
+                                            v4673 = v4662;
+                                            v4674 = v4657;
+                                            v4675 = v4658;
+                                            v4676 = v4659;
+                                        } else {
+                                            v4671 = v4640;
+                                            v4672 = v4641;
+                                            v4673 = v4642;
+                                            v4674 = v4643;
+                                            v4675 = v4644;
+                                            v4676 = v4645;
+                                        }
                                     }
                                 }
                             }
@@ -2134,14 +2153,14 @@ Targets main(Varyings input) {
                     }
                 }
             }
+        } else {
+            v4671 = v4390;
+            v4672 = v4391;
+            v4673 = v4392;
+            v4674 = v4381;
+            v4675 = v4382;
+            v4676 = v4383;
         }
-    } else {
-        v4671 = v4390;
-        v4672 = v4391;
-        v4673 = v4392;
-        v4674 = v4381;
-        v4675 = v4382;
-        v4676 = v4383;
     }
     bool v4678 = (0.15686275f > v3951) & v4364;
     precise float v4686 = select(v4678, mad(-0.9f, saturate((6.375f * v3951)), 1.0f), 1.0f);

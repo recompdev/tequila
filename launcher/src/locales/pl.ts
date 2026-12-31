@@ -959,6 +959,7 @@ export default {
   "Finish setup on the Play page first": "Najpierw dokończ konfigurację na karcie Graj",
   "Fire / Attack": "Strzał / atak",
   "First-person FOV": "Pole widzenia w pierwszej osobie",
+  "Third-person FOV": "Pole widzenia w trzeciej osobie",
   "Base horizontal field of view at 16:9. Zoom still works.": "Podstawowe poziome pole widzenia przy proporcjach 16:9. Przybliżanie nadal działa.",
   "First-person view": "Widok z pierwszej osoby",
   "First-time setup": "Pierwsza konfiguracja",

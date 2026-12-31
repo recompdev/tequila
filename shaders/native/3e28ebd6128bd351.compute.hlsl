@@ -2,6 +2,10 @@
 // BINDS: d4d08c5482fc8bc2
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 3e28ebd6128bd351.compute.dxil shaders/native/3e28ebd6128bd351.compute.hlsl
 
+#ifndef LARP_PC_3E28_MASKS
+#define LARP_PC_3E28_MASKS 1
+#endif
+
 cbuffer User : register(b0) { uint4 userData[3]; }
 SamplerState atlasSampler : register(s0);
 ByteAddressBuffer viewInfo : register(t255, space1);
@@ -254,12 +258,23 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
 
     // Both masks are uniform. Intersect before scanning so disabled entries
     // cost no per-bit work. Visit set bits in ascending accumulation order.
+#if LARP_PC_3E28_MASKS
+    // Issue the four independent reads together. Keep each address clamp,
+    // including when a word crosses the translated buffer ceiling.
+    uint4 active = candidates & uint4(enabledWord(volume, 0u), enabledWord(volume, 1u),
+                                      enabledWord(volume, 2u), enabledWord(volume, 3u));
+#endif
     float sum = 0.0f;
     [loop] for (uint word = 0; word < 4u; ++word)
     {
+#if LARP_PC_3E28_MASKS
+        uint bits = active.x;
+        active = active.yzww;
+#else
         uint mask = (word < 2u) ? (word == 0u ? candidates.x : candidates.y)
                                 : (word == 2u ? candidates.z : candidates.w);
         uint bits = mask & enabledWord(volume, word);
+#endif
         [loop] while (bits)
         {
             float radius;
@@ -278,6 +293,12 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupThreadID)
     if (count < 2u)
         return;
     uint limit = min(4096u, volumes.Load(address(row + 164u, bias(26))));
+#if LARP_PC_3E28_MASKS
+    // The root test above can still clip a strand. Past it, an empty
+    // projector range leaves the accumulator at zero and writes nothing.
+    if (limit == 0u)
+        return;
+#endif
     float stepSize = scale(float(samples) - 1.0f, 1.0f / (float(count) - 1.0f));
     uint3 quant = uint3(jobs.Load(jobAddress(96u)), jobs.Load(jobAddress(100u)), jobs.Load(jobAddress(104u)));
     float3 origin = f16tof32(quant);

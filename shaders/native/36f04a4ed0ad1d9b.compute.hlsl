@@ -213,10 +213,12 @@ uint2 materialFlags(ByteAddressBuffer records, uint record, uint shift)
     return offset >= 2147483584u ? flags.yy : flags;
 }
 
+// Keep the candidate filters branchless. Both arms are pure register math,
+// including the explicit sign-bit union for two zeros.
 uint minDistance(uint a, uint b)
 {
     uint bits = a | b;
-    return (bits & 0x7fffffffu) == 0u ? bits : asuint(min(asfloat(a), asfloat(b)));
+    return select((bits & 0x7fffffffu) == 0u, bits, asuint(min(asfloat(a), asfloat(b))));
 }
 
 // Only ordinary materials use the second flag word. Bit 9 tracks a
@@ -224,12 +226,13 @@ uint minDistance(uint a, uint b)
 bool ordinary(uint flags) { return (flags & 0x3d800u) == 0u; }
 bool commitFace(uint flags, bool front)
 {
-    return (flags & 0x3da00u) == 0u && (front || (flags & 0x100u) != 0u);
+    return and((flags & 0x3da00u) == 0u, or(front, (flags & 0x100u) != 0u));
 }
 uint updateBack(uint previous, uint2 flags, bool front, uint distanceBits)
 {
-    uint t = front || (flags.x & 0x300u) || (flags.y & 4u) ? 1176256512u : distanceBits;
-    return ordinary(flags.x) ? minDistance(previous, t) : previous;
+    bool skip = or(front, or((flags.x & 0x300u) != 0u, (flags.y & 4u) != 0u));
+    uint t = select(skip, 1176256512u, distanceBits);
+    return select(ordinary(flags.x), minDistance(previous, t), previous);
 }
 
 float2 unpackUV(uint word, float scale)
@@ -1328,8 +1331,7 @@ void comp_main()
                                         bool secondary = (flags.x & 0x1800u) == 0x800u && _1701 < asfloat(_1281);
                                         _1273 = secondary ? 1u + (_1705 & 1023u) : _1273;
                                         _1281 = secondary ? _1703 : _1281;
-                                        if (flags.x & 0x1000u)
-                                            _1275 = minDistance(_1275, _1703);
+                                        _1275 = select((flags.x & 0x1000u) != 0u, minDistance(_1275, _1703), _1275);
                                         bool alpha = (flags.x & 0x21800u) == 0u && (flags.x & 0x1c000u) != 0u;
                                         if (alpha && _1701 < asfloat(_1283))
                                         {
@@ -1502,8 +1504,7 @@ void comp_main()
                                                     _1396 = secondary ? 1u + (_1581 & 1023u) : _1396;
                                                     _1402 = secondary ? _1579 : _1402;
                                                     _1400 = updateBack(_1400, flags, _1578, _1579);
-                                                    if (flags.x & 0x1000u)
-                                                        _1398 = minDistance(_1398, _1579);
+                                                    _1398 = select((flags.x & 0x1000u) != 0u, minDistance(_1398, _1579), _1398);
                                                     if (commitFace(flags.x, _1578))
                                                         gatherQuery.CommitNonOpaqueTriangleHit();
                                                 }

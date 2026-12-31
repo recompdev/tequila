@@ -1,7 +1,9 @@
 # Mod catalogs
 
 Tequila comes without mod sources and without mods. Players add the sources they want under
-**Marketplace → Manage sources**, by their address.
+**Marketplace → Manage sources**, by their address. Only where the launcher itself is in Simplified
+or Traditional Chinese is one source there from the start, a Chinese players' community. It can be switched
+off or removed like any other and does not come back.
 
 A mod catalog is the best kind of source: one JSON file that lists mods. Anyone can write one
 and put it on any web server that answers over `https://`. `mod-catalog.schema.json` beside

@@ -10,7 +10,11 @@
 //!
 //! For the usual form, a swap folder wins over verified DXIL embedded in the executable, then the pack supplies form 83 or 0.
 //! `LARP_PC_NATIVE_SHADERS=0` disables only the embedded programs. Explicit requests for the title's own programs still apply.
+//! `LARP_PC_DISTANT_SHADOWS=0` returns the four distant shadow traces to the pack.
 //! `LARP_PC_ROAD_NORMALS=0` returns just the concrete road pixel and quad programs to the pack.
+//! `LARP_PC_HAIR_SEARCH=0` or `off` restores the pack's linear hair index search.
+//! `LARP_PC_LAYERED_GBUFFER=0` returns just the facade and the two layered surfaces of [`LAYERED`] to the pack.
+//! `LARP_PC_MESH_TWINS=0`: an embedded mesh program runs for its own hash alone, not for the others with the same code ([`Pack::twin`]).
 //! `LARP_PC_MESH_2EE0=1` opts back into the embedded `2ee026ab4e20bbd5` mesh override (off by default).
 //!
 //! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
@@ -34,6 +38,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::bindings::Bindings;
 use super::desc::Stage;
+use super::meshtrim::untraced_rays_opt;
 use super::theirs;
 
 const TAG: &[u8; 8] = b"HUSTLER2";
@@ -60,6 +65,9 @@ pub const TITLES: u8 = 82;
 /// Ours in the terms of the title's own, which has the usual form ([`theirs::instead`]), and the same for the packed form.
 pub const NATIVE: u8 = 83;
 const NATIVE_PACKED: u8 = 84;
+pub(super) const FINE_HAIR: u8 = 85;
+pub(super) const STRANDS: u64 = 0x1df9_1ec8_1a67_8fd0;
+pub(super) const HAIR_BLUR: u64 = 0x3c0e_9845_3749_9224;
 /// Pipeline keys used only by the live prover, outside the on-disk forms.
 /// Read form 0 literally for one stage and leave its partner as played.
 pub(super) const PROVE_FIRST: u8 = 254;
@@ -155,10 +163,16 @@ impl Deref for Code {
 /// Promote only verified usual-form DXIL here (`include_bytes!`). Never discover work in progress in `shaders/native`.
 /// Check the shader interface and wave requirements before promotion, as for `larp-pack`'s form 83.
 const BUILTIN_NATIVE: &[BuiltinNative] = &[
+    BuiltinNative { hash: 0x4842_6bae_580a_080c, stage: Stage::Compute, expected_binds: "d6361943a3669e39", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/48426bae580a080c.compute.dxil") },
     BuiltinNative { hash: 0x0c02_8454_b585_43f0, stage: Stage::Compute, expected_binds: "92a48d1eeb3d5a39", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/0c028454b58543f0.compute.dxil") },
+    BuiltinNative { hash: 0x1782_9ac7_1aab_4e8d, stage: Stage::Compute, expected_binds: "53c3a226aacf0fe5", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/17829ac71aab4e8d.compute.dxil") },
+    BuiltinNative { hash: 0xa1b2_0bc4_7e3c_9597, stage: Stage::Compute, expected_binds: "343e19b36c1d0320", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/a1b20bc47e3c9597.compute.dxil") },
+    BuiltinNative { hash: 0xafee_a48b_bb99_13ad, stage: Stage::Compute, expected_binds: "66ffe3c089b97c2d", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/afeea48bbb9913ad.compute.dxil") },
+    BuiltinNative { hash: 0xe8c9_6235_8d86_2e3f, stage: Stage::Compute, expected_binds: "053da9115da3d7fd", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/e8c962358d862e3f.compute.dxil") },
     BuiltinNative { hash: 0x191e_caed_66ee_a3b1, stage: Stage::Compute, expected_binds: "6866917a4b866c6d", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/191ecaed66eea3b1.compute.dxil") },
     BuiltinNative { hash: 0x3711_fdad_4565_38a1, stage: Stage::Pixel, expected_binds: "29de5d2dc6a5a9cc", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3711fdad456538a1.pixel.dxil") },
     BuiltinNative { hash: 0x3711_fdad_4565_38a1, stage: Stage::Quad, expected_binds: "2b5a498b7e774c44", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3711fdad456538a1.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x34d8_8edf_583f_3778, stage: Stage::Compute, expected_binds: "931d05f20b129aa3", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/34d88edf583f3778.compute.dxil") },
     BuiltinNative { hash: 0x422b_8982_321f_5205, stage: Stage::Compute, expected_binds: "1de968086fdc61b2", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/422b8982321f5205.compute.dxil") },
     BuiltinNative { hash: 0x488b_335d_556e_f168, stage: Stage::Pixel, expected_binds: "da0336e6bc753d99", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/488b335d556ef168.pixel.dxil") },
     BuiltinNative { hash: 0x488b_335d_556e_f168, stage: Stage::Quad, expected_binds: "8b0a24977a5f5db1", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/488b335d556ef168.quad-mask-pixel.dxil") },
@@ -211,6 +225,9 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0x7923_14ea_e4f7_da77, stage: Stage::Mesh, expected_binds: "57c21e5923ad785c", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/792314eae4f7da77.mesh.dxil") },
     BuiltinNative { hash: 0x7bde_fdfd_e461_f6e3, stage: Stage::Pixel, expected_binds: "424d2e3960730684", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7bdefdfde461f6e3.pixel.dxil") },
     BuiltinNative { hash: 0x7bde_fdfd_e461_f6e3, stage: Stage::Quad, expected_binds: "06273df02bf5ba90", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7bdefdfde461f6e3.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x2918_22a2_79c0_7067, stage: Stage::Compute, expected_binds: "5379b7b3fb0f5842", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/291822a279c07067.compute.dxil") },
+    BuiltinNative { hash: 0x51e1_9585_b475_3814, stage: Stage::Compute, expected_binds: "78f7086f197ce741", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/51e19585b4753814.compute.dxil") },
+    BuiltinNative { hash: 0xfd46_5200_3220_8bed, stage: Stage::Compute, expected_binds: "287e2c10f3720325", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/fd46520032208bed.compute.dxil") },
     BuiltinNative { hash: 0x3b47_1c12_2be7_9b3e, stage: Stage::Compute, expected_binds: "2b5799969c905409", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/3b471c122be79b3e.compute.dxil") },
     BuiltinNative { hash: 0x6bb4_93a3_9685_ddcc, stage: Stage::Compute, expected_binds: "f531441bff707250", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/6bb493a39685ddcc.compute.dxil") },
     BuiltinNative { hash: 0x2f03_a2df_1050_3cef, stage: Stage::Compute, expected_binds: "262d988e35347c52", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/2f03a2df10503cef.compute.dxil") },
@@ -242,6 +259,13 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0x36f0_4a4e_d0ad_1d9b, stage: Stage::Compute, expected_binds: "2791dba4c01ecdd3", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/36f04a4ed0ad1d9b.compute.dxil") },
     BuiltinNative { hash: 0x6697_dff1_5287_e544, stage: Stage::Compute, expected_binds: "980e2c557a80231a", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/6697dff15287e544.compute.dxil") },
     BuiltinNative { hash: 0x9037_76ba_469c_8bac, stage: Stage::Mesh, expected_binds: "6dcbfb955968451d", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/903776ba469c8bac.mesh.dxil") },
+    BuiltinNative { hash: 0xadc5_c689_b055_2cc2, stage: Stage::Mesh, expected_binds: "b974cd88f8f2504e", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/adc5c689b0552cc2.mesh.dxil") },
+    BuiltinNative { hash: 0x89a6_2261_7919_c92a, stage: Stage::Mesh, expected_binds: "490668ecf489479e", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/89a622617919c92a.mesh.dxil") },
+    BuiltinNative { hash: 0xff2a_fa5e_9a46_0ff0, stage: Stage::Mesh, expected_binds: "f2857f0669194944", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ff2afa5e9a460ff0.mesh.dxil") },
+    BuiltinNative { hash: 0x9b33_0a4c_15bc_3e97, stage: Stage::Mesh, expected_binds: "0c267d97231c6c06", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/9b330a4c15bc3e97.mesh.dxil") },
+    BuiltinNative { hash: 0x93b7_1eca_ee34_1239, stage: Stage::Mesh, expected_binds: "614d04b8bd33d491", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/93b71ecaee341239.mesh.dxil") },
+    BuiltinNative { hash: 0x5515_7e53_6826_fe12, stage: Stage::Mesh, expected_binds: "97cb1effbddac30c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/55157e536826fe12.mesh.dxil") },
+    BuiltinNative { hash: 0x910b_4be0_59bf_b28f, stage: Stage::Mesh, expected_binds: "379632a2bc252b5d", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/910b4be059bfb28f.mesh.dxil") },
     BuiltinNative { hash: 0x9b75_e0fb_dd13_c3aa, stage: Stage::Pixel, expected_binds: "c156ded8e9844d5e", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/9b75e0fbdd13c3aa.pixel.dxil") },
     BuiltinNative { hash: 0x9b75_e0fb_dd13_c3aa, stage: Stage::Quad, expected_binds: "53c680083aabbd19", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/9b75e0fbdd13c3aa.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xf22a_76fc_b967_ee59, stage: Stage::Compute, expected_binds: "85660be026024c58", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f22a76fcb967ee59.compute.dxil") },
@@ -273,11 +297,119 @@ const BUILTIN_NATIVE: &[BuiltinNative] = &[
     BuiltinNative { hash: 0xc944_3dc5_23f5_1e29, stage: Stage::Quad, expected_binds: "308f379835fde5ee", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/c9443dc523f51e29.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xc94c_4c7b_5775_cc2b, stage: Stage::Pixel, expected_binds: "cef1ee4c8b4bb564", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/c94c4c7b5775cc2b.pixel.dxil") },
     BuiltinNative { hash: 0xc94c_4c7b_5775_cc2b, stage: Stage::Quad, expected_binds: "cf9fd3ef6ca52bf6", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/c94c4c7b5775cc2b.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xbe6c_e5d8_49d5_1127, stage: Stage::Compute, expected_binds: "93cffb32b528eb43", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/be6ce5d849d51127.compute.dxil") },
+    BuiltinNative { hash: 0x17e7_3620_4a05_a105, stage: Stage::Compute, expected_binds: "06e872320e9d6541", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/17e736204a05a105.compute.dxil") },
     BuiltinNative { hash: 0xca2e_b17e_bc82_d5bf, stage: Stage::Mesh, expected_binds: "1f074af35dc199ca", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/ca2eb17ebc82d5bf.mesh.dxil") },
     BuiltinNative { hash: 0xe5a6_ec76_5799_0b89, stage: Stage::Pixel, expected_binds: "a5d7b90b4626ae78", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e5a6ec7657990b89.pixel.dxil") },
     BuiltinNative { hash: 0xe5a6_ec76_5799_0b89, stage: Stage::Quad, expected_binds: "7e298cd268871ac2", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e5a6ec7657990b89.quad-mask-pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Pixel, expected_binds: "5ffd2b5aba98ac49", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.pixel.dxil") },
     BuiltinNative { hash: 0xe819_d0b3_1c21_3166, stage: Stage::Quad, expected_binds: "c5e2251f43c92423", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e819d0b31c213166.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x3d00_2bca_5106_9e01, stage: Stage::Compute, expected_binds: "036f5dd5ba8fcfed", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3d002bca51069e01.compute.dxil") },
+    BuiltinNative { hash: 0xf753_697c_1c03_772b, stage: Stage::Compute, expected_binds: "036f5dd5ba8fcfed", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f753697c1c03772b.compute.dxil") },
+    BuiltinNative { hash: 0x3811_b073_4e38_9cd6, stage: Stage::Compute, expected_binds: "f192136b6dfca147", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3811b0734e389cd6.compute.dxil") },
+    BuiltinNative { hash: 0x773e_5dd5_d74e_ba77, stage: Stage::Compute, expected_binds: "1aeb09ba17c3cef1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/773e5dd5d74eba77.compute.dxil") },
+    BuiltinNative { hash: 0x7c14_19b5_888b_6d38, stage: Stage::Compute, expected_binds: "9c054ca8be2b78d8", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7c1419b5888b6d38.compute.dxil") },
+    BuiltinNative { hash: 0x90f6_6a7c_e8cd_6085, stage: Stage::Compute, expected_binds: "3081b36ebcbbf37c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/90f66a7ce8cd6085.compute.dxil") },
+    BuiltinNative { hash: 0x776d_835d_a5ff_a646, stage: Stage::Compute, expected_binds: "80194b5259187bcb", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/776d835da5ffa646.compute.dxil") },
+    BuiltinNative { hash: 0x481d_8caa_494c_661c, stage: Stage::Compute, expected_binds: "7f0301db885b772f", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/481d8caa494c661c.compute.dxil") },
+    BuiltinNative { hash: 0x0ae8_7df5_7872_cddb, stage: Stage::Pixel, expected_binds: "709de152824f218b", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/0ae87df57872cddb.pixel.dxil") },
+    BuiltinNative { hash: 0x0ae8_7df5_7872_cddb, stage: Stage::Quad, expected_binds: "198e372dd249b485", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/0ae87df57872cddb.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x1442_4944_0a4b_420e, stage: Stage::Pixel, expected_binds: "407bf4adfd522f67", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/144249440a4b420e.pixel.dxil") },
+    BuiltinNative { hash: 0x1442_4944_0a4b_420e, stage: Stage::Quad, expected_binds: "0d32bfd5d419ed08", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/144249440a4b420e.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xb3fa_b6a7_f39d_1a6a, stage: Stage::Pixel, expected_binds: "9ef78d9280d356a0", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/b3fab6a7f39d1a6a.pixel.dxil") },
+    BuiltinNative { hash: 0xb3fa_b6a7_f39d_1a6a, stage: Stage::Quad, expected_binds: "78b966e720dd35a1", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/b3fab6a7f39d1a6a.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x0ea6_fac3_8d09_6770, stage: Stage::Compute, expected_binds: "c55e2196da70def2", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/0ea6fac38d096770.compute.dxil") },
+    BuiltinNative { hash: 0x10ef_cf59_eb60_cca7, stage: Stage::Compute, expected_binds: "e8b6848c928d4088", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/10efcf59eb60cca7.compute.dxil") },
+    BuiltinNative { hash: 0x764c_a63d_aec9_c616, stage: Stage::Compute, expected_binds: "c2ee60c672aa3234", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/764ca63daec9c616.compute.dxil") },
+    BuiltinNative { hash: 0x87bf_9e3f_2bf2_f052, stage: Stage::Compute, expected_binds: "44fe5e03144f35ac", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/87bf9e3f2bf2f052.compute.dxil") },
+    BuiltinNative { hash: 0x889d_32cc_4e66_8148, stage: Stage::Compute, expected_binds: "997f73e06463af2b", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/889d32cc4e668148.compute.dxil") },
+    BuiltinNative { hash: 0x3a79_195f_06d3_ed85, stage: Stage::Compute, expected_binds: "3d360c4deacd9a32", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3a79195f06d3ed85.compute.dxil") },
+    BuiltinNative { hash: 0x3cf3_9f44_95b9_08d0, stage: Stage::Compute, expected_binds: "777c2c08cbe46f6c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3cf39f4495b908d0.compute.dxil") },
+    BuiltinNative { hash: 0xe06a_21f3_cea4_6973, stage: Stage::Compute, expected_binds: "e6c3d63f5965fde8", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/e06a21f3cea46973.compute.dxil") },
+    BuiltinNative { hash: 0xba8d_52f4_ea1a_1bac, stage: Stage::Mesh, expected_binds: "adcd10b48cfdfa34", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ba8d52f4ea1a1bac.mesh.dxil") },
+    BuiltinNative { hash: 0xcf43_bdbf_c75c_9296, stage: Stage::Mesh, expected_binds: "044deafba5013be1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/cf43bdbfc75c9296.mesh.dxil") },
+    BuiltinNative { hash: 0x3a08_7a87_f2a2_ad3c, stage: Stage::Mesh, expected_binds: "c8882ec894a24136", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3a087a87f2a2ad3c.mesh.dxil") },
+    BuiltinNative { hash: 0x9bfc_2a16_c35c_b95b, stage: Stage::Mesh, expected_binds: "02abe9c778d52cab", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/9bfc2a16c35cb95b.mesh.dxil") },
+    BuiltinNative { hash: 0x8f69_0b0f_5dbb_ce02, stage: Stage::Mesh, expected_binds: "5bd869a12a0581e5", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8f690b0f5dbbce02.mesh.dxil") },
+    BuiltinNative { hash: 0x4174_6154_e104_5330, stage: Stage::Mesh, expected_binds: "3d89ae9a19a14abb", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/41746154e1045330.mesh.dxil") },
+    BuiltinNative { hash: 0x3c06_7b19_9b10_fea2, stage: Stage::Mesh, expected_binds: "57c21e5923ad785c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3c067b199b10fea2.mesh.dxil") },
+    BuiltinNative { hash: 0x8903_6e16_fa08_1505, stage: Stage::Mesh, expected_binds: "70d04ed6ba0cf474", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/89036e16fa081505.mesh.dxil") },
+    BuiltinNative { hash: 0x8321_0228_2628_1144, stage: Stage::Mesh, expected_binds: "57c21e5923ad785c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8321022826281144.mesh.dxil") },
+    BuiltinNative { hash: 0x7ddd_1b51_1732_d145, stage: Stage::Compute, expected_binds: "0fddecf18f5cc190", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7ddd1b511732d145.compute.dxil") },
+    BuiltinNative { hash: 0x11ee_b27c_2d15_980d, stage: Stage::Compute, expected_binds: "c7adede9bafa268c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/11eeb27c2d15980d.compute.dxil") },
+    BuiltinNative { hash: 0xd3e5_b737_ea7c_c150, stage: Stage::Compute, expected_binds: "589b635571d54a11", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/d3e5b737ea7cc150.compute.dxil") },
+    BuiltinNative { hash: 0x55d2_bce9_1ec9_abcc, stage: Stage::Compute, expected_binds: "589b635571d54a11", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/55d2bce91ec9abcc.compute.dxil") },
+    BuiltinNative { hash: 0x8866_d7d1_9733_564c, stage: Stage::Pixel, expected_binds: "dc077488fde9f562", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8866d7d19733564c.pixel.dxil") },
+    BuiltinNative { hash: 0x8866_d7d1_9733_564c, stage: Stage::Quad, expected_binds: "c1e56bbd91b376de", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8866d7d19733564c.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x166f_b96b_4a45_84e0, stage: Stage::Pixel, expected_binds: "dc077488fde9f562", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/166fb96b4a4584e0.pixel.dxil") },
+    BuiltinNative { hash: 0x166f_b96b_4a45_84e0, stage: Stage::Quad, expected_binds: "c1e56bbd91b376de", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/166fb96b4a4584e0.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x3bdb_7917_05ef_14e0, stage: Stage::Pixel, expected_binds: "dc077488fde9f562", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3bdb791705ef14e0.pixel.dxil") },
+    BuiltinNative { hash: 0x3bdb_7917_05ef_14e0, stage: Stage::Quad, expected_binds: "c1e56bbd91b376de", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3bdb791705ef14e0.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x687c_4d95_8d91_8550, stage: Stage::Pixel, expected_binds: "dc077488fde9f562", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/687c4d958d918550.pixel.dxil") },
+    BuiltinNative { hash: 0x687c_4d95_8d91_8550, stage: Stage::Quad, expected_binds: "c1e56bbd91b376de", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/687c4d958d918550.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x7333_603e_0e1b_4e90, stage: Stage::Pixel, expected_binds: "5236a473836447ca", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7333603e0e1b4e90.pixel.dxil") },
+    BuiltinNative { hash: 0x7333_603e_0e1b_4e90, stage: Stage::Quad, expected_binds: "b3c49172d37b85a2", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/7333603e0e1b4e90.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x0d28_ae16_0c9e_5a6b, stage: Stage::Pixel, expected_binds: "5236a473836447ca", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/0d28ae160c9e5a6b.pixel.dxil") },
+    BuiltinNative { hash: 0x0d28_ae16_0c9e_5a6b, stage: Stage::Quad, expected_binds: "b3c49172d37b85a2", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/0d28ae160c9e5a6b.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xb3d0_5023_ed08_e15e, stage: Stage::Pixel, expected_binds: "10bbb2757d2a77ff", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/b3d05023ed08e15e.pixel.dxil") },
+    BuiltinNative { hash: 0xb3d0_5023_ed08_e15e, stage: Stage::Quad, expected_binds: "4bc2ef31227fc592", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/b3d05023ed08e15e.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x345d_cf88_8279_7846, stage: Stage::Pixel, expected_binds: "10bbb2757d2a77ff", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/345dcf8882797846.pixel.dxil") },
+    BuiltinNative { hash: 0x345d_cf88_8279_7846, stage: Stage::Quad, expected_binds: "4bc2ef31227fc592", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/345dcf8882797846.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x81f2_3cdc_52f5_9a69, stage: Stage::Pixel, expected_binds: "44c5b9e06e558a9f", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/81f23cdc52f59a69.pixel.dxil") },
+    BuiltinNative { hash: 0x81f2_3cdc_52f5_9a69, stage: Stage::Quad, expected_binds: "01c45d3ee89e34af", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/81f23cdc52f59a69.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x62f7_61fb_777f_c811, stage: Stage::Pixel, expected_binds: "e8a59a624a5e5615", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/62f761fb777fc811.pixel.dxil") },
+    BuiltinNative { hash: 0x62f7_61fb_777f_c811, stage: Stage::Quad, expected_binds: "d689bb90d49978ec", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/62f761fb777fc811.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x8764_9fe3_f22a_8ade, stage: Stage::Pixel, expected_binds: "e8a59a624a5e5615", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/87649fe3f22a8ade.pixel.dxil") },
+    BuiltinNative { hash: 0x8764_9fe3_f22a_8ade, stage: Stage::Quad, expected_binds: "d689bb90d49978ec", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/87649fe3f22a8ade.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x94d2_8115_1ca5_8b4f, stage: Stage::Pixel, expected_binds: "8fcd60a1bda1886a", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/94d281151ca58b4f.pixel.dxil") },
+    BuiltinNative { hash: 0x94d2_8115_1ca5_8b4f, stage: Stage::Quad, expected_binds: "65f56a38d4efb1b6", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/94d281151ca58b4f.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xc516_14f3_ef3d_aea4, stage: Stage::Pixel, expected_binds: "2cf3b31fa6f4fed9", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/c51614f3ef3daea4.pixel.dxil") },
+    BuiltinNative { hash: 0xc516_14f3_ef3d_aea4, stage: Stage::Quad, expected_binds: "75b7c53b1c5fcc45", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/c51614f3ef3daea4.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x1b76_b94a_7050_f184, stage: Stage::Pixel, expected_binds: "2cf3b31fa6f4fed9", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/1b76b94a7050f184.pixel.dxil") },
+    BuiltinNative { hash: 0x1b76_b94a_7050_f184, stage: Stage::Quad, expected_binds: "75b7c53b1c5fcc45", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/1b76b94a7050f184.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x06d8_cea6_aafd_5613, stage: Stage::Pixel, expected_binds: "2cf3b31fa6f4fed9", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/06d8cea6aafd5613.pixel.dxil") },
+    BuiltinNative { hash: 0x06d8_cea6_aafd_5613, stage: Stage::Quad, expected_binds: "75b7c53b1c5fcc45", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/06d8cea6aafd5613.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x5ab3_a670_d8e6_5f7f, stage: Stage::Pixel, expected_binds: "59a24b38b028cc6b", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/5ab3a670d8e65f7f.pixel.dxil") },
+    BuiltinNative { hash: 0x5ab3_a670_d8e6_5f7f, stage: Stage::Quad, expected_binds: "373c6e19cbf8d685", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/5ab3a670d8e65f7f.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xe070_816c_3b88_9df0, stage: Stage::Pixel, expected_binds: "47182f215c60d550", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e070816c3b889df0.pixel.dxil") },
+    BuiltinNative { hash: 0xe070_816c_3b88_9df0, stage: Stage::Quad, expected_binds: "9265f9064bef37ab", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/e070816c3b889df0.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x3847_458f_4ceb_b0ba, stage: Stage::Pixel, expected_binds: "e39e5ad8490859f9", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/3847458f4cebb0ba.pixel.dxil") },
+    BuiltinNative { hash: 0x3847_458f_4ceb_b0ba, stage: Stage::Quad, expected_binds: "15a6681f0eb1af39", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/3847458f4cebb0ba.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xee8a_4445_86df_e30d, stage: Stage::Pixel, expected_binds: "e39e5ad8490859f9", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/ee8a444586dfe30d.pixel.dxil") },
+    BuiltinNative { hash: 0xee8a_4445_86df_e30d, stage: Stage::Quad, expected_binds: "15a6681f0eb1af39", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/ee8a444586dfe30d.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xaddd_6405_1900_9bb3, stage: Stage::Pixel, expected_binds: "eeef9e8042d35ff3", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/addd640519009bb3.pixel.dxil") },
+    BuiltinNative { hash: 0xaddd_6405_1900_9bb3, stage: Stage::Quad, expected_binds: "447fe1aff4de6523", nvidia_only: false, dxil: include_bytes!("../../shaders/native_overrides/addd640519009bb3.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x34fb_51b8_a031_2e82, stage: Stage::Compute, expected_binds: "b4e042e2fa5f1910", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/34fb51b8a0312e82.compute.dxil") },
+    BuiltinNative { hash: 0x9a33_a94e_2820_9a2f, stage: Stage::Compute, expected_binds: "9eddeaaf2eb7ce98", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/9a33a94e28209a2f.compute.dxil") },
+    BuiltinNative { hash: 0xea86_89d4_263d_085e, stage: Stage::Pixel, expected_binds: "d4e271f1de7b82fb", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ea8689d4263d085e.pixel.dxil") },
+    BuiltinNative { hash: 0xea86_89d4_263d_085e, stage: Stage::Quad, expected_binds: "00e52b9c0e007e8a", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ea8689d4263d085e.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x87e1_b24c_2ba5_f304, stage: Stage::Pixel, expected_binds: "c9de864bd5c0ecb2", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/87e1b24c2ba5f304.pixel.dxil") },
+    BuiltinNative { hash: 0x87e1_b24c_2ba5_f304, stage: Stage::Quad, expected_binds: "0c7cd8aead9f3b82", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/87e1b24c2ba5f304.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xb375_6505_5f2f_7d3b, stage: Stage::Pixel, expected_binds: "fb0a92199e06a164", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/b37565055f2f7d3b.pixel.dxil") },
+    BuiltinNative { hash: 0xb375_6505_5f2f_7d3b, stage: Stage::Quad, expected_binds: "0377ad5483099277", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/b37565055f2f7d3b.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xc5d4_ff74_b695_d1f2, stage: Stage::Pixel, expected_binds: "24c64f2e2d0579a6", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/c5d4ff74b695d1f2.pixel.dxil") },
+    BuiltinNative { hash: 0xc5d4_ff74_b695_d1f2, stage: Stage::Quad, expected_binds: "9156e53d11a62296", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/c5d4ff74b695d1f2.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0x0539_3503_e723_97a3, stage: Stage::Mesh, expected_binds: "ff6c15a14188b510", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/05393503e72397a3.mesh.dxil") },
+    BuiltinNative { hash: 0x0f50_af1b_e363_3c5d, stage: Stage::Mesh, expected_binds: "0a596508fd97c301", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/0f50af1be3633c5d.mesh.dxil") },
+    BuiltinNative { hash: 0x14b2_29d6_926f_3e6b, stage: Stage::Mesh, expected_binds: "a2af628919d3acf1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/14b229d6926f3e6b.mesh.dxil") },
+    BuiltinNative { hash: 0x15ac_5676_f196_0a40, stage: Stage::Mesh, expected_binds: "b394cea2e489b35c", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/15ac5676f1960a40.mesh.dxil") },
+    BuiltinNative { hash: 0x3033_2cf8_7c4e_0eae, stage: Stage::Mesh, expected_binds: "a2af628919d3acf1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/30332cf87c4e0eae.mesh.dxil") },
+    BuiltinNative { hash: 0x4577_5836_ae46_23a8, stage: Stage::Mesh, expected_binds: "e2945e848282a3a1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/45775836ae4623a8.mesh.dxil") },
+    BuiltinNative { hash: 0x45ac_e412_7ac6_1cfd, stage: Stage::Mesh, expected_binds: "6e4bb2471ceb1889", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/45ace4127ac61cfd.mesh.dxil") },
+    BuiltinNative { hash: 0x8563_c39d_693b_36d0, stage: Stage::Mesh, expected_binds: "52ad60d2fe492cdc", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8563c39d693b36d0.mesh.dxil") },
+    BuiltinNative { hash: 0x8ded_0d53_f8c5_1e1f, stage: Stage::Mesh, expected_binds: "d2c03cb9bede9f72", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/8ded0d53f8c51e1f.mesh.dxil") },
+    BuiltinNative { hash: 0xdb87_5f50_a166_bd91, stage: Stage::Mesh, expected_binds: "c75730385fe7f9c1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/db875f50a166bd91.mesh.dxil") },
+    BuiltinNative { hash: 0xe2bf_b468_0f41_ceec, stage: Stage::Mesh, expected_binds: "e2945e848282a3a1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/e2bfb4680f41ceec.mesh.dxil") },
+    BuiltinNative { hash: 0xe846_8d7d_f5c4_e670, stage: Stage::Mesh, expected_binds: "ef9f5085cef93c42", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/e8468d7df5c4e670.mesh.dxil") },
+    BuiltinNative { hash: 0xe8ac_ddeb_40f1_4cdf, stage: Stage::Mesh, expected_binds: "ba38ad5205dadc39", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/e8acddeb40f14cdf.mesh.dxil") },
+    BuiltinNative { hash: 0xeea2_1ef2_9543_7d8e, stage: Stage::Mesh, expected_binds: "c9c61c60e1772afa", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/eea21ef295437d8e.mesh.dxil") },
+    BuiltinNative { hash: 0xf507_ff49_d4aa_dd4b, stage: Stage::Mesh, expected_binds: "f212e1a0434510c6", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f507ff49d4aadd4b.mesh.dxil") },
+    BuiltinNative { hash: 0x3ec6_2eca_bb36_f1d2, stage: Stage::Pixel, expected_binds: "11b4648cab143067", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3ec62ecabb36f1d2.pixel.dxil") },
+    BuiltinNative { hash: 0x3ec6_2eca_bb36_f1d2, stage: Stage::Quad, expected_binds: "4f5b8d5a800bbbac", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/3ec62ecabb36f1d2.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xee41_ebc3_eb3f_bbdc, stage: Stage::Pixel, expected_binds: "d4da1e5a1aa48930", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ee41ebc3eb3fbbdc.pixel.dxil") },
+    BuiltinNative { hash: 0xee41_ebc3_eb3f_bbdc, stage: Stage::Quad, expected_binds: "4ee8e35acbdeeaa1", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/ee41ebc3eb3fbbdc.quad-mask-pixel.dxil") },
+    BuiltinNative { hash: 0xf95c_2dcd_205a_0f5f, stage: Stage::Pixel, expected_binds: "fbe6f47bcb52d0af", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f95c2dcd205a0f5f.pixel.dxil") },
+    BuiltinNative { hash: 0xf95c_2dcd_205a_0f5f, stage: Stage::Quad, expected_binds: "218866be2844fb73", nvidia_only: true, dxil: include_bytes!("../../shaders/native_overrides/f95c2dcd205a0f5f.quad-mask-pixel.dxil") },
 ];
 
 struct BuiltinNative {
@@ -291,6 +423,30 @@ struct BuiltinNative {
 
 const ROAD: u64 = 0xd4f7_cbbb_f181_e452;
 const MESH_2EE0: u64 = 0x2ee0_26ab_4e20_bbd5;
+const HAIR_SEARCH: u64 = 0x4842_6bae_580a_080c;
+/// What the frames before leave of the light from other surfaces.
+const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
+/// The digest of the program for [`GI_RESOLVE`] in packs made before 1.0.0. The recorder knows it (`shipped_resolve`) and starts none of its groups that
+/// have no pixels, which saves twice what the order of the reads in ours does.
+const GI_TRIMMED: [u8; 16] = 0x989c4f82_dafe26d3_63f92ad7_49a404ab_u128.to_be_bytes();
+
+/// Whether the embedded program for [`GI_RESOLVE`] may stand for the pack's `usual`. It does what the pack's own does: where the player has chosen
+/// steady light, or Max Ray Tracing wants the short history, the build of [`super::renewed`] runs.
+fn gi_gives_way(stage: Stage, usual: &[u8]) -> bool {
+    usual.get(4..20) != Some(&GI_TRIMMED[..]) && super::renewed::of(GI_RESOLVE, stage, usual).is_none()
+}
+
+const DISTANT_SHADOWS: [u64; 4] = [0x1782_9ac7_1aab_4e8d, 0xa1b2_0bc4_7e3c_9597, 0xafee_a48b_bb99_13ad, 0xe8c9_6235_8d86_2e3f];
+
+// Selection and the preparation cache must agree throughout the process.
+fn allow_distant_shadow(hash: u64) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    !DISTANT_SHADOWS.contains(&hash)
+        || *ENABLED.get_or_init(|| !std::env::var("LARP_PC_DISTANT_SHADOWS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// G-buffer programs that leave out what the title multiplies by zero: a painted surface, a facade with rooms, a blended surface.
+const LAYERED: [u64; 3] = [0x3ec6_2eca_bb36_f1d2, 0xee41_ebc3_eb3f_bbdc, 0xf95c_2dcd_205a_0f5f];
 
 struct Builtins {
     enabled: bool,
@@ -298,6 +454,11 @@ struct Builtins {
     nvidia: bool,
     road_normals: bool,
     mesh_2ee0: bool,
+    hair_search: bool,
+    layered: bool,
+    mesh_twins: bool,
+    /// The embedded mesh programs whose own the pack has: how long its code and its bindings are, and its place among the programs.
+    meshes: OnceLock<Vec<(usize, usize, usize, &'static BuiltinNative)>>,
     /// Tied to this shader configuration and its pack. Only the preparation
     /// process allocates cells, and never for live swap folders.
     usual: Option<OnceLock<Box<[OnceLock<Code>]>>>,
@@ -307,16 +468,31 @@ fn opt_in(setting: Option<&str>) -> bool {
     setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+fn opt_out(setting: Option<&str>) -> bool {
+    setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 impl Builtins {
     fn new(shaders: &'static [BuiltinNative], setting: Option<&str>, nvidia: bool) -> Self {
-        let off = setting.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let off = opt_out(setting);
         let road_normals = !std::env::var("LARP_PC_ROAD_NORMALS").is_ok_and(|v| v.trim() == "0");
         let mesh_2ee0 = opt_in(std::env::var("LARP_PC_MESH_2EE0").ok().as_deref());
-        Self { enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, road_normals, mesh_2ee0, usual: super::prepare::fast().then(OnceLock::new) }
+        let hair_search = !opt_out(std::env::var("LARP_PC_HAIR_SEARCH").ok().as_deref());
+        let layered = super::dlss_inputs::says("LARP_PC_LAYERED_GBUFFER");
+        let mesh_twins = !std::env::var("LARP_PC_MESH_TWINS").is_ok_and(|v| v.trim() == "0");
+        Self {
+            enabled: !off, shaders: if off { &[] } else { shaders }, nvidia, road_normals, mesh_2ee0, hair_search, layered, mesh_twins,
+            meshes: OnceLock::new(), usual: super::prepare::fast().then(OnceLock::new),
+        }
+    }
+
+    fn includes(&self, hash: u64) -> bool {
+        (hash != ROAD || self.road_normals) && (hash != MESH_2EE0 || self.mesh_2ee0) && (hash != HAIR_SEARCH || self.hair_search)
+            && (self.layered || !LAYERED.contains(&hash)) && allow_distant_shadow(hash)
     }
 
     fn builtin_native(&self, hash: u64, stage: Stage, bindings_bytes: &[u8]) -> Option<Code> {
-        if (hash == ROAD && !self.road_normals) || (hash == MESH_2EE0 && !self.mesh_2ee0) {
+        if !self.includes(hash) {
             return None;
         }
         let shader = self.shaders.iter().find(|s| s.hash == hash && s.stage == stage && (!s.nvidia_only || self.nvidia))?;
@@ -325,7 +501,21 @@ impl Builtins {
             return None;
         }
         let digest = blake3::hash(bindings_bytes).to_hex();
-        (shader.expected_binds == &digest[..16]).then_some(Code(Source::Embedded(shader.dxil)))
+        if shader.expected_binds != &digest[..16] {
+            return None;
+        }
+        // Retain form 0 as the pipeline alternate if the driver refuses wave operations.
+        Some(Code(if hash == HAIR_SEARCH { Source::Renewed(shader.dxil) } else { Source::Embedded(shader.dxil) }))
+    }
+
+    fn name(&self) -> super::compiled::Name {
+        use super::compiled::{NAMELESS, name};
+        let twins = self.mesh_twins && self.shaders.iter().any(|s| s.stage == Stage::Mesh);
+        let named = self.shaders.iter().filter(|s| self.includes(s.hash)).fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
+            let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
+            name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
+        });
+        if twins { name(named, b"mesh twins") } else { named }
     }
 }
 
@@ -334,22 +524,15 @@ impl Builtins {
 pub(super) fn ours() -> super::compiled::Name {
     let off = std::env::var("LARP_PC_NATIVE_SHADERS").ok();
     let builtins = Builtins::new(BUILTIN_NATIVE, off.as_deref(), super::is_nvidia());
-    let base = named_by(builtins.shaders, builtins.road_normals, builtins.mesh_2ee0);
-    night::named(base, builtins.enabled && night::enabled())
+    let base = night::named(builtins.name(), builtins.enabled && night::enabled());
+    if builtins.enabled { untraced_rays_opt::named(base) } else { base }
 }
 
 mod night;
 
-fn named_by(shaders: &[BuiltinNative], road_normals: bool, mesh_2ee0: bool) -> super::compiled::Name {
-    use super::compiled::{NAMELESS, name};
-    shaders
-        .iter()
-        .filter(|s| (road_normals || s.hash != ROAD) && (mesh_2ee0 || s.hash != MESH_2EE0))
-        .fold(name(NAMELESS, super::meshtrim::version()), |of, s| {
-            let of = name(name(of, &s.hash.to_le_bytes()), &[s.stage as u8, u8::from(s.nvidia_only)]);
-            name(name(of, s.expected_binds.as_bytes()), blake3::hash(s.dxil).as_bytes())
-        })
-}
+#[cfg(test)]
+#[path = "hair_search_opt.rs"]
+mod hair_search_opt;
 
 /// A finished program.
 #[derive(Clone)]
@@ -428,8 +611,23 @@ impl Pack {
         self.position(key).map(|i| &self.programs[i])
     }
 
+    /// Both stages must be present and use the normal layout. Never override a shader mod.
+    pub(super) fn hair_pair(&self) -> bool {
+        self.stable() && [(STRANDS, Stage::Vertex), (HAIR_BLUR, Stage::Pixel)].into_iter().all(|(hash, stage)| {
+            if theirs::wanted(hash) || self.overlay(hash, stage).is_some() { return false; }
+            let Some(base) = self.entry((hash, stage, USUAL)) else { return false };
+            let Some(fine) = self.entry((hash, stage, FINE_HAIR)) else { return false };
+            fine.code > 0 && self.binding_bytes(base) == self.binding_bytes(fine) && self.read(fine).is_ok()
+        })
+    }
+
     fn position(&self, key: (u64, Stage, u8)) -> Option<usize> {
         self.programs.binary_search_by(|e| e.key().cmp(&key)).ok()
+    }
+
+    fn marked(&self, hash: u64, stage: Stage) -> bool {
+        super::hdr_hooks::accepts(hash, stage) && self.entry((hash, stage, USUAL))
+            .is_some_and(|e| self.read(e).as_ref().is_ok_and(|b| b.reno4))
     }
 
     /// Program `hash` of `stage`; none where the pack does not have it or its binding data does not read ([`Self::program`] says which).
@@ -439,13 +637,14 @@ impl Pack {
 
     /// [`Self::find`] with the reason.
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
-        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+        let marked = self.marked(hash, stage);
+        if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Ok(Program { code: p.code(e), bindings: p.bindings(e)? });
         }
-        if let Some((p,e))=self.overlay(hash,stage) {
+        if !marked && let Some((p,e))=self.overlay(hash,stage) {
             return Ok(Program{code:p.code(e),bindings:p.bindings(e)?});
         }
-        if theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
+        if !marked && theirs::wanted(hash) && let Some(own) = self.second(hash, stage, TITLES) {
             return own;
         }
         let i = self.position((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
@@ -458,11 +657,12 @@ impl Pack {
     /// Exactly the code program() would select, including title overrides and
     /// binding validation, without taking another reference to the map or bindings.
     pub(super) fn code_len(&self, hash: u64, stage: Stage) -> Option<usize> {
-        if stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
+        let marked = self.marked(hash, stage);
+        if !marked && stage == Stage::Compute && let Some(p) = &self.enhanced && let Some(e) = p.entry((hash, stage, USUAL)) {
             return Some(e.code);
         }
-        if let Some((_,e))=self.overlay(hash,stage) {return Some(e.code)}
-        if theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
+        if !marked && let Some((_,e))=self.overlay(hash,stage) {return Some(e.code)}
+        if !marked && theirs::wanted(hash) && let Some(entry) = self.entry((hash, stage, TITLES)) {
             self.read(entry).as_ref().ok()?;
             return Some(entry.code);
         }
@@ -481,10 +681,19 @@ impl Pack {
     }
 
     fn usual_code(&self, entry: &Entry) -> Code {
+        // The marked code and its extra cbuffer must stay together. An old native
+        // override would accept the layout but silently skip the LUT grade.
+        if self.read(entry).as_ref().is_ok_and(|b| b.reno4) {
+            return self.code(entry);
+        }
         let (hash, stage) = (entry.hash, entry.stage);
         self.other(hash, stage, "")
-            .or_else(|| self.builtins.builtin_native(hash, stage, self.binding_bytes(entry)))
+            .or_else(|| {
+                let ours = self.builtins.builtin_native(hash, stage, self.binding_bytes(entry))?;
+                (hash != GI_RESOLVE || gi_gives_way(stage, &self.code(entry))).then_some(ours)
+            })
             .or_else(|| self.native(hash, stage, NATIVE))
+            .or_else(|| self.twin(entry))
             .unwrap_or_else(|| {
                 // Darner cd1ef4b and 637c992 (GPL-3.0-or-later). Keep swap files, form 83 and explicit exclusions ahead of these.
                 let usual = self.code(entry);
@@ -496,11 +705,34 @@ impl Pack {
                 }
                 if self.builtins.enabled && stage == Stage::Compute && !theirs::wanted(hash)
                     && let Some(new) = super::renewed::of(hash, stage, &usual)
+                        .or_else(|| super::renewed::leaves::of(hash, stage, &usual, self.position((hash, stage, TITLES)).is_some()))
                 {
+                    return Code(Source::Renewed(new));
+                }
+                if self.builtins.enabled && !theirs::wanted(hash) && let Some(new) = untraced_rays_opt::of(hash, stage, &usual) {
                     return Code(Source::Renewed(new));
                 }
                 usual
             })
+    }
+
+    /// The embedded program of another mesh program that is the same. The title has most of its mesh programs many times, each under a hash of its
+    /// own: 8,765 stand in a pack, and 4,819 of them differ. What stands in for one does for every other with the same code and the same bindings.
+    fn twin(&self, entry: &Entry) -> Option<Code> {
+        let builtins = &self.builtins;
+        if entry.stage != Stage::Mesh || !builtins.mesh_twins || !theirs::instead(entry.hash) {
+            return None;
+        }
+        let meshes = builtins.meshes.get_or_init(|| {
+            let own = |s: &'static BuiltinNative| {
+                let i = self.position((s.hash, Stage::Mesh, USUAL))?;
+                Some((self.programs[i].code, self.programs[i].bindings, i, s))
+            };
+            builtins.shaders.iter().filter(|s| s.stage == Stage::Mesh).filter_map(own).collect()
+        });
+        let same = |of: &Entry| self.binding_bytes(of) == self.binding_bytes(entry) && *self.code(of) == *self.code(entry);
+        let (.., i, s) = meshes.iter().find(|(code, bindings, i, _)| (*code, *bindings) == (entry.code, entry.bindings) && same(&self.programs[*i]))?;
+        builtins.builtin_native(s.hash, Stage::Mesh, self.binding_bytes(&self.programs[*i]))
     }
 
     /// Ours for the place of the usual or the packed form, which binds and hands on what that does.
@@ -511,6 +743,9 @@ impl Pack {
     /// Program `hash` of `stage` in second form `form` ([`REFLECTIONS`] and on), with what that one binds, which may be other than what the usual
     /// form does. None where the pack has no such form, `Err` where its binding data does not read.
     pub fn second(&self, hash: u64, stage: Stage, form: u8) -> Option<Result<Program, String>> {
+        if form == TITLES && self.marked(hash, stage) {
+            return Some(self.program(hash, stage));
+        }
         let form = match form {
             _ if SECOND.contains(&form) => form,
             PROVE_FIRST | PROVE_PIXEL => {
@@ -538,8 +773,14 @@ impl Pack {
         let stage = entry.stage;
         entry.read.get_or_init(|| {
             let mut read = Bindings::read(self.binding_bytes(entry))?;
+            if read.reno4 && !super::hdr_hooks::accepts(entry.hash, stage) {
+                return Err("RenoDX constants on an unknown shader".into());
+            }
             if (entry.hash, stage, entry.form) == (FOG_WHOLE, Stage::Compute, USUAL) && fog_targets_mended() && mend_fog_targets(&mut read) {
                 tracing::info!("PC renderer: the pack is of an older Tequila, whose fog program {FOG_WHOLE:016x} wrote six of its pictures into each other's places: mended");
+            }
+            if (stage, entry.form) == (Stage::Compute, USUAL) {
+                super::recorder::lamp_history::add_words(entry.hash, &mut read);
             }
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
@@ -556,7 +797,7 @@ impl Pack {
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        if stage == Stage::Compute || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
+        if stage == Stage::Compute || self.marked(hash, stage) || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
@@ -814,6 +1055,61 @@ pub(crate) mod tests {
         assert!(gpu.complaints().is_empty());
     }
 
+    /// The lamps' shadow programs with two and four tiles to a group: every thread has a place of its own, and none is past the group's tiles. A
+    /// counter shared by the waves gave some a tile that does not exist on Radeon, and the card hung.
+    #[test]
+    fn every_wave_of_the_lamp_shadows_has_a_place_of_its_own() {
+        use super::super::passes::{Is, Pass, texture, turn_batch};
+        use super::super::testgpu::{Gpu, committed};
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R32_FLOAT};
+
+        let program = include_str!("../../../../../shaders/native-replace/07c93bfb77fecebb.compute.hlsl");
+        let place = program.lines().find(|l| l.contains("uint _108 = WaveReadLaneFirst(")).expect("the wave's place");
+        assert!(program.contains("[WaveSize(32)]") && program.contains("uint _113 = _108 + WaveGetLaneIndex();") && !program.contains("InterlockedAdd(lamp"));
+        let Some(gpu) = Gpu::get() else { return };
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the supplied structure matches the queried feature.
+        unsafe { gpu.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.unwrap();
+        if waves.WaveLaneCountMin > 32 || waves.WaveLaneCountMax < 32 {
+            return;
+        }
+        let (device, format, groups) = (&gpu.device, DXGI_FORMAT_R32_FLOAT, 512usize);
+        for threads in [128usize, 256] {
+            let source = format!(
+                "RWTexture2D<float> seen : register(u0);
+                [WaveSize(32)]
+                [numthreads({threads}, 1, 1)]
+                void main(uint3 group : SV_GroupID, uint groupIndex : SV_GroupIndex) {{
+                    {place}
+                    uint at = _108 + WaveGetLaneIndex();
+                    seen[uint2(min(at, {threads}), group.x)] = 1.0;
+                }}"
+            );
+            let Some(code) = super::super::pipelines::tests::compiled("cs_6_6", &source) else { return };
+            let mut pass = Pass::new(device, &code, 1, 1, 1).unwrap();
+            // (One column more, for threads that are past the group's tiles.)
+            let size = [threads as u32 + 1, groups as u32];
+            let output = texture(device, size, format).unwrap();
+            let pitch = (4 * (threads + 1)).next_multiple_of(256);
+            let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, (pitch * groups) as _, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&buffer, 0, &vec![0; pitch * groups]);
+            gpu.copy_rows(&output, &buffer, format, size, pitch as _, true);
+            gpu.run(|list| {
+                use Is::{Home, Written};
+                turn_batch(list, &[(&output, Home, Written)]);
+                pass.run(device, list, &[0], &[None], &[(&output, format)], [groups as u32, 1]);
+                turn_batch(list, &[(&output, Written, Home)]);
+            });
+            gpu.copy_rows(&output, &buffer, format, size, pitch as _, false);
+            for (group, row) in gpu.read_buffer(&buffer, 0, (pitch * groups) as _).chunks_exact(pitch).enumerate() {
+                let taken = |at: usize| row[4 * at..4 * at + 4] == 1.0f32.to_le_bytes();
+                // As many places as threads: all taken, so none twice.
+                assert!((0..threads).all(taken) && !taken(threads), "{threads} threads, group {group}");
+            }
+        }
+        assert!(gpu.complaints().is_empty());
+    }
+
     #[test]
     #[ignore = "needs the pack of the game's programs"]
     fn fog_columns_use_the_matching_pack_layout_and_can_revert() {
@@ -826,6 +1122,24 @@ pub(crate) mod tests {
         let original = pack.program(hash, Stage::Compute).unwrap();
         assert_ne!(&*original.code, code);
         assert_eq!(fixed.bindings, original.bindings);
+    }
+
+    #[test]
+    #[ignore = "needs the pack of the game's programs"]
+    fn fog_step_search_uses_the_same_bindings_and_can_revert() -> Result<(), String> {
+        let mut pack = Pack::open(&real())?;
+        let hash = 0x34d8_8edf_583f_3778;
+        let code = include_bytes!("../../shaders/native_overrides/34d88edf583f3778.compute.dxil");
+        pack.builtins = Builtins::new(BUILTIN_NATIVE, None, true);
+        let native = pack.program(hash, Stage::Compute)?;
+        assert_eq!(&*native.code, code);
+        for (setting, nvidia) in [(Some("0"), true), (None, false)] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, setting, nvidia);
+            let original = pack.program(hash, Stage::Compute)?;
+            assert!(matches!(original.code.0, Source::Mapped { .. }));
+            assert_eq!(native.bindings, original.bindings);
+        }
+        Ok(())
     }
 
     /// The sky's blocks (issue #91): a pack of 0.7.1 is still played with after the update, until the new one is made.
@@ -869,19 +1183,127 @@ pub(crate) mod tests {
         assert!(pack.alternate(hash, Stage::Compute, &code).is_none());
     }
 
+    /// Neither steady light nor the groups the recorder leaves out may be lost to it.
+    #[test]
+    fn the_light_of_the_frames_before_gives_way_to_what_is_worth_more() {
+        const ROW: [BuiltinNative; 1] = [BuiltinNative {
+            hash: GI_RESOLVE,
+            stage: Stage::Compute,
+            expected_binds: "af1349b9f5f9a1a6", // blake3::hash(b"")
+            nvidia_only: true,
+            dxil: include_bytes!("../../shaders/native_overrides/34fb51b8a0312e82.compute.dxil"),
+        }];
+        assert!(Builtins::new(&ROW, None, true).builtin_native(GI_RESOLVE, Stage::Compute, b"").is_some());
+        assert!(Builtins::new(&ROW, None, false).builtin_native(GI_RESOLVE, Stage::Compute, b"").is_none());
+        assert!(Builtins::new(&ROW, Some("0"), true).builtin_native(GI_RESOLVE, Stage::Compute, b"").is_none());
+
+        // A pack's program of today, and the one the recorder trims.
+        let mut usual = ROW[0].dxil.to_vec();
+        usual[4] ^= 1;
+        let chosen = super::super::renewed::of(GI_RESOLVE, Stage::Compute, &usual).is_some();
+        assert_eq!(gi_gives_way(Stage::Compute, &usual), !chosen);
+        usual[4..20].copy_from_slice(&GI_TRIMMED);
+        assert!(!gi_gives_way(Stage::Compute, &usual));
+    }
+
     /// A preparation counts for the programs it was made with ([`super::super::prepare`]).
     #[test]
     fn other_programs_of_ours_have_another_name() {
+        let named_by = |shaders, road_normals, mesh_2ee0| Builtins {
+            shaders, road_normals, mesh_2ee0, hair_search: true, ..Builtins::new(&[], None, false)
+        }.name();
         let all = named_by(BUILTIN_NATIVE, true, true);
         let default = Builtins::new(BUILTIN_NATIVE, None, false);
-        assert_eq!(ours(), named_by(BUILTIN_NATIVE, default.road_normals, default.mesh_2ee0));
+        assert_eq!(ours(), untraced_rays_opt::named(default.name()));
         assert_ne!(all, named_by(BUILTIN_NATIVE, false, true));
         assert_ne!(all, named_by(BUILTIN_NATIVE, true, false));
         assert_ne!(all, named_by(&BUILTIN_NATIVE[1..], true, true));
         assert_ne!(all, named_by(&[], true, true));
-        let one = |dxil: &'static [u8], hash| [BuiltinNative { hash, stage: Stage::Compute, expected_binds: "0", nvidia_only: false, dxil }];
-        assert_ne!(named_by(&one(b"a", 1), true, false), named_by(&one(b"b", 1), true, false));
-        assert_ne!(named_by(&one(b"a", 1), true, false), named_by(&one(b"a", 2), true, false));
+        const ONE: BuiltinNative = BuiltinNative { hash: 1, stage: Stage::Compute, expected_binds: "0", nvidia_only: false, dxil: b"a" };
+        assert_ne!(named_by(&[ONE], true, false), named_by(&[BuiltinNative { dxil: b"b", ..ONE }], true, false));
+        assert_ne!(named_by(&[ONE], true, false), named_by(&[BuiltinNative { hash: 2, ..ONE }], true, false));
+    }
+
+    #[test]
+    fn layered_surfaces_go_back_to_the_pack_together() {
+        for hash in LAYERED {
+            let of = |stage| BUILTIN_NATIVE.iter().filter(move |s| s.hash == hash && s.stage == stage).count();
+            assert_eq!((of(Stage::Pixel), of(Stage::Quad)), (1, 1), "{hash:016x}");
+        }
+        const SYNTH: [BuiltinNative; 1] = [BuiltinNative {
+            hash: LAYERED[0],
+            stage: Stage::Pixel,
+            expected_binds: "af1349b9f5f9a1a6", // blake3::hash(b"")
+            nvidia_only: true,
+            dxil: include_bytes!("../../shaders/native_overrides/3ec62ecabb36f1d2.pixel.dxil"),
+        }];
+        let mut builtins = Builtins::new(&SYNTH, None, true);
+        for layered in [true, false] {
+            builtins.layered = layered;
+            assert_eq!(builtins.builtin_native(LAYERED[0], Stage::Pixel, b"").is_some(), layered);
+        }
+        // Timed on NVIDIA alone, and rounded as its driver rounds the title's.
+        assert!(Builtins::new(&SYNTH, None, false).builtin_native(LAYERED[0], Stage::Pixel, b"").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs a Native pack with the layered surfaces"]
+    fn layered_overrides_match_the_pack() {
+        let mut pack = Pack::open(&real()).unwrap();
+        for layered in [true, false] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, None, true);
+            pack.builtins.layered = layered;
+            for (hash, stage) in LAYERED.into_iter().flat_map(|h| [(h, Stage::Pixel), (h, Stage::Quad)]) {
+                let found = pack.program(hash, stage).unwrap();
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), layered, "{hash:016x}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_embedded_mesh_program_stands_in_for_all_that_are_the_same() {
+        let words = |n| Data::of(MESH).with_words(n).written();
+        let binds: &'static str = String::leak(blake3::hash(&words(3)).to_hex()[..16].to_owned());
+        let shaders: &'static [BuiltinNative] = Vec::leak(vec![BuiltinNative { hash: 7, stage: Stage::Mesh, expected_binds: binds, nvidia_only: true, dxil: b"ours" }]);
+        let mut pack = pack("twins", &[
+            (6, 4, USUAL, words(3), b"title's".to_vec()),
+            (7, 4, USUAL, words(3), b"title's".to_vec()),
+            (8, 4, USUAL, words(3), b"another".to_vec()),
+            (9, 4, USUAL, words(4), b"title's".to_vec()),
+            (10, 1, USUAL, Data::of(VERTEX).written(), b"title's".to_vec()),
+            (11, 4, USUAL, words(3), b"title's".to_vec()),
+            (11, 4, NATIVE, words(3), b"the pack's".to_vec()),
+        ]);
+        let codes = |pack: &Pack| [6, 7, 8, 9, 11].map(|hash| pack.program(hash, Stage::Mesh).unwrap().code.to_vec());
+        let texts = |of: [&str; 5]| of.map(|text| text.as_bytes().to_vec());
+        pack.builtins = Builtins { mesh_twins: true, ..Builtins::new(shaders, None, true) };
+        assert_eq!(codes(&pack), texts(["ours", "ours", "another", "title's", "the pack's"]));
+        assert_eq!(&pack.program(10, Stage::Vertex).unwrap().code[..], b"title's");
+        assert_eq!((pack.code_len(6, Stage::Mesh), pack.code_len(8, Stage::Mesh)), (Some(4), Some(7)));
+        pack.builtins = Builtins { mesh_twins: false, ..Builtins::new(shaders, None, true) };
+        assert_eq!(codes(&pack), texts(["title's", "ours", "another", "title's", "the pack's"]));
+        // Another card, and none of ours.
+        for (setting, nvidia) in [(None, false), (Some("0"), true)] {
+            pack.builtins = Builtins { mesh_twins: true, ..Builtins::new(shaders, setting, nvidia) };
+            assert_eq!(codes(&pack), texts(["title's", "title's", "another", "title's", "the pack's"]));
+        }
+    }
+
+    /// (In the pack of 0.7.1 the 30 of ours, without `2ee026ab4e20bbd5`, stand in for 430.)
+    #[test]
+    #[ignore = "needs a Native pack"]
+    fn embedded_mesh_programs_match_the_pack_and_stand_in_for_their_twins() {
+        let mut pack = Pack::open(&real()).unwrap();
+        let meshes = || BUILTIN_NATIVE.iter().filter(|s| s.stage == Stage::Mesh && s.hash != MESH_2EE0);
+        for twins in [true, false] {
+            pack.builtins = Builtins { mesh_twins: twins, mesh_2ee0: false, ..Builtins::new(BUILTIN_NATIVE, None, true) };
+            for s in meshes() {
+                assert!(*pack.program(s.hash, Stage::Mesh).unwrap().code == *s.dxil, "{:016x}: the pack binds otherwise", s.hash);
+            }
+            let ours: Vec<_> = pack.programs().filter(|p| p.1 == Stage::Mesh).filter(|p| matches!(pack.program(p.0, p.1).unwrap().code.0, Source::Embedded(_))).collect();
+            println!("{} mesh programs run for {} hashes{}", meshes().count(), ours.len(), if twins { "" } else { " without twins" });
+            assert!(if twins { ours.len() > meshes().count() } else { ours.len() == meshes().count() });
+        }
     }
 
     #[test]
@@ -899,13 +1321,34 @@ pub(crate) mod tests {
         builtins.mesh_2ee0 = true;
         let code = builtins.builtin_native(MESH_2EE0, Stage::Mesh, b"").expect("2ee0 override should load when opted in");
         assert_eq!(&*code, SYNTH[0].dxil);
-        assert_ne!(named_by(BUILTIN_NATIVE, true, false), named_by(BUILTIN_NATIVE, true, true));
+        let enabled = builtins.name();
+        builtins.mesh_2ee0 = false;
+        assert_ne!(enabled, builtins.name());
         for yes in ["1", "on", "true", "yes", " TRUE "] {
             assert!(opt_in(Some(yes)), "{yes}");
         }
         for no in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert!(!opt_in(no), "{no:?}");
         }
+    }
+
+    #[test]
+    fn fine_hair_requires_both_programs_and_matching_bindings() {
+        let vs = Data::of(VERTEX).written();
+        let ps = Data::of(PIXEL).with_words(3).written();
+        let mut entries = vec![
+            (STRANDS, 1, USUAL, vs.clone(), vec![1]),
+            (STRANDS, 1, FINE_HAIR, vs, vec![2]),
+            (HAIR_BLUR, 2, USUAL, ps.clone(), vec![3]),
+        ];
+        assert!(!pack("hair-one", &entries).hair_pair());
+        entries.push((HAIR_BLUR, 2, FINE_HAIR, ps, vec![4]));
+        let complete = pack("hair-both", &entries);
+        assert!(complete.hair_pair());
+        assert_eq!(&complete.program(STRANDS, Stage::Vertex).unwrap().code[..], &[1]);
+        assert!(!complete.with_others(Some(PathBuf::from("swap"))).hair_pair());
+        entries[3].3 = Data::of(PIXEL).with_words(4).written();
+        assert!(!pack("hair-mismatch", &entries).hair_pair());
     }
 
     #[test]
@@ -1027,6 +1470,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "needs a Native pack with the depth of field, motion blur and local exposure passes"]
+    fn post_filters_match_the_pack_and_roll_back() -> Result<(), String> {
+        let mut pack = Pack::open(&real())?;
+        for (setting, nvidia, enabled) in [(None, true, true), (Some("0"), true, false), (None, false, false)] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, setting, nvidia);
+            for hash in [0x2918_22a2_79c0_7067, 0x51e1_9585_b475_3814, 0xfd46_5200_3220_8bed] {
+                let found = pack.program(hash, Stage::Compute)?;
+                let entry = pack.entry((hash, Stage::Compute, USUAL)).ok_or("missing compute pass")?;
+                assert!(Arc::ptr_eq(&found.bindings, &pack.bindings(entry)?));
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), enabled, "{hash:016x}");
+                if !enabled {
+                    assert!(*found.code == *pack.code(entry), "{hash:016x}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn builtin_requires_the_digest_of_every_binding_byte() {
         let mut native = with_builtin("builtin-wrong-digest");
         native.builtins = Builtins::new(&[BuiltinNative { expected_binds: "19cb132d3ca348f0", ..BUILTIN }], None, true);
@@ -1088,6 +1550,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "needs the Native pack with the four distant shadow traces"]
+    fn distant_shadows_match_the_pack_and_respect_rollback() -> Result<(), String> {
+        let mut pack = Pack::open(&real())?;
+        let disabled = std::env::var("LARP_PC_DISTANT_SHADOWS").is_ok_and(|v| v.trim() == "0");
+        for hash in DISTANT_SHADOWS {
+            let stage = Stage::Compute;
+            let entry = pack.entry((hash, stage, USUAL)).ok_or_else(|| format!("missing trace {hash:016x}"))?;
+            let original = pack.code(entry);
+            let shader = BUILTIN_NATIVE.iter().find(|s| s.hash == hash && s.stage == stage).ok_or_else(|| format!("missing override {hash:016x}"))?;
+            assert_eq!(&blake3::hash(pack.binding_bytes(entry)).to_hex()[..16], shader.expected_binds);
+            assert_ne!(&*original, shader.dxil);
+            assert_eq!(Builtins::new(std::slice::from_ref(shader), None, true).name() == Builtins::new(&[], None, true).name(), disabled);
+            for (setting, nvidia, enabled) in [(None, true, !disabled), (Some("0"), true, false), (None, false, false)] {
+                pack.builtins = Builtins::new(BUILTIN_NATIVE, setting, nvidia);
+                let found = pack.program(hash, stage)?;
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), enabled, "{hash:016x}");
+                assert_eq!(&*found.code, if enabled { shader.dxil } else { &*original });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "needs a Native pack with the concrete road material"]
     fn road_overrides_match_the_pack_and_roll_back_together() {
         let mut pack = Pack::open(&real()).unwrap();
@@ -1101,6 +1586,27 @@ pub(crate) mod tests {
                 assert_eq!(matches!(found.code.0, Source::Embedded(_)), enabled);
                 let packed = pack.code(entry);
                 assert!(&*found.code == if enabled { shader.dxil } else { &packed[..] });
+            }
+        }
+    }
+
+    /// The meshes of `shaders/native/rigid_fours.hlsli`: for NVIDIA's cards, with the pack's own bindings, and off with the other programs of ours.
+    #[test]
+    #[ignore = "needs a Native pack"]
+    fn rigid_meshes_match_the_pack_on_nvidia_and_roll_back() {
+        const RIGID: [u64; 9] = [
+            0xba8d_52f4_ea1a_1bac, 0xcf43_bdbf_c75c_9296, 0x3a08_7a87_f2a2_ad3c, 0x9bfc_2a16_c35c_b95b, 0x8f69_0b0f_5dbb_ce02,
+            0x4174_6154_e104_5330, 0x3c06_7b19_9b10_fea2, 0x8903_6e16_fa08_1505, 0x8321_0228_2628_1144,
+        ];
+        let mut pack = Pack::open(&real()).unwrap();
+        for (setting, nvidia, ours) in [(None, true, true), (None, false, false), (Some("0"), true, false)] {
+            pack.builtins = Builtins::new(BUILTIN_NATIVE, setting, nvidia);
+            for hash in RIGID {
+                let shader = BUILTIN_NATIVE.iter().find(|s| s.hash == hash && s.stage == Stage::Mesh).unwrap();
+                let title = pack.code(pack.entry((hash, Stage::Mesh, USUAL)).unwrap());
+                let found = pack.program(hash, Stage::Mesh).unwrap();
+                assert_eq!(matches!(found.code.0, Source::Embedded(_)), ours, "{hash:016x}");
+                assert!(&*found.code == if ours { shader.dxil } else { &title[..] }, "{hash:016x}");
             }
         }
     }

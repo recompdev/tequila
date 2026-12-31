@@ -240,6 +240,22 @@ bool PtValidateSlot(uint slot, uint expected_kind, uint bin, out uint raw_bias, 
     return true;
 }
 
+#if PT_LEAN
+// PtValidateSlot for three slots with one round of reads, without its reasons.
+bool PtValidateSlots(uint3 slots, uint3 kinds, out uint3 raw_bias, out uint3 byte_length) {
+    raw_bias = 0u;
+    byte_length = 0u;
+    if (any(slots == 0u) || any(slots >= PT_ACTIVE_SLOT_COUNT)) return false;
+    uint3 a = pt_slot_meta.Load3(12u * slots.x);
+    uint3 b = pt_slot_meta.Load3(12u * slots.y);
+    uint3 c = pt_slot_meta.Load3(12u * slots.z);
+    raw_bias = uint3(a.y, b.y, c.y);
+    byte_length = uint3(a.z, b.z, c.z);
+    uint3 heads = uint3(a.x, b.x, c.x) & (0xFF000000u | PT_SLOT_FLAG_RESIDENT << 16u);
+    return all(heads == (kinds << 24u | PT_SLOT_FLAG_RESIDENT << 16u));
+}
+#endif
+
 uint PtLoadU16Raw(ByteAddressBuffer buf, uint bias, uint byte_off) {
     uint a = bias + byte_off;
     uint w = buf.Load(a & ~3u);
@@ -248,7 +264,13 @@ uint PtLoadU16Raw(ByteAddressBuffer buf, uint bias, uint byte_off) {
 
 bool PtBinSupported(uint raw_bin) {
     if (raw_bin >= 1024u) return false;
+#if PT_LEAN // An index into the row would put it in memory.
+    uint4 row = pt_supported_bins[raw_bin >> 7u];
+    uint2 pair = (raw_bin & 64u) != 0u ? row.zw : row.xy;
+    uint word = (raw_bin & 32u) != 0u ? pair.y : pair.x;
+#else
     uint word = pt_supported_bins[raw_bin >> 7u][(raw_bin >> 5u) & 3u];
+#endif
     return ((word >> (raw_bin & 31u)) & 1u) != 0u;
 }
 
@@ -382,6 +404,47 @@ uint PtDecodeIndices(uint ib_slot, uint dw1, uint dw6, uint primitive, uint bin,
     return PT_STATUS_HIT;
 }
 
+#if PT_LEAN
+// PtDecodeIndices without its reasons, for an index slot PtValidateSlots has let through.
+// `slot` is 0 for corners in order.
+bool PtReadCorners(uint slot, uint bias, uint len, uint dw1, uint dw6, uint primitive, out uint3 verts) {
+    verts = 0u;
+    bool swap_corners = (dw1 & PT_HIT_CORNER_SWAP_BIT) != 0u;
+    if ((dw6 & PT_HIT_PACKED_53_TAG) != 0u) {
+        ByteAddressBuffer ib = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+        if (len < 12u) return false;
+        uint2 hdr = ib.Load2(bias);
+        uint blocks = hdr.x & 0x1FFFFu;
+        uint words = hdr.y;
+        uint F = 12u + 16u * blocks;
+        if (F > len || primitive >= words || words > (len - F) / 4u) return false;
+        uint T = ib.Load(bias + F + 4u * primitive);
+        uint blk = T >> 21u;
+        if (blk >= blocks) return false;
+        uint2 d = ib.Load2(bias + 12u + 16u * blk);
+        uint3 c = (T >> uint3(0u, 7u, 14u)) & 0x7Fu;
+        c = (((d.x >> 14u) & 1u) << 16u | (d.y & 0xFFFFu)) + (swap_corners ? c.zyx : c);
+        uint idx_base = F + 4u * words;
+        if (any(c >= (len - idx_base) / 2u)) return false;
+        verts = uint3(PtLoadU16Raw(ib, bias, idx_base + 2u * c.x),
+                      PtLoadU16Raw(ib, bias, idx_base + 2u * c.y),
+                      PtLoadU16Raw(ib, bias, idx_base + 2u * c.z));
+        return true;
+    }
+    uint first_idx = dw6 & 0x7FFFFFFFu;
+    if (primitive > 0x2AAAAAA9u || first_idx > (0x7FFFFFFDu - 3u * primitive)) return false;
+    uint3 at = first_idx + 3u * primitive + (swap_corners ? uint3(2u, 1u, 0u) : uint3(0u, 1u, 2u));
+    if (slot == 0u) {
+        verts = at;
+        return true;
+    }
+    if (bias == 0u || len == 0u || any(at >= len / bias)) return false;
+    Buffer<uint> typed = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    verts = uint3(typed.Load(at.x), typed.Load(at.y), typed.Load(at.z));
+    return true;
+}
+#endif
+
 float3 PtDecode101010Normal(uint word) {
     float3 c = float3(
         float(word & 0x3FFu),
@@ -496,6 +559,89 @@ bool PtDecodeVertexUV0(
     return true;
 }
 
+#if PT_LEAN
+float2 PtUnpackUV0(uint packed, float scale) {
+    int sx = (int(packed << 16u)) >> 16;
+    int sy = int(packed) >> 16;
+    return clamp(float2(float(sx), float(sy)) * (1.0 / 32767.0), -1.0, 1.0) * scale;
+}
+
+// PtDecodeVertexUV0 for three corners. They share the header and the scale.
+bool PtDecodeCornersUV0(ByteAddressBuffer vb, uint bias, uint len, uint3 verts,
+                        out float2 uv0, out float2 uv1, out float2 uv2) {
+    uv0 = uv1 = uv2 = 0.0;
+    if (len < 16u) return false;
+    uint H = vb.Load(bias + 12u);
+    uint3 addr = ((H >> 7u) & 0x01FFFFFCu) + verts * ((H >> 3u) & 60u);
+    if ((H & 15u) == 2u) {
+        if (any(addr + 8u > len)) return false;
+        uv0 = asfloat(vb.Load2(bias + addr.x));
+        uv1 = asfloat(vb.Load2(bias + addr.y));
+        uv2 = asfloat(vb.Load2(bias + addr.z));
+        return true;
+    }
+    if (any(addr + 4u > len) || len < 128u) return false;
+    uint3 packed = uint3(vb.Load(bias + addr.x), vb.Load(bias + addr.y), vb.Load(bias + addr.z));
+    float scale = asfloat(vb.Load(bias + 124u));
+    uv0 = PtUnpackUV0(packed.x, scale);
+    uv1 = PtUnpackUV0(packed.y, scale);
+    uv2 = PtUnpackUV0(packed.z, scale);
+    return true;
+}
+
+// PtDecodeVertexNormal for three corners. The layout and the slot are the triangle's.
+bool PtDecodeCornersNormal(ByteAddressBuffer vb, uint vb_bias, uint vb_len, uint dw5, uint dw7, uint dw8, uint dw9,
+                           uint dw10, uint dw11, uint dw12, uint3 verts, out float3 n0, out float3 n1, out float3 n2) {
+    n0 = n1 = n2 = float3(0.0, 0.0, 1.0);
+    bool plain = dw12 != 0u || (dw5 == 0u && dw11 == 0u);
+    uint3 words;
+    if (!plain && dw5 != 0u) {
+        uint element_bytes, byte_length;
+        if (!PtValidateSlot(dw5, PT_SLOT_KIND_TYPED_UINT, 0u, element_bytes, byte_length)) return false;
+        uint3 elements = (dw7 + verts) * dw8;
+        if (any(elements >= byte_length / max(element_bytes, 1u))) return false;
+        Buffer<uint> typed = ResourceDescriptorHeap[NonUniformResourceIndex(dw5)];
+        words = uint3(typed.Load(elements.x), typed.Load(elements.y), typed.Load(elements.z));
+    } else {
+        if (!plain && dw11 == 1u) return true;
+        uint3 off = dw9 + verts * dw10;
+        if (any(off + 4u > vb_len)) return false;
+        words = uint3(vb.Load(vb_bias + off.x), vb.Load(vb_bias + off.y), vb.Load(vb_bias + off.z));
+    }
+    if (plain) {
+        n0 = PtDecode101010Normal(words.x);
+        n1 = PtDecode101010Normal(words.y);
+        n2 = PtDecode101010Normal(words.z);
+    } else if (dw5 != 0u && dw11 != 2u) {
+        n0 = PtDecodeOct10Normal(words.x);
+        n1 = PtDecodeOct10Normal(words.y);
+        n2 = PtDecodeOct10Normal(words.z);
+    } else {
+        n0 = PtDecodeTaggedOctNormal(words.x);
+        n1 = PtDecodeTaggedOctNormal(words.y);
+        n2 = PtDecodeTaggedOctNormal(words.z);
+    }
+    return true;
+}
+
+// The UVs of a triangle's corners, and whether its image can be sampled as well.
+bool PtReadCornersUV0(uint vertex_slot, uint index_slot, uint image_slot, uint dw1, uint dw6, uint primitive,
+                      out float2 uv0, out float2 uv1, out float2 uv2) {
+    uv0 = uv1 = uv2 = 0.0;
+    bool packed = (dw6 & PT_HIT_PACKED_53_TAG) != 0u;
+    // Corners in order have no index slot to check: ask for the vertices twice.
+    bool in_order = index_slot == 0u && !packed;
+    uint3 slots = uint3(vertex_slot, image_slot, in_order ? vertex_slot : index_slot);
+    uint3 kinds = uint3(PT_SLOT_KIND_RAW_BUFFER, PT_SLOT_KIND_TEX2D,
+                        in_order || packed ? PT_SLOT_KIND_RAW_BUFFER : PT_SLOT_KIND_TYPED_UINT);
+    uint3 bias, bytes, corners;
+    if (!PtValidateSlots(slots, kinds, bias, bytes)
+        || !PtReadCorners(index_slot, bias.z, bytes.z, dw1, dw6, primitive, corners)) return false;
+    ByteAddressBuffer vertices = ResourceDescriptorHeap[NonUniformResourceIndex(vertex_slot)];
+    return PtDecodeCornersUV0(vertices, bias.x, bytes.x, corners, uv0, uv1, uv2);
+}
+#endif
+
 // Geometric normal from pinned positions pool (reusing verified rt_pool layout).
 bool PtGeometricNormal(HitKey k, float3x4 worldToObject, float3 ray_dir, out float3 Ng) {
     Ng = -ray_dir;
@@ -525,6 +671,30 @@ bool PtGeometricNormal(HitKey k, float3x4 worldToObject, float3 ray_dir, out flo
 
 // Evaluates alpha cutout for non-opaque triangle candidates inside RayQuery::Proceed().
 // Returns PT_STATUS_HIT (accept), PT_STATUS_MISS (reject), PT_STATUS_UNKNOWN, or PT_STATUS_INVALID.
+#if PT_LEAN && !defined(PT_SUN_ALPHA)
+// Its callers treat unknown and invalid candidates alike and do not ask why.
+uint AlphaCandidate(HitKey k, float2 bary, float coneWidth) {
+    uint index = (k.contribution & PT_HIT_CONTRIBUTION_MASK) + (k.geometry & 0x00FFFFFFu);
+    if (((k.contribution | k.geometry) >> 24u) != 0u || index >= PT_ACTIVE_RECORD_COUNT) return PT_STATUS_UNKNOWN;
+    uint at = PT_HIT_RECORD_BYTES * index;
+    uint4 r0 = pt_hit_records.Load4(at);       // dw0..dw3
+    uint3 r1 = pt_hit_records.Load3(at + 16u); // dw4..dw6
+    uint alpha_slot = pt_hit_records.Load(at + 52u) & PT_HIT_SLOT_MASK;
+    float4 placement = asfloat(pt_hit_records.Load4(at + 68u));
+    float threshold = asfloat(pt_hit_records.Load(at + 84u));
+    if ((r0.x & 0x3DA00u) != 0u) return PT_STATUS_MISS;
+    if ((r0.y & PT_HIT_SPECIAL_LAYOUT_MASK) != 0u || !isfinite(threshold)) return PT_STATUS_UNKNOWN;
+    float2 uv0, uv1, uv2;
+    if (!PtReadCornersUV0(r1.x & PT_HIT_SLOT_MASK, r0.w & PT_HIT_SLOT_MASK, alpha_slot, r0.y, r1.z, k.primitive,
+                          uv0, uv1, uv2)) return PT_STATUS_UNKNOWN;
+    float w0 = 1.0 - bary.x - bary.y;
+    float2 uv = uv0 * w0 + uv1 * bary.x + uv2 * bary.y;
+    float mip = clamp(log2(max(coneWidth * 64.0, 1.0)), 0.0, 8.0);
+    Texture2D<float4> alpha_tex = ResourceDescriptorHeap[NonUniformResourceIndex(alpha_slot)];
+    float alpha = alpha_tex.SampleLevel(pt_linear_wrap, uv * placement.xy + placement.zw, mip).a;
+    return alpha >= threshold ? PT_STATUS_HIT : PT_STATUS_MISS;
+}
+#else
 uint AlphaCandidate(HitKey k, float2 bary, float coneWidth) {
     uint rec_off, raw_bin, bin;
     if (!PtResolveRecordOffset(k, rec_off, raw_bin, bin)) {
@@ -595,6 +765,7 @@ uint AlphaCandidate(HitKey k, float2 bary, float coneWidth) {
     PtDiagAdd(bin, PT_DIAG_ALPHA_REJECTED, 1u);
     return PT_STATUS_MISS;
 }
+#endif
 
 // Loads decoded surface attributes (Ns, UV, baseColor, roughness, metal, Le, bin)
 // from a committed hit without ever guessing 0.3 albedo on unsupported bins.
@@ -647,9 +818,13 @@ uint LoadTriangle(HitKey k, float2 bary, float3x4 worldToObject, out Surface s) 
     }
 
     float3 n0, n1, n2;
+#if PT_LEAN
+    if (!PtDecodeCornersNormal(vb, vb_bias, vb_len, alt_vb, r1.w, r2.x, r2.y, r2.z, r2.w, r3.x, verts, n0, n1, n2))
+#else
     if (!PtDecodeVertexNormal(vb, vb_bias, vb_len, alt_vb, r1.w, r2.x, r2.y, r2.z, r2.w, r3.x, verts.x, bin, n0)
         || !PtDecodeVertexNormal(vb, vb_bias, vb_len, alt_vb, r1.w, r2.x, r2.y, r2.z, r2.w, r3.x, verts.y, bin, n1)
         || !PtDecodeVertexNormal(vb, vb_bias, vb_len, alt_vb, r1.w, r2.x, r2.y, r2.z, r2.w, r3.x, verts.z, bin, n2))
+#endif
     {
         PtDiagAdd(bin, PT_DIAG_UNKNOWN, 1u);
         return PtUnknown(pt_unknown_slot == PT_UNKNOWN_REASONS
@@ -657,9 +832,13 @@ uint LoadTriangle(HitKey k, float2 bary, float3x4 worldToObject, out Surface s) 
     }
 
     float2 uv0, uv1, uv2;
+#if PT_LEAN
+    if (!PtDecodeCornersUV0(vb, vb_bias, vb_len, verts, uv0, uv1, uv2))
+#else
     if (!PtDecodeVertexUV0(vb, vb_bias, vb_len, verts.x, bin, uv0)
         || !PtDecodeVertexUV0(vb, vb_bias, vb_len, verts.y, bin, uv1)
         || !PtDecodeVertexUV0(vb, vb_bias, vb_len, verts.z, bin, uv2))
+#endif
     {
         PtDiagAdd(bin, PT_DIAG_UNKNOWN, 1u);
         return PtUnknown(pt_unknown_slot == PT_UNKNOWN_REASONS

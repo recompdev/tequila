@@ -43,10 +43,18 @@ RWTexture2D<uint> second_lit : register(u1);
 
 static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 
-groupshared float2 tile_yr[1024];
-groupshared uint tile_n[1024];
-groupshared float w2_tile[576];
-groupshared float w1m_tile[256];
+// Each pixel looks at the 9x9 around it, and their weights come from the 9x9 around each of those: a tile reaches eight pixels past its group. For
+// 16x16 pixels that makes four times as many cells as pixels, so one group of every four does the 32x32 of all of them, from a tile of 48x48, and
+// the other three do nothing.
+/// How bright a cell is; from the second weights on, those.
+groupshared float tile_y[2304];
+/// How it faces, in whole 511ths, and how rough it is, as half floats. Such whole numbers are exact in them, and the 256 roughnesses of the engine's
+/// texture all stay on their side of `max_rough_diff`.
+groupshared uint2 tile_nr[2304];
+/// Of each 4x4 of the tile, whether all cells of the 12x12 around it are alike.
+groupshared uint tile_even[144];
+/// First the least and the most in each 4x4 of the tile, then for each pixel its first weight over the mean of those around it.
+groupshared uint tile_kept[1024];
 groupshared uint tile_has_traced;
 
 uint hash_u32(uint x) {
@@ -67,16 +75,21 @@ float3 decode_normal(uint p) {
     return normalize(float3(o.x, o.y, z));
 }
 
-uint pack_n10(float3 n) {
-    int3 q = int3(round(clamp(n, -1.0, 1.0) * 511.0));
-    return (uint(q.x) & 1023u) | ((uint(q.y) & 1023u) << 10) | ((uint(q.z) & 1023u) << 20);
+uint2 pack_nr(float3 n, float r) {
+    float3 q = round(clamp(n, -1.0, 1.0) * 511.0);
+    return uint2(f32tof16(q.x) | (f32tof16(q.y) << 16), f32tof16(q.z) | (f32tof16(r) << 16));
 }
 
-int3 unpack_n10(uint p) {
-    return int3(int(p << 22) >> 22, int(p << 12) >> 22, int(p << 2) >> 22);
+float4 unpack_nr(uint2 p) {
+    return float4(f16tof32(p.x), f16tof32(p.x >> 16), f16tof32(p.y), f16tof32(p.y >> 16));
 }
 
-static const int NORMAL_DOT_MIN = 235009;
+static const float NORMAL_DOT_MIN = 235009.0;
+
+/// Two that face and shine alike.
+bool alike(float4 a, float4 b) {
+    return (abs(a.w - b.w) <= max_rough_diff) & (dot(a.xyz, b.xyz) >= NORMAL_DOT_MIN);
+}
 
 void store_sample(uint2 p, float3 rgb) {
     uint word = pack_title_rgb9e5(rgb);
@@ -84,10 +97,138 @@ void store_sample(uint2 p, float3 rgb) {
     if (two != 0u) second_lit[p] = word;
 }
 
+static float s1;
+static float s2;
+static uint group_size;
+
+struct Cell {
+    uint word;
+    bool inside;
+    /// A ray was traced for it, and how rough it is is known.
+    bool traced;
+    float roughness;
+    float3 rgb;
+    float y;
+    uint2 nr;
+};
+
+Cell load_cell(int2 coord) {
+    Cell c;
+    // All three are read before any is looked at: nearly every cell needs them all.
+    uint word = rays[half_rays ? (uint2(coord) >> 1) : uint2(coord)];
+    float4 mat = material[uint2(coord)];
+    float3 rgb = samples[uint2(coord)].rgb;
+    c.inside = coord.x >= 0 && coord.y >= 0 && coord.x < int(width) && coord.y < int(height);
+    c.word = c.inside ? word : 0xffffffffu;
+    c.traced = c.word != 0xffffffffu && (c.word & 0x20000000u) == 0u && isfinite(mat.a) && mat.a >= 0.0 && mat.a <= 1.0;
+    c.roughness = mat.a;
+    c.rgb = 0.0;
+    c.y = 0.0;
+    // (Faces nowhere: like no other.)
+    c.nr = pack_nr(0.0, -1.0);
+    if (c.traced) {
+        c.rgb = select(isfinite(rgb), max(rgb, 0.0), 0.0);
+        c.y = dot(c.rgb, LUMA);
+        uint3 b = uint3(saturate(mat.rgb) * 255.0 + 0.5);
+        c.nr = pack_nr(decode_normal(b.r | (b.g << 8) | (b.b << 16)), mat.a);
+    }
+    return c;
+}
+
+/// The `i`th of the 1280 cells around the 32x32.
+uint halo(uint i) {
+    uint2 at;
+    if (i < 768u) {
+        at = uint2(i % 48u, i / 48u);
+        if (i >= 384u) at.y += 32u;
+    } else {
+        i -= 768u;
+        at = uint2((i & 7u) + (i & 8u) * 5u, 8u + (i >> 4u));
+    }
+    return at.y * 48u + at.x;
+}
+
+/// The `i`th of the 1600 cells that the pixels look at: by 4x4s, two and two of them side by side.
+uint seen_cell(uint i) {
+    uint piece = i >> 4u;
+    return ((piece / 10u) * 4u + 4u + ((i >> 2u) & 3u)) * 48u + (piece % 10u) * 4u + 4u + (i & 3u);
+}
+
+/// The second weight of a cell, and its first over the mean of those of the cells it was made of. `even`: all around it are alike.
+void weigh(uint at, int2 base, float4 nr0, bool even, out float w2, out float w1_ratio) {
+    float y0 = tile_y[at];
+    float w1_0 = 1.0 / (1.0 + s1 * y0);
+    float sum_wy = w1_0 * y0;
+    float sum_w1 = w1_0;
+    uint cnt = 1u;
+
+    int2 gpos = base + int2(at % 48u, at / 48u);
+    uint h0 = hash_u32(uint(gpos.x) * 1973u ^ uint(gpos.y) * 9277u ^ 17u);
+    // Pixel k of the 81 around this one, row by row; each step goes `stride` on, and round again. Nine are read at a time.
+    uint k = h0 % 81u;
+    uint stride = 11u + 3u * ((h0 >> 8) & 15u);
+    uint corner = at - 4u * 48u - 4u;
+    // With one that has to look the whole wave has to.
+    bool look = !WaveActiveAllTrue(even);
+
+    [branch]
+    if (look) {
+        [loop]
+        for (uint step = 0u; step < 81u && cnt < group_size; step += 9u) {
+            float ys[9];
+            uint2 nrs[9];
+            bool own[9];
+            [unroll]
+            for (uint i = 0u; i < 9u; ++i) {
+                // (k + 39 * (k / 9), as a row of the tile has 48. The product is k / 9 for every k below 81.)
+                uint there = corner + k + 39u * ((k * 57u) >> 9u);
+                ys[i] = tile_y[there];
+                nrs[i] = tile_nr[there];
+                own[i] = k == 40u;
+                k += stride;
+                if (k >= 81u) k -= 81u;
+            }
+            [unroll]
+            for (uint j = 0u; j < 9u; ++j) {
+                if (!own[j] & alike(unpack_nr(nrs[j]), nr0) & (cnt < group_size)) {
+                    float w1n = 1.0 / (1.0 + s1 * ys[j]);
+                    sum_wy += w1n * ys[j];
+                    sum_w1 += w1n;
+                    cnt += 1u;
+                }
+            }
+        }
+    } else {
+        [loop]
+        for (uint step = 0u; step < 81u && cnt < group_size; step += 9u) {
+            float ys[9];
+            bool own[9];
+            [unroll]
+            for (uint i = 0u; i < 9u; ++i) {
+                ys[i] = tile_y[corner + k + 39u * ((k * 57u) >> 9u)];
+                own[i] = k == 40u;
+                k += stride;
+                if (k >= 81u) k -= 81u;
+            }
+            [unroll]
+            for (uint j = 0u; j < 9u; ++j) {
+                if (!own[j] & (cnt < group_size)) {
+                    float w1n = 1.0 / (1.0 + s1 * ys[j]);
+                    sum_wy += w1n * ys[j];
+                    sum_w1 += w1n;
+                    cnt += 1u;
+                }
+            }
+        }
+    }
+    w2 = 1.0 / (1.0 + s2 * (sum_wy / sum_w1));
+    w1_ratio = w1_0 / (sum_w1 / float(cnt));
+}
+
 [numthreads(16, 16, 1)]
-void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
+void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
+    if (((gid.x | gid.y) & 1u) != 0u) return;
     if (counted != 0u && any(engine_groups.Load3(0u) == 0u)) return;
-    int2 dims = int2(width, height);
     int2 base = int2(gid.xy) * 16 - 8;
 
     float in_scale = asfloat(scales_buf.Load(0u));
@@ -104,167 +245,191 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
         && isfinite(s2_const) && s2_const > 0.0;
     valid_params = valid_params && isfinite(in_scale * out_scale)
         && isfinite(s1_const * in_scale * exp_v) && isfinite(s2_const * in_scale * exp_v);
-    float s1 = valid_params ? max(s1_const * in_scale * exp_v, 0.0) : 0.0;
-    float s2 = valid_params ? max(s2_const * in_scale * exp_v, 0.0) : 0.0;
+    s1 = valid_params ? max(s1_const * in_scale * exp_v, 0.0) : 0.0;
+    s2 = valid_params ? max(s2_const * in_scale * exp_v, 0.0) : 0.0;
     float out_mul = valid_params ? (in_scale * out_scale) : 1.0;
-    uint group_size = (isfinite(spatial_taps) && spatial_taps >= 1.0)
+    group_size = (isfinite(spatial_taps) && spatial_taps >= 1.0)
         ? (1u + min(uint(round(min(spatial_taps, 24.0))), 24u))
         : 3u;
 
-    uint tid = gtid.y * 16u + gtid.x;
     if (tid == 0u) {
         tile_has_traced = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint own_word = 0xffffffffu;
-    bool own_inside = all(dtid.xy < uint2(width, height));
-    float3 own_rgb = own_inside ? samples[dtid.xy].rgb : 0.0;
-    // The ways out below that weigh nothing store it as it is. An endless one would be packed as 65408: a white dot that is a number
-    // like any other, which nothing behind this takes out again.
-    if (finite_only != 0u) own_rgb = select(isfinite(own_rgb), own_rgb, 0.0);
+    // A thread has four pixels, one below the other: a row of the tile that it reads serves all four. 32 threads in a row have 16x8 pixels.
+    uint2 place = uint2((tid & 15u) | ((tid >> 1u) & 16u), (((tid >> 4u) & 1u) | ((tid >> 5u) & 6u)) * 4u);
+    uint2 first = gid.xy * 16u + place;
+    uint own_at = (8u + place.y) * 48u + 8u + place.x;
+    float3 rgbs[4];
+    // The pixels that are weighed, and those of them that are not too rough for it.
+    uint weighed = 0u;
+    uint written = 0u;
     [unroll]
-    for (uint oy = 0; oy < 32; oy += 16) {
+    for (uint p = 0u; p < 4u; ++p) {
+        uint2 pixel = first + uint2(0u, p);
+        Cell c = load_cell(int2(pixel));
+        tile_y[own_at + 48u * p] = c.y;
+        tile_nr[own_at + 48u * p] = c.nr;
+        rgbs[p] = c.rgb;
+        if (c.traced && valid_params) {
+            weighed |= 1u << p;
+            // One raw ray a pixel on a rough surface is more noise than Ray Reconstruction smooths away: brushed metal and rough paint turn grainy.
+            // There the engine's own result, which it has just written, stays.
+            if (!(rough_cutoff < 1.0 && c.roughness > rough_cutoff)) written |= 1u << p;
+        } else if (c.inside) {
+            // What is not weighed is stored as it is. An endless one would be packed as 65408: a white dot that is a number like any other, which
+            // nothing behind this takes out again.
+            float3 rgb = samples[pixel].rgb;
+            if (finite_only != 0u) rgb = select(isfinite(rgb), rgb, 0.0);
+            bool filled = c.word != 0xffffffffu && (c.word & 0x20000000u) != 0u;
+            store_sample(pixel, filled ? 0.0 : rgb);
+        }
+    }
+    if (weighed != 0u) {
+        InterlockedOr(tile_has_traced, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tile_has_traced == 0u) return;
+
+    [unroll]
+    for (uint h = 0u; h < 5u; ++h) {
+        uint at = halo(tid + 256u * h);
+        Cell c = load_cell(base + int2(at % 48u, at / 48u));
+        tile_y[at] = c.y;
+        tile_nr[at] = c.nr;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // On an even surface all cells are alike, and only the light has to be read. That is found out for 12x12 of them at a time, which is all that the
+    // 4x4 in their middle look at, from the least and the most in each 4x4.
+    if (tid < 144u) {
+        uint from = (tid / 12u) * 4u * 48u + (tid % 12u) * 4u;
+        float4 lo = 65504.0;
+        float4 hi = -65504.0;
         [unroll]
-        for (uint ox = 0; ox < 32; ox += 16) {
-            uint lx = (gtid.x + 8u + ox) & 31u;
-            uint ly = (gtid.y + 8u + oy) & 31u;
-            int2 coord = base + int2(lx, ly);
-            bool inside = coord.x >= 0 && coord.y >= 0 && coord.x < dims.x && coord.y < dims.y;
-            float2 yr = float2(0.0, -1.0);
-            uint npack = 0u;
-            if (inside) {
-                uint word = rays[half_rays ? (uint2(coord) >> 1) : uint2(coord)];
-                if (ox == 0u && oy == 0u) {
-                    own_word = word;
-                }
-                if (word != 0xffffffffu && (word & 0x20000000u) == 0u) {
-                    float4 mat = material[uint2(coord)];
-                    if (isfinite(mat.a) && mat.a >= 0.0 && mat.a <= 1.0) {
-                        bool own = ox == 0u && oy == 0u;
-                        float3 c = own ? own_rgb : samples[uint2(coord)].rgb;
-                        c = select(isfinite(c), max(c, 0.0), 0.0);
-                        if (own) {
-                            InterlockedOr(tile_has_traced, 1u);
+        for (uint i = 0u; i < 16u; ++i) {
+            float4 nr = unpack_nr(tile_nr[from + (i & 3u) + (i >> 2u) * 48u]);
+            lo = min(lo, nr);
+            hi = max(hi, nr);
+        }
+        uint4 bounds = uint4(f32tof16(lo.xy) | (f32tof16(lo.zw) << 16), f32tof16(hi.xy) | (f32tof16(hi.zw) << 16));
+        [unroll]
+        for (uint j = 0u; j < 4u; ++j) tile_kept[tid * 4u + j] = bounds[j];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (tid < 100u) {
+        uint block = (tid / 10u + 1u) * 12u + tid % 10u + 1u;
+        float4 lo = 65504.0;
+        float4 hi = -65504.0;
+        [unroll]
+        for (uint i = 0u; i < 9u; ++i) {
+            uint from = (block + i % 3u + (i / 3u) * 12u - 13u) * 4u;
+            uint4 bounds = uint4(tile_kept[from], tile_kept[from + 1u], tile_kept[from + 2u], tile_kept[from + 3u]);
+            lo = min(lo, float4(f16tof32(bounds.xy), f16tof32(bounds.xy >> 16)));
+            hi = max(hi, float4(f16tof32(bounds.zw), f16tof32(bounds.zw >> 16)));
+        }
+        // Rounded to 511ths every normal keeps a square of 260237 at least, so two no farther apart than this have a product of NORMAL_DOT_MIN or
+        // more: 2ab = aa + bb - (a - b)(a - b). A cell without a ray has a normal of nought and is too far from all others. (With scales beyond all
+        // measure a second weight can be nought, and does not count.)
+        float3 apart = hi.xyz - lo.xyz;
+        tile_even[block] = dot(apart, apart) <= 50455.0 && hi.w - lo.w <= max_rough_diff && s1 < 1e30 && s2 < 1e30;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float w2s[7];
+    float ratios[7];
+    [unroll]
+    for (uint n = 0u; n < 7u; ++n) {
+        w2s[n] = -1.0;
+        ratios[n] = 1.0;
+        if (n < 6u || tid < 64u) {
+            uint at = seen_cell(tid + 256u * n);
+            float4 nr0 = unpack_nr(tile_nr[at]);
+            [branch]
+            if (nr0.w >= 0.0) weigh(at, base, nr0, tile_even[(at / 192u) * 12u + (at % 48u) / 4u] != 0u, w2s[n], ratios[n]);
+        }
+    }
+    float4 own_nr[4];
+    [unroll]
+    for (uint o = 0u; o < 4u; ++o) own_nr[o] = unpack_nr(tile_nr[own_at + 48u * o]);
+    bool even = tile_even[(2u + place.y / 4u) * 12u + 2u + place.x / 4u] != 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    // The second weights take the place of the light, which is not needed any more.
+    [unroll]
+    for (uint e = 0u; e < 7u; ++e) {
+        if (e < 6u || tid < 64u) {
+            uint at = seen_cell(tid + 256u * e);
+            tile_y[at] = w2s[e];
+            // (One of nought does not count.)
+            if (w2s[e] == 0.0) tile_nr[at] = 0u;
+            uint2 own = uint2(at % 48u, at / 48u) - 8u;
+            if (all(own < 32u)) tile_kept[own.y * 32u + own.x] = asuint(ratios[e]);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (weighed == 0u) return;
+
+    float sums[4];
+    float cnts[4];
+    [unroll]
+    for (uint z = 0u; z < 4u; ++z) sums[z] = cnts[z] = 0.0;
+    bool look = !WaveActiveAllTrue(even);
+    [branch]
+    if (look) {
+        [loop]
+        for (uint row = 0u; row < 12u; ++row) {
+            uint at = own_at + row * 48u - 4u * 48u - 4u;
+            float ws[9];
+            float4 nrs[9];
+            [unroll]
+            for (uint i = 0u; i < 9u; ++i) {
+                ws[i] = tile_y[at + i];
+                nrs[i] = unpack_nr(tile_nr[at + i]);
+            }
+            [unroll]
+            for (uint q = 0u; q < 4u; ++q) {
+                [branch]
+                if (row - q < 9u) {
+                    [unroll]
+                    for (uint j = 0u; j < 9u; ++j) {
+                        if (alike(nrs[j], own_nr[q])) {
+                            sums[q] += ws[j];
+                            cnts[q] += 1.0;
                         }
-                        uint3 b = uint3(saturate(mat.rgb) * 255.0 + 0.5);
-                        yr = float2(dot(c, LUMA), mat.a);
-                        npack = pack_n10(decode_normal(b.r | (b.g << 8) | (b.b << 16)));
                     }
                 }
             }
-            tile_yr[ly * 32u + lx] = yr;
-            tile_n[ly * 32u + lx] = npack;
+        }
+    } else {
+        [loop]
+        for (uint row = 0u; row < 12u; ++row) {
+            uint at = own_at + row * 48u - 4u * 48u - 4u;
+            float ws[9];
+            [unroll]
+            for (uint i = 0u; i < 9u; ++i) ws[i] = tile_y[at + i];
+            [unroll]
+            for (uint q = 0u; q < 4u; ++q) {
+                [branch]
+                if (row - q < 9u) {
+                    [unroll]
+                    for (uint j = 0u; j < 9u; ++j) sums[q] += ws[j];
+                    cnts[q] += 9.0;
+                }
+            }
         }
     }
-    GroupMemoryBarrierWithGroupSync();
 
-    bool filled = own_word != 0xffffffffu && (own_word & 0x20000000u) != 0u;
-    bool valid_roughness = tile_yr[(gtid.y + 8u) * 32u + gtid.x + 8u].y >= 0.0;
-    if (tile_has_traced == 0u || !valid_params) {
-        if (own_inside) {
-            store_sample(dtid.xy, filled ? 0.0 : own_rgb);
-        }
-        return;
+    [unroll]
+    for (uint t = 0u; t < 4u; ++t) {
+        // A small or thin thing (a door handle, a hinge, a screw) has too few pixels alike for Ray Reconstruction to gather what one raw ray each
+        // leaves out, and stays grainy where a wall or a railing of the same metal does not. It keeps the engine's own as well.
+        if ((written >> t & 1u) == 0u || cnts[t] < float(min_alike)) continue;
+        float w2_0 = tile_y[own_at + 48u * t];
+        float w2_m = cnts[t] > 0.0 ? (sums[t] / cnts[t]) : w2_0;
+        float w1_ratio = asfloat(tile_kept[(place.y + t) * 32u + place.x]);
+        float factor = w1_ratio * (w2_0 / w2_m) * out_mul;
+        store_sample(first + uint2(0u, t), rgbs[t] * factor);
     }
-
-    for (uint idx = tid; idx < 576u; idx += 256u) {
-        uint wy = idx / 24u;
-        uint wx = idx - wy * 24u;
-        uint lx = wx + 4u;
-        uint ly = wy + 4u;
-        float2 yr0 = tile_yr[ly * 32u + lx];
-        if (yr0.y < 0.0) {
-            w2_tile[wy * 24u + wx] = -1.0;
-            continue;
-        }
-        float y0 = yr0.x;
-        float r0 = yr0.y;
-        int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
-        float w1_0 = 1.0 / (1.0 + s1 * y0);
-        float sum_wy = w1_0 * y0;
-        float sum_w1 = w1_0;
-        uint cnt = 1u;
-
-        int2 gpos = base + int2(lx, ly);
-        uint h0 = hash_u32(uint(gpos.x) * 1973u ^ uint(gpos.y) * 9277u ^ 17u);
-        uint start = h0 % 81u;
-        uint stride = 11u + 3u * ((h0 >> 8) & 15u);
-
-        for (uint step = 0u; step < 81u && cnt < group_size; ++step) {
-            uint k = (start + step * stride) % 81u;
-            if (k == 40u)
-                continue;
-            int dy = int(k / 9u) - 4;
-            int dx = int(k % 9u) - 4;
-            uint nx = uint(int(lx) + dx);
-            uint ny = uint(int(ly) + dy);
-            float2 yrn = tile_yr[ny * 32u + nx];
-            if (yrn.y < 0.0 || abs(yrn.y - r0) > max_rough_diff)
-                continue;
-            if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
-                continue;
-            float w1n = 1.0 / (1.0 + s1 * yrn.x);
-            sum_wy += w1n * yrn.x;
-            sum_w1 += w1n;
-            cnt += 1u;
-        }
-        float a = sum_wy / sum_w1;
-        w2_tile[wy * 24u + wx] = 1.0 / (1.0 + s2 * a);
-        if (wx >= 4u && wx < 20u && wy >= 4u && wy < 20u) {
-            w1m_tile[(wy - 4u) * 16u + (wx - 4u)] = sum_w1 / float(cnt);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (dtid.x >= width || dtid.y >= height)
-        return;
-    uint lx = gtid.x + 8u;
-    uint ly = gtid.y + 8u;
-    uint wx = gtid.x + 4u;
-    uint wy = gtid.y + 4u;
-    float2 yr0 = tile_yr[ly * 32u + lx];
-    if (!valid_roughness) {
-        store_sample(dtid.xy, filled ? 0.0 : own_rgb);
-        return;
-    }
-    // One raw ray a pixel on a rough surface is more noise than Ray Reconstruction smooths away: brushed metal and rough paint turn grainy. There the
-    // engine's own result, which it has just written, stays.
-    if (rough_cutoff < 1.0 && yr0.y > rough_cutoff) {
-        return;
-    }
-
-    float y0 = yr0.x;
-    float r0 = yr0.y;
-    int3 n0 = unpack_n10(tile_n[ly * 32u + lx]);
-    int wr = 4;
-    float sum_w2 = 0.0;
-    float cnt_w2 = 0.0;
-    for (int dy = -wr; dy <= wr; ++dy) {
-        for (int dx = -wr; dx <= wr; ++dx) {
-            float w2n = w2_tile[(uint(int(wy) + dy)) * 24u + (uint(int(wx) + dx))];
-            if (w2n <= 0.0)
-                continue;
-            uint nx = uint(int(lx) + dx);
-            uint ny = uint(int(ly) + dy);
-            if (abs(tile_yr[ny * 32u + nx].y - r0) > max_rough_diff)
-                continue;
-            if (dot(unpack_n10(tile_n[ny * 32u + nx]), n0) < NORMAL_DOT_MIN)
-                continue;
-            sum_w2 += w2n;
-            cnt_w2 += 1.0;
-        }
-    }
-    // A small or thin thing (a door handle, a hinge, a screw) has too few pixels alike for Ray Reconstruction to gather what one raw ray each leaves
-    // out, and stays grainy where a wall or a railing of the same metal does not. It keeps the engine's own as well.
-    if (cnt_w2 < float(min_alike)) {
-        return;
-    }
-    float w1_0 = 1.0 / (1.0 + s1 * y0);
-    float w1_m = w1m_tile[gtid.y * 16u + gtid.x];
-    float w2_0 = w2_tile[wy * 24u + wx];
-    float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
-    float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul;
-    float3 weighted = select(isfinite(own_rgb), max(own_rgb, 0.0), 0.0);
-    store_sample(dtid.xy, weighted * factor);
 }

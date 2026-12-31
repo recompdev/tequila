@@ -100,13 +100,14 @@ float3 finite_hdr(float3 v)
     return select(all_finite_rgb(v), min(v, 65504.0f), 0.0f.xxx);
 }
 
-// Bloom: non-finite (including +Inf) or negative texel -> 0; finite values capped at 65504.
+// Bloom: non-finite (including +Inf) texel -> 0; finite values capped at 65504.
 // Previously image_value clamped +Inf bloom to 65504 (white blowout) and kept negative ringing.
-// In IEEE-754 uint ordering, [0x00000000, 0x7f7fffff] is exact finite [+0.0, +FLT_MAX]; -0.0 maps to +0.0.
+// Ringing leaves single channels below zero: those alone are 0, as in 7c649c422f6208e4.pixel.hlsl.
+// Without the sign bit, uint ordering puts every finite value below 0x7f800000.
 float3 finite_bloom(float3 v)
 {
-    uint3 b = asuint(v);
-    return select(max(max(b.x, b.y), b.z) < 0x7f800000u, min(v, 65504.0f), 0.0f.xxx);
+    uint3 b = asuint(v) & 0x7fffffffu;
+    return select(max(max(b.x, b.y), b.z) < 0x7f800000u, clamp(v, 0.0f, 65504.0f), 0.0f.xxx);
 }
 
 // Auto-exposure blurred scene average: zero NaN and clamp negatives/Inf without collapsing +Inf

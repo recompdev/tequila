@@ -50,8 +50,11 @@ const TOLD_AFTER: Duration = Duration::from_secs(2);
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// The player chose Neural Rendering's "force on".
 static FORCE: AtomicBool = AtomicBool::new(false);
+/// The part of the size it works at unless the player chose another. Above it the picture hardly comes closer to that of the whole size, while the cost
+/// goes on growing with the number of pixels.
+pub(crate) const USUAL_PART: f32 = 0.7;
 /// How much of the picture's width and height the model works at (bits of a float).
-static PART: AtomicU32 = AtomicU32::new(1f32.to_bits());
+static PART: AtomicU32 = AtomicU32::new(USUAL_PART.to_bits());
 /// Counts how often it was switched: what was refused before is tried again.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// It takes no frame as things are (refused, or no NGX): nothing is copied for it.
@@ -171,16 +174,29 @@ pub(crate) fn ask_level(of: NrLevel, value: Option<f32>) {
     *level = value.filter(|v| v.is_finite()).map_or(usual, |v| v.clamp(least, 1.0));
 }
 
-/// The others, which are F1's alone. They count from the next frame on. (With another preset the model is made anew.)
-pub(crate) fn configure(Options { preset, style, mask, ui, .. }: Options) {
+/// The model's preset (`DLSSNR.Hint.Render.Preset`), an option of `settings.ini`: 0 to 3. A change makes the model anew.
+pub(crate) fn ask_preset(preset: Option<u32>) {
+    let preset = preset.map_or(DEFAULTS.preset, |v| v.min(3));
     let mut options = held(&OPTIONS);
     let before = options.preset;
-    *options = Options { preset, style, mask, ui, ..*options };
+    options.preset = preset;
     drop(options);
     if before != preset {
         EPOCH.fetch_add(1, Relaxed);
         NO_USE.store(false, Relaxed);
     }
+}
+
+/// The model's look (`DLSSNR.Style`), an option of `settings.ini`: 0 standard, 1 natural, 2 cinematic, 3. Counts from the next frame on.
+pub(crate) fn ask_style(style: Option<u32>) {
+    let mut options = held(&OPTIONS);
+    options.style = style.map_or(DEFAULTS.style, |v| v.min(3));
+}
+
+/// The others, which are F1's alone (`mask` and `ui` stay in `dlss5.ini`). They count from the next frame on.
+pub(crate) fn configure(Options { mask, ui, .. }: Options) {
+    let mut options = held(&OPTIONS);
+    *options = Options { mask, ui, ..*options };
 }
 
 /// Whether it is wanted, and whether it made a picture lately.
