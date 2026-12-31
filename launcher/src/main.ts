@@ -9,6 +9,7 @@ import { version as packageVersion } from '../package.json'
 import { initLiquidGlass } from './liquid-glass'
 import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, t, watchDom } from './i18n'
 import { initPicker } from './picker/picker'
+import { gpuVendor } from './gpu-vendor'
 import { maxRtLoss } from './max-rt'
 import { askAboutMaxRt } from './max-rt-dialog'
 import { hasReleaseNotes } from './release-notes'
@@ -359,15 +360,12 @@ function compactGpuName(gpu: string | null | undefined): string {
 }
 
 function isNvidiaGpu(): boolean {
-  return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
-}
-
-function isAmdGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bamd\b|\bradeon\b/i.test(hardware.gpu))
+  const vendor = gpuVendor(hardware)
+  return vendor === undefined || vendor === 'nvidia'
 }
 
 function isIntelGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+  return gpuVendor(hardware) === 'intel'
 }
 
 /** What 3x and 4x of the native engine wait for on an RTX 40. */
@@ -534,8 +532,9 @@ function getFieldDimState(key: string): DimState {
   if (key === 'beer_rr' && !isNvidiaGpu()) {
     return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
   }
-  if ((key === 'amdFoliageFix' || key === 'rdna2ShadowFix') && hardware?.gpu && !isAmdGpu()) {
-    return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
+  if (key === 'amdFoliageFix' || key === 'rdna2ShadowFix') {
+    const vendor = gpuVendor(hardware)
+    if (vendor && vendor !== 'amd') return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
   }
   if (key === 'upscaler_sharpener') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
@@ -562,7 +561,7 @@ function getFieldDimState(key: string): DimState {
     if (fgOff || gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
   }
   if (key === 'optiscalerXefg') {
-    if (hardware?.gpu && !isNvidiaGpu()) return { disabled: true, offHint: 'Targeted at NVIDIA RTX 20/30 series GPUs.' }
+    if (!isNvidiaGpu()) return { disabled: true, offHint: 'Targeted at NVIDIA RTX 20/30 series GPUs.' }
   }
   if (key === 'optiscalerXefgMultiplier') {
     const opti = getFieldDimState('optiscalerXefg')
