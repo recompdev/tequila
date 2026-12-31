@@ -160,16 +160,41 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
 
 /// On six P-core hybrids the whole game cannot fit. Prefer the recording pool for the main and queue threads,
 /// leaving general workers free to use E-cores. Individual ideal processors spread recording bursts across more
-/// physical cores but can increase adjacent timing deltas, so keep them opt-in even on larger hybrids.
-fn frame_placement(mut at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> Placement {
-    if mode != Mode::Auto || maker != b"GenuineIntel" || !at.slower || off(opt) {
+/// physical cores; on homogeneous SMT CPUs (>= 6 physical cores) assign one primary physical-core ideal hint
+/// per draw/recording thread by default (`LARP_PC_PLACEMENT_OPT=0` disables), while keeping Intel hybrid ideals
+/// opt-in (`LARP_PC_PLACEMENT_OPT=1`).
+fn frame_placement(at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> Placement {
+    frame_placement_allowed(at, cores, usize::MAX, mode, maker, opt)
+}
+
+fn frame_placement_allowed(
+    mut at: Placement,
+    cores: &[(u8, u64)],
+    allowed: usize,
+    mode: Mode,
+    maker: &[u8],
+    opt: Option<&str>,
+) -> Placement {
+    if mode != Mode::Auto || off(opt) {
         return at;
     }
-    let fast = at.bound.or(at.recording).unwrap_or(0);
-    let ones = cores.iter().map(|c| c.1 as usize & fast).fold(0, |all, c| all | c & c.wrapping_neg());
-    if ones != fast {
-        at.front = at.recording;
-        if opt.map(str::trim) == Some("1") {
+    if maker == b"GenuineIntel" && at.slower {
+        let fast = at.bound.or(at.recording).unwrap_or(0);
+        let ones = cores.iter().map(|c| c.1 as usize & fast).fold(0, |all, c| all | c & c.wrapping_neg());
+        if ones != fast {
+            at.front = at.recording;
+            if opt.map(str::trim) == Some("1") {
+                at.ideals = ones;
+            }
+        }
+        return at;
+    }
+    if !at.slower && one_kind(cores, allowed as u64) {
+        let pool = at.bound.or(at.recording).unwrap_or_else(|| {
+            cores.iter().fold(0usize, |all, c| all | (c.1 as usize & allowed))
+        });
+        let ones = cores.iter().map(|c| c.1 as usize & pool).fold(0, |all, c| all | c & c.wrapping_neg());
+        if ones != 0 && ones != pool && ones.count_ones() >= 6 {
             at.ideals = ones;
         }
     }
@@ -297,7 +322,7 @@ fn placement() -> Placement {
         }
         let (cores, caches) = topology();
         let at = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
-        let chosen = frame_placement(at, &cores, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
+        let chosen = frame_placement_allowed(at, &cores, allowed, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
         tracing::info!(
             ?mode,
             game = listed(chosen.bound.or(chosen.better)),
@@ -329,6 +354,19 @@ fn slower_ones(cores: &[(u8, u64)], allowed: u64, maker: &[u8]) -> Option<usize>
 /// This PC's [`slower_ones`], of the processors the program may use.
 pub(crate) fn slower_of_two_kinds(allowed: usize) -> Option<usize> {
     slower_ones(&topology().0, allowed as u64, &maker())
+}
+
+/// Whether all of the processors the program may use are cores of one kind, as far as Windows says (if it says nothing, they are not known to be).
+pub(crate) fn one_kind_of_cores() -> bool {
+    let mut allowed = (0usize, 0usize);
+    // SAFETY: this process, and room for both answers.
+    let said = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed.0, &mut allowed.1) } != 0;
+    said && one_kind(&topology().0, allowed.0 as u64)
+}
+
+fn one_kind(cores: &[(u8, u64)], allowed: u64) -> bool {
+    let mut kinds = cores.iter().filter(|c| c.1 & allowed != 0).map(|c| c.0);
+    kinds.next().is_some_and(|first| kinds.all(|kind| kind == first))
 }
 
 /// The thread stays on these processors.
@@ -628,6 +666,25 @@ mod tests {
         assert_eq!(slower_ones(&cores(0, 0, 10, 2), whole, INTEL), None);
         assert_eq!(slower_ones(&laptop, whole, b"AuthenticAMD"), None);
         assert_eq!(slower_ones(&[], whole, INTEL), None);
+        assert!(one_kind(&cores(0, 0, 8, 2), whole) && one_kind(&cores(0, 0, 16, 2), whole));
+        assert!(!one_kind(&laptop, whole) && one_kind(&laptop, 0xFFF));
+        assert!(!one_kind(&[], whole));
+    }
+
+    #[test]
+    fn homogeneous_smt_cpus_spread_draw_and_recording_ideals_across_physical_cores() {
+        for (n_cores, expected_ideals) in [(6, 0x0555usize), (8, 0x5555usize)] {
+            let parts = cores(0, 0, n_cores, 2);
+            let allowed = (1usize << (n_cores * 2)) - 1;
+            let at = select(&parts, &[(32, allowed as u64)], allowed as u64, Mode::Auto);
+            let auto = frame_placement_allowed(at, &parts, allowed, Mode::Auto, b"AuthenticAMD", None);
+            assert_eq!(auto.ideals, expected_ideals);
+            assert_eq!(ideal(auto.ideals, 0), Some(0));
+            assert_eq!(ideal(auto.ideals, 1), Some(2));
+            assert_eq!(ideal(auto.ideals, 2), Some(4));
+            let disabled = frame_placement_allowed(at, &parts, allowed, Mode::Auto, b"AuthenticAMD", Some("0"));
+            assert_eq!(disabled.ideals, 0);
+        }
     }
 
     #[test]

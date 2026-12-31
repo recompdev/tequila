@@ -390,9 +390,10 @@ mod tests {
     #[test]
     fn default_recording_workers_keep_five_below_sixteen_logical_processors() {
         assert_eq!(default_workers(8, 8), None);
-        assert_eq!(default_workers(8, 12), None);
-        assert_eq!(default_workers(8, 14), None);
-        assert_eq!(default_workers(8, 15), None);
+        assert_eq!(default_workers(8, 10), None);
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 15), Some(7));
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 32), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -403,9 +404,10 @@ mod tests {
         assert_eq!(resolve_workers(Some("5"), 8, 16), None);
         assert_eq!(resolve_workers(Some("4"), 8, 16), None);
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
-        assert_eq!(resolve_workers(Some("bad"), 8, 12), None);
+        assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
+        assert_eq!(resolve_workers(Some("bad"), 8, 8), None);
         for auto in [None, Some("auto"), Some(" AUTO "), Some("")] {
-            assert_eq!([12, 16, 24].map(|n| resolve_workers(auto, 8, n)), [None, Some(8), Some(8)]);
+            assert_eq!([8, 12, 14, 16, 24].map(|n| resolve_workers(auto, 8, n)), [None, Some(6), Some(7), Some(8), Some(8)]);
             assert_eq!(resolve_workers(auto, 5, 16), None);
         }
     }
@@ -424,7 +426,7 @@ mod tests {
 
     #[test]
     fn lighting_split_can_use_five_private_workers_without_forcing_sync() {
-        let private = workers(None, true, false, 8, 12);
+        let private = workers(None, true, false, 8, 8);
         assert_eq!(private, None);
         assert_eq!(split_workers(private, false), None);
         assert_eq!(split_workers(private, true), Some(BUILT));
@@ -440,6 +442,7 @@ mod tests {
             assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
             assert_eq!(workers(auto, true, false, 8, 24), None);
             assert_eq!(workers(auto, false, false, 8, 24), Some(8));
+            assert_eq!(workers(auto, false, false, 8, 12), Some(6));
         }
         assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, true, 8, 24)), [Some(8), Some(6), None]);
         assert_eq!(workers(None, true, true, 5, 24), None);
@@ -777,12 +780,16 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    if !super::split::active() {
-        return original(list, b, c, d);
-    }
-    super::split::begin(list);
-    let result = original(list, b, c, d);
-    super::split::end();
+    super::futex::set_in_run_phases(true);
+    let result = if !super::split::active() {
+        original(list, b, c, d)
+    } else {
+        super::split::begin(list);
+        let res = original(list, b, c, d);
+        super::split::end();
+        res
+    };
+    super::futex::set_in_run_phases(false);
     result
 }
 
@@ -968,10 +975,13 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
 ///
-/// From Tequila 0.6.0's apps/larp/src/subrender.rs: keep the title's five
-/// below 16 logical processors. An explicit count still takes precedence.
+/// Scales smoothly from 12 logical processors upward (`12..=13T -> 6`,
+/// `14..=15T -> 7`, `16+T -> 8`) so 6-core/12-thread CPUs get 6 workers
+/// (enabling 4-way lighting split without oversubscribing) while keeping
+/// the title's 5 below 12 logical processors.
 fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    (most > BUILT && logical_frame_threads >= 16).then_some(most)
+    (most > BUILT && logical_frame_threads >= 12)
+        .then(|| (logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
 /// Parses `LARP_SUBRENDER_WORKERS` if set; unset, empty and `auto` are [`default_workers`].
@@ -1151,9 +1161,9 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
     let (s, added) = (live.table, live.added);
     let threads = BUILT + added.len();
     let tls = larp_loader::title_tls_index().ok_or("recording threads: lost the title's TLS index")?;
+    live.discrete = crate::render::figures::memory().is_some_and(|[_, [_, non_local]]| non_local != 0);
     let may = if crate::settings::begins_async() {
         let option = std::env::var("LARP_PC_BESIDE").ok();
-        live.discrete = crate::render::figures::memory().is_some_and(|[_, [_, non_local]]| non_local != 0);
         kinds(&s.beside, option.as_deref(), live.discrete)
     } else {
         None
@@ -1257,9 +1267,9 @@ pub(super) fn installed_workers() -> Option<usize> {
     split_workers(pool, RUN_PHASES.load(Ordering::Acquire) != 0)
 }
 
-/// Only a published lender qualifies. Preparation and even LIVE can precede a failed installation.
-pub(super) fn discrete_lending_workers() -> Option<usize> {
-    LIVE.get()?.discrete_lending_workers(beside::get().is_some())
+/// Recording workers on a discrete adapter, whether lending async contexts or running expanded sync contexts.
+pub(super) fn discrete_split_workers() -> Option<usize> {
+    LIVE.get()?.discrete_lending_workers(expanded() || beside::get().is_some())
 }
 
 fn place_run_phases(s: &Subrender, base: usize) -> Result<(), String> {

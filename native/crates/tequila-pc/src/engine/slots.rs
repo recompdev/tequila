@@ -65,10 +65,14 @@ thread_local! {
     static ASYNC: Cell<bool> = const { Cell::new(false) };
 }
 
-/// `LARP_PC_TRACK_SLOTS=1`: lent contexts for asynchronous compute get track slots of their own, up to six of them. Off by default: the title's twelve are
-/// all there is.
+/// Lent contexts for asynchronous compute get track slots of their own, up to six of them: with seven recording threads the title's twelve leave four.
+/// `LARP_PC_TRACK_SLOTS=0`: the title's twelve are all there is.
 pub(super) fn wanted() -> bool {
-    larp_core::switch::on("LARP_PC_TRACK_SLOTS")
+    unless_off(std::env::var("LARP_PC_TRACK_SLOTS").ok().as_deref())
+}
+
+fn unless_off(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
 }
 
 /// Whether contexts for asynchronous compute get slots of ours. (No longer once one did not.)
@@ -182,6 +186,12 @@ fn strays(made: usize, before: u32, after: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slots_of_ours_are_wanted_unless_somebody_says_no() {
+        assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(unless_off));
+        assert!(!["0", " Off", "false ", "NO"].into_iter().any(|v| unless_off(Some(v))));
+    }
 
     #[test]
     fn slots_that_run_out_and_contexts_without_one_end_nothing() {
