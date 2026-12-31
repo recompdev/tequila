@@ -15,6 +15,9 @@
 //! they are made on a queue for computing, while the card draws. They get the same and do the same in the same order: the pictures are the same. Two
 //! sets of [`Pictures`] take turns, so that the window still has the last while the next is made. No frame is begun before the last but one is through
 //! with it: the copies of a frame wait until what the last was made of has been read. `LARP_PC_RENDER_BESIDE=0`: on the engine's queue, as in Tequila.
+#[path = "lmb_cadence.rs"]
+mod lmb;
+
 use std::sync::{Condvar, Weak};
 use std::time::Duration;
 
@@ -95,6 +98,7 @@ struct Next {
     /// As [`Generated::behind`].
     behind: Vec<(By, u64)>,
     each: u32,
+    batch: Option<lmb::Batch>,
 }
 
 /// What a maker of pictures is made for.
@@ -166,6 +170,10 @@ pub(super) struct Generated {
     /// The camera of the frame before, if pictures can be made between it and the next.
     earlier: Option<View>,
     pace: generate::Pace,
+    // The current and spare picture sets already have separate read fences.
+    // A pending pair can keep its time through the next engine submission.
+    series: Option<lmb::Series>,
+    batch: Option<lmb::Batch>,
     frame: Option<Frame>,
     /// The engine was at its next frame before all of the last were shown.
     next: Option<Next>,
@@ -177,6 +185,10 @@ pub(super) struct Generated {
 }
 
 impl Generated {
+    fn pending(&self) -> bool {
+        self.batch.is_some() || self.pace.next().is_some()
+    }
+
     pub(super) fn trim_idle(&mut self, short: bool) {
         if self.each != 0 || self.inputs.is_none() {
             return;
@@ -255,7 +267,7 @@ fn a_pause_shows_what_still_waits_and_leaves_nothing_behind() {
         for k in 0..gone {
             assert!(s.generated.pace.due(now + step * k).is_some());
         }
-        s.generated.next = next.then(|| Next { frame: frame(&s, each, 2), behind: Vec::new(), each });
+        s.generated.next = next.then(|| Next { frame: frame(&s, each, 2), behind: Vec::new(), each, batch: None });
         let sent = s.air.n;
         // What a cutscene comes to as well: none are made.
         assert_eq!(s.each((0, Generator::Fsr)), Ok(0));
@@ -289,21 +301,34 @@ pub(super) struct Engines<'a> {
 fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
     while let Some(screen) = screen.upgrade() {
         let mut s = lock(&screen);
-        if s.generated.pace.next().is_none()
+        if !s.generated.pending()
             && let Some(next) = s.generated.next.take()
         {
             // (Its first picture is presented below as any other, without the window's lock.)
             s.waits_to_show(next);
         }
-        let done = s.air.done(s.windows());
         let now = Instant::now();
-        let sleeps = match s.generated.pace.next() {
-            None => Duration::from_millis(500),
-            Some(_) if !s.generated.pace.begins(done, now) => Duration::from_micros(500),
-            // (Asked again: it may have been put off.)
-            Some(_) => match s.generated.pace.next().map(|at| at.saturating_duration_since(now)) {
-                Some(left) if left > AWAKE => left - AWAKE,
-                Some(left) if !left.is_zero() => {
+        let custom = s.generated.batch.is_some();
+        let deadline = if custom {
+            // Poll the generation fence, not the fence of a Present that we
+            // have not submitted yet. No sleep or spin under the screen lock.
+            let ready = s.generated.behind.iter().all(|&(by, n)| s.air.done(by) >= n);
+            let g = &mut s.generated;
+            let clock = lock(&g.series.as_ref().expect("NGX series").clock);
+            g.batch.as_mut().expect("NGX pair").next_due(&clock, now, ready)
+        } else if s.generated.pace.next().is_some() {
+            let done = s.air.done(s.windows());
+            if s.generated.pace.begins(done, now) { s.generated.pace.next() } else { None }
+        } else {
+            drop(wake.wait_timeout(s, Duration::from_millis(500)));
+            continue;
+        };
+        let sleeps = match deadline {
+            None if custom => lmb::MADE_POLL,
+            None => Duration::from_micros(500),
+            Some(at) => match at.saturating_duration_since(now) {
+                left if left > AWAKE => left - AWAKE,
+                left if !left.is_zero() => {
                     drop(s);
                     while now.elapsed() < left {
                         std::thread::yield_now();
@@ -311,12 +336,24 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                     continue;
                 }
                 _ => {
-                    if let Some(one) = s.generated.pace.due(now) {
+                    let one = if let Some(pair) = &mut s.generated.batch {
+                        if pair.real {
+                            s.generated.batch = None;
+                            Some(One::Real)
+                        } else {
+                            pair.real = true;
+                            Some(One::Generated(0))
+                        }
+                    } else {
+                        s.generated.pace.due(now)
+                    };
+                    if let Some(one) = one {
+                        let clock = s.generated.series.as_ref().filter(|_| custom).map(|series| series.clock.clone());
                         let began = Instant::now();
                         let turn = s.turn.clone();
                         let its = lock(&turn);
                         let ready = s.draws(one);
-                        if ready.is_ok() && one == One::Generated(0) {
+                        if !custom && ready.is_ok() && one == One::Generated(0) {
                             let n = s.air.n;
                             s.generated.pace.sent(now, n);
                         }
@@ -328,7 +365,13 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                         } else {
                             Some(s)
                         };
-                        let shown = ready.and_then(|ready| ready.map_or(Ok(()), Ready::goes));
+                        let shown = ready.and_then(|ready| ready.map_or(Ok(()), |picture| {
+                            picture.goes()?;
+                            if let Some(clock) = &clock {
+                                lock(clock).shown(Some(at), Instant::now());
+                            }
+                            Ok::<(), String>(())
+                        }));
                         drop(its);
                         if kept.is_some() {
                             slow::spent(On::Screen, began.elapsed());
@@ -336,6 +379,11 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                         if let Err(why) = shown {
                             let mut s = kept.unwrap_or_else(|| lock(&screen));
                             s.generated.pace.over();
+                            if let Some(clock) = &clock
+                                && s.generated.series.as_ref().is_some_and(|series| Arc::ptr_eq(clock, &series.clock))
+                            {
+                                s.generated.batch = None;
+                            }
                             note(&mut s.whys, format!("a generated frame: {why}"));
                         }
                     }
@@ -464,12 +512,30 @@ impl State {
     /// The engine's next frame is here: its last one is shown now if it was not yet, and what was generated is left out.
     pub(super) fn catch_up(&mut self) -> Result<(), String> {
         self.generated.pace.patient = false;
-        if self.generated.pace.over() {
-            self.put(One::Real)?;
-        }
+        self.flush_pair()?;
+        self.generated.series = None;
         if let Some(next) = self.generated.next.take() {
             self.generated.frame = Some(next.frame);
             self.generated.behind.extend(next.behind);
+            self.put(One::Real)?;
+        }
+        Ok(())
+    }
+
+    /// Only a slot reuse, cut, shutdown or mode change may force a real picture.
+    /// Hold the presentation turn while reading the preceding Present timestamp.
+    fn flush_pair(&mut self) -> Result<(), String> {
+        if self.generated.batch.take().is_some() {
+            let clock = self.generated.series.as_ref().expect("NGX series").clock.clone();
+            let turn = self.turn.clone();
+            let _its = lock(&turn);
+            let at = lock(&clock).forced(Instant::now());
+            while Instant::now() < at { std::thread::yield_now(); }
+            if let Some(real) = self.draws(One::Real)? {
+                real.goes()?;
+                lock(&clock).shown(None, Instant::now());
+            }
+        } else if self.generated.pace.over() {
             self.put(One::Real)?;
         }
         Ok(())
@@ -482,22 +548,24 @@ impl State {
         self.generated.pace.patient = true;
         // (Two frames behind: this one is not to wait for both.)
         let Some(next) = self.generated.next.take() else { return Ok(()) };
-        if self.generated.pace.over() {
-            self.put(One::Real)?;
-        }
+        self.flush_pair()?;
         self.begins_to_show(next)
     }
 
     /// Whether that is so for `request`: the pictures lie in a set of their own then, and the window has its own queue, which waits for no later frame.
     pub(super) fn overlaps(&self, request: (u32, Generator)) -> bool {
-        overlaps() && request.1 == Generator::Fsr && request.0 > 0 && self.generated.on() && self.presents.is_some()
+        let g = &self.generated;
+        if g.series.is_some() {
+            return request == (1, Generator::Dlss) && g.each == 1 && self.makes_beside(request);
+        }
+        overlaps() && request.1 == Generator::Fsr && request.0 > 0 && g.on() && self.presents.is_some()
     }
 
     /// The first of its pictures is shown, now or a little later, and the others wait.
     fn begins_to_show(&mut self, next: Next) -> Result<(), String> {
         let now = Instant::now();
         let each = next.each;
-        if !self.generated.pace.waits(now, each).is_zero() {
+        if next.batch.is_some() || !self.generated.pace.waits(now, each).is_zero() {
             self.waits_to_show(next);
             return Ok(());
         }
@@ -510,11 +578,15 @@ impl State {
 
     /// All of its pictures wait for the thread that shows them, the first for no time at all if it is due.
     fn waits_to_show(&mut self, next: Next) {
-        let Next { mut frame, behind, each } = next;
+        let Next { mut frame, behind, each, batch } = next;
         let now = Instant::now();
         frame.marked = frame.marked.or_else(|| Some(reflex::submitted()));
         self.generated.frame = Some(frame);
         self.generated.behind.extend(behind);
+        if batch.is_some() {
+            self.generated.batch = batch;
+            return;
+        }
         let waits = self.generated.pace.waits(now, each);
         self.generated.pace.later(now + waits, each);
     }
@@ -636,7 +708,7 @@ impl State {
         }
         let behind = std::mem::replace(&mut g.behind, last);
         let frame = Frame { pictures, set, canvas: of.canvas, bright: of.bright, over_bright: of.over.is_some_and(|o| o.2), begun: false, panes: of.panes.to_vec(), number, marked: None };
-        let mut next = Next { frame, behind, each };
+        let mut next = Next { frame, behind, each, batch: None };
         if let Err(why) = done {
             if field.is_some() {
                 // (It may be what DLSS does not take: the next goes without.)
@@ -664,7 +736,12 @@ impl State {
             tracing::info!("frame generation: the first pictures are made: {}x, {made_for:?}, interface {}", each + 1, if of.over.is_some() { "beside it" } else { "none or in the picture" });
         }
         g.made += u64::from(each);
-        if self.generated.pace.next().is_some() {
+        if beside && (each, who) == (1, Generator::Dlss) && lmb::enabled() {
+            static LOG: std::sync::Once = std::sync::Once::new();
+            LOG.call_once(|| tracing::info!("LMB pacing active: native NGX 2x, two slots, 75% minimum step, GPU-ready clock"));
+            next.batch = Some(self.generated.series.get_or_insert_with(lmb::Series::default).submit(now));
+        }
+        if self.generated.pending() {
             next.frame.marked = Some(reflex::submitted());
             self.generated.next = Some(next);
         } else {
@@ -915,4 +992,88 @@ impl State {
         }
         Ok(Some(Ready { out, one, alone, marked }))
     }
+}
+
+/// A pending NGX pair must survive one more submission. Draining it for a
+/// mode switch must present each outstanding real frame exactly once.
+#[test]
+fn lmb_two_slots_pause_and_reuse() {
+    let Some(gpu) = tests::presentation_test_gpu() else {
+        eprintln!("skipped: no WARP adapter");
+        return;
+    };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(tests::Never), tests::hidden, |_| Vec::new()).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let scene = 0x100usize;
+    let _held = tests::texture(&gpu, &textures, scene, [64, 32], 28, |_, _| 0xff00_0000);
+    assert!(s.show(&[tests::plane(&scene, 0)], None).unwrap());
+    let canvas = present_canvas([64, 32], [64, 32], None, false);
+    let make = |s: &State, set: usize| {
+        let texture = |flags| generate::texture(&s.device, &generate::plain([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, flags)).unwrap();
+        let pictures = Arc::new(Pictures {
+            real: texture(D3D12_RESOURCE_FLAG_NONE),
+            generated: vec![texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)],
+            over: None, of: ([64, 32], DXGI_FORMAT_R8G8B8A8_UNORM, 1, None),
+        });
+        Frame { pictures, set, canvas, bright: false, over_bright: false, begun: false, panes: Vec::new(), number: 1, marked: None }
+    };
+    for generated_sent in [false, true] {
+        let mut series = lmb::Series::default();
+        let t = Instant::now();
+        let mut pair = series.submit(t);
+        pair.real = generated_sent;
+        s.generated.each = 1;
+        s.generated.batch = Some(pair);
+        s.generated.frame = Some(make(&s, 0));
+        s.generated.series = Some(series);
+        let sent = s.air.n;
+        s.goes_on_showing().unwrap();
+        assert_eq!(s.air.n, sent, "next submission must not flush the prior real frame");
+        let batch = s.generated.series.as_mut().unwrap().submit(t + Duration::from_millis(32));
+        s.generated.next = Some(Next { frame: make(&s, 1), behind: Vec::new(), each: 1, batch: Some(batch) });
+        s.goes_on_showing().unwrap();
+        assert_eq!(s.air.n, sent + 1, "reusing the oldest slot forces just its real frame");
+        assert_eq!(s.generated.frame.as_ref().unwrap().set, 1);
+        assert!(s.generated.pending() && s.generated.next.is_none());
+        assert_eq!(s.each((0, Generator::Dlss)).unwrap(), 0);
+        assert_eq!(s.air.n, sent + 2);
+        assert!(s.generated.series.is_none() && !s.generated.pending());
+        assert!(s.generated.frame.is_none() && s.generated.next.is_none());
+    }
+
+    // Drive the real presentation thread with two queued pairs. A synthetic
+    // compute fence deliberately completes after the second pair arrives.
+    let mut series = lmb::Series::default();
+    let t = Instant::now();
+    let sent = s.air.n;
+    let fence = s.air.fences[By::Beside as usize].clone();
+    let value = s.air.done(By::Beside) + 1;
+    s.generated.each = 1;
+    s.generated.batch = Some(series.submit(t));
+    s.generated.behind.push((By::Beside, value));
+    s.generated.frame = Some(make(&s, 0));
+    let queued = series.submit(t + Duration::from_micros(33_333));
+    s.generated.next = Some(Next { frame: make(&s, 1), behind: Vec::new(), each: 1, batch: Some(queued) });
+    s.generated.series = Some(series);
+    s.has_pacer(&screen.0);
+    drop(s);
+    std::thread::sleep(Duration::from_millis(20));
+    // SAFETY: an otherwise unused fence owned by this synthetic test.
+    unsafe { fence.Signal(value).unwrap() };
+    let released = Instant::now();
+    let mut s = loop {
+        let s = lock(&screen.0);
+        if !s.generated.pending() && s.generated.next.is_none() { break s; }
+        assert!(released.elapsed() < Duration::from_secs(5), "presentation queue stalled");
+        drop(s);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    { let _present_finished = lock(&s.turn); }
+    assert_eq!(s.air.n - sent, 4, "both pairs must be presented");
+    assert!(released.elapsed() >= Duration::from_millis(36), "pairs bunched up");
+    println!("WARP presentation thread released two NGX-shaped pairs in {:?}", released.elapsed());
+    s.each((0, Generator::Dlss)).unwrap();
+    assert!(gpu.complaints().is_empty());
 }

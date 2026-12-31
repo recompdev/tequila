@@ -1238,6 +1238,14 @@ frame is begun before the last but one is through. It needs the window's own que
 neural rendering without generated pictures while Frame Warp is on, which has to turn its picture last. `LARP_PC_RENDER_BESIDE=0`: all on the engine's queue; `normal`: without
 the higher rank. With `LARP_PC_RENDER_NAMES=1` pipelines carry their programs' names in a profiler.
 
+**DLSS 2× through NGX.** With separate compute and present queues, the presentation thread waits for the GPU to finish the generated picture
+before timing the pair. The engine can submit the next frame while the previous pair is still being shown. The two existing picture sets alternate.
+Normally the gap between pictures is at least three quarters of the target step, measured from the last completed present. If the engine needs a
+picture set back, the thread can skip a late generated picture and show the real one early. Waiting can increase input latency.
+
+Set `TEQUILA_LMB_PACING=0` before starting the game to restore the previous timing. Streamline, other multipliers and other generators keep their
+existing timing. The log reports `LMB pacing active` on the first eligible pair. Its periodic counts measure intervals between Present returns.
+
 **AMD's pictures are shown beside the next frame.** Where the card is the limit, the first picture of a frame is made only shortly before the engine is at its
 next frame. The engine's own picture, shown at once then, came right behind the generated one, and the next one long after. So it keeps its time, and the next
 frame's pictures wait until it was shown (one frame at the most), in a second set of pictures. That needs the window's own queue: with AMD's generator the window's
@@ -1758,6 +1766,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_SUBMIT_WARM=0` | calls that hand lists over are not looked at: no line for one of 5 ms or more, and copies that go ahead of a frame's end are in no sum ("Calls that take long"). Nothing is warmed either way |
 | `LARP_CARD_BUSY=driver` | NVIDIA's driver is asked once a second how busy the card is, whether anybody sees it or not; otherwise the figure is our own clock's (`work.rs`) |
 | `LARP_FRAME_GENERATION_EVEN=0` | the first generated picture of a frame is shown at once; otherwise it waits, half a step at the most, until a step has passed since the last picture (`generate.rs`, `Pace`) |
+| `TEQUILA_LMB_PACING=0` | use the previous frame timing for Native DLSS 2× through NGX ("Present") |
 | `LARP_FRAME_GENERATION_OVERLAP=0` | with AMD's generator, what is left of a frame's pictures is not kept for its time when the engine's next frame is here: the engine's own is shown at once ("Present") |
 | `LARP_PC_RENDER_ROWS_ALL=1` | whatever the card writes into plain rows goes to the title's memory at the frame's end, whether anybody there can read it or not ("What the processor reads") |
 | `LARP_PC_RENDER_ROWS_SAID=1` | the log says each of those copies |
