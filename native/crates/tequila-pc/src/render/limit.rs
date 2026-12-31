@@ -129,12 +129,22 @@ fn calm(outside: u64, now: u64, until: &AtomicU64) -> bool {
     now >= until.load(Relaxed)
 }
 
+// Cache only after selection. is_uma() can query the driver and must not run for each allocation.
+fn unified() -> bool {
+    static UNIFIED: OnceLock<bool> = OnceLock::new();
+    super::card::get().is_some() && *UNIFIED.get_or_init(super::card::is_uma)
+}
+
+fn discrete_six(bytes: u64, uma: bool) -> bool {
+    !uma && SIX_CARDS.contains(&bytes)
+}
+
 /// Whether the renderer's card is one of 6 GB that may go up to [`SIX_ROOM`] now. (Under Wine nobody says what was put away.)
 fn six() -> bool {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static WINE: OnceLock<bool> = OnceLock::new();
     static UNTIL: AtomicU64 = AtomicU64::new(0);
-    super::card::get().is_some_and(|card| SIX_CARDS.contains(&card.memory))
+    super::card::get().is_some_and(|card| discrete_six(card.memory, unified()))
         && trims().tune_6gb
         && !*WINE.get_or_init(crate::panels::f1::base::rig::on_wine)
         && calm(super::strayed::known(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL)
@@ -197,10 +207,17 @@ fn usual_headroom(room: u64, fg: bool) -> u64 {
     }
 }
 
+fn host_pressure(available: Option<u64>) -> bool {
+    available.is_some_and(|bytes| bytes < OTHERS)
+}
+
 impl Pressure {
     /// Keep the worker's DXGI latch separate from the governor's hysteresis.
     pub(super) fn sample(room: u64, used: u64, was_short: bool, fg: bool) -> (Self, bool) {
-        Self::with_cache(room, used, was_short, fg, governor::target(), governor::tight())
+        // On UMA, LOCAL can have room while the OS is low on physical memory or commit.
+        // Only pace speculative work. Never add shared bytes to LOCAL or change the DXGI latch.
+        let tight = governor::tight() || (unified() && host_pressure(ordinary_left()));
+        Self::with_cache(room, used, was_short, fg, governor::target(), tight)
     }
 
     fn with_cache(room: u64, used: u64, was_short: bool, fg: bool, target: u64, tight: bool) -> (Self, bool) {
@@ -358,6 +375,25 @@ fn fits_beside([budget, used]: [u64; 2], bytes: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uma_carveouts_do_not_raise_the_local_budget() {
+        let gib = 1_u64 << 30;
+        assert_eq!(raised(5 * gib, discrete_six(6 * gib, true)), 5 * gib);
+        assert_eq!(raised(5 * gib, discrete_six(6 * gib, false)), SIX_ROOM);
+        assert!(!discrete_six(8 * gib, false));
+    }
+
+    #[test]
+    fn uma_host_pressure_only_tightens_the_cache() {
+        assert!(!host_pressure(None));
+        assert!(!host_pressure(Some(OTHERS)));
+        assert!(host_pressure(Some(OTHERS - 1)));
+        let sample = |left| Pressure::with_cache(12 << 30, 2 << 30, false, false, u64::MAX, host_pressure(left));
+        assert_eq!(sample(Some(OTHERS - 1)), (Pressure::Tight, false));
+        assert_eq!(sample(Some(OTHERS)), (Pressure::Normal, false));
+        assert_eq!(sample(None), (Pressure::Normal, false));
+    }
 
     #[test]
     fn the_margin_is_how_far_the_card_s_memory_fell_within_seconds_lately() {
