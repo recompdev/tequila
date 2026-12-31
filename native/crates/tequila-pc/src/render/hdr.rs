@@ -412,16 +412,15 @@ fn place(r: RECT) -> Place {
     [r.left, r.top, r.right, r.bottom]
 }
 
-/// The screen with most of the window; before there is one, the first screen, where it will be.
+/// The screen with most of the window; before there is one, the screen it will come on (`LARP_DISPLAY`, or else the primary one).
+/// (The engine asks for HDR before it makes its window.)
 fn its_screen() -> Result<DXGI_OUTPUT_DESC1, String> {
-    let mut at = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 1, bottom: 1 };
-    if let Some(window) = window::handle() {
-        let mut its = at;
+    let its = window::handle().and_then(|window| {
+        let mut its = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: a plain question; Windows takes any number for a window.
-        if unsafe { GetWindowRect(HWND(window as *mut _).0, &mut its) } != 0 {
-            at = its;
-        }
-    }
+        (unsafe { GetWindowRect(HWND(window as *mut _).0, &mut its) } != 0).then_some(its)
+    });
+    let at = its.unwrap_or_else(window::coming_on);
     let mut all = Vec::new();
     // SAFETY: plain questions about what is plugged in.
     unsafe {
@@ -466,8 +465,8 @@ mod tests {
         assert_eq!([[100, 100, 1000, 900], [1500, 100, 2900, 900], [1500, 100, 2300, 900]].map(on), [Some(0), Some(1), Some(0)]);
         // As much on either; on none.
         assert_eq!([[1420, 0, 2420, 1080], [4000, 0, 4100, 100], [-500, 0, -400, 100]].map(on), [Some(0), Some(1), Some(0)]);
-        // Before there is a window: the first screen, wherever it stands in the list.
-        assert_eq!((pick([0, 0, 1, 1], &[B, A]), pick(A, &[])), (Some(1), None));
+        // Before there is a window: the whole screen it will come on, wherever that stands in the list.
+        assert_eq!((pick(A, &[B, A]), pick(B, &[A, B]), pick(A, &[])), (Some(1), Some(1), None));
     }
 
     #[test]
