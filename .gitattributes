@@ -1,5 +1,6 @@
 # Embedded Rust sources form the shader cache identity. Match release builds on Windows.
 /crates/larp-shader/src/**/*.rs text eol=lf
+/crates/larp-shader/src/**/*.ll text eol=lf
 /crates/larp-gpu/src/shader_cache.rs text eol=lf
 
 # The native pack recipe embeds these Rust sources and snapshots byte for byte.
