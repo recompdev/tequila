@@ -880,6 +880,7 @@
 {"name": "LARP_PC_JOB_ORDER", "in": "native", "about": "# Safety See super::install."},
 {"name": "LARP_PC_KEEP_COMPUTE", "in": "native", "about": "LARP_PC_KEEP_COMPUTE=0: compute pipelines go like any other while memory is short, as before (Pipelines::compute_stays).", "value": "0"},
 {"name": "LARP_PC_KEPT_BY_ROOM", "in": "native", "about": "LARP_PC_KEPT_BY_ROOM=0: as before, a fixed cap by the card's size, and KEPT_CAP_TRIM at once where less than KEPT_FREE is free.", "value": "0"},
+{"name": "LARP_PC_KEPT_ROOMY", "in": "native", "about": "LARP_PC_KEPT_ROOMY=1: a card that gives 10 GiB or more keeps up to 2,560 MiB of the textures nobody shows, while it has room.", "value": "1"},
 {"name": "LARP_PC_LAYERED_GBUFFER", "in": "native", "about": "LARP_PC_HAIR_SEARCH=0 or off restores the pack's linear hair index search. LARP_PC_LAYERED_GBUFFER=0 returns just the facade and the two layered surfaces of LAYERED to the pack.", "value": "0"},
 {"name": "LARP_PC_LAYOUTS_CPU_OPT", "in": "native", "about": "LARP_PC_LAYOUTS_CPU_OPT=0: layouts are always kept on the heap, and Tracker::written always looks at every texture.", "value": "0"},
 {"name": "LARP_PC_LAYOUTS_OPT2", "in": "native", "about": "LARP_PC_LAYOUTS_OPT2=0: what changes a texture several times before a command is given to the card step by step (Tracker::settle).", "value": "0"},
