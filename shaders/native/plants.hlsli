@@ -65,39 +65,15 @@ uint4 scrambled(uint4 s) {
     return v;
 }
 
-// A frame's numbers of the wind.
-struct Wind {
-    uint flags, volumes, gusts;
-    float strength, k96, k288, k292, k372, k280, k196;
-    float4 base160;
-    float2 height176;
-    float3 a184, b200, amp212, k224, o236, s256, t268;
-    float3 boxO, boxS; float boxK;
-    float3 midO, midS; float midK;
-    float3 overO, overS; float overK;
-    float3 altO, altS; float altK;
-};
-
-Wind windOf(uint o) {
-    Wind w;
-    w.volumes = wind_.Load(o);
-    uint2 a = wind_.Load2(o + 92); w.strength = asfloat(a.x); w.k96 = asfloat(a.y);
-    w.flags = wind_.Load(o + 140);
-    w.base160 = asfloat(wind_.Load4(o + 160)); 
-    uint4 b = wind_.Load4(o + 176); w.height176 = asfloat(b.xy); w.a184.xy = asfloat(b.zw);
-    uint4 d = wind_.Load4(o + 192); w.a184.z = asfloat(d.x); w.k196 = asfloat(d.y); w.b200.xy = asfloat(d.zw);
-    uint4 e = wind_.Load4(o + 208); w.b200.z = asfloat(e.x); w.amp212 = asfloat(e.yzw);
-    w.k224 = asfloat(wind_.Load3(o + 224));
-    w.o236 = asfloat(wind_.Load3(o + 236));
-    w.s256 = asfloat(wind_.Load3(o + 256));
-    uint4 f = wind_.Load4(o + 268); w.t268 = asfloat(f.xyz); w.k280 = asfloat(f.w);
-    uint3 g = wind_.Load3(o + 284); w.gusts = g.x; w.k288 = asfloat(g.y); w.k292 = asfloat(g.z);
-    w.boxO = asfloat(wind_.Load3(o + 296)); w.boxS = asfloat(wind_.Load3(o + 332)); w.boxK = asfloat(wind_.Load(o + 348)); w.k372 = asfloat(wind_.Load(o + 372));
-    w.midO = asfloat(wind_.Load3(o + 392)); w.midS = asfloat(wind_.Load3(o + 428)); w.midK = asfloat(wind_.Load(o + 444));
-    w.altO = asfloat(wind_.Load3(o + 488)); w.altS = asfloat(wind_.Load3(o + 524)); w.altK = asfloat(wind_.Load(o + 540));
-    w.overO = asfloat(wind_.Load3(o + 584)); w.overS = asfloat(wind_.Load3(o + 620)); w.overK = asfloat(wind_.Load(o + 636));
-    return w;
-}
+// The wind's numbers are loaded where they are used. They are the same for the whole group, and a lane that has all of both frames' from the start
+// holds 130 of them through every wait for a sample, half of what it holds at its fullest. `o`: where the frame's begin (680 bytes each).
+float wf(uint at) { return asfloat(wind_.Load(at)); }
+float2 wf2(uint at) { return asfloat(wind_.Load2(at)); }
+float3 wf3(uint at) { return asfloat(wind_.Load3(at)); }
+float4 wf4(uint at) { return asfloat(wind_.Load4(at)); }
+// One of the wind's four boxes, 96 bytes apart: 296 the one round the player, 392 the middle one, 488 the other, 584 the finer.
+struct Box { float3 o, s; float k; };
+Box boxOf(uint at) { Box b; b.o = wf3(at); b.s = wf3(at + 36); b.k = wf(at + 52); return b; }
 
 struct Gust { float4 a, b, d; float2 e; };
 #ifdef TOUCHED
@@ -221,7 +197,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 #define GUST4_THEN(at, part) gustsThen_.Load4((at) + gs1 + (part))
 #define KINDS types = buf(wTypes),
 #endif
-    const Wind W[2] = {windOf(ws), windOf(ws + 680)};
+    const uint windBase[2] = {ws, ws + 680};
 
     // ---- What needs a word.
     const Buf mesh = buf(w1.z), props = buf(wProp), KINDS glob = buf(wGlob), patches = buf(wPatch), insts = buf(w1.y), meta = buf(w5.x), rots = buf(wRot), world = buf(w5.y), cam = cbv(wCam), k = cbv(wK);
@@ -232,8 +208,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint prop = buf(w1.x).L(20);
     const uint flags = glob.L(0);
     const float g128 = asfloat(glob.L(128)); const float4 g132 = asfloat(glob.L4(132));
-    const float4 k128 = asfloat(k.L4(128)), k144 = asfloat(k.L4(144)); const float k160x = asfloat(k.L(160)); const float3 g220h = asfloat(glob.L3(220));
-    const float2 time = asfloat(buf(wTime).L2(1544)) * 0.159154937;
+    const float k160x = asfloat(k.L(160));
     const uint listed = pack != 0 && (cmd & 134217728u) != 0 ? buf(wList).L((cmd << 2) & 536870908u) >> 15 : 0;
     const Texture2D<float4> ground = ResourceDescriptorHeap[tex(wGround)];
     uint2 groundSize; ground.GetDimensions(groundSize.x, groundSize.y);
@@ -297,7 +272,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
 
 #ifdef TOUCHED
     // Where it stands, as the mask and what touches it have it: its own place, or one of the mesh's corners' (by the vertex' alpha).
-    const float2 k64 = asfloat(k.L2(64)), k192 = asfloat(k.L2(192)); const float4 k80 = asfloat(k.L4(80)), k96 = asfloat(k.L4(96)); const float2 k112 = asfloat(k.L2(112)); const float k120 = asfloat(k.L(120));
+    const float2 k64 = asfloat(k.L2(64)), k192 = asfloat(k.L2(192));
     const bool flutters = asuint(k64.y) != 0, spotted = asuint(k192.x) != 0;
     const float4 colS = asfloat(col);
     const bool packedS = (vbHead.y & 15) == 6;
@@ -341,29 +316,34 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const float2 sA = mapA.SampleLevel(s65, mapUV, 0).xy, sB = mapB.SampleLevel(s65, mapUV, 0).xy;
 
     // The wind of both frames.
-    const float strength[2] = {W[0].strength * k160x, W[1].strength * k160x};
+    const uint windFlags[2] = {wind_.Load(windBase[0] + 140), wind_.Load(windBase[1] + 140)};
+    const float strength[2] = {wf(windBase[0] + 92) * k160x, wf(windBase[1] + 92) * k160x}; float boxK[2], k196[2];
     float3 boxAt[2], midAt[2], overAt[2]; bool other[2], stirred[2]; Asked got[2]; float2 gU[2]; uint f;
     const Texture3D<float4> turbTex = ResourceDescriptorHeap[tex(wTurb)];
     const Texture2D<float4> wideTex = ResourceDescriptorHeap[tex(w181.z)], pushTex = ResourceDescriptorHeap[tex(wPush)], gustTex = ResourceDescriptorHeap[tex(w181.x)];
-    const uint boxSlot[2] = {(W[0].flags & 4) != 0 ? tex(w181.w) : tex(wBoxNow), (W[1].flags & 4) != 0 ? tex(wAltThen) : tex(wBoxThen)};
+    const uint boxSlot[2] = {(windFlags[0] & 4) != 0 ? tex(w181.w) : tex(wBoxNow), (windFlags[1] & 4) != 0 ? tex(wAltThen) : tex(wBoxThen)};
     const uint midSlot[2] = {tex(wMidNow), tex(wMidThen)}, overSlot[2] = {tex(wOverNow), tex(wOverThen)};
     [unroll] for (f = 0; f < 2; f++) {
-        other[f] = (W[f].flags & 4) != 0; stirred[f] = !other[f] && (W[f].flags & 2) != 0 && 0 < strength[f];
-        float3 o = other[f] ? W[f].altO : W[f].boxO, s = other[f] ? W[f].altS : W[f].boxS; float kk = other[f] ? W[f].altK : W[f].boxK;
-        boxAt[f] = s * (at - o);
+        other[f] = (windFlags[f] & 4) != 0; stirred[f] = !other[f] && (windFlags[f] & 2) != 0 && 0 < strength[f];
+        // (The place is chosen and one box loaded: the same bits as loading two and choosing between them.)
+        const Box here_ = boxOf(windBase[f] + (other[f] ? 488u : 296u)), finer = boxOf(windBase[f] + 584), middle = boxOf(windBase[f] + 392); const float kk = here_.k; boxK[f] = kk;
+        const float4 a184 = wf4(windBase[f] + 184); const float3 b200 = wf3(windBase[f] + 200); const float2 o236 = wf2(windBase[f] + 236), s260 = wf2(windBase[f] + 260); k196[f] = a184.w;
+        boxAt[f] = here_.s * (at - here_.o);
         Texture3D<float4> box = ResourceDescriptorHeap[boxSlot[f]], over = ResourceDescriptorHeap[other[f] || stirred[f] ? overSlot[f] : boxSlot[f]], mid = ResourceDescriptorHeap[midSlot[f]];
         got[f].box = box.SampleLevel(s64, kk * boxAt[f], 0);
         got[f].turb = turbTex.SampleLevel(s64, kk * boxAt[f], 0).x;
-        got[f].over = over.SampleLevel(s64, W[f].overK * (W[f].overS * (at - W[f].overO)), 0).xyz;
-        midAt[f] = W[f].midK * (at - W[f].midO);
-        got[f].mid = mid.SampleLevel(s64, W[f].midS * midAt[f], 0).xyz;
-        got[f].wide = wideTex.SampleLevel(s66, W[f].b200.z * (at.xy - W[f].b200.xy), 0).xyz;
-        got[f].push = pushTex.SampleLevel(s66, W[f].a184.z * (at.xy - W[f].a184.xy), 0).xyz;
-        gU[f] = float2(W[f].s256.y * (at.x - W[f].o236.x), mad(-(at.y - W[f].o236.y), W[f].s256.z, 1));
+        got[f].over = over.SampleLevel(s64, finer.k * (finer.s * (at - finer.o)), 0).xyz;
+        midAt[f] = middle.k * (at - middle.o);
+        got[f].mid = mid.SampleLevel(s64, middle.s * midAt[f], 0).xyz;
+        got[f].wide = wideTex.SampleLevel(s66, b200.z * (at.xy - b200.xy), 0).xyz;
+        got[f].push = pushTex.SampleLevel(s66, a184.z * (at.xy - a184.xy), 0).xyz;
+        gU[f] = float2(s260.x * (at.x - o236.x), mad(-(at.y - o236.y), s260.y, 1));
         got[f].ground = ground.GatherRed(nearest, gU[f]);
     }
 
     // The sway: where in its noise the plant is, and the great waves.
+    const float4 k128 = asfloat(k.L4(128)), k144 = asfloat(k.L4(144)); const float3 g220h = asfloat(glob.L3(220));
+    const float2 time = asfloat(buf(wTime).L2(1544)) * 0.159154937;
     const float3 colF = asfloat(col.yzw);
     const bool packed = (vbHead.y & 15) == 6;
     const float cg = packed ? unorm8(bits(col.x, 8, 8)) : colF.x, cb = packed ? unorm8(bits(col.x, 16, 8)) : colF.y, ca = packed ? unorm8(col.x >> 24) : colF.z;
@@ -375,13 +355,14 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const Texture2D<float4> noise = ResourceDescriptorHeap[tex(wNoise)], wave = ResourceDescriptorHeap[tex(wWave)];
     float na[2], nb[2]; float3 wv[2];
     [unroll] for (f = 0; f < 2; f++) {
-        float a = mad(k144.z, f0 * stiff, f0 * time[f]), b = mad(k144.z, f1 * stiff, f1 * time[f]), g = g220h.z * time[f];
+        float a = mad(k144.z, f0 * stiff, f0 * time[f]), b = mad(k144.z, f1 * stiff, f1 * time[f]), g = g220h.z * time[f]; const float2 b160 = wf2(windBase[f] + 160);
         na[f] = noise.SampleLevel(s67, mad(a, dir, from), 0).z;
         nb[f] = noise.SampleLevel(s67, mad(b, dir, from), 0).z;
-        wv[f] = wave.SampleLevel(s66, float2(mad(g220h.y, ip.x, -(W[f].base160.x * g)), mad(g220h.y, ip.y, -(W[f].base160.y * g))), 0).xyz;
+        wv[f] = wave.SampleLevel(s66, float2(mad(g220h.y, ip.x, -(b160.x * g)), mad(g220h.y, ip.y, -(b160.y * g))), 0).xyz;
     }
 #ifdef TOUCHED
     // The flutter: the same, by another hash and another noise.
+    const float4 k80 = asfloat(k.L4(80)); const float k120 = asfloat(k.L(120));
     float3 fa[2] = {(float3)0, (float3)0}, fb[2] = {(float3)0, (float3)0};
     [branch] if (flutters) {
         const uint4 i1 = scrambled(uint4(asuint(ip.x), asuint(ip.y), asuint(ip.z), asuint(seed))), i2 = scrambled(i1);
@@ -397,57 +378,58 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     // ---- What they say. The box round the player, the finer one in it, the middle one.
     float3 wind[2], windAt[2]; float cover[2], over_[2]; float2 off[2]; float3 much[2];
     [unroll] for (f = 0; f < 2; f++) {
-        float3 o = other[f] ? W[f].altS : W[f].boxS; float kk = other[f] ? W[f].altK : W[f].boxK;
+        const float kk = boxK[f], k372 = wf(windBase[f] + 372), k96w = wf(windBase[f] + 96); const float2 k288 = wf2(windBase[f] + 288), height176 = wf2(windBase[f] + 176); const float4 base160 = wf4(windBase[f] + 160); const float3 midS = wf3(windBase[f] + 428);
         float3 d = mad(boxAt[f], kk, -0.5); bool in_ = within(d);
         float3 g = got[f].box.xyz;
-        float ex = 1 / min(max(mad(-sqrt(len2(g)), 1 / W[f].k372, 2 - W[f].k96), 0.00100000005), 1), lg = log2(1 - got[f].turb);
+        float ex = 1 / min(max(mad(-sqrt(len2(g)), 1 / k372, 2 - k96w), 0.00100000005), 1), lg = log2(1 - got[f].turb);
         float ov = other[f] ? saturate(got[f].box.w * strength[f]) : stirred[f] ? saturate((1 - exp2(lg == 0 || ex == 0 ? 0 : lg * ex)) * strength[f]) : 0;
         float cv = saturate((other[f] ? -10.0 : -5.0) * (-0.5 + edge(d)));
         g = in_ ? g : 0; ov = in_ ? ov : 0; cv = in_ ? cv : 0;
-        g = 0 < ov ? mad(mad(got[f].over, W[f].k292, -g), ov, g) : g; cv = 0 < ov ? 1 : cv;
-        float high = mad(W[f].height176.y - W[f].height176.x, saturate(W[f].base160.w * at.z), W[f].height176.x);
-        float3 b = W[f].base160.xyz, m = mad(midAt[f], W[f].midS, -0.5), e = mad(-high, b, got[f].mid);
+        g = 0 < ov ? mad(mad(got[f].over, k288.y, -g), ov, g) : g; cv = 0 < ov ? 1 : cv;
+        float high = mad(height176.y - height176.x, saturate(base160.w * at.z), height176.x);
+        float3 b = base160.xyz, m = mad(midAt[f], midS, -0.5), e = mad(-high, b, got[f].mid);
         bool im = 1 > cv && within(m);
-        wind[f] = im ? mad(mad(-e, W[f].k288, mad(-high, b, g)), cv, mad(W[f].k288, e, b * high)) : g;
+        wind[f] = im ? mad(mad(-e, k288.x, mad(-high, b, g)), cv, mad(k288.x, e, b * high)) : g;
         cover[f] = im ? saturate(-10 * (-0.5 + edge(m))) : cv; over_[f] = ov;
         windAt[f] = b * high;
         float3 q = got[f].push; float l = len2(q);
-        off[f] = float2(W[f].k196 * mad(q.x, 2, -1), W[f].k196 * mad(q.y, 2, -1));
+        off[f] = float2(k196[f] * mad(q.x, 2, -1), k196[f] * mad(q.y, 2, -1));
         much[f] = 0.00100000005 < l ? mul0(q, rsqrt(l)) : 0;
     }
 
     // ---- The gusts, and the wind's volumes over the ground.
-    const float3 amp0 = W[0].amp212 * got[0].wide, amp1 = W[1].amp212 * got[1].wide;
+    const float3 amp0 = wf3(windBase[0] + 212) * got[0].wide, amp1 = wf3(windBase[1] + 212) * got[1].wide;
     float3 top[2] = {(float3)0, (float3)0}, blow[2] = {(float3)0, (float3)0}, add[2] = {(float3)0, (float3)0}, nor[2]; float gz[2];
     [unroll] for (f = 0; f < 2; f++) {
-        float4 g = got[f].ground; float3 t = W[f].t268;
+        float4 g = got[f].ground; const float3 t = wf3(windBase[f] + 268); const float s256x = wf(windBase[f] + 256), o236z = wf(windBase[f] + 244);
         float fx = frac(mad((float)groundSize.x, gU[f].x, -0.5)), fy = frac(mad((float)groundSize.y, gU[f].y, -0.5));
         fx = fx >= 1 ? 0.99999994 : fx; fy = fy >= 1 ? 0.99999994 : fy;
         float dx = g.x - g.w, dz = g.z - g.w, y2 = t.y + t.y, row = mad(dz, fx, g.w), nz = y2 * (t.x + t.x);
         float nx = (t.x * -2) * mad(t.z * ((g.y - g.z) - dx), fx, t.z * dx);
         float ny = y2 * mad(mad(t.z, g.y, mad(-t.z, dz, -(t.z * g.x))), fy, t.z * dz);
-        gz[f] = mad(W[f].s256.x, mad(mad(g.y - g.x, fx, g.x) - row, fy, row), W[f].o236.z);
+        gz[f] = mad(s256x, mad(mad(g.y - g.x, fx, g.x) - row, fy, row), o236z);
         float r = rsqrt(max(mad(nz, nz, mad(ny, ny, nx * nx)), TINY));
         nor[f] = float3(mul0(ny, r), mul0(nx, r), mul0(-nz, r));
     }
-    const uint2 gustsOf = uint2(over_[0] == 0 ? min(W[0].gusts, 256) : 0, over_[1] == 0 ? min(W[1].gusts, 256) : 0);
-    const uint2 volumesOf = uint2(over_[0] == 0 && 1 > cover[0] ? min(W[0].volumes, 256) : 0, over_[1] == 0 && 1 > cover[1] ? min(W[1].volumes, 256) : 0);
+    const uint2 gustsAll = uint2(wind_.Load(windBase[0] + 284), wind_.Load(windBase[1] + 284)), volumesAll = uint2(wind_.Load(windBase[0]), wind_.Load(windBase[1]));
+    const uint2 gustsOf = uint2(over_[0] == 0 ? min(gustsAll.x, 256) : 0, over_[1] == 0 ? min(gustsAll.y, 256) : 0);
+    const uint2 volumesOf = uint2(over_[0] == 0 && 1 > cover[0] ? min(volumesAll.x, 256) : 0, over_[1] == 0 && 1 > cover[1] ? min(volumesAll.y, 256) : 0);
     const uint turnsG = max(gustsOf.x, gustsOf.y), turnsV = max(volumesOf.x, volumesOf.y);
     [loop] for (uint b = 0; b < WaveActiveMax(turnsV); b++) {
-        Volume v[2]; float3 t[2]; uint j;
+        float3 t[2]; uint j;
         const uint row = lane % 9, whose = min(lane / 9, 1);
-        if (wide) {
-            const float4 r = asfloat(volumes_.Load4(((b + whose * W[1].volumes) * 9 + row) * 16 + vs));
-            [unroll] for (j = 0; j < 2; j++) v[j] = volumeOf(ROW(r, j * 9), ROW(r, j * 9 + 1), ROW(r, j * 9 + 2), ROW(r, j * 9 + 3), ROW(r, j * 9 + 4), ROW(r, j * 9 + 5), ROW(r, j * 9 + 6), ROW(r, j * 9 + 7), ROW(r, j * 9 + 8));
-        } else { v[0] = volume(b, vs); v[1] = volume(b + W[1].volumes, vs); }
+        float4 r = 0; if (wide) r = asfloat(volumes_.Load4(((b + whose * volumesAll.y) * 9 + row) * 16 + vs));
         [unroll] for (j = 0; j < 2; j++) {
-            float3 w = volumeAt(v[j], at);
-            Texture2D<float4> vt = ResourceDescriptorHeap[b < W[j].volumes ? bindless(asuint(v[j].m.w)) : tex(wGround)];
+            // (Where to look: three of its nine rows.)
+            Volume v; if (wide) v = volumeOf(ROW(r, j * 9), ROW(r, j * 9 + 1), 0, 0, 0, 0, 0, 0, ROW(r, j * 9 + 8)); else v = volume(b + j * volumesAll.y, vs);
+            float3 w = volumeAt(v, at);
+            Texture2D<float4> vt = ResourceDescriptorHeap[b < volumesAll[j] ? bindless(asuint(v.m.w)) : tex(wGround)];
             t[j] = vt.SampleLevel(s64, w.xy, w.z).xyz;
         }
         [unroll] for (j = 0; j < 2; j++) {
             const uint of = j;
-            add[of] = b < volumesOf[of] ? volumeAdds(v[j], t[j], at.z, gz[of], add[of]) : add[of];
+            Volume v; if (wide) v = volumeOf(0, 0, ROW(r, j * 9 + 2), ROW(r, j * 9 + 3), ROW(r, j * 9 + 4), ROW(r, j * 9 + 5), ROW(r, j * 9 + 6), ROW(r, j * 9 + 7), ROW(r, j * 9 + 8)); else v = volume(b + j * volumesAll.y, vs);
+            add[of] = b < volumesOf[of] ? volumeAdds(v, t[j], at.z, gz[of], add[of]) : add[of];
         }
     }
     float3 low_[2];
@@ -456,21 +438,24 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
         float along = -mad(N.z, a.z, mad(N.x, a.x, N.y * a.y));
         float3 d = mad(N, along, a);
         float l = len2(d), r = rsqrt(max(l, TINY)), sp = sqrt(len2(a));
-        float how = W[f].k224.z * saturate((W[f].k224.x + (gz[f] - at.z)) * W[f].k224.y);
+        const float3 k224 = wf3(windBase[f] + 224);
+        float how = k224.z * saturate((k224.x + (gz[f] - at.z)) * k224.y);
         low_[f] = mad(how, (0.00100000005 < l ? mul0(d, r) * sp : 0) - a, a);
     }
     [loop] for (uint a_ = 0; a_ < WaveActiveMax(turnsG); a_ += GUSTS) {
-        Gust g[2 * GUSTS]; float3 e[2 * GUSTS]; uint j;
+        float3 e[2 * GUSTS]; uint j;
         const uint part = min(lane & 3, 3) << 4, one = min(lane >> 2, GUSTS - 1);
-        if (wide) {
-            const float4 now_ = asfloat(GUST4_NOW((a_ + one) * 60, min(part, 44))), then_ = asfloat(GUST4_THEN((a_ + one) * 60, min(part, 44)));
-            [unroll] for (j = 0; j < GUSTS; j++) { g[j] = gustOf(ROW(now_, 4 * j), ROW(now_, 4 * j + 1), ROW(now_, 4 * j + 2), ROW(now_, 4 * j + 3)); g[GUSTS + j] = gustOf(ROW(then_, 4 * j), ROW(then_, 4 * j + 1), ROW(then_, 4 * j + 2), ROW(then_, 4 * j + 3)); }
-        } else { [unroll] for (j = 0; j < GUSTS; j++) { g[j] = GUST_NOW(a_ + j); g[GUSTS + j] = GUST_THEN(a_ + j); } }
-        [unroll] for (j = 0; j < 2 * GUSTS; j++) e[j] = gustTex.SampleLevel(s66, gustAt(g[j], at, off[j / GUSTS]), 0).xyz;
+        float4 now_ = 0, then_ = 0; if (wide) { now_ = asfloat(GUST4_NOW((a_ + one) * 60, min(part, 44))); then_ = asfloat(GUST4_THEN((a_ + one) * 60, min(part, 44))); }
+#define GUST_ROW(j, n) ROW((j) < GUSTS ? now_ : then_, 4 * ((j) % GUSTS) + (n))
+        [unroll] for (j = 0; j < 2 * GUSTS; j++) {
+            Gust g; if (wide) g = gustOf(GUST_ROW(j, 0), GUST_ROW(j, 1), GUST_ROW(j, 2), GUST_ROW(j, 3)); else if (j < GUSTS) g = GUST_NOW(a_ + j); else g = GUST_THEN(a_ + j - GUSTS);
+            e[j] = gustTex.SampleLevel(s66, gustAt(g, at, off[j / GUSTS]), 0).xyz;
+        }
         [unroll] for (j = 0; j < 2 * GUSTS; j++) {
             const uint of = j / GUSTS; const bool is = a_ + j % GUSTS < gustsOf[of];
-            float3 way3 = float3(g[j].b.zw, g[j].d.x);
-            float3 m = ((g[j].e.y * (of == 0 ? amp0 : amp1)) * e[j]) * much[of];
+            Gust g; if (wide) g = gustOf(0, GUST_ROW(j, 1), GUST_ROW(j, 2), GUST_ROW(j, 3)); else if (j < GUSTS) g = GUST_NOW(a_ + j); else g = GUST_THEN(a_ + j - GUSTS);
+            float3 way3 = float3(g.b.zw, g.d.x);
+            float3 m = ((g.e.y * (of == 0 ? amp0 : amp1)) * e[j]) * much[of];
             top[of] = is ? max(top[of], m) : top[of];
             blow[of] = is ? select(abs(way3) > abs(blow[of]), way3, blow[of]) : blow[of];
         }
@@ -482,7 +467,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
         float3 w = mad((top[f].y + top[f].x) + top[f].z, blow[f], wind[f]);
         const float3 t = low_[f];
         w = 1 > cover[f] ? mad(w - t, cover[f], t) : w;
-        vel[f] = W[f].k280 * (over_[f] == 0 ? w : wind[f]);
+        vel[f] = wf(windBase[f] + 280) * (over_[f] == 0 ? w : wind[f]);
         l2[f] = len2(vel[f]); len[f] = sqrt(l2[f]);
         vel[f] = mul0(vel[f], 0.00100000005 < l2[f] ? rsqrt(l2[f]) : 0);
     }
@@ -492,9 +477,8 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const Texture1D<float4> curve = ResourceDescriptorHeap[tex(w5.w)];
     // (What only the end needs is asked for here, beside a sample that is waited for anyway: nothing of it is held through the loops.)
     const float2 jitter = asfloat(buf(w1.w).L2(68));
-    const float3 m0 = asfloat(world.L3(0)), m1 = asfloat(world.L3(16)), m2 = asfloat(world.L3(32)), m3 = asfloat(world.L3(48)), n0 = asfloat(world.L3(64)), n1 = asfloat(world.L3(80)), n2 = asfloat(world.L3(96)), n3 = asfloat(world.L3(112));
+    const float3 m0 = asfloat(world.L3(0)), m1 = asfloat(world.L3(16)), m2 = asfloat(world.L3(32)), m3 = asfloat(world.L3(48));
     const float3 v0 = asfloat(cam.L3(0)), v1 = asfloat(cam.L3(16)), v2 = asfloat(cam.L3(32)), v3 = asfloat(cam.L3(48));
-    const float4 p0 = asfloat(cam.L4(352)), p1 = asfloat(cam.L4(368)), p2 = asfloat(cam.L4(384)), p3 = asfloat(cam.L4(400)), q0 = asfloat(cam.L4(416)), q1 = asfloat(cam.L4(432)), q2 = asfloat(cam.L4(448)), q3 = asfloat(cam.L4(464));
     const uint windOn = k.L(124); const float4 k160 = asfloat(k.L4(160));
     const float2 g164 = asfloat(glob.L2(164)); const float4 g204 = asfloat(glob.L4(204)), g220 = asfloat(glob.L4(220)); const float3 g236 = asfloat(glob.L3(236));
     const uint2 uvWord = vertices_.Load2(((vbHead.w >> 3) & 60) * vtx + ((vbHead.w >> 7) & 33554428u));
@@ -504,6 +488,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     float3 flutter[2];
     {
         const float r = 1 / (k80.y - k80.x);
+        const float4 k96 = asfloat(k.L4(96)); const float2 k112 = asfloat(k.L2(112));
         float2 cy = 0;
         [branch] if (flutters) cy = float2(curve.SampleLevel(s65, saturate(mul0(len[0] - k80.x, r)), 0).y, curve.SampleLevel(s65, saturate(mul0(len[1] - k80.x, r)), 0).y);
         const float s = 0.00999999978 * red;
@@ -520,7 +505,7 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
         float b = mul0(((k144.w + 1) * soft) * mad(cu[f], mad(nb[f], k144.y, -a), a), 1 / (k144.w + soft));
         float ang = mad(time[f], 0.159154937, -trunc(0.159154937 * time[f])); ang = (ang - round(ang)) * 6.28318548;
         float start = mad(g220.x, span, k128.x), lo = asfloat(kind.y), hi = asfloat(kind.z);
-        float3 s = wv[f], bw = W[f].base160.xyz;
+        float3 s = wv[f]; const float3 bw = wf3(windBase[f] + 160);
         float w = mad(mad(mad(sin(ang), 0.5, 0.5), s.z - s.y, s.y - s.x), mad(cos(ang), 0.5, 0.5), s.x);
         float pw = mad(g236.x, w, 1), am = w * saturate(mul0(len[f] - start, 1 / (k128.y - start)));
         float big = mul0(am, exp2(mul0(pw, log2(saturate(mul0(local.z - lo, 1 / (hi - lo)))))));
@@ -610,19 +595,18 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
         [unroll] for (uint list = 0; list < 2; list++) {
             const uint mine = list == 0 ? 24 : 4; const uint2 n = list == 0 ? many.xy : many.zw;
             [loop] for (uint i_ = 0; i_ < WaveActiveMax(max(n.x, n.y)); i_ += 4) {
-                Touch t[8]; uint j;
+                uint j;
                 const uint2 at4 = uint2(types.L(typeAt + mine + i_), types.L(typeAt + mine + 40 + i_));
-                if (wide) {
-                    const uint2 o = ((at4 >> (which << 3)) & 255) * 60 + min(word, 44) + uint2(ts0, ts1);
-                    const uint4 r0_ = touchNow_.Load4(o.x), r1_ = touchThen_.Load4(o.y);
-                    [unroll] for (j = 0; j < 4; j++) { t[j] = touchOf(ROW(r0_, 4 * j), ROW(r0_, 4 * j + 1), ROW(r0_, 4 * j + 2), ROW(r0_, 4 * j + 3)); t[4 + j] = touchOf(ROW(r1_, 4 * j), ROW(r1_, 4 * j + 1), ROW(r1_, 4 * j + 2), ROW(r1_, 4 * j + 3)); }
-                } else {
-                    [unroll] for (j = 0; j < 8; j++) { const uint o = ((at4[j >> 2] >> ((j & 3) << 3)) & 255) * 60 + (j < 4 ? ts0 : ts1); t[j] = touchOf((j < 4 ? touchNow_.Load4(o) : touchThen_.Load4(o)), (j < 4 ? touchNow_.Load4(o + 16) : touchThen_.Load4(o + 16)), (j < 4 ? touchNow_.Load4(o + 32) : touchThen_.Load4(o + 32)), (j < 4 ? touchNow_.Load4(o + 44) : touchThen_.Load4(o + 44))); }
-                }
+                uint4 r0_ = 0, r1_ = 0;
+                if (wide) { const uint2 o = ((at4 >> (which << 3)) & 255) * 60 + min(word, 44) + uint2(ts0, ts1); r0_ = touchNow_.Load4(o.x); r1_ = touchThen_.Load4(o.y); }
                 [unroll] for (j = 0; j < 8; j++) {
+                    // (One at a time: eight of them are 112 numbers, and each is done with before the next.)
+                    Touch one_;
+                    if (wide) { const uint4 r_ = j < 4 ? r0_ : r1_; const uint q = 4 * (j & 3); one_ = touchOf(ROW(r_, q), ROW(r_, q + 1), ROW(r_, q + 2), ROW(r_, q + 3)); }
+                    else { const uint o = ((at4[j >> 2] >> ((j & 3) << 3)) & 255) * 60 + (j < 4 ? ts0 : ts1); one_ = touchOf((j < 4 ? touchNow_.Load4(o) : touchThen_.Load4(o)), (j < 4 ? touchNow_.Load4(o + 16) : touchThen_.Load4(o + 16)), (j < 4 ? touchNow_.Load4(o + 32) : touchThen_.Load4(o + 32)), (j < 4 ? touchNow_.Load4(o + 44) : touchThen_.Load4(o + 44))); }
                     const uint of = j >> 2; const bool is = i_ + (j & 3) < n[of];
-                    if (list == 0) { Near s = near_[of]; strongest(s, t[j], h); near_[of].far = is ? s.far : near_[of].far; near_[of].much = is ? s.much : near_[of].much; near_[of].dir = is ? s.dir : near_[of].dir; near_[of].away = is ? s.away : near_[of].away; }
-                    else { if (of == 0) now = is ? pushed(now, t[j], h) : now; else then = is ? pushed(then, t[j], h) : then; }
+                    if (list == 0) { Near s = near_[of]; strongest(s, one_, h); near_[of].far = is ? s.far : near_[of].far; near_[of].much = is ? s.much : near_[of].much; near_[of].dir = is ? s.dir : near_[of].dir; near_[of].away = is ? s.away : near_[of].away; }
+                    else { if (of == 0) now = is ? pushed(now, one_, h) : now; else then = is ? pushed(then, one_, h) : then; }
                 }
             }
         }
@@ -643,6 +627,9 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     now.z = gone ? -5001 : now.z;
 #endif
 
+    // (44 numbers nothing before here reads.)
+    const float3 n0 = asfloat(world.L3(64)), n1 = asfloat(world.L3(80)), n2 = asfloat(world.L3(96)), n3 = asfloat(world.L3(112));
+    const float4 p0 = asfloat(cam.L4(352)), p1 = asfloat(cam.L4(368)), p2 = asfloat(cam.L4(384)), p3 = asfloat(cam.L4(400)), q0 = asfloat(cam.L4(416)), q1 = asfloat(cam.L4(432)), q2 = asfloat(cam.L4(448)), q3 = asfloat(cam.L4(464));
     const float3 c0 = mad(m2, now.z, mad(m1, now.y, mad(m0, now.x, m3))), c1 = mad(n2, then.z, mad(n1, then.y, mad(n0, then.x, n3)));
     const float4 clipNow = p3 + mad(p2, c0.z, mad(p1, c0.y, p0 * c0.x)), clipThen = mad(q2, c1.z, mad(q1, c1.y, q0 * c1.x)) + q3;
 
