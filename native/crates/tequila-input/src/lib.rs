@@ -24,6 +24,8 @@ mod frame;
 mod gameinput_shim;
 mod generic;
 mod gin_feel;
+pub mod gyro;
+mod gyro_math;
 mod haptics;
 mod host_keys;
 pub mod hotkeys;
@@ -266,6 +268,8 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // The engine's functions being ours now, this is the first time.
     let _ = HOST.set(host);
     frame::begin(script::load());
+    // Load gyro preferences before input or camera threads have started.
+    let _ = gyro::settings();
     let darners = controls_ini::all();
     vibration::sync(|key| darners.get(key).cloned());
     strength::sync(|key| darners.get(key).cloned());
@@ -285,7 +289,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
         haptics::install(base, image.info().size_of_image as usize);
         mapmark::install(base);
         if !truekeys() {
-            mouselook::install_asked(base);
+            mouselook::install_asked(base, image.info().size_of_image as usize);
             linearlook::install(base, image.info().size_of_image as usize);
             if mouselook::installed() {
                 scopelook::install(base, image.info().size_of_image as usize);
