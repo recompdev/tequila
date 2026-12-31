@@ -9,6 +9,7 @@
 /crates/larp-pack/src/handed.rs text eol=lf
 /crates/larp-pack/src/ours.rs text eol=lf
 /crates/larp-pack/src/ballots.rs text eol=lf
+/crates/larp-pack/src/strands.rs text eol=lf
 
 # The native pack also embeds binding sidecars in its per-program digests.
 /shaders/replace/*.views text eol=lf
