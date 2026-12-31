@@ -356,6 +356,7 @@ struct State {
     looking: Alone,
     optimized: bool,
     share_tail: bool,
+    yield_in_run_phases: bool,
     /// Only written after a quiet half-budget. The usual successful poll
     /// never has to update a shared count.
     tails: [Alone; 2],
@@ -412,6 +413,7 @@ impl State {
             looking: Alone(AtomicU32::new(0)),
             optimized: false,
             share_tail: false,
+            yield_in_run_phases: false,
             tails: [const { Alone(AtomicU32::new(0)) }; 2],
         }
     }
@@ -589,7 +591,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
             }
             local = Some(pool);
             let gone = ticks().saturating_sub(begun);
-            if found != 0 || pool.runs.load(Relaxed) == 0 {
+            if found != 0 || pool.runs.load(Relaxed) == 0 || (state.yield_in_run_phases && super::futex::in_run_phases()) {
                 break gone;
             }
             if gone >= most {
@@ -697,6 +699,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let mut state = State::new(base, looks);
     state.optimized = job_opt_enabled();
     state.always_counted = !super::enabled("LARP_PC_JOBS_OPT2");
+    state.yield_in_run_phases = asked.is_none();
     if state.looks.iter().any(|l| l.micros > SHORT_US)
         && std::env::var("LARP_PC_JOB_ADAPTIVE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     {
@@ -707,7 +710,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // (Or they sleep at a word of ours, and are woken there: then these two calls are not theirs any more.)
     let at_a_word = super::futex::install(crate::title::BUILD, base);
     state.share_tail = state.optimized && at_a_word && asked.is_none() && std::env::var_os("LARP_PC_JOB_ADAPTIVE").is_none();
-    tracing::info!(optimized = state.optimized, share_tail = state.share_tail, "the engine: job polling and wakes (LARP_PC_JOB_OPT)");
+    tracing::info!(optimized = state.optimized, share_tail = state.share_tail, yield_in_run_phases = state.yield_in_run_phases, "the engine: job polling and wakes (LARP_PC_JOB_OPT)");
     let _ = STATE.set(state);
     // (With a mod: it may change these places itself.)
     if asked.is_some_and(|v| v.trim() == "0") {

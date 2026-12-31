@@ -3408,20 +3408,37 @@ struct LightingOrder {
 
 impl LightingOrder {
     /// The ordering still owed this frame: a consumer whose wait the producer
-    /// has already released (B on `PAST_46`, C on its `LARP_LIGHTING_3WAY_SYNC`
-    /// condition) no longer needs it. Once both are released and A1 has
-    /// been claimed, the remaining phases can take the O(1) fast pop again.
-    fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
-        if !split_3way && !split_4way {
+    /// has already released (B on `PAST_46` / `PART_A_DONE`, C on its
+    /// `LARP_LIGHTING_3WAY_SYNC` condition) no longer needs it. Once released
+    /// and A1 has been claimed, the remaining phases can take the O(1) fast pop again.
+    fn current(split_active: bool, split_3way: bool, split_4way: bool) -> Option<Self> {
+        if !split_active && !split_3way && !split_4way {
             return None;
         }
-        let sync = lighting_3way_sync();
+        let source = LIGHT_SRC_PHASE.load(Ordering::Acquire);
         let ready = LIGHT_MARKERS.load(Ordering::Acquire);
+        let a2_first = a2_first_enabled();
+        if !split_3way && !split_4way {
+            let b_need = PART_A_DONE | if reflection_sync_enabled() { PAST_46 } else { 0 };
+            let before_b = a2_first && (ready & b_need) != b_need;
+            return (source != 0 && before_b).then_some(Self {
+                producer: source,
+                a1: None,
+                before_b,
+                before_c: false,
+            });
+        }
+        let sync = lighting_3way_sync();
         let c = part_c_markers(sync);
-        Self::new(
-            split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire),
-            a2_first_enabled(), split_4way && a1_first_enabled(), sync,
-        )?.pending(ready & PAST_46 != 0, ready & c == c)
+        let a1_pending = split_4way && a1_first_enabled() && (ready & PART_A1_DONE == 0);
+        let mut order = Self::new(split_3way, split_4way, source, a2_first, a1_pending, sync);
+        if !split_4way && a2_first && reflection_sync_enabled() && source != 0 {
+            order = Some(match order {
+                Some(existing) => Self { before_b: true, ..existing },
+                None => Self { producer: source, a1: None, before_b: true, before_c: false },
+            });
+        }
+        order?.pending(ready & PAST_46 != 0, ready & c == c)
     }
 
     /// Drops the constraints whose consumer can no longer block: `b_released`
@@ -3946,6 +3963,58 @@ fn lpt_resolve_weight(
     }
 }
 
+fn lighting_inherit_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_LIGHTING_INHERIT_PRIORITY").ok().as_deref()))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn lighting_producer_weight(
+    kind: PhaseSeedKind,
+    own: u32,
+    a2: u32,
+    b: u32,
+    c: u32,
+    split_active: bool,
+    split_3way: bool,
+    split_4way: bool,
+    markers: u8,
+    sync: ThreeWaySync,
+    reflection_sync: bool,
+) -> u32 {
+    if !split_active && !split_3way && !split_4way {
+        return own;
+    }
+    let c_need = part_c_markers(sync);
+    let c_waiting = split_3way && c_need != 0 && (markers & c_need) != c_need;
+    if split_4way {
+        let b_waiting = markers & PAST_46 == 0;
+        let a2_eff = a2
+            .max(if b_waiting { b } else { 0 })
+            .max(if c_waiting { c } else { 0 });
+        match kind {
+            PhaseSeedKind::LightA2 => own
+                .max(if b_waiting { b } else { 0 })
+                .max(if c_waiting { c } else { 0 }),
+            PhaseSeedKind::LightA if markers & PART_A1_DONE == 0 => own.max(a2_eff).max(b).max(c),
+            _ => own,
+        }
+    } else if split_3way {
+        if kind != PhaseSeedKind::LightA {
+            return own;
+        }
+        let b_waiting = reflection_sync && (markers & PAST_46 == 0);
+        own.max(if b_waiting { b } else { 0 })
+            .max(if c_waiting { c } else { 0 })
+    } else if kind == PhaseSeedKind::LightA {
+        let b_need = PART_A_DONE | if reflection_sync { PAST_46 } else { 0 };
+        if (markers & b_need) != b_need { own.max(b) } else { own }
+    } else {
+        own
+    }
+}
+
 /// A split P11 A releases B on entry, after passing the title semaphore.
 /// Once A becomes runnable, account for the longer of the two parallel
 /// parts until B is released. Never hoist a blocked A or add their times.
@@ -3956,29 +4025,37 @@ fn p11_producer_weight(a: u32, b: u32, released: bool) -> u32 {
 
 #[inline]
 fn recording_weight(kind: PhaseSeedKind, use_ema: bool, pid: u32, fn_rva: usize) -> u32 {
-    let ema = if use_ema {
-        LPT_EMA_US[lpt_ema_slot(kind, fn_rva, pid)].load(Ordering::Relaxed)
-    } else {
-        0
+    let split_active = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let resolve = |k: PhaseSeedKind, slot: usize| {
+        let ema = if use_ema { LPT_EMA_US[slot].load(Ordering::Relaxed) } else { 0 };
+        lpt_resolve_weight(ema, k, split_3way, split_4way, p11_split, pid, fn_rva)
     };
-    let weight = if ema != 0 {
-        ema
-    } else {
-        lpt_resolve_weight(
-            0,
+    let weight = resolve(kind, lpt_ema_slot(kind, fn_rva, pid));
+    if matches!(kind, PhaseSeedKind::LightA | PhaseSeedKind::LightA2) && lighting_inherit_priority_enabled() {
+        let a2 = if split_4way { resolve(PhaseSeedKind::LightA2, EMA_LIGHT_A2) } else { 0 };
+        let b = resolve(PhaseSeedKind::LightB, EMA_LIGHT_B);
+        let c = if split_3way { resolve(PhaseSeedKind::LightC, EMA_LIGHT_C) } else { 0 };
+        return lighting_producer_weight(
             kind,
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            pid,
-            fn_rva,
-        )
-    };
+            weight,
+            a2,
+            b,
+            c,
+            split_active,
+            split_3way,
+            split_4way,
+            LIGHT_MARKERS.load(Ordering::Acquire),
+            lighting_3way_sync(),
+            reflection_sync_enabled(),
+        );
+    }
     if kind != PhaseSeedKind::P11A {
         return weight;
     }
-    let b = if use_ema { LPT_EMA_US[EMA_P11_B].load(Ordering::Relaxed) } else { 0 };
-    let b = lpt_resolve_weight(b, PhaseSeedKind::P11B, false, false, true, pid, fn_rva);
+    let b = resolve(PhaseSeedKind::P11B, EMA_P11_B);
     p11_producer_weight(weight, b, P11_READY_FAST.load(Ordering::Acquire))
 }
 
@@ -4172,9 +4249,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         SEGMENT_BOUND.store(0, Ordering::Relaxed);
     }
 
+    let split_active = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let order = LightingOrder::current(split_3way, split_4way);
+    let order = LightingOrder::current(split_active, split_3way, split_4way);
     let mode = lpt_mode();
     if mode != LptMode::Off && room > 0 {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
@@ -4414,6 +4492,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
         let order = LightingOrder::current(
+            SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );

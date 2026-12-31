@@ -108,17 +108,32 @@ fn futex_warm_enabled() -> bool {
 struct Alone<T>(T);
 
 /// How often a worker looks at its word again before it goes to the system: half a microsecond to one. (It has looked for work already, `jobs.rs`.)
+/// Drops to 0 while inside `run_phases` so idle job workers yield cores immediately to D3D12 recording threads, while keeping glances active
+/// during Update micro-jobs. Overridable via `LARP_JOB_FUTEX_GLANCES`.
 const GLANCES: u32 = 32;
+static IN_RUN_PHASES: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_in_run_phases(on: bool) {
+    IN_RUN_PHASES.store(on, Ordering::Relaxed);
+}
+
+pub(super) fn in_run_phases() -> bool {
+    IN_RUN_PHASES.load(Ordering::Relaxed)
+}
 
 fn futex_glances() -> u32 {
-    static COUNT: OnceLock<u32> = OnceLock::new();
-    *COUNT.get_or_init(|| {
+    static COUNT: OnceLock<Option<u32>> = OnceLock::new();
+    let explicit = *COUNT.get_or_init(|| {
         std::env::var("LARP_JOB_FUTEX_GLANCES")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v <= 4096)
-            .unwrap_or(GLANCES)
-    })
+    });
+    match explicit {
+        Some(n) => n,
+        None if IN_RUN_PHASES.load(Ordering::Relaxed) => 0,
+        None => GLANCES,
+    }
 }
 
 /// How many workers are at the system's, or about to be, by the address of their word. (Two at one place: a call too many, never one too few.)

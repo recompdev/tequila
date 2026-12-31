@@ -25,7 +25,7 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
-    asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(), super::threads::discrete_lending_workers())
+    asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(), super::threads::discrete_split_workers())
 }
 
 fn asked_for(value: Option<&str>, discrete_lending_workers: Option<usize>) -> bool {
@@ -693,20 +693,37 @@ struct LightingOrder {
 
 impl LightingOrder {
     /// The ordering still owed this frame: a consumer whose wait the producer
-    /// has already released (B on `PAST_46`, C on its `LARP_LIGHTING_3WAY_SYNC`
-    /// condition) no longer needs it. Once both are released and A1 has
-    /// been claimed, the remaining phases can take the O(1) fast pop again.
-    fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
-        if !split_3way && !split_4way {
+    /// has already released (B on `PAST_46` / `PART_A_DONE`, C on its
+    /// `LARP_LIGHTING_3WAY_SYNC` condition) no longer needs it. Once released
+    /// and A1 has been claimed, the remaining phases can take the O(1) fast pop again.
+    fn current(split_active: bool, split_3way: bool, split_4way: bool) -> Option<Self> {
+        if !split_active && !split_3way && !split_4way {
             return None;
         }
-        let sync = lighting_3way_sync();
+        let source = LIGHT_SRC_PHASE.load(Ordering::Acquire);
         let ready = LIGHT_MARKERS.load(Ordering::Acquire);
+        let a2_first = a2_first_enabled();
+        if !split_3way && !split_4way {
+            let b_need = PART_A_DONE | if reflection_sync_enabled() { PAST_46 } else { 0 };
+            let before_b = a2_first && (ready & b_need) != b_need;
+            return (source != 0 && before_b).then_some(Self {
+                producer: source,
+                a1: None,
+                before_b,
+                before_c: false,
+            });
+        }
+        let sync = lighting_3way_sync();
         let c = part_c_markers(sync);
-        Self::new(
-            split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire),
-            a2_first_enabled(), split_4way && a1_first_enabled(), sync,
-        )?.pending(ready & PAST_46 != 0, ready & c == c)
+        let a1_pending = split_4way && a1_first_enabled() && (ready & PART_A1_DONE == 0);
+        let mut order = Self::new(split_3way, split_4way, source, a2_first, a1_pending, sync);
+        if !split_4way && a2_first && reflection_sync_enabled() && source != 0 {
+            order = Some(match order {
+                Some(existing) => Self { before_b: true, ..existing },
+                None => Self { producer: source, a1: None, before_b: true, before_c: false },
+            });
+        }
+        order?.pending(ready & PAST_46 != 0, ready & c == c)
     }
 
     /// Drops the constraints whose consumer can no longer block: `b_released`
@@ -1239,6 +1256,65 @@ fn lpt_resolve_weight(
     }
 }
 
+/// Lighting first-half priority inheritance (`LARP_LIGHTING_INHERIT_PRIORITY`,
+/// default on): an unreleased lighting producer (`Part A` in 2/3-way,
+/// `Part A1` and `Part A2` in 4-way) inherits the weight of the heavier
+/// second half (`Part B` / `Part C`) waiting on its markers. With FIFO
+/// tie-breaking in [`lpt_schedule_wave`], both halves win adjacent hoist slots
+/// right at the start of the frame and execute in parallel instead of pushing
+/// the short first half behind other phases or evicting `Part B` to the tail.
+fn lighting_inherit_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_LIGHTING_INHERIT_PRIORITY").ok().as_deref()))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn lighting_producer_weight(
+    kind: PhaseSeedKind,
+    own: u32,
+    a2: u32,
+    b: u32,
+    c: u32,
+    split_active: bool,
+    split_3way: bool,
+    split_4way: bool,
+    markers: u8,
+    sync: ThreeWaySync,
+    reflection_sync: bool,
+) -> u32 {
+    if !split_active && !split_3way && !split_4way {
+        return own;
+    }
+    let c_need = part_c_markers(sync);
+    let c_waiting = split_3way && c_need != 0 && (markers & c_need) != c_need;
+    if split_4way {
+        let b_waiting = markers & PAST_46 == 0;
+        let a2_eff = a2
+            .max(if b_waiting { b } else { 0 })
+            .max(if c_waiting { c } else { 0 });
+        match kind {
+            PhaseSeedKind::LightA2 => own
+                .max(if b_waiting { b } else { 0 })
+                .max(if c_waiting { c } else { 0 }),
+            PhaseSeedKind::LightA if markers & PART_A1_DONE == 0 => own.max(a2_eff).max(b).max(c),
+            _ => own,
+        }
+    } else if split_3way {
+        if kind != PhaseSeedKind::LightA {
+            return own;
+        }
+        let b_waiting = reflection_sync && (markers & PAST_46 == 0);
+        own.max(if b_waiting { b } else { 0 })
+            .max(if c_waiting { c } else { 0 })
+    } else if kind == PhaseSeedKind::LightA {
+        let b_need = PART_A_DONE | if reflection_sync { PAST_46 } else { 0 };
+        if (markers & b_need) != b_need { own.max(b) } else { own }
+    } else {
+        own
+    }
+}
+
 /// A split P11 A releases B on entry, after passing the title semaphore.
 /// Once A becomes runnable, account for the longer of the two parallel
 /// parts until B is released. Never hoist a blocked A or add their times.
@@ -1249,29 +1325,37 @@ fn p11_producer_weight(a: u32, b: u32, released: bool) -> u32 {
 
 #[inline]
 fn recording_weight(kind: PhaseSeedKind, use_ema: bool, pid: u32, fn_rva: usize) -> u32 {
-    let ema = if use_ema {
-        LPT_EMA_US[lpt_ema_slot(kind, fn_rva, pid)].load(Ordering::Relaxed)
-    } else {
-        0
+    let split_active = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let p11_split = P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
+    let resolve = |k: PhaseSeedKind, slot: usize| {
+        let ema = if use_ema { LPT_EMA_US[slot].load(Ordering::Relaxed) } else { 0 };
+        lpt_resolve_weight(ema, k, split_3way, split_4way, p11_split, pid, fn_rva)
     };
-    let weight = if ema != 0 {
-        ema
-    } else {
-        lpt_resolve_weight(
-            0,
+    let weight = resolve(kind, lpt_ema_slot(kind, fn_rva, pid));
+    if matches!(kind, PhaseSeedKind::LightA | PhaseSeedKind::LightA2) && lighting_inherit_priority_enabled() {
+        let a2 = if split_4way { resolve(PhaseSeedKind::LightA2, EMA_LIGHT_A2) } else { 0 };
+        let b = resolve(PhaseSeedKind::LightB, EMA_LIGHT_B);
+        let c = if split_3way { resolve(PhaseSeedKind::LightC, EMA_LIGHT_C) } else { 0 };
+        return lighting_producer_weight(
             kind,
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            pid,
-            fn_rva,
-        )
-    };
+            weight,
+            a2,
+            b,
+            c,
+            split_active,
+            split_3way,
+            split_4way,
+            LIGHT_MARKERS.load(Ordering::Acquire),
+            lighting_3way_sync(),
+            reflection_sync_enabled(),
+        );
+    }
     if kind != PhaseSeedKind::P11A {
         return weight;
     }
-    let b = if use_ema { LPT_EMA_US[EMA_P11_B].load(Ordering::Relaxed) } else { 0 };
-    let b = lpt_resolve_weight(b, PhaseSeedKind::P11B, false, false, true, pid, fn_rva);
+    let b = resolve(PhaseSeedKind::P11B, EMA_P11_B);
     p11_producer_weight(weight, b, P11_READY_FAST.load(Ordering::Acquire))
 }
 
@@ -1465,9 +1549,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         SEGMENT_BOUND.store(0, Ordering::Relaxed);
     }
 
+    let split_active = SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let order = LightingOrder::current(split_3way, split_4way);
+    let order = LightingOrder::current(split_active, split_3way, split_4way);
     let mode = lpt_mode();
     if mode != LptMode::Off && room > 0 {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
@@ -1707,6 +1792,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
         let order = LightingOrder::current(
+            SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
         );
@@ -4181,6 +4267,72 @@ mod tests {
         let tasks = [(1, 7_000, 0), (2, p11_producer_weight(2_000, 8_000, false), 1), (3, 0, 2)];
         assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 1, &mut out), 1);
         assert_eq!(out, [2, 1, 3]);
+    }
+
+    #[test]
+    fn lighting_first_half_inherits_second_half_priority_so_both_start_in_parallel() {
+        // 2-way split: short Part A (1.5 ms) inherits heavy Part B (10.5 ms) while unreleased,
+        // so both win the top two hoist slots in producer-before-consumer order at t=0.
+        let a_2way = lighting_producer_weight(
+            PhaseSeedKind::LightA, 1_500, 0, 10_500, 0,
+            true, false, false, PART_A1_DONE, ThreeWaySync::Past46, true,
+        );
+        assert_eq!(a_2way, 10_500);
+        assert_eq!(
+            lighting_producer_weight(
+                PhaseSeedKind::LightA, 1_500, 0, 10_500, 0,
+                true, false, false, PART_A1_DONE | PAST_46 | PART_A_DONE, ThreeWaySync::Past46, true,
+            ),
+            1_500,
+            "released 2-way Part A reverts to its own weight"
+        );
+        let tasks_2way = [
+            (10, 500, 0),
+            (11, 9_000, 1), // pid=11
+            (12, 8_500, 2), // pid=76
+            (20, a_2way, 3), // Lighting Part A (first half, 1.5 ms -> inherits 10.5 ms)
+            (21, 10_500, 4), // Lighting Part B (second half, 10.5 ms)
+        ];
+        let mut out2 = [0; 5];
+        assert_eq!(lpt_schedule_wave(&tasks_2way, LptMode::Dynamic, 3, &mut out2), 3);
+        assert_eq!(&out2[..3], &[20, 21, 11], "both lighting halves start first in parallel");
+
+        // 4-way split: Part A2 (3.2 ms) inherits Part B (8.5 ms) before PAST_46 so A2 does not
+        // miss the hoist cut and evict Part B to the FIFO tail.
+        let a1_4way = lighting_producer_weight(
+            PhaseSeedKind::LightA, 600, 3_200, 8_500, 5_500,
+            true, true, true, 0, ThreeWaySync::Past46, true,
+        );
+        let a2_4way = lighting_producer_weight(
+            PhaseSeedKind::LightA2, 3_200, 3_200, 8_500, 5_500,
+            true, true, true, 0, ThreeWaySync::Past46, true,
+        );
+        assert_eq!(a1_4way, 8_500);
+        assert_eq!(a2_4way, 8_500);
+        assert_eq!(
+            lighting_producer_weight(
+                PhaseSeedKind::LightA2, 3_200, 3_200, 8_500, 5_500,
+                true, true, true, PAST_46, ThreeWaySync::Past46, true,
+            ),
+            3_200,
+            "once PAST_46 is signaled, A2 reverts to its own weight"
+        );
+        let source = 100;
+        let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
+        let order = LightingOrder::new(true, true, source, true, true, ThreeWaySync::Past46).unwrap();
+        let phases = [50, source, a2, b, c, 76, 25];
+        let mut tasks_4way = [
+            (1, 400, 0),
+            (2, a1_4way, 1),
+            (3, a2_4way, 2),
+            (4, 8_500, 3),
+            (5, 5_500, 4),
+            (6, 7_500, 5),
+            (7, 7_000, 6),
+        ];
+        let mut out4 = [0; 7];
+        assert_eq!(lpt_order_wave(&mut tasks_4way, &phases, Some(&order), LptMode::Dynamic, 4, &mut out4), 4);
+        assert_eq!(&out4[..3], &[2, 3, 4], "A1, A2 and B all launch together in the initial hoisted wave");
     }
 
     #[test]
