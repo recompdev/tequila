@@ -29,6 +29,8 @@
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82.dxil
 // Steadier leaves (LARP_STEADY_LEAVES=1; see STEADY_LEAVES below):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_leaves.dxil
+// The same light, faster on an RTX 50 (see GLOSS_STRAIGHT below):
+// Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D GLOSS_STRAIGHT=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_straight.dxil
 // Short-history variant used with Max Ray Tracing when Steady Indirect Light is off (probe_weights without the long GI hold):
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D SHORT_HISTORY=1 34fb51b8a0312e82.compute.hlsl -Fo 34fb51b8a0312e82_short.dxil
 
@@ -46,6 +48,12 @@
 // neighbours like all else, but is still not held. The floor's history is still held against this frame's light around the pixel.
 #ifndef STEADY_LEAVES
 #define STEADY_LEAVES 0
+#endif
+
+// GLOSS_STRAIGHT=1 (`_straight.dxil`, for RTX 50 cards): the same light from the same pixels, with the sixteen near pixels of gloss_smooth read
+// four at a time and not one by one with a branch for each. See there.
+#ifndef GLOSS_STRAIGHT
+#define GLOSS_STRAIGHT 0
 #endif
 
 cbuffer UserData : register(b0, space0)
@@ -1094,10 +1102,61 @@ float3 gloss_smooth(Texture2D<float4> tex, Texture2D<float4> histTex, Texture2D<
     beside = 0.0f;
     // (Those further off only say what light there was, which nobody asks for a whole history.)
     uint count = (young & kept) ? 40u : 16u;
+    // GLOSS_STRAIGHT: the sixteen near ones first, four at a time side by side with no branch between them, each one's bit saying that it is alike; then
+    // what the last frame had at the nearest eight. The loop below, which has all of them otherwise, goes on with those further off. The sums are the
+    // same, term for term. (All sixteen at once are no faster on an RTX 5070 Ti, and want more registers.)
+    // Which form is faster is a matter of the card, so only an RTX 50 gets this one by itself (`renewed.rs`), and all others the loop.
+#if GLOSS_STRAIGHT
+    uint alike = 0u;
+    [loop]
+    for (uint four = 0u; four < 16u; four += 4u)
+    [unroll]
+    for (uint e = 0u; e < 4u; e++)
+    {
+        uint   k = four + e;
+        int2   q = at + HOLD_OFFS[k & 7u] * select(k < 8u, 1, 3);
+        int3   p = int3(q, 0);
+        float  d = zTex.Load(p).x;
+        float  nz = zParams.x / ((zParams.y + 1.0f) - d);
+        float3 c = finite_or(tex.Load(p).xyz * scale, 0.0f);
+        uint3  n8 = uint3(255.0f * normTex.Load(p).xyz);
+        uint   n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
+        float3 facing = decode_oct(mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f));
+        bool   ok = all(q >= 0) & all(q <= last) & (d != 0.0f) & (abs(nz - z) < 0.05f * z) &
+                    (steady_class(asuint(matTex.Load(p).y)) == cls) & (dot(facing, N) >= GLOSS_FACING) & ((c.x + c.y + c.z) > 0.0f);
+        float3 t = tonemap_fwd(c, tonemapScale);
+        float  l = dot(t, LUMA_WEIGHTS);
+        sum += select(ok, t, 0.0f);
+        lum += select(ok, l, 0.0f);
+        sq += select(ok, l * l, 0.0f);
+        n += select(ok, 1.0f, 0.0f);
+        alike |= select(ok, 1u << k, 0u);
+    }
+    [branch]
+    if (kept & ((alike & 255u) != 0u))
+    {
+        [unroll]
+        for (uint j = 0u; j < 8u; j++)
+        {
+            int3  o = int3(at + HOLD_OFFS[j] + shift, 0);
+            // (Below 0: the light there was the probes', not a ray's.)
+            float oz = histZTex.Load(o).x;
+            bool  was = (((alike >> j) & 1u) != 0u) & all(o.xy >= 0) & all(o.xy <= last) & (oz < 0.0f) & (abs(-oz - z) < 0.05f * z);
+            float3 h = finite_or(tonemap_fwd(histTex.Load(o).xyz * histScale, tonemapScale), 0.0f);
+            beside += select(was, h, 0.0f);
+            besideBy += select(was, 1.0f, 0.0f);
+        }
+    }
+    [loop]
+    for (uint i = 16u; i < count; i++)
+    {
+        const bool near = false;
+#else
     [loop]
     for (uint i = 0u; i < count; i++)
     {
         bool near = i < 16u;
+#endif
         int2 q = at + select(near, HOLD_OFFS[i & 7u] * select(i < 8u, 1, 3), WIDE_OFFS[select(near, 0u, (i - 16u) % 12u)] * select(i < 28u, 1, 2));
         [branch]
         if (all(q >= 0) & all(q <= last))

@@ -1528,6 +1528,7 @@
 {"name": "LARP_STEADY_AREAS", "in": "native", "about": "LARP_STEADY_AREAS (on)"},
 {"name": "LARP_STEADY_LEAVES", "in": "native+classic", "about": "With Steady Indirect Light on, LARP_STEADY_LEAVES=1 (off by default) runs the build in which leaves and whatever else sways keep a few frames too.", "value": "1"},
 {"name": "LARP_STEADY_SHADOW_EDGES", "in": "native+classic", "about": "LARP_SHADER_REPLACE_SKIP=<hash>,<hash> asks for some, and LARP_STEADY_SHADOW_EDGES=0 for the four that draw the edge of the sun's shadow.", "value": "0"},
+{"name": "LARP_STEADY_STRAIGHT", "in": "native", "about": "Whether LIGHT_STRAIGHT stands for LIGHT_STEADY: on an RTX 50, or as LARP_STEADY_STRAIGHT says (to compare on another card)."},
 {"name": "LARP_STORE_PROVENANCE", "in": "classic", "about": "Whether the store-provenance scope may narrow what a command of p is taken to write: LARP_STORE_PROVENANCE on and no W11 twin (whose code is not the one classified)."},
 {"name": "LARP_STREAMED_FINAL_CHECK", "in": "classic", "about": "Diagnostics builds count it in the frame lines (report); LARP_STREAMED_FINAL_CHECK=1 checks the title's statement (crate::finals).", "value": "1"},
 {"name": "LARP_STREAMED_GEOM_EH", "in": "native"},

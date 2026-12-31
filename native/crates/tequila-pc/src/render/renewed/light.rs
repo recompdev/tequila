@@ -615,6 +615,28 @@ fn one_patch_that_is_brighter_is_chance_and_all_of_it_is_not() {
     assert!(all.iter().all(|v| *v > 3.5), "{all:?}");
 }
 
+/// The build that is faster on some cards ([`super::LIGHT_STRAIGHT`]) makes the same picture: at rest and under a moving view, with a history that grows
+/// and one that is whole, on the rough ceiling and on a smoother wall.
+#[test]
+fn the_straight_build_makes_the_same_light() {
+    let Some(gpu) = card() else { return };
+    let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs() / a.abs().max(0.01)).fold(0.0, f32::max);
+    for step in [0.0, 1.0] {
+        for frames in [2, 5, 60] {
+            let [old, new] = [ours(), super::LIGHT_STRAIGHT].map(|code| ceiling(&gpu, code, step, frames, dots));
+            let most = [0, 1].map(|l| apart(&old[l], &new[l]));
+            println!("ceiling, {step} pixels a frame, {frames} frames: {most:?}");
+            assert!(new[1].iter().any(|v| *v > 0.1) && most.iter().all(|m| *m < 1.0e-3), "{step} {frames}: {most:?}");
+        }
+        let mut walls = [ours(), super::LIGHT_STRAIGHT].map(|code| Wall::new(&gpu, code, 4, step));
+        for n in 0..40 {
+            let [old, new] = walls.each_mut().map(|wall| wall.draw(&grain(SIZE, n, 1.0)));
+            let most = [0, 1, 2].map(|l| apart(&old[l], &new[l]));
+            assert!(most.iter().all(|m| *m < 1.0e-3), "wall, {step} pixels a frame, frame {n}: {most:?}");
+        }
+    }
+}
+
 /// How it does with a ceiling (with `TEQUILA_LIGHT_PROGRAMS`: a list of files too), and with `TEQUILA_LIGHT_COST` what it costs on this card.
 #[test]
 #[ignore = "a measurement"]
