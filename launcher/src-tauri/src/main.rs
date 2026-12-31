@@ -303,9 +303,9 @@ fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: 
 }
 
 #[tauri::command(async)]
-fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf, launch_too: bool) -> Reply<Option<Values>> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir, launch_too)))
 }
 
 #[tauri::command(async)]

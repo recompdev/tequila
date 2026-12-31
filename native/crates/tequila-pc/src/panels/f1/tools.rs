@@ -325,9 +325,16 @@ pub(super) fn list_act(s: &mut State, act: u32) {
 /// RESET ALL TO PLAY DEFAULTS: every setting of this menu back to its default (the title's
 /// settings, the console and the start options); the game's saves, the menu's own look and the
 /// folders stay. The auto-detect mark goes too, so the next start offers its picks again (as
-/// Darner's reset, which deletes its settings file). Both files are kept as they were first ([`keep_before_reset`]).
+/// Darner's reset, which deletes its settings file). Both files are kept as they were first ([`Kept`]).
 pub(super) fn reset_all(s: &mut State) {
-    let kept = keep_before_reset(&s.path);
+    // Without the copies there is no way back, so nothing is reset then.
+    let kept = match Kept::before_reset(&s.path) {
+        Ok(kept) => kept,
+        Err(e) => {
+            tracing::warn!("settings       menu: nothing is reset, as the settings before it cannot be kept ({e})");
+            return say(s, t("look.auto.failed"));
+        }
+    };
     for o in 0..s.opts.len() {
         if s.opts[o].env.is_none() {
             let def = s.opts[o].def;
@@ -352,32 +359,87 @@ pub(super) fn reset_all(s: &mut State) {
     menu::set_value(s, rig::AUTO_KEY, None);
     menu::set_value(s, rig::OFFERED_KEY, None);
     tracing::info!("settings       menu: every setting reset to its default");
-    match kept {
-        Ok(()) => say(s, &format!("{} {}", t("look.reset_all.done"), t("look.reset_all.kept"))),
-        Err(e) => {
-            tracing::warn!("settings       menu: the settings before the reset are not kept ({e})");
-            say(s, t("look.reset_all.done"));
-        }
+    if kept.settle() {
+        say(s, format!("{} {}", t("look.reset_all.done"), t("look.reset_all.kept")));
+    } else {
+        say(s, t("look.reset_all.done"));
     }
 }
 
-/// `settings.ini` as it is becomes `settings-old.ini`, which the launcher keeps before a preset as well and can put back; and this menu's own file
-/// becomes `menu_style-old.ini`. A file that is not there yet has nothing to keep.
-fn keep_before_reset(settings: &Path) -> std::io::Result<()> {
-    let menu = super::menu_path(settings);
-    for (from, to) in [(settings, "settings-old.ini"), (menu.as_path(), "menu_style-old.ini")] {
-        match std::fs::read(from) {
-            Ok(bytes) => {
-                let to = from.with_file_name(to);
-                let new = to.with_extension("ini.new");
-                std::fs::write(&new, bytes)?;
-                std::fs::rename(&new, &to)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+/// What is in `settings.ini` and in this menu's own file, or in the copies of them; `None`: there is no such file.
+type Both = [Option<Vec<u8>>; 2];
+
+/// `settings.ini` as it was before a reset is `settings-old.ini`, which the launcher keeps before a preset as well and can put back; this menu's
+/// own file is `menu_style-old.ini`. The two are of one moment: there are both of a reset, or both of the one before it.
+struct Kept {
+    files: [PathBuf; 2],
+    was: Both,
+    copies: [PathBuf; 2],
+    /// The copies that were there already.
+    older: Both,
+}
+
+impl Kept {
+    /// Keeps both files as they are. After an error the copies are what they were.
+    fn before_reset(settings: &Path) -> std::io::Result<Kept> {
+        let files = [settings.to_path_buf(), super::menu_path(settings)];
+        let copies = [settings.with_file_name("settings-old.ini"), settings.with_file_name("menu_style-old.ini")];
+        let kept = Kept { was: read_both(&files)?, older: read_both(&copies)?, files, copies };
+        kept.write(&kept.was, &kept.older)?;
+        Ok(kept)
     }
-    Ok(())
+
+    /// After the reset: one that changed nothing (it was pressed twice, say) leaves the copies of the one before it, or the player's own settings
+    /// would be gone. Whether there is a `settings-old.ini` to put back.
+    fn settle(self) -> bool {
+        // (The menu makes its file when it is not there: an empty one is none.)
+        let same = |now: Both| now.iter().zip(&self.was).all(|(now, was)| now.as_deref().unwrap_or_default() == was.as_deref().unwrap_or_default());
+        if read_both(&self.files).is_ok_and(same)
+            && let Err(e) = self.write(&self.older, &self.was)
+        {
+            tracing::warn!("settings       menu: the settings before the last reset are not kept ({e})");
+        }
+        self.copies[0].is_file()
+    }
+
+    /// Makes the copies what `is` says: both are written in full beside their places before either takes it, and where the second cannot, the first
+    /// is again what it was (`now`).
+    fn write(&self, is: &Both, now: &Both) -> std::io::Result<()> {
+        let new = self.copies.each_ref().map(|copy| copy.with_extension("ini.new"));
+        let place = |at: usize| match &is[at] {
+            Some(_) => std::fs::rename(&new[at], &self.copies[at]),
+            None => gone(std::fs::remove_file(&self.copies[at])),
+        };
+        let written = new.iter().zip(is).try_for_each(|(new, is)| is.as_ref().map_or(Ok(()), |is| std::fs::write(new, is)));
+        let mut first = false;
+        let done = written.and_then(|()| place(0)).and_then(|()| {
+            first = true;
+            place(1)
+        });
+        if done.is_err() {
+            new.iter().for_each(|new| drop(std::fs::remove_file(new)));
+            if first {
+                let _ = match &now[0] {
+                    Some(now) => std::fs::write(&new[0], now).and_then(|()| std::fs::rename(&new[0], &self.copies[0])),
+                    None => std::fs::remove_file(&self.copies[0]),
+                };
+            }
+        }
+        done
+    }
+}
+
+fn read_both(files: &[PathBuf; 2]) -> std::io::Result<Both> {
+    let read = |path: &PathBuf| match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        read => read.map(Some),
+    };
+    Ok([read(&files[0])?, read(&files[1])?])
+}
+
+/// A file that was not there is gone too.
+fn gone(removed: std::io::Result<()>) -> std::io::Result<()> {
+    removed.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 /// What RESET ALL makes option `key` (its choices' texts `choices`): `None` keeps the
@@ -839,23 +901,110 @@ fn write_menu_values(settings: &Path, values: &std::collections::BTreeMap<String
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_reset_keeps_both_files_as_they_were() {
-        let dir = std::env::temp_dir().join(format!("tequila-before-reset-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.ini");
-        let read = |name: &str| std::fs::read(dir.join(name)).ok();
-        // Nothing there: nothing to keep, and no error.
-        keep_before_reset(&settings).unwrap();
-        assert_eq!((read("settings-old.ini"), read("menu_style-old.ini")), (None, None));
-        for text in [&b"\xef\xbb\xbf[picture]\r\nhdr = on ; mine\r\n"[..], b"[picture]\nhdr = off\n"] {
-            std::fs::write(&settings, text).unwrap();
-            std::fs::write(crate::panels::f1::menu_path(&settings), b"lighting = 3\n").unwrap();
-            keep_before_reset(&settings).unwrap();
-            assert_eq!(read("settings-old.ini").as_deref(), Some(text));
-            assert_eq!(read("menu_style-old.ini").as_deref(), Some(&b"lighting = 3\n"[..]));
-            assert_eq!(read("settings.ini").as_deref(), Some(text));
+    /// A folder of its own with both files and what tells their contents and those of their copies, in the order of [`Both`].
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("tequila-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        fn settings(&self) -> PathBuf {
+            self.0.join("settings.ini")
+        }
+        fn set(&self, settings: &str, menu: &str) {
+            std::fs::write(self.settings(), settings).unwrap();
+            std::fs::write(crate::panels::f1::menu_path(&self.settings()), menu).unwrap();
+        }
+        fn copies(&self) -> [Option<String>; 2] {
+            ["settings-old.ini", "menu_style-old.ini"].map(|name| std::fs::read_to_string(self.0.join(name)).ok())
+        }
+        fn files(&self) -> usize {
+            std::fs::read_dir(&self.0).unwrap().flatten().filter(|f| f.path().is_file()).count()
+        }
+        /// A reset that makes both files these.
+        fn reset(&self, settings: &str, menu: &str) -> std::io::Result<bool> {
+            let kept = Kept::before_reset(&self.settings())?;
+            self.set(settings, menu);
+            Ok(kept.settle())
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn both(settings: &str, menu: &str) -> [Option<String>; 2] {
+        [settings, menu].map(|text| Some(text.to_owned()))
+    }
+
+    #[test]
+    fn a_reset_keeps_both_files_as_they_were_and_a_second_one_leaves_the_copies() {
+        let dir = Folder::new("reset-twice");
+        // Nothing there: nothing to keep, and no error.
+        assert!(!dir.reset("", "").unwrap());
+        assert_eq!(dir.copies(), [None, None]);
+        let mine = ("\u{feff}[picture]\r\nhdr = on ; mine\r\n", "lighting = 3\n");
+        dir.set(mine.0, mine.1);
+        for _ in 0..3 {
+            assert!(dir.reset("[picture]\r\n", "").unwrap());
+            assert_eq!(dir.copies(), both(mine.0, mine.1));
+        }
+        // One of something chosen since keeps that.
+        dir.set("[picture]\r\nhdr = off\r\n", "");
+        assert!(dir.reset("[picture]\r\n", "").unwrap());
+        assert_eq!(dir.copies(), both("[picture]\r\nhdr = off\r\n", ""));
+        // A menu's file that is not there has no copy of an earlier one beside it.
+        dir.set("a = 1\n", "b = 1\n");
+        dir.reset("", "").unwrap();
+        dir.set("a = 2\n", "");
+        std::fs::remove_file(crate::panels::f1::menu_path(&dir.settings())).unwrap();
+        dir.reset("", "").unwrap();
+        assert_eq!(dir.copies(), [Some("a = 2\n".into()), None]);
+    }
+
+    #[test]
+    fn copies_that_cannot_be_kept_are_both_of_the_reset_before() {
+        let dir = Folder::new("reset-pair");
+        dir.set("a = 1\n", "b = 1\n");
+        dir.reset("", "").unwrap();
+        dir.set("a = 2\n", "b = 2\n");
+        let as_before = || {
+            assert_eq!(dir.copies(), both("a = 1\n", "b = 1\n"));
+            assert_eq!(dir.files(), 4, "nothing else is left beside them");
+        };
+        for name in ["settings-old", "menu_style-old"] {
+            // It cannot be written.
+            let taken = dir.0.join(format!("{name}.ini.new"));
+            std::fs::create_dir(&taken).unwrap();
+            assert!(Kept::before_reset(&dir.settings()).is_err());
+            std::fs::remove_dir(&taken).unwrap();
+            as_before();
+            // It is written, and cannot take its place: another program has the older one.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.0.join(format!("{name}.ini"))).unwrap();
+                assert!(Kept::before_reset(&dir.settings()).is_err());
+                as_before();
+                drop(held);
+            }
+        }
+        // Nor are they mixed when a reset that changed nothing cannot put them back.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let kept = Kept::before_reset(&dir.settings()).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.0.join("menu_style-old.ini")).unwrap();
+            assert!(kept.settle());
+            drop(held);
+            assert_eq!(dir.copies(), both("a = 2\n", "b = 2\n"));
+        }
+        assert!(dir.reset("", "").unwrap());
+        assert_eq!(dir.copies(), both("a = 2\n", "b = 2\n"));
     }
 }
