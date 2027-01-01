@@ -39,6 +39,8 @@ pub const ACTION_KEYS: &[&str] = &[
     "Handbrake",
     "AircraftYawLeft",
     "AircraftYawRight",
+    "AircraftThrottle",
+    "AircraftBrake",
     "Focus",
     "RightStickMouse",
     "LookUp",
@@ -88,12 +90,11 @@ const BACKFILL_ACTIONS: &[&str] = &[
 
 /// Settings from the game's menus or an imported profile with no launcher control.
 const GAMES_OWN: &[&str] = &[
+    "CloseGame",
     "Walk",
     "WalkScale",
     "Horn",
     "AutoPadLayout",
-    "AircraftThrottle",
-    "AircraftBrake",
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
@@ -171,6 +172,8 @@ impl Default for Bindings {
             ("Handbrake", &["Space"][..]),
             ("AircraftYawLeft", &["Q"][..]),
             ("AircraftYawRight", &["E"][..]),
+            ("AircraftThrottle", &[][..]),
+            ("AircraftBrake", &[][..]),
             ("Focus", &["CapsLock", "Mouse4"][..]),
             ("RightStickMouse", &["Alt"][..]),
             ("LookUp", &["I"][..]),
@@ -549,6 +552,10 @@ pub fn format_ini(b: &Bindings) -> String {
     ] {
         write_action(&mut out, action, true);
     }
+    // (No key is usual for these, so without one they have no line.)
+    for action in ["AircraftThrottle", "AircraftBrake"] {
+        write_action(&mut out, action, false);
+    }
 
     for action in ["MoveUp", "MoveDown", "MoveLeft", "MoveRight"] {
         write_action(&mut out, action, false);
@@ -706,6 +713,21 @@ mod tests {
         let parsed = parse_file(text, false).unwrap();
         let saved = format_ini(&validate_and_normalize(parsed).unwrap());
         assert!(saved.contains("AircraftThrottle = LShift\n") && saved.contains("AircraftBrake = LCtrl\n"));
+    }
+
+    #[test]
+    fn aircraft_throttle_keys_can_be_set_and_cleared() {
+        let mut b = parse_file("MoveUp = W\n", false).unwrap();
+        assert!(b.keys["AircraftThrottle"].is_empty() && !format_ini(&b).contains("AircraftThrottle"));
+        b.keys.insert("AircraftThrottle".into(), vec!["Shift".into()]);
+        b.keys.insert("AircraftBrake".into(), vec!["Ctrl".into()]);
+        let b = validate_and_normalize(b).unwrap();
+        let saved = format_ini(&b);
+        assert!(saved.contains("AircraftThrottle = Shift\nAircraftBrake = Ctrl\n"));
+        let mut again = parse_file(&saved, false).unwrap();
+        assert_eq!(again.keys["AircraftThrottle"], ["Shift"]);
+        again.keys.insert("AircraftThrottle".into(), Vec::new());
+        assert!(!format_ini(&validate_and_normalize(again).unwrap()).contains("AircraftThrottle"));
     }
 
     #[test]
