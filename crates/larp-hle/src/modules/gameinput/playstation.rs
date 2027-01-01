@@ -1398,6 +1398,9 @@ mod host {
     /// The longest a rumble report may take to go out before it is given up.
     const WRITE_MS: u32 = 100;
 
+    /// One that did not go out is sent again after this, and each time after twice as long, up to a second: it may be the one that stops the motors.
+    const AGAIN: Duration = Duration::from_millis(100);
+
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
@@ -1701,6 +1704,69 @@ mod host {
         };
         apply_split_click(&mut with_create, true);
         assert_eq!(with_create.buttons, super::VIEW | super::MENU);
+    }
+
+    /// A pipe that nobody reads from for a while stands for a pad whose link is down: what it was to be told comes once it is back.
+    #[cfg(test)]
+    #[test]
+    fn a_report_that_did_not_go_out_is_sent_again() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *const std::ffi::c_void,
+            ) -> HANDLE;
+            fn PeekNamedPipe(pipe: HANDLE, into: *mut u8, size: u32, read: *mut u32, there: *mut u32, left: *mut u32) -> i32;
+        }
+        const DUPLEX: u32 = 3;
+        let _guard = super::tests::STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = format!(r"\\.\pipe\larp-pad-again-{}", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated names, no security attributes.
+        let (pad, far) = unsafe {
+            let pad = CreateNamedPipeW(name.as_ptr(), DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, std::ptr::null());
+            let far = CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            (pad, far)
+        };
+        assert!(pad != INVALID_HANDLE_VALUE && far != INVALID_HANDLE_VALUE);
+        let id = 9102;
+        insert_transport_test_pad(id, true, false);
+        let raw = pad as usize;
+        let reader = std::thread::spawn(move || {
+            let link = Link { pad: Sony::DualSense, dongle: false, bluetooth: false };
+            read(raw as HANDLE, id, link, Reports { input: vec![0; 64], feature: vec![0; 64], output: 48 });
+        });
+        let began = Instant::now();
+        let mut got = None;
+        while got.is_none() && began.elapsed() < Duration::from_secs(5) {
+            let (mut count, mut there) = (0, 0);
+            // SAFETY: the buffers are as long as we say.
+            unsafe {
+                assert_ne!(WriteFile(far, [0u8; 8].as_ptr(), 8, &mut count, std::ptr::null_mut()), 0);
+                // Long enough for the first reports to have been given up.
+                if began.elapsed() > Duration::from_millis(600)
+                    && PeekNamedPipe(far, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut there, std::ptr::null_mut()) != 0
+                    && there > 0
+                {
+                    let mut report = [0u8; 48];
+                    assert_ne!(ReadFile(far, report.as_mut_ptr(), 48, &mut count, std::ptr::null_mut()), 0);
+                    got = Some(report);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: ours; the reader ends with it, and closes its own.
+        unsafe { CloseHandle(far) };
+        reader.join().unwrap();
+        let report = got.expect("nothing was sent again");
+        assert_eq!(report[0], 0x02);
+        assert_eq!(report[1] & 0x0C, 0x0C, "both triggers are told again");
     }
 
     /// A pipe nobody reads from yet stands for a pad whose link is busy.
@@ -2270,6 +2336,9 @@ mod host {
         let mut headphones = false;
         let is_dualsense = kind == Sony::DualSense;
         let mut write_failed = false;
+        // A report that did not go out: all of it is said again, after a pause.
+        let (mut again, mut not_before, mut pause) = (false, Instant::now(), AGAIN);
+        let (mut on_its_way, mut told_lightbar) = (false, None);
         let mut output = Output::new(handle, wrote);
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -2318,13 +2387,19 @@ mod host {
             let need_mode = sent_haptics_mode != Some(haptics_mode);
             let sending = output.check();
             let mut failed = sending == Sending::Failed;
+            if on_its_way && sending == Sending::Free {
+                (on_its_way, pause) = (false, AGAIN);
+            }
             // While one is on its way the newest is kept for the report after
             // it: this runs again at the pad's next input report.
-            if (wanted != sent
+            if !failed
+                && (wanted != sent
                 || wanted_triggers != sent_triggers
                 || need_lightbar
                 || need_path
-                || need_mode)
+                || need_mode
+                || again)
+                && Instant::now() >= not_before
                 && sending != Sending::Busy
                 && reports.output > 0
                 && !wrote.is_null()
@@ -2334,6 +2409,8 @@ mod host {
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
                 light_again = false;
+                again = false;
+                told_lightbar = outgoing_lightbar;
                 sent_haptics_mode = Some(haptics_mode);
                 let mut report = output_report(
                     kind,
@@ -2356,7 +2433,15 @@ mod host {
                         }
                     );
                 }
-                failed |= !output.start(report);
+                on_its_way = output.start(report);
+                failed = !on_its_way;
+            }
+            if failed {
+                (again, on_its_way, not_before) = (true, false, Instant::now() + pause);
+                pause = (pause * 2).min(Duration::from_secs(1));
+                sent_triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
+                sent_path = None;
+                (sent_lightbar, light_again) = (told_lightbar, true);
             }
             if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
                 write_failed = true;
@@ -3281,7 +3366,7 @@ mod tests {
         assert_eq!(parse_lightbar_color("invalid"), None);
     }
 
-    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn live_lightbar_override_updates_and_returns_to_dynamic() {
