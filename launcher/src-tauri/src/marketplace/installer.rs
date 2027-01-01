@@ -460,6 +460,7 @@ pub fn install(
     drop(trash);
     // (An older version may have had folders that the new one leaves empty.)
     remove_empty(root, &entry.folders);
+    library::sync_native_exclusive(root)?;
     Ok(report)
 }
 
@@ -556,6 +557,7 @@ pub fn uninstall(places: &Places, key: &ModKey) -> Result<()> {
     }
     remove_empty(&places.root, &entry.folders);
     remove_room(&entry);
+    library::sync_native_exclusive(&places.root)?;
     Ok(())
 }
 
@@ -573,6 +575,7 @@ pub fn set_enabled(places: &Places, key: &ModKey, enabled: bool) -> Result<()> {
     if enabled {
         remove_room(entry);
     }
+    library::sync_native_exclusive(&places.root)?;
     Ok(())
 }
 
@@ -1210,6 +1213,57 @@ mod tests {
             uninstall(&bench.places, &key(1))?;
             library::prepare(&mut std::process::Command::new("unused"), &root)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_install_toggle_and_uninstall_sync_native_without_duplicating_manual_entries() -> Result<()> {
+        let _turn = crate::mods::tests::turn();
+        let bench = Bench::new();
+        let (dir, root) = with_library(&bench);
+        library::assets::init_test_native_runtime(&root)?;
+
+        let asi = sample::dll(&[]);
+        bench.put(
+            42,
+            "1.0",
+            &[
+                ("plugins/ExtShop.asi", &asi),
+                ("scripts/ext.luau", b"script"),
+                ("packages/better_preview/mod.json", b"{}"),
+                ("mods/stream/addon/court.zcd", b"zcd"),
+            ],
+            false,
+        )?;
+
+        for rel in [
+            "native/plugins/ExtShop.asi",
+            "native/scripts/ext.luau",
+            "native/packages/better_preview/mod.json",
+            "native/mods/stream/addon/court.zcd",
+        ] {
+            assert!(bench.has(rel), "missing mirrored {rel}");
+        }
+        // Native mirrors must NOT show up as duplicate manual ModLibrary entries in Overview.
+        assert_eq!(view(&dir)["packages"], serde_json::json!([]));
+        assert_eq!(view(&dir)["marketplace"].as_array().map(Vec::len), Some(1));
+
+        // Disabling in Marketplace prunes Native mirrors too.
+        set_enabled(&bench.places, &key(42), false)?;
+        assert!(!bench.has("native/plugins/ExtShop.asi"));
+        assert!(!bench.has("native/scripts/ext.luau"));
+        assert!(!bench.has("native/packages/better_preview/mod.json"));
+        assert!(!bench.has("native/mods/stream/addon/court.zcd"));
+
+        // Re-enabling restores Native mirrors.
+        set_enabled(&bench.places, &key(42), true)?;
+        assert!(bench.has("native/plugins/ExtShop.asi"));
+        assert!(bench.has("native/packages/better_preview/mod.json"));
+
+        // Uninstalling removes both root and Native mirrors cleanly.
+        uninstall(&bench.places, &key(42))?;
+        assert!(!bench.has("native/plugins/ExtShop.asi"));
+        assert!(!bench.has("native/mods/stream/addon/court.zcd"));
         Ok(())
     }
 }

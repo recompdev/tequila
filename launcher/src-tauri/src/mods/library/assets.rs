@@ -150,6 +150,350 @@ pub(super) fn mirror(root: &Path, lib: &mut Library, notes: &mut Vec<String>) ->
     Ok(changed)
 }
 
+const MIRROR_STATE: &str = "native/.tequila-mirror.json";
+const NATIVE_ROOT_FOLDERS: &[&str] = &["plugins", "scripts", "packages", "MissionReplay"];
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct MirrorState {
+    files: Map<String, MirrorEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MirrorEntry {
+    source: String,
+    #[serde(default)]
+    len: u64,
+    #[serde(default)]
+    sha256: String,
+}
+
+pub(super) fn tracked_mirrors(root: &Path) -> Set<String> {
+    let Ok(path) = check(root, MIRROR_STATE) else {
+        return Set::new();
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return Set::new();
+    };
+    let Ok(state) = serde_json::from_slice::<MirrorState>(&bytes) else {
+        return Set::new();
+    };
+    state.files.keys().map(|rel| filekey(rel)).collect()
+}
+
+pub(super) fn has_native_runtime(root: &Path) -> bool {
+    root.join("native/vise_core.dll").is_file() || root.join("native/ViceHook.dll").is_file()
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_native_runtime(root: &Path) -> Result<()> {
+    let dir = root.join("native");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("vise_core.dll"), b"native")?;
+    Ok(())
+}
+
+fn is_ignored_mirror_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("disabled")
+        || name.eq_ignore_ascii_case("removed")
+        || name.eq_ignore_ascii_case("compat-auto-off")
+        || name.eq_ignore_ascii_case("all-off.txt")
+        || name.eq_ignore_ascii_case("order.txt")
+        || name.eq_ignore_ascii_case("disabled.txt")
+}
+
+fn is_runtime_log_or_temp(name: &str) -> bool {
+    install::has_extension(name, &["log", "tmp"])
+}
+
+fn walk_mirror_dir(
+    root: &Path,
+    rel_dir: &str,
+    managed_root: &Set<String>,
+    native_owned: &Set<String>,
+    profiles_only_json: bool,
+    out: &mut Map<String, (String, String)>,
+) -> Result<()> {
+    let dir_path = match check(root, rel_dir) {
+        Ok(p) if p.is_dir() => p,
+        _ => return Ok(()),
+    };
+    let mut entries: Vec<_> = fs::read_dir(&dir_path)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if is_ignored_mirror_name(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if let Ok(meta) = entry.path().symlink_metadata()
+                && meta.file_attributes() & 0x400 != 0
+            {
+                continue;
+            }
+        }
+        if ft.is_symlink() {
+            continue;
+        }
+        let rel = format!("{rel_dir}/{name}");
+        if ft.is_dir() {
+            if profiles_only_json {
+                continue;
+            }
+            walk_mirror_dir(root, &rel, managed_root, native_owned, false, out)?;
+        } else if ft.is_file() {
+            if is_runtime_log_or_temp(&name)
+                || (profiles_only_json && !install::has_extension(&name, &["json"]))
+            {
+                continue;
+            }
+            let target = format!("native/{rel}");
+            let rkey = filekey(&rel);
+            let tkey = filekey(&target);
+            if managed_root.contains(&rkey) || native_owned.contains(&tkey) {
+                continue;
+            }
+            if check(root, &rel).is_err()
+                || check(root, &target).is_err()
+                || policy(&target).is_err()
+            {
+                continue;
+            }
+            out.entry(tkey).or_insert((rel, target));
+        }
+    }
+    Ok(())
+}
+
+fn collect_active_sources(
+    root: &Path,
+    lib: Option<&Library>,
+    clear_only: bool,
+) -> Result<(Map<String, (String, String)>, Set<String>)> {
+    let mut managed_root = Set::new();
+    let mut native_owned = Set::new();
+    if let Some(lib) = lib {
+        for p in lib.packages.values() {
+            for rel in p.files.keys().chain(p.shared.keys()) {
+                let k = filekey(rel);
+                if rel.starts_with("native/") {
+                    native_owned.insert(k);
+                } else if !p.manual {
+                    managed_root.insert(k);
+                }
+            }
+        }
+    }
+    if clear_only {
+        return Ok((Map::new(), native_owned));
+    }
+    let mut desired = Map::new();
+    for top in NATIVE_ROOT_FOLDERS {
+        walk_mirror_dir(root, top, &managed_root, &native_owned, false, &mut desired)?;
+    }
+    walk_mirror_dir(root, "profiles", &managed_root, &native_owned, true, &mut desired)?;
+
+    // Mirror active subdirectories of `mods/` (`stream/`, `rpf/`, `fonts/`, `textures/`,
+    // `CarbonVI/`, `LeonidaMap/`, `MissionReplay/`, `WardrobeStudio/`, etc.) so `vise-vfs`
+    // and data-loading mods see the exact same `mods/` tree from `native/mods/`. Top-level
+    // `.asi`/`.dll` mods directly in `mods/` are already scanned from `<root>/mods/` by `tequila-pc`.
+    if let Ok(mods_dir) = check(root, "mods")
+        && mods_dir.is_dir()
+    {
+        let mut subdirs: Vec<_> = fs::read_dir(&mods_dir)?.flatten().collect();
+        subdirs.sort_by_key(|e| e.file_name());
+        for entry in subdirs {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_ignored_mirror_name(&name) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            walk_mirror_dir(
+                root,
+                &format!("mods/{name}"),
+                &managed_root,
+                &native_owned,
+                false,
+                &mut desired,
+            )?;
+        }
+    }
+    Ok((desired, native_owned))
+}
+
+fn prune_empty_mirror_parents(root: &Path, mut dir: Option<&Path>) {
+    let native_root = root.join("native");
+    while let Some(folder) = dir {
+        if folder == native_root || !folder.starts_with(&native_root) {
+            break;
+        }
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+        dir = folder.parent();
+    }
+}
+
+fn link_or_copy(src: &Path, dst: &Path, src_rel: &str, len: u64) -> Result<MirrorEntry> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = dst.symlink_metadata() {
+        ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "Refusing to replace non-regular mirror target {}",
+            dst.display()
+        );
+        fs::remove_file(dst)?;
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(MirrorEntry {
+            source: src_rel.to_owned(),
+            len,
+            sha256: String::new(),
+        });
+    }
+    let sha = digest(src)?;
+    let parent = dst.parent().context("No mirror parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut fs::File::open(src)?, tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dst)?;
+    Ok(MirrorEntry {
+        source: src_rel.to_owned(),
+        len,
+        sha256: sha,
+    })
+}
+
+/// Keeps `<root>/native` synchronized with active Marketplace mods, manual scripts/plugins/
+/// packages, and `mods/` asset folders using hard links where possible (falling back to copies),
+/// and prunes files that were disabled, removed, or superseded. Leaves Native's own files and
+/// `ModLibrary`-owned `native/` files untouched.
+pub(super) fn sync_native(root: &Path, lib: Option<&Library>, clear_only: bool) -> Result<()> {
+    if !has_native_runtime(root) {
+        return Ok(());
+    }
+    install::check_writable(&root.join("mods"))?;
+
+    let (desired, native_owned) = collect_active_sources(root, lib, clear_only)?;
+    let state_path = check(root, MIRROR_STATE)?;
+    let mut state: MirrorState = if state_path.is_file() {
+        serde_json::from_slice(&fs::read(&state_path)?).unwrap_or_default()
+    } else {
+        MirrorState::default()
+    };
+    let mut changed = false;
+
+    // 1. Prune tracked mirrors that are no longer active (disabled, uninstalled, safe mode, or ModLibrary-owned).
+    let keys: Vec<String> = state.files.keys().cloned().collect();
+    for tracked_rel in keys {
+        let tkey = filekey(&tracked_rel);
+        if desired.contains_key(&tkey) && !native_owned.contains(&tkey) {
+            continue;
+        }
+        let Some(entry) = state.files.remove(&tracked_rel) else {
+            continue;
+        };
+        changed = true;
+        if let Ok(dst) = check(root, &tracked_rel)
+            && dst.is_file()
+        {
+            let same_link = check(root, &entry.source)
+                .ok()
+                .filter(|s| s.is_file())
+                .is_some_and(|s| same_file::is_same_file(&s, &dst).unwrap_or(false));
+            let same_copy = !entry.sha256.is_empty()
+                && digest(&dst).ok().as_deref() == Some(entry.sha256.as_str());
+            let source_gone_unmodified = entry.sha256.is_empty()
+                && dst.metadata().ok().is_some_and(|m| m.len() == entry.len)
+                && check(root, &entry.source).map_or(true, |s| !s.exists());
+            if same_link || same_copy || source_gone_unmodified {
+                let _ = fs::remove_file(&dst);
+                prune_empty_mirror_parents(root, dst.parent());
+            }
+        }
+    }
+
+    // 2. Link/copy missing or updated active sources without clobbering pre-existing untracked files.
+    let mut tracked_by_key: Map<String, String> = state
+        .files
+        .keys()
+        .map(|k| (filekey(k), k.clone()))
+        .collect();
+    for (tkey, (src_rel, target_rel)) in desired {
+        let src = check(root, &src_rel)?;
+        let dst = check(root, &target_rel)?;
+        if !src.is_file() || dst.is_dir() {
+            continue;
+        }
+        let tracked_key = tracked_by_key.get(&tkey).cloned();
+        if dst.symlink_metadata().is_ok() && tracked_key.is_none() {
+            // Pre-existing file in `native/` not owned by our mirror (e.g. Native VISE plugins or user file).
+            continue;
+        }
+        let src_len = src.metadata()?.len();
+        if let Some(prev_key) = tracked_key {
+            let prev = state.files.get(&prev_key).cloned();
+            if dst.is_file() && same_file::is_same_file(&src, &dst).unwrap_or(false) {
+                if prev.as_ref().is_some_and(|e| e.source != src_rel || e.len != src_len) {
+                    state.files.insert(
+                        prev_key,
+                        MirrorEntry {
+                            source: src_rel,
+                            len: src_len,
+                            sha256: String::new(),
+                        },
+                    );
+                    changed = true;
+                }
+                continue;
+            }
+            if dst.is_file()
+                && let Some(e) = &prev
+                && !e.sha256.is_empty()
+                && digest(&src).ok().as_deref() == Some(e.sha256.as_str())
+                && digest(&dst).ok().as_deref() == Some(e.sha256.as_str())
+            {
+                continue;
+            }
+            if prev_key != target_rel {
+                state.files.remove(&prev_key);
+                if let Ok(old_dst) = check(root, &prev_key)
+                    && old_dst.is_file()
+                {
+                    let _ = fs::remove_file(&old_dst);
+                }
+            }
+        }
+        let entry = link_or_copy(&src, &dst, &src_rel, src_len)?;
+        state.files.insert(target_rel.clone(), entry);
+        tracked_by_key.insert(tkey, target_rel);
+        changed = true;
+    }
+
+    if changed || (!state.files.is_empty() && !state_path.is_file()) {
+        if state.files.is_empty() {
+            if state_path.is_file() {
+                let _ = fs::remove_file(state_path);
+            }
+        } else {
+            save(root, MIRROR_STATE, &state)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +691,56 @@ mod tests {
         ] {
             assert!(!recognized(rel), "{rel}");
         }
+    }
+
+    #[test]
+    fn sync_native_mirrors_plugins_scripts_packages_and_mods_and_prunes_on_clear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        put(root, "native/vise_core.dll", b"native-vise")?;
+        // Pre-existing untracked Native runtime plugin must never be overwritten or removed.
+        put(root, "native/plugins/vise-menu.asi", b"native-menu")?;
+        put(root, "plugins/vise-menu.asi", b"classic-menu")?;
+        put(root, "plugins/ExtendedShops.asi", b"shop-asi")?;
+        put(root, "plugins/ExtendedShops/logo.png", b"png")?;
+        put(root, "scripts/tennis_anyone.luau", b"tennis")?;
+        put(root, "packages/better_preview/vise.mod.json", b"{}")?;
+        put(root, "mods/stream/addon/tennis_1.zcd", b"zcd")?;
+        put(root, "mods/fonts/Figtree.ttf", b"ttf")?;
+        put(root, "mods/rpf/data.rpf", b"rpf")?;
+        put(root, "mods/WardrobeStudio/logos/a.png", b"wlogo")?;
+        put(root, "mods/MissionReplay/stages.txt", b"stages")?;
+        put(root, "mods/CarbonVI.asi", b"root-asi")?;
+        put(root, "mods/disabled/secret.asi", b"off")?;
+
+        sync_native(root, None, false)?;
+
+        // Pre-existing Native file stays untouched.
+        assert_eq!(fs::read(root.join("native/plugins/vise-menu.asi"))?, b"native-menu");
+        // Mirrored plugins, scripts, packages, and mods subdirs appear in `native/`.
+        for (rel, expected) in [
+            ("native/plugins/ExtendedShops.asi", b"shop-asi".as_slice()),
+            ("native/plugins/ExtendedShops/logo.png", b"png".as_slice()),
+            ("native/scripts/tennis_anyone.luau", b"tennis".as_slice()),
+            ("native/packages/better_preview/vise.mod.json", b"{}".as_slice()),
+            ("native/mods/stream/addon/tennis_1.zcd", b"zcd".as_slice()),
+            ("native/mods/fonts/Figtree.ttf", b"ttf".as_slice()),
+            ("native/mods/rpf/data.rpf", b"rpf".as_slice()),
+            ("native/mods/WardrobeStudio/logos/a.png", b"wlogo".as_slice()),
+            ("native/mods/MissionReplay/stages.txt", b"stages".as_slice()),
+        ] {
+            assert_eq!(fs::read(root.join(rel))?, expected, "{rel}");
+        }
+        // Top-level `mods/*.asi` (already loaded from root mods/ by tequila-pc) and `disabled/` are excluded.
+        assert!(!root.join("native/mods/CarbonVI.asi").exists());
+        assert!(!root.join("native/mods/disabled/secret.asi").exists());
+
+        // Safe / Vanilla / all-off prunes mirrored files without touching Native's own runtime.
+        sync_native(root, None, true)?;
+        assert_eq!(fs::read(root.join("native/plugins/vise-menu.asi"))?, b"native-menu");
+        assert!(!root.join("native/plugins/ExtendedShops.asi").exists());
+        assert!(!root.join("native/packages/better_preview/vise.mod.json").exists());
+        assert!(!root.join("native/mods/rpf/data.rpf").exists());
+        Ok(())
     }
 }

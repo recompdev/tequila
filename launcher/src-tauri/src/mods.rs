@@ -252,7 +252,8 @@ pub fn list_mods(config: Config) -> Reply<ModList> {
 #[tauri::command]
 pub fn set_mod_enabled(config: Config, name: String, enabled: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
-        Ok(larp_modman::set_enabled(dir, &name, enabled)?)
+        larp_modman::set_enabled(dir, &name, enabled)?;
+        library::sync_native_after_mod_change(dir)
     }))
 }
 
@@ -265,7 +266,11 @@ pub fn install_mods(
     overwrite: bool,
 ) -> Reply<InstallReport> {
     reply((|| {
-        let (outcome, dir) = exclusive(&config, |dir| install::install(dir, &sources, overwrite))?;
+        let (outcome, dir) = exclusive(&config, |dir| {
+            let outcome = install::install(dir, &sources, overwrite)?;
+            library::sync_native_after_mod_change(dir)?;
+            Ok(outcome)
+        })?;
         Ok(InstallReport {
             list: snapshot(dir)?,
             installed: outcome.installed,
@@ -277,7 +282,10 @@ pub fn install_mods(
 
 #[tauri::command]
 pub fn remove_mod(config: Config, name: String) -> Reply<ModList> {
-    reply(change(&config, |dir| install::remove(dir, &name)))
+    reply(change(&config, |dir| {
+        install::remove(dir, &name)?;
+        library::sync_native_after_mod_change(dir)
+    }))
 }
 
 #[tauri::command]
@@ -290,7 +298,8 @@ pub fn move_mod(config: Config, name: String, position: usize) -> Reply<ModList>
 #[tauri::command]
 pub fn set_mods_off(config: Config, off: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
-        Ok(larp_modman::set_all_off(dir, off)?)
+        larp_modman::set_all_off(dir, off)?;
+        library::sync_native_after_mod_change(dir)
     }))
 }
 

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 use std::io::{Read, Write};
-mod assets;
+pub(crate) mod assets;
 mod extras;
 mod gc;
 mod history;
@@ -385,6 +385,7 @@ pub(crate) fn settle(root: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 fn discover(root: &Path, lib: &mut Library, claimed: &Map<String, String>) -> Result<()> {
+    let mirrored = assets::tracked_mirrors(root);
     let owned: Set<_> = lib
         .packages
         .values()
@@ -403,8 +404,12 @@ fn discover(root: &Path, lib: &mut Library, claimed: &Map<String, String>) -> Re
                     continue;
                 };
                 let rel = format!("{folder}/{name}");
+                let rkey = filekey(&rel);
                 if !entrypoint(&rel)
-                    || owned.contains(&filekey(&rel))
+                    || owned.contains(&rkey)
+                    || (base == "native/"
+                        && (mirrored.contains(&rkey)
+                            || claimed.contains_key(&filekey(rel.strip_prefix("native/").unwrap_or(&rel)))))
                     || !e.file_type()?.is_file()
                     || policy(&rel).is_err()
                 {
@@ -2868,21 +2873,63 @@ pub(crate) fn action(root: &Path, op: &str, id: &str, value: &str) -> Result<Vec
         .map_or(title, |p| p.title.clone());
     history::record(root, title, &old, &next, changed);
     gc::collect(root);
+    let all_off = next.safe || next.active == "Vanilla" || larp_modman::is_all_off(&root.join("mods")) || larp_modman::env_off();
+    assets::sync_native(root, Some(&next), all_off)?;
     Ok(notes)
 }
-pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()> {
-    if !root.join("ModLibrary").exists() {
+pub(crate) fn sync_native_after_mod_change(mods_dir: &Path) -> Result<()> {
+    let root = root_of(mods_dir)?;
+    let mod_lib = if root.join("ModLibrary").exists() {
+        Some(read(root)?)
+    } else {
+        None
+    };
+    let all_off = mod_lib
+        .as_ref()
+        .is_some_and(|l| l.safe || l.active == "Vanilla")
+        || larp_modman::is_all_off(mods_dir)
+        || larp_modman::env_off();
+    assets::sync_native(root, mod_lib.as_ref(), all_off)
+}
+
+pub(crate) fn sync_native_exclusive(root: &Path) -> Result<()> {
+    if !assets::has_native_runtime(root) {
         return Ok(());
     }
     let _held = super::hold_changes();
+    let mod_lib = if root.join("ModLibrary").exists() {
+        Some(read(root)?)
+    } else {
+        None
+    };
+    let all_off = mod_lib
+        .as_ref()
+        .is_some_and(|l| l.safe || l.active == "Vanilla")
+        || larp_modman::is_all_off(&root.join("mods"))
+        || larp_modman::env_off();
+    assets::sync_native(root, mod_lib.as_ref(), all_off)
+}
+
+pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()> {
+    let has_lib = root.join("ModLibrary").exists();
+    if !has_lib && !assets::has_native_runtime(root) {
+        return Ok(());
+    }
+    let _held = super::hold_changes();
+    let all_off_mods = larp_modman::is_all_off(&root.join("mods")) || larp_modman::env_off();
+    if !has_lib {
+        assets::sync_native(root, None, all_off_mods)?;
+        return Ok(());
+    }
     ensure!(
         !check(root, PENDING)?.exists(),
         "Open Mods and recover the unfinished installation before playing"
     );
     let mut l = read(root)?;
     release(&mut l, &claimed(&installer::claims(root)));
-    if l.safe || l.active == "Vanilla" || larp_modman::is_all_off(&root.join("mods")) {
+    if l.safe || l.active == "Vanilla" || all_off_mods {
         cmd.env("LARP_NO_MODS", "1");
+        assets::sync_native(root, Some(&l), true)?;
         return Ok(());
     }
     if !heal(root, true)?.is_empty() {
@@ -2898,6 +2945,7 @@ pub(crate) fn prepare(cmd: &mut std::process::Command, root: &Path) -> Result<()
         apply(root, &l, &mut next, &Set::new(), &mut notes)?;
         history::clear(root);
     }
+    assets::sync_native(root, Some(&next), false)?;
     Ok(())
 }
 pub(crate) fn session(root: &Path, success: bool) -> Result<()> {
