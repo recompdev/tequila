@@ -38,12 +38,20 @@ LIMITS = {
 
 
 def read_png(path):
-    with Image.open(path, formats=["PNG"]) as image:
-        image.verify()
-    with Image.open(path, formats=["PNG"]) as image:
-        if image.n_frames != 1 or image.mode.startswith("I"):
-            raise ValueError("expected a single 8-bit screenshot")
-        return image.convert("RGB")
+    with path.open("rb") as stream:
+        # Pillow reports 16-bit RGB PNGs as RGB and reduces them to 8 bits on load.
+        # The IHDR bit-depth byte follows the signature, chunk header, width and height.
+        header = stream.read(25)
+        if len(header) == 25 and header[12:16] == b"IHDR" and header[24] > 8:
+            raise ValueError("expected a PNG with at most 8 bits per channel")
+        stream.seek(0)
+        with Image.open(stream, formats=["PNG"]) as image:
+            image.verify()
+        stream.seek(0)
+        with Image.open(stream, formats=["PNG"]) as image:
+            if image.n_frames != 1:
+                raise ValueError("expected a single screenshot")
+            return image.convert("RGB")
 
 
 def window_sum(values):
@@ -173,7 +181,7 @@ def check_rendering(data, directory):
         if not isinstance(sample, list) or len(sample) != 5:
             raise ValueError("invalid rendering sample")
         age, draws, dropped, pending, indirect = sample
-        if (type(age) not in (int, float) or not math.isfinite(age)
+        if (type(age) not in (int, float) or not math.isfinite(age) or age < 0
                 or (previous is not None and age <= previous)
                 or any(type(value) is not int or value < 0 for value in sample[1:])):
             raise ValueError("invalid rendering sample")
@@ -228,12 +236,20 @@ def check_intervals(data, log):
         data["interval_frames_checked"] = frame_count
 
 
+def finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number in run.json: {text}")
+    return value
+
+
 def check_capture(dirs, points, sequence):
     """Bind the review to the exact captured triplets and run conditions."""
     evidence, errors = {}, []
     for role, directory in dirs.items():
         try:
-            data = json.loads((directory / "run.json").read_text(encoding="utf-8-sig"))
+            data = json.loads((directory / "run.json").read_text(encoding="utf-8-sig"),
+                              parse_constant=finite_number, parse_float=finite_number)
             if not isinstance(data, dict) or not isinstance(data.get("frames"), dict):
                 raise ValueError("expected run object and frame map")
             check_rendering(data, directory)
@@ -264,7 +280,7 @@ def check_capture(dirs, points, sequence):
                 if checksum.hexdigest() != entry.get("sha256"):
                     raise ValueError(f"frame hash mismatch for {name}")
             evidence[role] = data
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, OverflowError) as exc:
             errors.append(dict(flag="invalid_capture", role=role, reason=str(exc)))
     if len(evidence) == len(ROLES):
         if len({run["run_id"] for run in evidence.values()}) != len(ROLES):

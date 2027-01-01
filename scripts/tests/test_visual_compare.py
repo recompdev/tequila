@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -68,6 +70,19 @@ class VisualCompareTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["flags"], [])
         self.assertGreater(report["frames"][0]["control"]["mae_rgb"], 0)
+
+    def test_rejects_high_bit_depth_rgb_instead_of_quantizing_it(self):
+        def chunk(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+        path = self.root / "candidate" / "001.png"
+        header = struct.pack(">IIBBBBB", 1, 1, 16, 2, 0, 0, 0)
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                         + chunk(b"IDAT", zlib.compress(b"\x00\x12\x34\x56\x78\x9a\xbc")) + chunk(b"IEND", b""))
+        with Image.open(path) as image:
+            self.assertEqual(image.mode, "RGB")
+        with self.assertRaisesRegex(ValueError, "8 bits per channel"):
+            visual_compare.read_png(path)
 
     def test_local_shadow_and_partial_edge_window(self):
         candidate = self.base.copy()
@@ -166,6 +181,20 @@ class VisualCompareTests(unittest.TestCase):
                 visual_compare.check_rendering(dict(ready=True, draw_samples=[clean, last]), self.root)
         with self.assertRaises(ValueError):
             visual_compare.check_rendering(dict(ready=True), self.root)
+
+    def test_invalid_manifest_numbers_leave_a_readable_report(self):
+        self.captures()
+        for role, value in zip(visual_compare.ROLES, ("NaN", "1e309", "-1")):
+            path = self.root / role / "run.json"
+            text = path.read_text()
+            if role == "candidate":
+                text = text.replace("[[5.0,", f"[[{value},")
+            else:
+                text = text.replace('"resolution":', f'"invalid": {value}, "resolution":')
+            path.write_text(text)
+        report = self.report(code=2)
+        self.assertEqual(report["flags"], ["invalid_capture"])
+        self.assertEqual({e["role"] for e in report["errors"]}, set(visual_compare.ROLES))
 
     def test_unrounded_drop_rejects_rounded_zero_and_bad_interval_logs(self):
         self.captures()
