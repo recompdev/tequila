@@ -10,6 +10,7 @@
 
 pub mod actions;
 pub mod aim;
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/band.rs"]
 mod band;
 mod chord_gate;
 mod controls_ini;

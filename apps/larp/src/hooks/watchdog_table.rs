@@ -56,7 +56,7 @@ pub(super) fn install(hash: &str, base: usize) {
     if !std::env::var("LARP_TITLE_WATCHDOG").is_ok_and(|v| v.trim() == "table-probe") {
         return;
     }
-    if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
+    if !super::image::BUILD.eq_ignore_ascii_case(hash) {
         tracing::warn!("hook: table probe unavailable for this build");
         return;
     }

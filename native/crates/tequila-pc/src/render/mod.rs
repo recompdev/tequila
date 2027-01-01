@@ -109,6 +109,7 @@ mod list_bias;
 mod ledger;
 pub(crate) mod libraries;
 pub(crate) mod limit;
+#[path = "../../../../../apps/larp/src/long_noise.rs"]
 mod long_noise;
 pub(crate) mod mapper;
 #[path = "mod_reaper.rs"]

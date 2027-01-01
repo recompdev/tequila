@@ -12,7 +12,7 @@ thread_local! {
 }
 
 fn lock_on(value: Option<&str>) -> bool {
-    crate::vehfree::on(value, true)
+    super::vehfree::on(value, true)
 }
 
 fn enabled() -> bool {

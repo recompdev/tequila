@@ -16,6 +16,7 @@
 
 ### Under the hood
 - **One copy of four shared crates** (Opus, libdeflate, PE reading, texture formats) and of the two C libraries under them, for Native and Classic. Nothing changes in the game.
+- **One file for both versions** for eleven engine patches and input parts that Native had a copy of (the vehicle buffer pool's guards, the node locks, the watchdog's table and others).
 
 ## v1.1.0 (2026-12-31)
 

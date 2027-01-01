@@ -21,7 +21,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::poolfix::image;
+use super::image;
 use larp_game::hooks::{Function, Load};
 
 #[derive(Clone, Copy)]
@@ -222,7 +222,7 @@ fn place(
 }
 
 fn enabled(value: Option<&str>) -> bool {
-    crate::vehfree::on(value, true)
+    super::vehfree::on(value, true)
 }
 
 /// Turns the pool take's trap into its empty return and counts the empty

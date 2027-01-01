@@ -25,6 +25,7 @@ use crate::feedback::{Feedback, Motors};
 use crate::vibration::{self, Source};
 use crate::{frame, pads};
 
+#[path = "../../../../../crates/larp-hle/src/modules/gameinput/impulse/wheels.rs"]
 mod wheels;
 
 /// The output period (50 Hz) and how often the pad is looked for.

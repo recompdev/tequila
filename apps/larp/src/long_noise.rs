@@ -11,7 +11,7 @@
 //!
 //! Here the number goes on: its lowest three bits stay the engine's, for some programs do every second pixel in turn, or every fourth, and others of the engine's
 //! numbers say the same place. It stands in the 2,048 bytes of the frame's numbers, and is changed where the engine has written those and hands them over
-//! (`hooks::tex_unlocking`): nothing for the card to do. The block is known by its words, which say the number in three ways; one that says
+//! (`hooks::tex_unlocking`, natively `Buffers::unlocked`): nothing for the card to do. The block is known by its words, which say the number in three ways; one that says
 //! something else is left alone. `LARP_LONG_NOISE=0`: eight, as the engine has it.
 //! From LarpSandwich Native (`render/long_noise.rs`, GPL-3.0-or-later).
 use std::sync::{Mutex, PoisonError};
