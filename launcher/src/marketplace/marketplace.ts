@@ -141,6 +141,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   let installedFailed = false
   let updates = new Map<string, ModUpdate>()
   let installedRequest = 0
+  let updateRequest = 0
   /** Mods seen so far, so that an installed one has its card. */
   const known = new Map<string, MarketplaceMod>()
 
@@ -286,12 +287,25 @@ export function createMarketPage(host: MarketHost): MarketPage {
     if (view === 'browse') return result?.mods ?? []
     const words = query.toLowerCase().split(/\s+/).filter(Boolean)
     const has = (names: string[], wanted: string) => !wanted || names.some(name => name.toLowerCase() === wanted.toLowerCase())
+    const newest = (a: MarketplaceMod, b: MarketplaceMod) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')
+    const byName = (a: MarketplaceMod, b: MarketplaceMod) => a.title.localeCompare(b.title, getLanguage())
     return [...installed.values()]
       .filter(own => view === 'installed' || updates.has(own.key))
       .map(cardOf)
       .filter(mod => (!source || mod.key.startsWith(source + '-')) && has(mod.categories, category) && has(mod.tags, tag))
       .filter(mod => words.every(word => `${mod.title} ${mod.author} ${mod.summary}`.toLowerCase().includes(word)))
-      .sort((a, b) => a.title.localeCompare(b.title))
+      .sort((a, b) => {
+        if (sort === 'name') return byName(a, b)
+        if (sort === 'downloads') {
+          const difference = (b.downloads ?? -1) - (a.downloads ?? -1)
+          if (difference) return difference
+        }
+        if (sort === 'updates') {
+          const difference = Number(updates.has(b.key)) - Number(updates.has(a.key))
+          if (difference) return difference
+        }
+        return newest(a, b) || byName(a, b)
+      })
   }
 
   /** Sources of what is shown that have more to read. */
@@ -492,7 +506,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   function sourcesBody(own: SourcePanel): string {
     const busy = own.busy || addingDefaults ? 'disabled' : ''
     const tested = own.tested && `
-      <div class="market-tested" role="status">
+      <div class="market-tested" role="status" data-market-source-feedback>
         <strong>${icons.check}<span>${fill(own.tested.hasMore ? strings.foundMore : strings.found, own.tested.count)}</span></strong>
         <small><span>${FORMATS[own.tested.format]}</span> · <span data-no-i18n>${esc(own.tested.name)}</span></small>
         <ul data-no-i18n>${own.tested.sample.map(title => `<li>${esc(title)}</li>`).join('')}</ul>
@@ -514,7 +528,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
               ${(Object.keys(FORMATS) as Format[]).map(id => `<option value="${id}" ${own.format === id ? 'selected' : ''}>${FORMATS[id]}</option>`).join('')}
             </select><span class="select-chevron">${icons.chevron}</span></span></label>
         </div>
-        ${own.failed ? note(`<span>${esc(own.failed)}</span>`) : ''}
+        ${own.failed ? `<div data-market-source-feedback>${note(`<span>${esc(own.failed)}</span>`)}</div>` : ''}
         ${tested ?? ''}
         <div class="market-buttons">
           <button type="submit" class="btn primary" ${busy}>${save}</button>
@@ -574,6 +588,12 @@ export function createMarketPage(host: MarketHost): MarketPage {
     }
     own.busy = undefined
     if (panel === own) drawSources()
+  }
+
+  function clearSourceFeedback(own: SourcePanel): void {
+    own.tested = undefined
+    own.failed = undefined
+    for (const feedback of drawer().querySelectorAll('[data-market-source-feedback]')) feedback.remove()
   }
 
   async function addDefaultSources(): Promise<void> {
@@ -910,8 +930,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
   }
 
   async function checkUpdates(report: boolean): Promise<void> {
+    const mine = ++updateRequest
     if (!installed.size) return
     const check = await invoke<UpdateCheck>('marketplace_check_updates', { config: host.config() })
+    if (mine !== updateRequest) return
     updates = new Map(check.updates.filter(({ key }) => installed.has(key)).map(update => [update.key, update]))
     host.badge()
     if (report && check.failed.length) host.notice(fill(strings.failedChecks, check.failed.join(', ')), true)
@@ -1087,6 +1109,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       void tellLanguage().then(readAll)
     },
     languageChanged() {
+      updateRequest++
       void tellLanguage().then(async changed => {
         if (!changed) return
         closePanel()
@@ -1099,7 +1122,9 @@ export function createMarketPage(host: MarketHost): MarketPage {
     },
     left: closePanel,
     reset() {
-      updates.clear()
+      installedRequest++
+      updateRequest++
+      setInstalled([])
       answers.clear()
       void tellLanguage().then(readInstalled).then(async () => {
         await checkUpdates(false).catch(() => undefined)
@@ -1249,6 +1274,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       const { marketToggle, marketSource, marketField } = input.dataset
       if (input.id === 'market-sort') {
         sort = input.value as Sort
+        if (view !== 'browse') drawList()
         void show()
       } else if (input.id === 'market-category') {
         category = input.value
@@ -1270,7 +1296,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
           .then(show)
           .then(() => enabled ? syncAll(sources().filter(own => own.id === marketSource && own.stale)) : undefined)
       } else if (marketField === 'format' && panel?.kind === 'sources') {
-        panel.format = input.value as Format | ''
+        if (panel.format !== input.value) {
+          panel.format = input.value as Format | ''
+          clearSourceFeedback(panel)
+        }
       } else {
         return !!marketField
       }
@@ -1278,9 +1307,11 @@ export function createMarketPage(host: MarketHost): MarketPage {
     },
     input(input) {
       const field = input.dataset.marketField
-      if (field && panel?.kind === 'sources') {
-        if (field === 'url') panel.url = input.value
-        else if (field === 'name') panel.name = input.value
+      if ((field === 'url' || field === 'name') && panel?.kind === 'sources') {
+        if (panel[field] !== input.value) {
+          panel[field] = input.value
+          clearSourceFeedback(panel)
+        }
         return true
       }
       if (input.id !== 'market-search') return false
