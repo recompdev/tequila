@@ -12,7 +12,7 @@ use super::super::pipelines::Pipelines;
 use super::super::pipelines::tests::compiled;
 use super::super::records::Says;
 use super::super::resources::tests as api;
-use super::super::testgpu::Gpu;
+use super::super::testgpu::{Gpu, committed};
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
@@ -69,7 +69,7 @@ fn a_run_without_tracking_warns_and_does_not_leak_into_the_next_run() {
     let known = overlap::Known::for_test(&d.gpu.device, &tex, Default::default());
     let twin = known.twin(tex.id, overlap::RAYS).unwrap();
     let replacement = || overlap::Instead {
-        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10],
+        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10], gate: None,
     };
     assert_warns("without an open list", || assert!(d.rec.copy_bytes(RESULTS, HIGH, 4).is_err()));
     // SAFETY: this desk owns the context and records on this thread.
@@ -2460,6 +2460,46 @@ fn texture_changes_between_split_lists_reach_the_next_command() {
     let expected = if lean() && !d.rec.tracker.defers_first_uses() { 2 } else { 1 };
     assert_eq!(d.rec.tracker.counts.textures, expected, "a goes home if emitted and carried, b to written");
     d.rec.end();
+    d.quiet();
+}
+
+/// The title's copy of a depth buffer at a frame's end takes our copy of it, and the buffer itself where the list is not at an end after all.
+#[test]
+fn a_copy_takes_the_stand_in_until_it_is_told_otherwise() {
+    let Some(d) = Desk::new("stand-in", &[], &[]) else { return };
+    let gpu = &d.gpu;
+    let shape = Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format: 41, samples: 1, flags: 0 };
+    let tex = Arc::new(d.r.textures.make(shape).unwrap());
+    let known = overlap::Known::for_test(&gpu.device, &tex, Default::default());
+    let twin = known.twin(tex.id, overlap::RAYS).unwrap().clone();
+    let to = d.r.textures.make(shape).unwrap();
+    let rows = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 64 * 256, D3D12_RESOURCE_FLAG_NONE);
+    for (resource, value) in [(&tex.resource, 1.0f32), (&twin.twin, 2.0)] {
+        gpu.write_buffer(&rows, 0, &value.to_le_bytes().repeat(64 * 64));
+        gpu.copy_rows(resource, &rows, DXGI_FORMAT_R32_FLOAT, [64, 64], 256, true);
+    }
+    let taken = |says_otherwise: bool| {
+        let room = d.r.uploads.take(8, 8).unwrap();
+        let stands = transfer::StandIn::new(twin.clone(), room).unwrap();
+        // SAFETY: textures of one kind at home, in an open list.
+        let record = |l: &ID3D12GraphicsCommandList7| unsafe {
+            transfer::StandIn::copies(Some(&stands), l, |other| l.CopyResource(&to.resource, other.unwrap_or(&tex.resource)));
+        };
+        let instead = stands.instead(&tex);
+        gpu.run(|l| {
+            record(l);
+            // (Said after the copy was recorded, and before the list is sent.)
+            if says_otherwise {
+                instead.shows_itself(&gpu.device);
+            }
+        });
+        gpu.copy_rows(&to.resource, &rows, DXGI_FORMAT_R32_FLOAT, [64, 64], 256, false);
+        let bytes = gpu.read_buffer(&rows, 0, 64 * 256);
+        let first = f32::from_le_bytes(bytes[..4].try_into().unwrap());
+        assert!(bytes.chunks(4).all(|b| f32::from_le_bytes(b.try_into().unwrap()) == first), "all of it is from one");
+        first
+    };
+    assert_eq!([taken(false), taken(true), taken(false)], [2.0, 1.0, 2.0]);
     d.quiet();
 }
 

@@ -1937,7 +1937,7 @@ impl Recorder {
             overlap::cannot_show(texture, program, &unsafe { r.views.read(record) }.map_or_else(String::new, |says| format!("{says:?}")));
             return None;
         };
-        Some((to, overlap::Instead { tex, twin, program, at: r.views.place(to), words }))
+        Some((to, overlap::Instead { tex, twin, program, at: r.views.place(to), words, gate: None }))
     }
 
     /// The number of the list begun last ([`Open::name`]).

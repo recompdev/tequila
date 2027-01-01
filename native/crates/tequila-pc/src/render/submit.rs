@@ -2478,7 +2478,7 @@ mod tests {
                     unsafe { first.list.Close() }.unwrap();
                     let mut open = read(&b, false, if restore { &tex.resource } else { &twin.twin }, &out);
                     let writes = if restore { vec![tex.id] } else { Vec::new() };
-                    let instead = vec![overlap::Instead { tex, twin, program: 7, at, words }];
+                    let instead = vec![overlap::Instead { tex, twin, program: 7, at, words, gate: None }];
                     open.touch = Some(Box::new(overlap::Touch { instead, writes, ..Default::default() }));
                     let before = b.s.overlaps.shown_anew.load(Relaxed);
                     b.s.go(0, vec![Order::Alone(first), Order::Run(open)]);

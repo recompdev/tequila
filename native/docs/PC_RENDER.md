@@ -1254,6 +1254,11 @@ goes on with the next frame at once, which begins with culling and geometry. No 
   finds its views in the tables it is given, and the pack takes none that reads the title's memory by address.
 * **Copies.** Where one texture stands in the way, the end reads a copy made at the end of the frame's geometry (`Twin`): the depth buffer, two small volumes, and so on. They are found while playing: the
   first frame waits, the next one has the copy. At most 16 of them and 128 MiB. A program that is given a view's number in a table is given the copy's.
+* **The title's own copy of the depth.** With DLAA the title copies the depth buffer it draws with at the end of a frame (with a smaller picture it copies
+  another). No view can show such a copy ours, and one reader that has to have the texture itself keeps all copies from being made: each frame waited for
+  all of the end before it, from its third list on. So a copy from a depth buffer is recorded twice, from ours and from the texture, each behind a word
+  (`SetPredication`), and the word is settled as the views are: just before the list is sent (`StandIn` in `transfer.rs`). 2560x1440 with DLAA, RTX 5080:
+  25.10 ms a frame without an end beside the next one, 23.56 with it (turns in one run, give or take 0.30). `LARP_PC_STAND_IN_COPIES=0`: as before.
 * **The light's measure.** Sixteen bytes that say how bright the picture is to be. The engine has two places for them and writes them in turn at the end of a
   frame. The next frame's draws read the new one, its lights and all behind them the older one. The end writes the new one into memory of ours, and it is
   brought to its place just before the next end begins: until then the draws find there what it had two frames before. So their measure is one frame older
