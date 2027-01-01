@@ -1,0 +1,63 @@
+name: Graphics crash or rendering issue
+description: A device reset, a freeze or a visual problem.
+title: "[Graphics] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please update to the latest TEQUILA first. Leave saves, full crash dumps and game files off public issues, and remove personal paths.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened and where?
+      description: The scene, the time since loading and whether it repeats. If the screen froze, did the app close, recover or have to be stopped?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: TEQUILA version and engine
+      placeholder: v1.1.0, Native
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card, VRAM and driver version
+      placeholder: RTX 3070 8 GB, 621.47
+    validations:
+      required: true
+
+  - type: input
+    id: pc
+    attributes:
+      label: CPU, RAM and Windows version
+      placeholder: Ryzen 7 5800X, 32 GB, Windows 11 24H2
+    validations:
+      required: true
+
+  - type: input
+    id: settings
+    attributes:
+      label: Console profile, resolution, upscaler, frame generation and overlays
+      description: Write Auto where a setting is on Auto.
+      placeholder: Series X, 2560x1440, DLSS Quality, Frame Gen off, Steam overlay
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Error and logs
+      description: The exact launcher error and the relevant lines from Console → Open Logs Folder. Keep any DXGI or device-removal codes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: compared
+    attributes:
+      label: Settings you already compared
+      description: What you changed, and whether the problem came back.

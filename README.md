@@ -133,6 +133,8 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start & Updating
 
+> **Download only from this repository's [Releases](https://github.com/recompdev/tequila/releases) or with the launcher's own update button.** Players have reported a website that uses Tequila's name and hands out malware. To install and play, you never have to paste a command into PowerShell, Terminal or the Run box, or turn your antivirus off. Each release has a `SHA256SUMS.txt` to check the file against.
+
 - **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
 - **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
 - **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.6.0 keeps them.
