@@ -286,12 +286,25 @@ export function createMarketPage(host: MarketHost): MarketPage {
     if (view === 'browse') return result?.mods ?? []
     const words = query.toLowerCase().split(/\s+/).filter(Boolean)
     const has = (names: string[], wanted: string) => !wanted || names.some(name => name.toLowerCase() === wanted.toLowerCase())
+    const newest = (a: MarketplaceMod, b: MarketplaceMod) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')
+    const byName = (a: MarketplaceMod, b: MarketplaceMod) => a.title.localeCompare(b.title, getLanguage())
     return [...installed.values()]
       .filter(own => view === 'installed' || updates.has(own.key))
       .map(cardOf)
       .filter(mod => (!source || mod.key.startsWith(source + '-')) && has(mod.categories, category) && has(mod.tags, tag))
       .filter(mod => words.every(word => `${mod.title} ${mod.author} ${mod.summary}`.toLowerCase().includes(word)))
-      .sort((a, b) => a.title.localeCompare(b.title))
+      .sort((a, b) => {
+        if (sort === 'name') return byName(a, b)
+        if (sort === 'downloads') {
+          const difference = (b.downloads ?? -1) - (a.downloads ?? -1)
+          if (difference) return difference
+        }
+        if (sort === 'updates') {
+          const difference = Number(updates.has(b.key)) - Number(updates.has(a.key))
+          if (difference) return difference
+        }
+        return newest(a, b) || byName(a, b)
+      })
   }
 
   /** Sources of what is shown that have more to read. */
@@ -1249,6 +1262,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       const { marketToggle, marketSource, marketField } = input.dataset
       if (input.id === 'market-sort') {
         sort = input.value as Sort
+        if (view !== 'browse') drawList()
         void show()
       } else if (input.id === 'market-category') {
         category = input.value
