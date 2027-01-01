@@ -56,7 +56,7 @@
 html,
 body {
   background: var(--bg);
-  font: 500 14px/1.45 var(--font-sans);
+  font: 500 15px/1.45 var(--font-sans);
   font-variant-numeric: tabular-nums;
   cursor: default;
 }
