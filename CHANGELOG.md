@@ -7,6 +7,9 @@
 - **A PlayStation controller no longer misses a change when a report to it fails (Classic):** vibration, trigger effects and the light bar are sent again after a short pause, as in Native. A lost report could leave the motors running until the next change.
 - **A DualShock 4 keeps its vibration (Classic):** it was taken for a DualSense, whose finer haptics replace the game's rumble, so with a DualShock 4 some rumble was left out, in vehicles too. As in Native. Not yet tried with a controller.
 
+### Stability
+- **One rare crash less (Classic):** the game read a part of an object that was gone (`+0xf4e711`), seen after a trainer's "clear wanted" and "heal". It goes on to the next part now, as Native has done since #455. `LARP_CHILD_GUARD=0` turns this off with the other guards. (By **Elinchi**.)
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.

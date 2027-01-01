@@ -182,7 +182,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
   - **mayathaim-hue** (#241, #252): script-named transient place lifetime fix stopping 0.4 s VRR flicker, and HDR gray shadow lift.
   - **albiiced**: VISE private payloads and stream/texture deployment, VISE/ViceHook menu navigation in Native input, VISE DGTX texture pool streaming, and base-mip residency for appended texture keys.
   - **timorjay** (#133): F10 camera switch notice toggle.
-  - **Elinchi** (#132): F9 1% lows frame counting in Native.
+  - **Elinchi** (#132, #455): F9 1% lows frame counting in Native, and the guard against a missing part of an object (`+0xf4e711`), in Classic too.
   - **otormund** (#189): retirement-order-independent aggregate GPU queue timing.
   - **nickolasdeluca** (Nickolas de Luca Alberton, #168): preserving Series S console selection imported from VODKA.
   - **Sebastiannnnnnnnnnnnnnnn** (#207): fast pre-filter for non-raw records in `Views::raw_bytes_of`.
