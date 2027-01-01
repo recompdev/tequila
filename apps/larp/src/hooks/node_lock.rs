@@ -312,10 +312,10 @@ unsafe extern "system" fn untimed_asks(network: usize, owner: usize) -> u8 {
 }
 
 pub(super) fn install(hash: &str, base: usize) {
-    if !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
+    if !super::image::BUILD.eq_ignore_ascii_case(hash) {
         return;
     }
-    if !crate::vehfree::on(std::env::var("LARP_NODE_LOCK_PAIR").ok().as_deref(), true) {
+    if !super::vehfree::on(std::env::var("LARP_NODE_LOCK_PAIR").ok().as_deref(), true) {
         tracing::info!("hook: motion task locks are the title's own (LARP_NODE_LOCK_PAIR=0)");
         return;
     }

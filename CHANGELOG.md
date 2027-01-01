@@ -1,5 +1,23 @@
 # Changelog — Tequila
 
+## Unreleased
+
+### Input
+- **Numpad `*`, `+`, `-`, `.` and `/` can be bound (Classic, Native and Launcher):** the F1 panel wrote names for these keys that `bindings.ini` was not read with, and the launcher did not take the keys at all. The launcher now also reads the names the game writes for punctuation keys, such as `Semicolon`.
+- **A PlayStation controller no longer misses a change when a report to it fails (Classic):** vibration, trigger effects and the light bar are sent again after a short pause, as in Native. A lost report could leave the motors running until the next change.
+- **A DualShock 4 keeps its vibration (Classic):** it was taken for a DualSense, whose finer haptics replace the game's rumble, so with a DualShock 4 some rumble was left out, in vehicles too. As in Native. Not yet tried with a controller.
+
+### Stability
+- **One rare crash less (Classic):** the game read a part of an object that was gone (`+0xf4e711`), seen after a trainer's "clear wanted" and "heal". It goes on to the next part now, as Native has done since #455. `LARP_CHILD_GUARD=0` turns this off with the other guards. (By **Elinchi**.)
+
+### Performance
+- **The keyboard is read in an eighth of the time (Classic):** the game asked Windows about all 244 keys 250 times a second, also with only a controller in use. It asks for the keys in use and 16 of the others in turn now, as Native does (75 → 9 µs a look on one PC). `LARP_KEYS_IN_TURN=0` asks for all of them again. Not yet tried in the game.
+- **The launcher's window no longer stands still** while a start is prepared, or while the Mods page reads through the files of large mods.
+
+### Under the hood
+- **One copy of four shared crates** (Opus, libdeflate, PE reading, texture formats) and of the two C libraries under them, for Native and Classic. Nothing changes in the game.
+- **One file for both versions** for eleven engine patches and input parts that Native had a copy of (the vehicle buffer pool's guards, the node locks, the watchdog's table and others).
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.

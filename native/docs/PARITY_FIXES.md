@@ -47,10 +47,10 @@ Short paths: `render/`, `engine/`, `system/`, `settings/`, `panels/`, `player/` 
 | 39 | Black dots | there | `render/dlss_inputs.rs` `clean`, for DLSS, FSR and XeSS. |
 | 40 | Layers of dirt or paint | there | `render/formats.rs`: the bias of depth. |
 | 41 | HDR refused | there | `render/hdr.rs`. |
-| 44 | A lock left taken | there | `engine/node_lock.rs`, `node_wait.rs`. |
+| 44 | A lock left taken | there | `apps/larp/src/hooks/node_lock.rs` (one file for both versions), `engine/node_wait.rs`. |
 | 45 | "Precompiling shaders" goes on | there | `render/prepare.rs` `stands`; `LARP_STARTUP_STALL_S`. |
 | 46 | Script that reads what is gone | there | `larp-loader/src/script_guard.rs`. |
-| 47 | Crashes during missions | there | `engine/watchdog_table.rs`, `jobpool.rs`, `crashguard.rs`. |
+| 47 | Crashes during missions | there | `apps/larp/src/hooks/watchdog_table.rs` (one file for both versions), `engine/jobpool.rs`, `crashguard.rs`. |
 | 48 | A failed read is tried again | there | `system/files.rs` `PAUSES`, for five seconds; a drive that went and came back is opened anew. |
 | 49 | Weather stuck | there | `engine/weather.rs`. |
 | 50 | What the card was doing | there | `render/crash.rs`, `LARP_D3D12_DRED`. |

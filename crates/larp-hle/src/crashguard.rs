@@ -54,6 +54,19 @@ const ASK_STUB: [u8; 18] = [
     0x3a, 0xc3,
 ];
 
+/// `test rax, rax` / `je +0x0f`, in a loop over the parts of an object: where a part is gone the title leaves out one test of it and then reads
+/// `[rax+0x58]` all the same (`0xc0000005`, read 0x58, right after the trainer's "clear wanted" and "heal").
+/// Found and mended in Native by Elinchi (#455, GPL-3.0-or-later).
+const PART: usize = 0x00f4_e6fd;
+const PART_OLD: [u8; 5] = [0x48, 0x85, 0xc0, 0x74, 0x0f];
+/// Stand-in: with no part the return goes on to the next one (`+0xf4e887`, where the title goes when the part's entity is gone).
+///
+/// ```text
+/// test rax, rax; je skip; ret
+/// skip: add qword [rsp], 0x185; ret
+/// ```
+const PART_STUB: [u8; 15] = [0x48, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0x48, 0x81, 0x04, 0x24, 0x85, 0x01, 0x00, 0x00, 0xc3];
+
 fn guard_enabled(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| v.trim() == "0")
 }
@@ -76,6 +89,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let first = unsafe { larp_loader::call_stub(base + PASS_ON, &PASS_ON_OLD, &PASS_ON_STUB) };
     // SAFETY: as above.
     let second = unsafe { larp_loader::call_stub(base + ASK, &ASK_OLD, &ASK_STUB) };
+    // SAFETY: as above.
+    match unsafe { larp_loader::call_stub(base + PART, &PART_OLD, &PART_STUB) } {
+        Ok(()) => tracing::info!("part guard: a part of an object that is gone is skipped (LARP_CHILD_GUARD=0 turns it off)"),
+        Err(why) => tracing::warn!(?why, "part guard: not installed"),
+    }
     match (first, second) {
         (Ok(()), Ok(())) => tracing::info!(
             "child guard: a child entity with no vtable is skipped (LARP_CHILD_GUARD=0 turns it off)"
@@ -87,8 +105,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ASK, ASK_OLD, ASK_STUB, KNOWN_BUILD, PASS_ON, PASS_ON_OLD, PASS_ON_STUB, build_matches,
-        guard_enabled,
+        ASK, ASK_OLD, ASK_STUB, KNOWN_BUILD, PART, PART_OLD, PART_STUB, PASS_ON, PASS_ON_OLD, PASS_ON_STUB,
+        build_matches, guard_enabled,
     };
 
     #[test]
@@ -108,6 +126,17 @@ mod tests {
         assert_eq!(ASK_STUB.last(), Some(&0xc3));
         assert_eq!(PASS_ON, 0x00da_b0ee);
         assert_eq!(ASK, 0x00da_b157);
+    }
+
+    #[test]
+    fn a_part_that_is_gone_leads_to_the_next_one() {
+        // The return is behind the call in place of the old bytes; `add qword [rsp], imm32` moves it on.
+        assert_eq!(PART_OLD.len(), 5);
+        assert_eq!(PART_STUB[6..10], [0x48, 0x81, 0x04, 0x24]);
+        let on = u32::from_le_bytes(PART_STUB[10..14].try_into().unwrap()) as usize;
+        assert_eq!(PART + PART_OLD.len() + on, 0x00f4_e887);
+        // `je` goes over the plain return, to that `add`.
+        assert_eq!((PART_STUB[3], 5 + usize::from(PART_STUB[4])), (0x74, 6));
     }
 
     #[test]

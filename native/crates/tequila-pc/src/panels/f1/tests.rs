@@ -415,3 +415,12 @@ fn every_language_has_exactly_the_texts_of_the_english_one() {
     }
     assert!(differ.is_empty(), "{differ}");
 }
+
+/// What the panel writes for a key, `bindings.ini` is read with.
+#[test]
+fn every_key_the_panel_names_is_read_as_that_key() {
+    for vk in 1..=0xFE {
+        let name = base::mouse::vk_name(vk);
+        assert_eq!(tequila_input::mnk::key_of(&name), Some(vk), "{name}");
+    }
+}

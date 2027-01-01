@@ -1,4 +1,4 @@
-//! Verified startup changes, as in the native version's `engine/patch_pair.rs`. Rollback adapted from LMB v0.9.0 async_order_ring.rs (GPL-3.0-or-later).
+//! Verified startup changes. Rollback adapted from LMB v0.9.0 async_order_ring.rs (GPL-3.0-or-later).
 
 pub(crate) struct SavedPatch {
     pub(crate) addr: usize,
@@ -58,7 +58,7 @@ pub(crate) unsafe fn apply(
     mut write: impl FnMut(usize, usize, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     for (rva, old) in sites {
-        if !crate::poolfix::image::matches(base, rva, old) {
+        if !super::image::matches(base, rva, old) {
             tracing::warn!("{what}: unexpected bytes at title+{rva:#x}, keeping original code");
             return Ok(());
         }

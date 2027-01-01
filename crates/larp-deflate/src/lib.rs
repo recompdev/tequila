@@ -46,7 +46,11 @@ impl Decompressor {
     /// Like [`Self::zlib`], but accepts uninitialized storage. Only an
     /// `Ok(n)` guarantees that the first `n` bytes are initialized and
     /// verified. A failed decode may have partially written the output.
-    pub fn zlib_uninit(&mut self, input: &[u8], out: &mut [MaybeUninit<u8>]) -> Result<usize, Error> {
+    pub fn zlib_uninit(
+        &mut self,
+        input: &[u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> Result<usize, Error> {
         let (mut used, mut written) = (0usize, 0usize);
         // SAFETY: a live decompressor, readable input and exclusive writable
         // output. libdeflate needs no initial contents in the output buffer.
@@ -81,6 +85,45 @@ mod tests {
         0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
         0xb1, 0x00, 0x00, 0x00,
     ];
+
+    const EMPTY: [u8; 8] = [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    #[test]
+    fn empty_stream_does_not_preclear_the_destination() {
+        // The reader owns tail padding. An empty stream should not touch a whole page twice.
+        let mut decoder = Decompressor::new().unwrap();
+        let mut out = [0xa5; 4096];
+        assert_eq!(decoder.zlib(&EMPTY, &mut out), Ok(0));
+        assert_eq!(out, [0xa5; 4096]);
+    }
+
+    #[test]
+    fn recycled_page_recovers_after_checksum_failure_without_clearing() {
+        // zlib.compress(b"X" * 4096), followed on the same reader by much shorter streams.
+        let page = [
+            0x78, 0x9c, 0xed, 0xc1, 0x01, 0x0d, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0x9a, 0xef, 0x9f,
+            0xc4, 0x1e, 0x0e, 0x28, 0x00, 0x00, 0x00, 0xe0, 0xdd, 0x00, 0x64, 0x4b, 0x80, 0x4c,
+        ];
+        let mut bad = page;
+        bad[page.len() - 1] ^= 1;
+        let mut decoder = Decompressor::new().unwrap();
+        let mut data = Vec::<u8>::with_capacity(4096);
+        for (input, expected) in [
+            (&page[..], &[b'X'; 4096][..]),
+            (&HELLO[..], &b"hello hello hello hello"[..]),
+            (&EMPTY[..], &[][..]),
+        ] {
+            // Like a recycled cache allocation, retain capacity and discard only the length.
+            data.clear();
+            let room = &mut data.spare_capacity_mut()[..4096];
+            assert_eq!(decoder.zlib_uninit(&bad, room), Err(Error(1)));
+            let n = decoder.zlib_uninit(input, room).unwrap();
+            assert_eq!(n, expected.len());
+            // SAFETY: the successful decode initialized exactly the prefix we expose.
+            unsafe { data.set_len(n) };
+            assert_eq!(data, expected);
+        }
+    }
 
     #[test]
     fn zlib_uninit_matches_zlib_and_leaves_len_zero_on_error() {

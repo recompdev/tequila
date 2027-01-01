@@ -42,6 +42,8 @@ mod water_step;
 mod weather;
 mod wide_interface;
 
+// (Files that the native version compiles too look for it beside them.)
+use poolfix::image;
 use std::path::PathBuf;
 
 use anyhow::Result;

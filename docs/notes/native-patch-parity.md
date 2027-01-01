@@ -25,6 +25,8 @@ menu, pack, present, start, upscale. A dash: nothing to do.
 * **S** the engine's own functions for files, saves, sound or input are replaced, so the console's system libraries are not called.
 * **T** a tool for looking at faults of the classic layer.
 
+"The same file": `engine/mod.rs` compiles the classic version's with `#[path]`, so a change to it is a change of both.
+
 ## The gaps
 
 The thirty that stood here are closed. What is left, and every switch and setting one by one, is in [native-gaps.md](native-gaps.md).
@@ -39,8 +41,8 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | `hooks::global_tables` | the race of the global tables | yes | `engine/tables.rs` | - |
 | `hooks::sysdep_futex`, `thread_policy.rs` | a user-space lock for the job system's dependencies | yes | `engine/futex.rs` (`LARP_JOB_FUTEX`), and `engine/jobs.rs`: workers look on before they sleep | - |
 | `hooks::spin_fixes` | three spots where the engine's threads spin on one another: a lock, the frame heaps, a queue | yes | `engine/spins.rs` (two of the three; the frame's memory without divisions is `render/on256.rs`) | - |
-| `hooks/node_lock.rs`, `node_wait.rs` | a node of the motion tasks whose lock is never given back is freed, and the log says which | yes | `engine/node_lock.rs`, `node_wait.rs` | - |
-| `hooks/watchdog_table.rs` | a lookup without a match and without an empty byte ends (#4766) | yes | `engine/watchdog_table.rs` | - |
+| `hooks/node_lock.rs`, `node_wait.rs` | a node of the motion tasks whose lock is never given back is freed, and the log says which | yes | the same file, `node_wait.rs` | - |
+| `hooks/watchdog_table.rs` | a lookup without a match and without an empty byte ends (#4766) | yes | the same file | - |
 | `hooks::camera_source`, `first_person_fov.rs` | the first-person angle at the camera's last hand-over | yes | `engine/view_angle.rs` | - |
 | `hooks::first_person`, `larp-hle/firstperson.rs` | the first-person view | yes | `engine/first_person.rs` | - |
 | `hooks::turn_limit` | the camera's limit for turns | yes | `engine/small.rs` | - |
@@ -65,9 +67,9 @@ The thirty that stood here are closed. What is left, and every switch and settin
 | `jobpool.rs`, `larp-loader/frame_batch_take.rs` | four times the batch contexts, and a wait instead of the end of the process | yes | `engine/jobpool.rs` | - |
 | `poolfix.rs` | 48-byte and 32-byte record pools enlarged | yes | `engine/record_room.rs` (48 bytes), `engine/record32.rs` (32 bytes) | - |
 | `record_room.rs` | a scratch record when the pool is empty | yes | `engine/record_room.rs` | - |
-| `poolfull.rs` | an empty element pool gives nothing instead of trapping | yes | `engine/poolfull.rs` | - |
-| `vehfree.rs` | the vehicle buffer pool's list walks are bounded | yes | `engine/vehfree.rs` | - |
-| `vehlock.rs` | one thread at a time in that pool | yes | `engine/vehlock.rs` | - |
+| `poolfull.rs` | an empty element pool gives nothing instead of trapping | yes | the same file | - |
+| `vehfree.rs` | the vehicle buffer pool's list walks are bounded | yes | the same file | - |
+| `vehlock.rs` | one thread at a time in that pool | yes | the same file | - |
 | `weather.rs` | the weather goes on: seasons, scripts' locks, missions, a hold that nobody lets go | yes | `engine/weather.rs`, on unless `0` | - |
 | `rain.rs` | rain in free roam, and the sky and wetness that go with it | yes | `engine/rain.rs`, on unless `0`; `rain_fix` in the menu | - |
 | `gi_ultra.rs` | Ultra reflections get finite ranges | yes | `engine/small.rs` | - |

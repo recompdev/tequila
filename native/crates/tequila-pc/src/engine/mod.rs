@@ -3,6 +3,8 @@
 //!
 //! Every change checks the bytes it replaces in the verified retail image. Optional fixes
 //! warn and leave the original code in place on mismatch. A failed rollback stops startup.
+//!
+//! A module with a `#[path]` into `apps/larp` is the same file in both versions.
 use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
@@ -68,6 +70,7 @@ mod model_detail;
 mod lock_retry;
 mod map_instances_eh;
 mod masked_stores;
+#[path = "../../../../../apps/larp/src/hooks/node_lock.rs"]
 mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
@@ -77,12 +80,14 @@ pub(crate) mod object_room;
 pub(crate) mod order;
 mod packed_bvh;
 mod page_transitions;
+#[path = "../../../../../apps/larp/src/patch_pair.rs"]
 mod patch_pair;
 mod people;
 mod phone_exposure;
 mod photo_mode;
 pub(crate) mod pipeline_eh;
 pub mod placement;
+#[path = "../../../../../apps/larp/src/poolfull.rs"]
 mod poolfull;
 #[cfg(test)]
 pub(crate) mod program_tests;
@@ -125,9 +130,11 @@ mod tree_change;
 mod title_perf_eh;
 mod street_lamps;
 #[cfg(test)]
+#[path = "../../../../../apps/larp/src/real.rs"]
 mod real;
 mod tree_fade;
 mod tick_2628;
+#[path = "../../../../../apps/larp/src/tree_keys.rs"]
 mod tree_keys;
 mod tree_quality;
 mod tree_reflections;
@@ -137,13 +144,16 @@ mod uploads;
 mod update_spin;
 mod vehicle_lod_distances;
 mod vehcontacts;
+#[path = "../../../../../apps/larp/src/vehfree.rs"]
 mod vehfree;
+#[path = "../../../../../apps/larp/src/vehlock.rs"]
 mod vehlock;
 pub mod view_angle;
 pub(crate) mod view_log;
 mod view_guard;
 mod view_watch;
 mod visible;
+#[path = "../../../../../apps/larp/src/hooks/watchdog_table.rs"]
 mod watchdog_table;
 mod water_order;
 mod water_step;

@@ -63,7 +63,7 @@
 //! do the callers of all three functions, so the walk made here reads the
 //! lists as the title's own will. With neither switch on nothing is placed.
 
-use crate::poolfix::image;
+use super::image;
 use larp_game::hooks::Function;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
@@ -896,7 +896,7 @@ unsafe fn free_checked(p: &Places, owner: u64) -> Result<u64, ()> {
 extern "system" fn freed(owner: u64) -> u64 {
     let p = PLACES.get().expect("placed after the places");
     // SAFETY: the title's callers hold the lock.
-    crate::vehlock::held(|| unsafe { free_checked(p, owner) }.unwrap_or(0))
+    super::vehlock::held(|| unsafe { free_checked(p, owner) }.unwrap_or(0))
 }
 
 /// An alloc (first or last fit): the owner's state looked at, then the
@@ -1012,7 +1012,7 @@ fn alloc(
 
 /// In place of `sub_142626830(owner, size) -> found`.
 extern "system" fn first_fit_alloc(owner: u64, size: u64) -> u64 {
-    crate::vehlock::held(|| {
+    super::vehlock::held(|| {
         alloc(
             &FIRST_FIT,
             "first fit, sub_142626830",
@@ -1025,7 +1025,7 @@ extern "system" fn first_fit_alloc(owner: u64, size: u64) -> u64 {
 
 /// In place of `sub_142626930(owner, size) -> found`.
 extern "system" fn last_fit_alloc(owner: u64, size: u64) -> u64 {
-    crate::vehlock::held(|| alloc(&LAST_FIT, "last fit, sub_142626930", owner, size, last_fit))
+    super::vehlock::held(|| alloc(&LAST_FIT, "last fit, sub_142626930", owner, size, last_fit))
 }
 
 fn verified(base: usize, image_size: usize, v: &VehFreeList) -> bool {

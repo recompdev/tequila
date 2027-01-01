@@ -102,7 +102,7 @@ fn other_active_with(other_setting: u32, sony_present: bool) -> bool {
 pub(super) fn other_active() -> bool {
     other_active_with(
         setting(false),
-        super::playstation::connected() || SONY_IN_SDL.load(Relaxed),
+        super::playstation::open_now() || SONY_IN_SDL.load(Relaxed),
     )
 }
 

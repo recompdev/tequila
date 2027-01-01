@@ -833,6 +833,11 @@ fn key(name: &str) -> Option<u8> {
         "NUM7" | "NUMPAD7" => 0x67,
         "NUM8" | "NUMPAD8" => 0x68,
         "NUM9" | "NUMPAD9" => 0x69,
+        "NUMMULTIPLY" | "NUMPADMULTIPLY" | "NUM*" => 0x6A,
+        "NUMADD" | "NUMPADADD" | "NUMPLUS" | "NUM+" => 0x6B,
+        "NUMSUBTRACT" | "NUMPADSUBTRACT" | "NUMMINUS" | "NUM-" => 0x6D,
+        "NUMDECIMAL" | "NUMPADDECIMAL" | "NUM." => 0x6E,
+        "NUMDIVIDE" | "NUMPADDIVIDE" | "NUM/" => 0x6F,
         "F1" => 0x70,
         "F2" => 0x71,
         "F3" => 0x72,
@@ -898,6 +903,11 @@ pub(crate) fn vk_name(vk: u8) -> String {
         0x2D => "Insert".to_owned(),
         0x2E => "Delete".to_owned(),
         0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x6A => "NumMultiply".to_owned(),
+        0x6B => "NumAdd".to_owned(),
+        0x6D => "NumSubtract".to_owned(),
+        0x6E => "NumDecimal".to_owned(),
+        0x6F => "NumDivide".to_owned(),
         0x70..=0x7B => format!("F{}", vk - 0x6F),
         0xBA => "Semicolon".to_owned(),
         0xBB => "Equals".to_owned(),
@@ -3201,6 +3211,9 @@ fn pressed_key(vk: u8, lparam: isize) -> u8 {
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) {
+        key_sides(pressed_key(wparam as u8, lparam)).into_iter().for_each(super::host::key_heard);
+    }
     if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
         super::xbox_led::on_focus_regained();
     }
@@ -5801,7 +5814,7 @@ mod tests {
 
     #[test]
     fn vk_name_round_trips_and_default_bindings_and_upsert_work() {
-        for vk in [1u8, 2, 4, 5, 6, 8, 9, 13, 16, 17, 18, 0x14, 27, 32, 37, 38, 39, 40, b'A', b'Z', b'0', b'9', 0x60, 0x69, 0x70, 0x7B, 0xA0, 0xA5, 0xDB, 0xDD] {
+        for vk in [1u8, 2, 4, 5, 6, 8, 9, 13, 16, 17, 18, 0x14, 27, 32, 37, 38, 39, 40, b'A', b'Z', b'0', b'9', 0x60, 0x69, 0x6A, 0x6B, 0x6D, 0x6E, 0x6F, 0x70, 0x7B, 0xA0, 0xA5, 0xDB, 0xDD] {
             let name = vk_name(vk);
             assert_eq!(key(&name), Some(vk), "round-trip failed for {vk:#x} ({name})");
         }

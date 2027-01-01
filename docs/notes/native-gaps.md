@@ -176,6 +176,7 @@ of cores, small cards.
 | `LARP_AUDIO_DEVICE_MS` | how far ahead the device plays | not needed | no effect in classic either: the engine plays through `ISpatialAudioClient` | `tequila-sound` |
 | `LARP_XMA_HOLD_MS`, `LARP_XMA_REFILL`, `LARP_AUDIO_ASYNC`, `LARP_AUDIO_LOGICAL_CAP`, `LARP_APU_AHEAD`, `LARP_OPUS`, `LARP_NATIVE_OPUS`, `LARP_ASYNC_OPUS`, `LARP_DSP_SIMD`, `LARP_AUDIO_TIMING` | how classic divides the work of the console's sound chip | not needed | S | `tequila-sound/crew.rs` |
 | `LARP_DS_TRIGGER_RUMBLE` | `wall`: another way for the triggers to shake | not needed | no effect in this build of classic either | `larp-hle/modules/gameinput/playstation.rs` |
+| `LARP_KEYS_IN_TURN` | `0`: every look asks for all 244 keys, not for those in use and some of the others in turn | not needed | natively it is always in turn | `tequila-input/keys.rs` |
 | `LARP_KEYS_ON_EVENT` | a key counts when its message comes | not needed | natively they do | `tequila-input/keys.rs` |
 
 ## Switches only classic reads, by area

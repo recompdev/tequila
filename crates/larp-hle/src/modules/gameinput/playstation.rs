@@ -172,6 +172,9 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// [`present`] at startup and updated dynamically by the HID scan/reader
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a DualSense (not DualShock 4) is open now; gates PS5 haptic-only
+/// feel hooks that suppress Xbox rumble tracks on pads without voice-coil actuators.
+static CONNECTED_DUALSENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
@@ -543,6 +546,7 @@ pub(super) fn install_hook() {
         return;
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
+    CONNECTED_DUALSENSE.store(dualsense_present(), Ordering::Release);
     if !hooks_enabled() && !xbox_led::enabled() {
         return;
     }
@@ -1305,6 +1309,25 @@ pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
+/// Whether a DualSense (or DualSense Edge) is present on HID at startup.
+#[cfg(windows)]
+pub(super) fn dualsense_present() -> bool {
+    mode() != Mode::Off
+        && hid_paths()
+            .iter()
+            .any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense))
+}
+
+/// Whether a PlayStation pad is open now, as the readers keep it noted: no listing of the devices.
+pub(super) fn open_now() -> bool {
+    CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether a DualSense (or DualSense Edge) is open now; false when only a DualShock 4 is open.
+pub(super) fn dualsense_open_now() -> bool {
+    CONNECTED_DUALSENSE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The PlayStation pad a HID device path names by its vendor and product
 /// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
 pub(super) fn in_path(path: &str) -> Option<Sony> {
@@ -1379,7 +1402,7 @@ mod host {
 
     use super::super::Motors;
     use super::{
-        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        AudioPath, CONNECTED_DUALSENSE, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
         apply_split_click, audio_path, clear_effects, dongle_empty, effect_off, enabled,
         headphones_in, lightbar, mac, output_report, parse, raw_clicks, release_report,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
@@ -1397,6 +1420,9 @@ mod host {
 
     /// The longest a rumble report may take to go out before it is given up.
     const WRITE_MS: u32 = 100;
+
+    /// One that did not go out is sent again after this, and each time after twice as long, up to a second: it may be the one that stops the motors.
+    const AGAIN: Duration = Duration::from_millis(100);
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1530,6 +1556,7 @@ mod host {
     pub(in super::super) fn stop_rumble() -> bool {
         RELEASING.store(true, Ordering::Release);
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
         wake_scan();
         sync_active_hooks();
         clear_effects();
@@ -1565,6 +1592,10 @@ mod host {
         true
     }
 
+    fn any_dualsense(pads: &[Pad]) -> bool {
+        pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense)
+    }
+
     /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
     /// PlayStation pad remains connected.
@@ -1575,6 +1606,7 @@ mod host {
             pads.retain(|pad| pad.id != id);
             let any = !pads.is_empty();
             CONNECTED_NOW.store(any, Ordering::Release);
+            CONNECTED_DUALSENSE.store(any_dualsense(&pads), Ordering::Release);
             RELEASED.notify_all();
             (any, spoke)
         };
@@ -1597,11 +1629,13 @@ mod host {
     pub(super) fn clear_pads_for_test() {
         lock().clear();
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(super) fn insert_transport_test_pad(id: u64, wired: bool, bluetooth: bool) {
-        lock().push(Pad {
+        let mut pads = lock();
+        pads.push(Pad {
             id,
             handle: 0,
             path: Vec::new(),
@@ -1615,6 +1649,7 @@ mod host {
             headphones: Arc::new(AtomicBool::new(false)),
         });
         CONNECTED_NOW.store(true, Ordering::Release);
+        CONNECTED_DUALSENSE.store(any_dualsense(&pads), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1701,6 +1736,69 @@ mod host {
         };
         apply_split_click(&mut with_create, true);
         assert_eq!(with_create.buttons, super::VIEW | super::MENU);
+    }
+
+    /// A pipe that nobody reads from for a while stands for a pad whose link is down: what it was to be told comes once it is back.
+    #[cfg(test)]
+    #[test]
+    fn a_report_that_did_not_go_out_is_sent_again() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *const std::ffi::c_void,
+            ) -> HANDLE;
+            fn PeekNamedPipe(pipe: HANDLE, into: *mut u8, size: u32, read: *mut u32, there: *mut u32, left: *mut u32) -> i32;
+        }
+        const DUPLEX: u32 = 3;
+        let _guard = super::tests::STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = format!(r"\\.\pipe\larp-pad-again-{}", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: NUL-terminated names, no security attributes.
+        let (pad, far) = unsafe {
+            let pad = CreateNamedPipeW(name.as_ptr(), DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, std::ptr::null());
+            let far = CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            (pad, far)
+        };
+        assert!(pad != INVALID_HANDLE_VALUE && far != INVALID_HANDLE_VALUE);
+        let id = 9102;
+        insert_transport_test_pad(id, true, false);
+        let raw = pad as usize;
+        let reader = std::thread::spawn(move || {
+            let link = Link { pad: Sony::DualSense, dongle: false, bluetooth: false };
+            read(raw as HANDLE, id, link, Reports { input: vec![0; 64], feature: vec![0; 64], output: 48 });
+        });
+        let began = Instant::now();
+        let mut got = None;
+        while got.is_none() && began.elapsed() < Duration::from_secs(5) {
+            let (mut count, mut there) = (0, 0);
+            // SAFETY: the buffers are as long as we say.
+            unsafe {
+                assert_ne!(WriteFile(far, [0u8; 8].as_ptr(), 8, &mut count, std::ptr::null_mut()), 0);
+                // Long enough for the first reports to have been given up.
+                if began.elapsed() > Duration::from_millis(600)
+                    && PeekNamedPipe(far, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut there, std::ptr::null_mut()) != 0
+                    && there > 0
+                {
+                    let mut report = [0u8; 48];
+                    assert_ne!(ReadFile(far, report.as_mut_ptr(), 48, &mut count, std::ptr::null_mut()), 0);
+                    got = Some(report);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: ours; the reader ends with it, and closes its own.
+        unsafe { CloseHandle(far) };
+        reader.join().unwrap();
+        let report = got.expect("nothing was sent again");
+        assert_eq!(report[0], 0x02);
+        assert_eq!(report[1] & 0x0C, 0x0C, "both triggers are told again");
     }
 
     /// A pipe nobody reads from yet stands for a pad whose link is busy.
@@ -2181,6 +2279,9 @@ mod host {
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+            if pad == Sony::DualSense {
+                CONNECTED_DUALSENSE.store(true, Ordering::Release);
+            }
             sync_active_hooks();
             super::super::haptics::on_playstation_connected();
             if !was_connected && enabled() {
@@ -2201,7 +2302,11 @@ mod host {
         // If a paired-but-asleep Bluetooth pad was listed at startup without
         // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
         // controllers keep their stock rumble curve while no PS pad is awake.
-        let any_open = !lock().is_empty();
+        let (any_open, any_ds) = {
+            let pads = lock();
+            (!pads.is_empty(), any_dualsense(&pads))
+        };
+        CONNECTED_DUALSENSE.store(any_ds, Ordering::Release);
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
         }
@@ -2270,6 +2375,9 @@ mod host {
         let mut headphones = false;
         let is_dualsense = kind == Sony::DualSense;
         let mut write_failed = false;
+        // A report that did not go out: all of it is said again, after a pause.
+        let (mut again, mut not_before, mut pause) = (false, Instant::now(), AGAIN);
+        let (mut on_its_way, mut told_lightbar) = (false, None);
         let mut output = Output::new(handle, wrote);
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -2318,13 +2426,19 @@ mod host {
             let need_mode = sent_haptics_mode != Some(haptics_mode);
             let sending = output.check();
             let mut failed = sending == Sending::Failed;
+            if on_its_way && sending == Sending::Free {
+                (on_its_way, pause) = (false, AGAIN);
+            }
             // While one is on its way the newest is kept for the report after
             // it: this runs again at the pad's next input report.
-            if (wanted != sent
+            if !failed
+                && (wanted != sent
                 || wanted_triggers != sent_triggers
                 || need_lightbar
                 || need_path
-                || need_mode)
+                || need_mode
+                || again)
+                && Instant::now() >= not_before
                 && sending != Sending::Busy
                 && reports.output > 0
                 && !wrote.is_null()
@@ -2334,6 +2448,8 @@ mod host {
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
                 light_again = false;
+                again = false;
+                told_lightbar = outgoing_lightbar;
                 sent_haptics_mode = Some(haptics_mode);
                 let mut report = output_report(
                     kind,
@@ -2356,7 +2472,15 @@ mod host {
                         }
                     );
                 }
-                failed |= !output.start(report);
+                on_its_way = output.start(report);
+                failed = !on_its_way;
+            }
+            if failed {
+                (again, on_its_way, not_before) = (true, false, Instant::now() + pause);
+                pause = (pause * 2).min(Duration::from_secs(1));
+                sent_triggers = Triggers { left: [0xFF; 11], right: [0xFF; 11] };
+                sent_path = None;
+                (sent_lightbar, light_again) = (told_lightbar, true);
             }
             if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
                 write_failed = true;
@@ -3281,7 +3405,25 @@ mod tests {
         assert_eq!(parse_lightbar_color("invalid"), None);
     }
 
-    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// A DualShock 4 has no voice coils: it keeps the title's rumble tracks, which the PS5 feel leaves out.
+    #[cfg(windows)]
+    #[test]
+    fn a_dualshock_4_alone_is_no_dualsense() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        host::clear_pads_for_test();
+        let now = || (open_now(), dualsense_open_now());
+        assert_eq!(now(), (false, false));
+        host::insert_transport_test_pad(7001, false, false);
+        assert_eq!(now(), (true, false));
+        host::insert_transport_test_pad(7002, true, false);
+        assert_eq!(now(), (true, true));
+        host::on_pad_disconnected(7002);
+        assert_eq!(now(), (true, false));
+        host::on_pad_disconnected(7001);
+        assert_eq!(now(), (false, false));
+    }
+
+    pub(super) static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn live_lightbar_override_updates_and_returns_to_dynamic() {

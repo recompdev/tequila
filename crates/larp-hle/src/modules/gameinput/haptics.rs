@@ -1055,10 +1055,10 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
         return;
     }
-    let mut sony_at_boot = None;
-    let mut sony_present = || *sony_at_boot.get_or_insert_with(super::playstation::present);
+    let mut dualsense_at_boot = None;
+    let mut dualsense_present = || *dualsense_at_boot.get_or_insert_with(super::playstation::dualsense_present);
     let pad_mode = super::playstation::mode();
-    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut sony_present);
+    let ps5_feel = ps5_feel_enabled(pad_mode, std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(), &mut dualsense_present);
     let feel = if ps5_feel {
         // SAFETY: the title is mapped and has yet to start.
         unsafe { super::feel::install(base, size) }
@@ -1164,7 +1164,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
     HOOKED.store(true, Ordering::Release);
-    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && sony_present()) {
+    if setting == HapticsSetting::ForceOn || (setting != HapticsSetting::Off && dualsense_present()) {
         start_player();
     } else {
         tracing::info!(

@@ -5,12 +5,8 @@ members = [
     "apps/game",
     "crates/tequila-*",
     "crates/larp-core",
-    "crates/larp-deflate",
-    "crates/larp-formats",
     "crates/larp-game",
     "crates/larp-loader",
-    "crates/larp-opus",
-    "crates/larp-pe",
     "crates/larp-tracy",
 ]
 
@@ -28,19 +24,20 @@ tequila-overlay = { path = "crates/tequila-overlay" }
 tequila-pc = { path = "crates/tequila-pc" }
 tequila-sound = { path = "crates/tequila-sound" }
 larp-core = { path = "crates/larp-core" }
-larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
-larp-formats = { path = "crates/larp-formats" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
-larp-deflate = { path = "crates/larp-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.1"
-larp-opus = { path = "crates/larp-opus" }
 # Tequila's rules for the mods folder, the one the launcher uses too.
 larp-modman = { path = "../crates/larp-modman" }
 # What stands in the place it has at 16:9 on a wider picture; the classic version has it too.
 larp-wide = { path = "../crates/larp-wide" }
+# Parts that are the same for both versions, with the C libraries two of them build (`../third-party`).
+larp-deflate = { path = "../crates/larp-deflate" }
+larp-formats = { path = "../crates/larp-formats" }
+larp-opus = { path = "../crates/larp-opus" }
+larp-pe = { path = "../crates/larp-pe" }
 
 
 # External crates

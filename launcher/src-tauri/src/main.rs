@@ -348,7 +348,8 @@ fn reset_bindings(
     reply(bindings::save(&target, bindings::Bindings::default()))
 }
 
-#[tauri::command]
+/// `(async)` runs it beside the window: the programs a start may need to copy and check take a while.
+#[tauri::command(async)]
 fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
@@ -357,6 +358,8 @@ fn start_process(
     changes: Values,
     benchmark: Option<bool>,
 ) -> Reply<()> {
+    // A mod switched on or off just before is so for this start.
+    drop(mods::hold_changes());
     let _operation = state
         .operations
         .try_lock()
