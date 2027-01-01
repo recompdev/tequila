@@ -3211,6 +3211,9 @@ fn pressed_key(vk: u8, lparam: isize) -> u8 {
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) {
+        key_sides(pressed_key(wparam as u8, lparam)).into_iter().for_each(super::host::key_heard);
+    }
     if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
         super::xbox_led::on_focus_regained();
     }

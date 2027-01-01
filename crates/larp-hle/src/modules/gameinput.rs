@@ -3595,7 +3595,7 @@ mod host {
             return Vec::new();
         }
         if !keys_on_event() {
-            return held_keys();
+            return if keys_in_turn() { key_states(ASKED.down(is_down)) } else { held_keys() };
         }
         let mut last = lock(&LAST);
         // The event is read before the keys: one that comes in between
@@ -3611,10 +3611,53 @@ mod host {
         }
     }
 
+    /// Which keys a look asks Windows about: there are 244, a look comes 250
+    /// times a second, and the pad's new state waits behind it. So it asks for
+    /// those that were down once since the program began, and for 16 of all
+    /// in turn: a key never used before is found within 64 ms, or at the next
+    /// look once the window has heard of it ([`key_heard`]). As Native's
+    /// `tequila-input/src/keys.rs` does.
+    pub(super) struct Asked {
+        known: [std::sync::atomic::AtomicU64; 4],
+        turn: std::sync::atomic::AtomicU8,
+    }
+
+    static ASKED: Asked = Asked::new();
+
+    impl Asked {
+        const fn new() -> Self {
+            Self { known: [const { std::sync::atomic::AtomicU64::new(0) }; 4], turn: std::sync::atomic::AtomicU8::new(0) }
+        }
+
+        fn know(&self, vk: u8) {
+            self.known[usize::from(vk / 64)].fetch_or(1 << (vk % 64), Ordering::Relaxed);
+        }
+
+        fn down<'a>(&'a self, is_down: impl Fn(u8) -> bool + 'a) -> impl Iterator<Item = u8> + 'a {
+            let turn = self.turn.fetch_add(16, Ordering::Relaxed);
+            let mut ask: [u64; 4] = std::array::from_fn(|i| self.known[i].load(Ordering::Relaxed));
+            ask[usize::from(turn / 64)] |= 0xFFFF << (turn % 64);
+            KEYS.filter(move |&vk| ask[usize::from(vk / 64)] >> (vk % 64) & 1 != 0)
+                .filter(|vk| !SIDELESS.contains(vk))
+                .filter(move |&vk| is_down(vk))
+                .inspect(|&vk| self.know(vk))
+        }
+    }
+
+    /// The window heard of this key: the looks ask for it from now on.
+    pub(super) fn key_heard(vk: u8) {
+        ASKED.know(vk);
+    }
+
+    /// Whether a look asks for the keys in use and some of the others in
+    /// turn ([`Asked`]). `LARP_KEYS_IN_TURN=0`: for all of them, as before.
+    fn keys_in_turn() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var("LARP_KEYS_IN_TURN").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")))
+    }
+
     /// Whether the keys are asked for only after a keyboard or mouse event
-    /// (`LARP_KEYS_ON_EVENT=1`, off by default). Each look asks Windows for
-    /// 244 keys one by one, 250 times a second, also with only a pad in use,
-    /// and the pad's new state waits behind it.
+    /// (`LARP_KEYS_ON_EVENT=1`, off by default), and then for all of them.
     fn keys_on_event() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
@@ -3662,13 +3705,18 @@ mod host {
         if unsafe { GetLastInputInfo(&mut info) } != 0 { info.dwTime } else { tick() }
     }
 
+    /// No mouse buttons (below 0x08).
+    const KEYS: std::ops::RangeInclusive<u8> = 0x08..=0xFE;
+    /// Left/right modifier keys only, as devices report them.
+    const SIDELESS: std::ops::RangeInclusive<u8> = 0x10..=0x12;
+
+    fn is_down(vk: u8) -> bool {
+        // SAFETY: a plain query.
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+    }
+
     fn held_keys() -> Vec<KeyState> {
-        // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
-        let held = (0x08..=0xFE_u8)
-            .filter(|vk| !(0x10..=0x12).contains(vk))
-            // SAFETY: plain queries.
-            .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        key_states(KEYS.filter(|vk| !SIDELESS.contains(vk)).filter(|&vk| is_down(vk)))
     }
 
     #[cfg(test)]
@@ -3693,6 +3741,33 @@ mod host {
             assert!(look(1000, 9100).needed_after(look(1000, 9000)));
             // Across the tick count's wrap.
             assert!(!look(u32::MAX - 100, 9).needed_after(look(u32::MAX - 100, 5)));
+        }
+
+        #[test]
+        fn keys_in_use_are_asked_for_every_time_and_the_others_in_turn() {
+            let asked = Asked::new();
+            let count = std::cell::Cell::new(0);
+            let look = |held: &[u8]| {
+                count.set(0);
+                let down: Vec<u8> = asked.down(|vk| { count.set(count.get() + 1); held.contains(&vk) }).collect();
+                down
+            };
+            // Any key that is held is found within one round, and from then on at once.
+            let all: Vec<u8> = KEYS.filter(|vk| !SIDELESS.contains(vk)).collect();
+            assert_eq!(all.len(), 244);
+            for &vk in &all {
+                let asked = Asked::new();
+                assert!((0..16).any(|_| asked.down(|k| k == vk).eq([vk])), "{vk:#x}");
+                assert!((0..16).all(|_| asked.down(|k| k == vk).eq([vk])), "{vk:#x}");
+            }
+            // One the window heard of is found at the next look.
+            look(&[]);
+            look(&[]);
+            asked.know(b'W');
+            assert_eq!(look(&[b'W']), [b'W']);
+            assert!(count.get() <= 17, "{}", count.get());
+            // Never a modifier without its side, or a mouse button.
+            (0..16).for_each(|_| assert!(look(&[1, 2, 0x10, 0x11, 0x12]).is_empty()));
         }
 
         #[test]

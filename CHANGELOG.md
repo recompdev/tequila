@@ -10,6 +10,9 @@
 ### Stability
 - **One rare crash less (Classic):** the game read a part of an object that was gone (`+0xf4e711`), seen after a trainer's "clear wanted" and "heal". It goes on to the next part now, as Native has done since #455. `LARP_CHILD_GUARD=0` turns this off with the other guards. (By **Elinchi**.)
 
+### Performance
+- **The keyboard is read in an eighth of the time (Classic):** the game asked Windows about all 244 keys 250 times a second, also with only a controller in use. It asks for the keys in use and 16 of the others in turn now, as Native does (75 → 9 µs a look on one PC). `LARP_KEYS_IN_TURN=0` asks for all of them again. Not yet tried in the game.
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.
