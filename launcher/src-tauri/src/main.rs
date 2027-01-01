@@ -17,6 +17,9 @@ mod marketplace;
 mod migrate;
 mod mods;
 mod native;
+mod opti_plugins;
+#[cfg(windows)]
+mod otter_gpu;
 mod optiscaler_xefg;
 mod pcinfo;
 mod pcsetup;
@@ -179,12 +182,12 @@ fn read_debug_vars(text: String) -> debug_vars::Read {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<Option<String>> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
-    // Saved either way. The page is told when OptiScaler is off and its files would not go.
+    // A saved preference alone does not mean the proxy was installed.
     let mut left_behind = None;
     if let Ok(root) = process::runtime_dir(&config.paths.larp_exe) {
         if let Some(warning) = process::sync_optiscaler_xefg(&root, &config, hardware::detect().vendor_id) {
             eprintln!("OptiScaler XeFG: {warning}");
-            left_behind = (!config.launch.optiscaler_xefg).then_some(warning);
+            left_behind = Some(warning);
         }
     }
     state.discord.update_config(config.discord);
@@ -579,6 +582,82 @@ fn creates_direct_launch_lnk_file() {
         target.display()
     );
 }
+
+#[tauri::command]
+async fn opti_plugin_status(larp_exe: PathBuf, game_dir: PathBuf) -> Reply<Vec<opti_plugins::Status>> {
+    async_runtime::spawn_blocking(move || {
+        let Ok(root) = process::runtime_dir(&larp_exe) else { return Vec::new() };
+        let mut plugins = opti_plugins::list(&root);
+        if let Some(rr) = plugins.iter_mut().filter(|p| p.enabled).find_map(|p| p.rr.as_mut()) {
+            // Include the same game/bin fallback as sync_optiscaler_xefg.
+            rr.input = optiscaler_xefg::dlss_input_enabled(&root.join("native"));
+            rr.sources = optiscaler_xefg::find_sources(&root, &game_dir, optiscaler_xefg::Route::NativeNgx).is_some();
+            #[cfg(windows)]
+            { rr.gpu = Some(otter_gpu::check()); }
+        }
+        plugins
+    }).await.map_err(|e| e.to_string())
+}
+
+// NR Control edits this same INI during play. Unlike runtime installation,
+// this operation neither loads code nor changes the engine's settings.ini.
+#[tauri::command]
+async fn opti_nr_panel(
+    state: State<'_, Launcher>, larp_exe: PathBuf, key: Option<String>, value: Option<f64>, revision: Option<String>,
+) -> Reply<opti_plugins::nr::panel::Panel> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let _lock = state.operations.try_lock().map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+            let root = process::runtime_dir(&larp_exe)?;
+            let change = match (key.as_deref(), value, revision.as_deref()) {
+                (None, None, None) => None,
+                (Some(k), Some(v), Some(r)) => Some((k, v, r)),
+                _ => anyhow::bail!("Invalid DLSSNR-AMD setting"),
+            };
+            opti_plugins::nr::panel::sync(&root, change)
+        })())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn opti_plugin_latest(id: String) -> Reply<String> {
+    async_runtime::spawn_blocking(move || reply(opti_plugins::lookup(&id).and_then(|p| p.latest())))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn manage_opti_plugin(
+    app: AppHandle, state: State<'_, Launcher>, larp_exe: PathBuf,
+    id: String, action: String, version: Option<String>, file: Option<PathBuf>,
+) -> Reply<Vec<runtimes::Status>> {
+    use tauri::Emitter;
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &larp_exe, |root| {
+            let plugin = opti_plugins::lookup(&id)?;
+            match action.as_str() {
+                "install" | "update" => {
+                    let target = if action == "update" {
+                        Some(version.as_deref().context("Check for updates first")?)
+                    } else { None };
+                    plugin.install(root, target, |bytes, total| {
+                        let _ = app.emit("runtime-progress", serde_json::json!({
+                            "id": format!("opti-{id}"), "message": "GitHub", "bytes": bytes, "total": total
+                        }));
+                    })
+                }
+                "enable" | "disable" => plugin.toggle(root, action == "enable"),
+                "model" | "nr-import" | "nr-download" if id == "nr" => {
+                    plugin.prepare_nr(root, &action, file.as_deref(), |to| runtimes::download_nr_input(&app, to))
+                }
+                "model" => runtimes::install(&app, root, Some(plugin.runtime.context("Unknown model runtime")?), false),
+                _ => anyhow::bail!("Unknown plugin operation"),
+            }
+        }))
+    }).await.map_err(|e| e.to_string())?
+}
+
 
 #[tauri::command]
 async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
@@ -1432,6 +1511,10 @@ fn main() {
             preview_launch_command,
             create_direct_shortcut,
             native_progress_action,
+            opti_plugin_status,
+            opti_nr_panel,
+            opti_plugin_latest,
+            manage_opti_plugin,
             runtime_status,
             install_runtimes,
             import_runtime,

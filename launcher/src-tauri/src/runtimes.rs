@@ -86,7 +86,7 @@ impl Package {
     }
 
     fn download_limit(&self) -> u64 {
-        if self.is_nr() {
+        if self.is_nr() || self.id == "opti-nr" {
             NR_ARCHIVE_SIZE
         } else {
             MAX_DOWNLOAD
@@ -856,13 +856,44 @@ fn check_mfg_allowed(id: &str, optiscaler_xefg_active: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
-    let client = Client::builder()
+// The AMD plugin can reuse the same verified input bytes without installing
+// an RTX package, changing its status or emitting progress against its ID.
+#[cfg(windows)]
+pub fn download_nr_input(app: &AppHandle, to: &Path) -> Result<()> {
+    let package = Package {
+        id: "opti-nr",
+        title: "DLSSNR-AMD",
+        detail: "",
+        folder: "",
+        source: NR_ARCHIVE,
+        members: lookup("dlss-nr")?.members,
+    };
+    let parent = to.parent().context("Missing temporary folder")?;
+    let Source::Archive { url, .. } = package.source else { unreachable!() };
+    let archive = download(app, &runtime_client()?, &package, parent, url, "Downloading…")?;
+    progress(app, &package, "Verifying archive files", 0, None);
+    let (_, file) = extract(archive, parent, &package)?.pop().context("Missing NR DLL")?;
+    file.persist_noclobber(to)?;
+    progress(app, &package, "Preparing local NR models…", 0, None);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn download_nr_input(_: &AppHandle, _: &Path) -> Result<()> {
+    bail!("DLSSNR-AMD requires Windows")
+}
+
+fn runtime_client() -> Result<Client> {
+    Ok(Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
         .user_agent("LARP Launcher/0.1")
-        .build()?;
+        .build()?)
+}
+
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
+    let client = runtime_client()?;
     if let Some(id) = id {
         check_mfg_allowed(id, optiscaler_xefg_active)?;
         let package = lookup(id)?;

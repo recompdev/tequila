@@ -1,9 +1,9 @@
 //! OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS Multi-Frame Generation (2x–6x) on NVIDIA, AMD, or Intel GPUs.
 //!
-//! Layout placed beside the target executable (`tequila.exe` for Classic, `native/tequila_native.exe` for Native):
+//! Layout placed beside the target executable (`tequila.exe` for Classic, `native/tequila.exe` for Native):
 //!
 //! - `dxgi.dll` (copy of `OptiScaler.dll` — conflict-free with Tequila's `xinput1_4.dll` / `winmm.dll` / `dinput8.dll` / `version.dll` mod proxies)
-//! - `OptiScaler.ini` (NVIDIA uses `FGInput=nvngxfg`; AMD/Intel use `FGInput=upscaler` and Streamline's `dlssg` output)
+//! - `OptiScaler.ini` (Native uses `FGInput=nvngxfg` on all cards; Classic on AMD/Intel uses `FGInput=upscaler` and Streamline's `dlssg` output)
 //! - `OptiScaler\libxess_fg.dll` & `OptiScaler\libxell.dll` (reused from Tequila's existing `xess` runtime)
 //! - `OptiScaler\custom\dlssg-to-xefg\dlssg\dlssg_to_xefg_intel_is_better.dll` (from `FakeMichau/dlssg-to-xefg`)
 //! - `OptiScaler\.tequila-optiscaler-xefg.txt` (ownership marker listing every file Tequila wrote)
@@ -44,8 +44,10 @@ pub const DEFAULT_MULTIPLIER: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// The game's native DLSS FG request is the input. This also supports NVIDIA RTX 20/30 through MFG-Unlocker.
+    /// The game's native DLSS FG request is the input. Native uses the same input on RTX 20/30 and Radeon with XeFG.
     NvidiaNative,
+    /// Native sends NGX requests directly to OptiScaler. Its SR fallback is XeSS.
+    NativeNgx,
     /// Use the upscaler as the input and Streamline DLSSG as the output for AMD and Intel GPUs.
     CrossVendor,
 }
@@ -55,6 +57,13 @@ pub const fn route_for_vendor(vendor_id: Option<u32>) -> Option<Route> {
         Some(0x10de) => Some(Route::NvidiaNative),
         Some(0x1002 | 0x8086) => Some(Route::CrossVendor),
         _ => None,
+    }
+}
+
+pub const fn route_for_engine(vendor: Option<u32>, native: bool) -> Option<Route> {
+    match route_for_vendor(vendor) {
+        Some(Route::CrossVendor) if native => Some(Route::NativeNgx),
+        route => route,
     }
 }
 
@@ -116,8 +125,32 @@ pub fn find_sources(root: &Path, game_dir: &Path, route: Route) -> Option<Source
     })
 }
 
+/// Display the actual missing source, including the game/bin fallback.
+pub fn missing_sources(root: &Path, game: &Path, route: Route) -> String {
+    let bin = game.join("bin");
+    let here = |folder: &str, file: &str| [root, &bin].iter().any(|dir| dir.join(folder).join(file).is_file());
+    let mut missing = Vec::new();
+    for (folder, file) in [(OPTI_RUNTIME_FOLDER, OPTI_DLL_NAME), ("dlssg-to-xefg", PLUGIN_DLL_NAME)] {
+        if !here(folder, file) { missing.push(format!("{folder}/{file}")); }
+    }
+    if ![root, &bin].iter().any(|dir| has_xess_pair(&dir.join("xess"))) {
+        missing.push("xess/libxess_fg.dll + libxell.dll".to_owned());
+    }
+    if route == Route::CrossVendor && ![root, &bin].iter().any(|dir| STREAMLINE_FILES.iter().all(|f| dir.join("streamline").join(f).is_file())) {
+        missing.push("complete Streamline runtime".to_owned());
+    }
+    format!("OptiScaler: missing {} ({} or {})", missing.join(", "), root.display(), bin.display())
+}
+
 /// Resolves the relative path from `target_dir` to Tequila's `dlss` folder (`..\dlss` for `native\`, `.\dlss` for root).
 pub fn dlss_rel_path(target_dir: &Path) -> &'static str {
+    // Some older installations have an empty native/dlss next to the real
+    // shared models. Prefer the launcher's folder when it contains a model.
+    if target_dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("native"))
+        && target_dir.parent().is_some_and(|root| ["nvngx_dlss.dll", "nvngx_dlssd.dll"].iter().any(|file| root.join("dlss").join(file).is_file()))
+    {
+        return "..\\dlss";
+    }
     if target_dir.join("dlss").is_dir() {
         ".\\dlss"
     } else if target_dir.parent().is_some_and(|p| p.join("dlss").is_dir())
@@ -139,6 +172,7 @@ pub fn render_ini(multiplier: u32, dlss_rel: &str, route: Route) -> String {
     let interp = clamped - 1;
     let (upscaler, rr, input, output) = match route {
         Route::NvidiaNative => ("dlss", "dlssd", "nvngxfg", "auto"),
+        Route::NativeNgx => ("xess", "auto", "nvngxfg", "auto"),
         Route::CrossVendor => ("xess", "auto", "upscaler", "dlssg"),
     };
     [
@@ -286,7 +320,7 @@ fn merge_ini(current: &str, ours: &str) -> String {
 fn untouched(text: &str) -> bool {
     (MIN_MULTIPLIER..=MAX_MULTIPLIER).any(|n| {
         [".\\dlss", "..\\dlss"].iter().any(|dlss| {
-            [Route::NvidiaNative, Route::CrossVendor]
+            [Route::NvidiaNative, Route::NativeNgx, Route::CrossVendor]
                 .iter()
                 .any(|&route| text == render_ini(n, dlss, route))
         })
@@ -303,13 +337,27 @@ fn read_ini(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Check the same user setting that update_ini will retain or restore.
+pub fn dlss_input_enabled(dir: &Path) -> bool {
+    let active = dir.join(CONFIG_FILE);
+    let source = if active.exists() { active } else { dir.join(SAVED_CONFIG) };
+    let Ok(text) = read_ini(&source) else { return false };
+    let Some(text) = text else { return true };
+    entries(&text).into_iter().rev().find(|(section, key, _)|
+        section.eq_ignore_ascii_case("Inputs") && key.eq_ignore_ascii_case("EnableDlssInputs")
+    ).is_none_or(|(_, _, value)| !matches!(value.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0"))
+}
+
 /// `OptiScaler.ini` has Tequila's values, and keeps what else the player has in it.
-fn update_ini(target_dir: &Path, multiplier: u32, route: Route) -> Result<()> {
+fn update_ini(target_dir: &Path, multiplier: u32, route: Route, isolated: bool) -> Result<()> {
     let (path, saved) = (target_dir.join(CONFIG_FILE), target_dir.join(SAVED_CONFIG));
     if !path.exists() && saved.is_file() {
         fs::rename(&saved, &path).with_context(|| format!("Restoring {}", path.display()))?;
     }
-    let ours = render_ini(multiplier, dlss_rel_path(target_dir), route);
+    let mut ours = render_ini(multiplier, dlss_rel_path(target_dir), route);
+    if isolated {
+        ours = ours.replace(r".\OptiScaler", r".\OptiScaler\tequila-xefg");
+    }
     let current = read_ini(&path)?;
     let new = match current.as_deref() {
         // Not a text (a write cut short, UTF-16): OptiScaler could not read it either. It is put aside.
@@ -319,6 +367,27 @@ fn update_ini(target_dir: &Path, multiplier: u32, route: Route) -> Result<()> {
         }
         Some(text) if !text.trim().is_empty() && !untouched(text) => merge_ini(text, &ours),
         _ => ours,
+    };
+    // A pre-existing managed installation may have no seed. Keep the player's
+    // chosen shortcuts. Only release the default End binding if NR needs it.
+    let plugins = target_dir.join(OPTI_FOLDER).join("plugins");
+    let nr = plugins.join("dlssnr-amd.asi").is_file();
+    let sr = plugins.join("opensr-amd.asi").is_file();
+    let new = if nr || sr || plugins.join("OtterRR.asi").is_file() {
+        let mut defaults = String::from("[Plugins]\nLoadAsiPlugins=true\nPath=.\\OptiScaler\\plugins\n[Menu]\n");
+        let all = entries(&new);
+        let value = |section: &str, name: &str| all.iter().rev().find(|(s, k, _)| {
+            s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(name)
+        }).map(|(_, _, v)| *v);
+        if value("Menu", "ShortcutKey").is_none() {
+            defaults.push_str("ShortcutKey=0x24\n");
+        }
+        if nr && matches!(value("Menu", "FGShortcutKey"), None | Some("0x23" | "35" | "auto")) {
+            defaults.push_str("FGShortcutKey=-1\n");
+        }
+        merge_ini(&new, &defaults)
+    } else {
+        new
     };
     if current.as_deref() != Some(new.as_str()) {
         // (Each character is one byte: Tequila's own text is ASCII.)
@@ -347,14 +416,14 @@ fn read_marker(target_dir: &Path) -> Result<Option<Vec<String>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
     };
-    let mut lines = text.lines();
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
     if lines.next().map(str::trim) != Some(MARKER_HEADER) {
         return Ok(None);
     }
     let files = lines
         .map(str::trim)
-        .filter(|line| !line.is_empty() && is_safe_rel(line))
-        .map(str::to_owned)
+        .map(|line| line.replace('\\', "/"))
+        .filter(|line| is_safe_rel(line) && MANAGED_FILES.iter().chain(PRIVATE_HELPERS.iter()).any(|f| line.eq_ignore_ascii_case(f)))
         .collect();
     Ok(Some(files))
 }
@@ -366,14 +435,16 @@ fn write_marker(target_dir: &Path, files: &[&str]) -> Result<()> {
         text.push_str(rel);
         text.push_str("\r\n");
     }
-    atomic_write(&marker_path(target_dir), text.as_bytes())
+    let path = marker_path(target_dir);
+    if fs::read(&path).is_ok_and(|b| b == text.as_bytes()) { return Ok(()); }
+    atomic_write(&path, text.as_bytes()).with_context(|| format!("Writing {}", path.display()))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("Path has no parent directory")?;
-    fs::create_dir_all(dir)?;
-    let mut temp = NamedTempFile::new_in(dir)?;
-    temp.write_all(bytes)?;
+    fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
+    let mut temp = NamedTempFile::new_in(dir).with_context(|| format!("Creating temporary file for {}", path.display()))?;
+    temp.write_all(bytes).with_context(|| format!("Writing data for {}", path.display()))?;
     temp.persist(path)
         .with_context(|| format!("Writing {}", path.display()))?;
     Ok(())
@@ -409,8 +480,20 @@ const MANAGED_FILES: [&str; 11] = [
     "OptiScaler/streamline/nvngx_dlssg.dll",
 ];
 
+// An older manual install may have unmarked helpers here. Keep the old
+// files intact and point only the helper libraries at a private directory.
+const PRIVATE_HELPERS: [&str; 3] = [
+    "OptiScaler/tequila-xefg/libxess_fg.dll",
+    "OptiScaler/tequila-xefg/libxell.dll",
+    "OptiScaler/tequila-xefg/custom/dlssg-to-xefg/dlssg/dlssg_to_xefg_intel_is_better.dll",
+];
+
 /// Empty subdirectories removed bottom-up on cleanup.
-const MANAGED_DIRS: [&str; 5] = [
+const MANAGED_DIRS: [&str; 9] = [
+    "OptiScaler/tequila-xefg/custom/dlssg-to-xefg/dlssg",
+    "OptiScaler/tequila-xefg/custom/dlssg-to-xefg",
+    "OptiScaler/tequila-xefg/custom",
+    "OptiScaler/tequila-xefg",
     "OptiScaler/streamline",
     "OptiScaler/custom/dlssg-to-xefg/dlssg",
     "OptiScaler/custom/dlssg-to-xefg",
@@ -452,24 +535,31 @@ pub fn install(target_dir: &Path, sources: &Sources, multiplier: u32) -> Result<
     }
 
     let owned = read_marker(target_dir)?.unwrap_or_default();
-    for rel in MANAGED_FILES {
-        let dest = target_dir.join(rel);
-        if dest.exists() && !owned.iter().any(|entry| entry.eq_ignore_ascii_case(rel)) {
-            anyhow::bail!(
-                "Preserving existing player-owned file {} (not managed by Tequila)",
-                dest.display()
-            );
-        }
+    let ours = |rel: &str| owned.iter().any(|entry| entry.eq_ignore_ascii_case(rel));
+    let unowned = |rel: &str| !ours(rel) && target_dir.join(rel).exists();
+    let isolated = sources.route == Route::NativeNgx
+        && (MANAGED_FILES[2..5].iter().any(|file| unowned(file)) || PRIVATE_HELPERS.iter().any(|file| ours(file)));
+    let helpers = if isolated { &PRIVATE_HELPERS[..] } else { &MANAGED_FILES[2..5] };
+    // Only check the paths actually deployed. A folder of old Streamline
+    // files cannot veto a Native NGX start. Keep tracking prior owned files
+    // until cleanup, without claiming any new player-owned ones.
+    let mut files = vec![PROXY_DLL, CONFIG_FILE];
+    files.extend_from_slice(helpers);
+    if sources.route == Route::CrossVendor {
+        files.extend_from_slice(&MANAGED_FILES[5..]);
     }
-
-    // Write the ownership marker first so a partial install can always be cleanly rolled back.
-    write_marker(target_dir, &MANAGED_FILES)?;
-
+    for rel in &files {
+        ensure!(!unowned(rel), "Preserving existing player-owned file {} (not managed by Tequila)", target_dir.join(rel).display());
+    }
+    for rel in MANAGED_FILES.iter().chain(PRIVATE_HELPERS.iter()) {
+        if ours(rel) && !files.contains(rel) { files.push(rel); }
+    }
+    write_marker(target_dir, &files)?;
     let copies = [
         (sources.optiscaler_dll.as_path(), PROXY_DLL),
-        (&sources.xess_dir.join(XESS_FILES[0]), "OptiScaler/libxess_fg.dll"),
-        (&sources.xess_dir.join(XESS_FILES[1]), "OptiScaler/libxell.dll"),
-        (sources.plugin_dll.as_path(), PLUGIN_REL),
+        (&sources.xess_dir.join(XESS_FILES[0]), helpers[0]),
+        (&sources.xess_dir.join(XESS_FILES[1]), helpers[1]),
+        (sources.plugin_dll.as_path(), helpers[2]),
     ];
     for (from, rel) in copies {
         let to = target_dir.join(rel);
@@ -489,7 +579,13 @@ pub fn install(target_dir: &Path, sources: &Sources, multiplier: u32) -> Result<
         }
     }
 
-    update_ini(target_dir, multiplier, sources.route)
+    update_ini(target_dir, multiplier, sources.route, isolated)
+        .with_context(|| format!("Preparing {}", target_dir.join(CONFIG_FILE).display()))?;
+    for rel in [PROXY_DLL, CONFIG_FILE, helpers[0], helpers[1], helpers[2]] {
+        let file = target_dir.join(rel);
+        ensure!(file.is_file(), "Missing after deployment: {}", file.display());
+    }
+    Ok(())
 }
 
 /// Removes every file listed in Tequila's marker file inside `target_dir`, the marker itself, and any empty
