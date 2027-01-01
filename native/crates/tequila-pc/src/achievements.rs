@@ -41,7 +41,7 @@ const WORTH: [u32; 54] = [
 const SECRET: std::ops::RangeInclusive<usize> = 46..=49;
 
 /// Darner's own texts, by language.
-static TEXTS: [(&str, &str); 11] = [
+static TEXTS: [(&str, &str); 13] = [
     ("en", include_str!("../../../locales/en.json")),
     ("cs", include_str!("../../../locales/cs.json")),
     ("de", include_str!("../../../locales/de.json")),
@@ -53,6 +53,8 @@ static TEXTS: [(&str, &str); 11] = [
     ("ru", include_str!("../../../locales/ru.json")),
     ("vi", include_str!("../../../locales/vi.json")),
     ("tr", include_str!("../../../locales/tr.json")),
+    ("zh", include_str!("../../../locales/zh-CN.json")),
+    ("zh-TW", include_str!("../../../locales/zh-TW.json")),
 ];
 
 /// Other programs that say it when one is got. (Tequila's list.)
@@ -138,8 +140,13 @@ fn texts() -> &'static str {
 }
 
 fn language(tag: &str) -> &'static str {
-    let first = tag.trim().split(['-', '_']).next().unwrap_or_default();
-    TEXTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(first)).unwrap_or(&TEXTS[0]).1
+    let mut parts = tag.trim().split(['-', '_']);
+    let first = parts.next().unwrap_or_default();
+    // Simplified and Traditional Chinese share the `zh` prefix, so the region decides.
+    let traditional = first.eq_ignore_ascii_case("zh")
+        && parts.any(|p| ["tw", "hk", "mo", "hant"].iter().any(|t| p.eq_ignore_ascii_case(t)));
+    let wanted = if traditional { "zh-TW" } else { first };
+    TEXTS.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted)).unwrap_or(&TEXTS[0]).1
 }
 
 pub(crate) fn text(key: &str) -> String {
@@ -385,6 +392,12 @@ mod tests {
         assert!(std::ptr::eq(language("pt-BR"), TEXTS[7].1) && std::ptr::eq(language("xx"), TEXTS[0].1));
         // The rows of the pause menu are read from here too.
         assert_eq!(text_in(language("tr-TR"), "exit_game.row").as_deref(), Some("Oyundan çık"));
+        assert_eq!(text_in(language("zh-CN"), "exit_game.row").as_deref(), Some("退出游戏"));
+        assert_eq!(text_in(language("zh-Hans"), "exit_game.row").as_deref(), Some("退出游戏"));
+        assert_eq!(text_in(language("zh-TW"), "exit_game.row").as_deref(), Some("結束遊戲"));
+        assert!(std::ptr::eq(language("zh-HK"), language("zh-TW")));
+        assert!(std::ptr::eq(language("zh-Hant-TW"), language("zh-TW")));
+        assert!(!std::ptr::eq(language("zh-CN"), language("zh-TW")));
         assert_eq!(text_in(r#"  "a": "x \"y\" \u00e9\\","#, "a").as_deref(), Some(r#"x "y" é\"#));
     }
 
