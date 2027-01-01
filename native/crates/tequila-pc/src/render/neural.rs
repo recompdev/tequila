@@ -210,6 +210,9 @@ pub(super) fn works() -> bool {
 
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
+    if let Some(on) = crate::settings::plugin_nr() {
+        return format!("DLSSNR-AMD: NeuralUplift={} (End: NR Control)", u8::from(on));
+    }
     if !ASKED.load(Relaxed) {
         return "DLSS 5 is off".into();
     }

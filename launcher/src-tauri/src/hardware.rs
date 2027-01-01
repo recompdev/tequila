@@ -328,27 +328,10 @@ fn finish(
 }
 
 #[cfg(windows)]
-pub fn detect() -> Hardware {
-    use windows::{
-        Wdk::System::SystemServices::RtlGetVersion,
-        Win32::{
-            Graphics::Dxgi::{
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1,
-                IDXGIFactory6,
-            },
-            System::SystemInformation::OSVERSIONINFOW,
-        },
-        core::Interface,
-    };
-
-    let mut version = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-    // DXGI fills the adapter descriptor and ntdll fills the sized version structure.
-    let adapter = unsafe {
+pub(crate) fn preferred_adapter() -> Option<(windows::Win32::Graphics::Dxgi::IDXGIAdapter1, windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1)> {
+    use windows::{Win32::Graphics::Dxgi::*, core::Interface};
+    // SAFETY: DXGI fills the descriptor for each enumerated adapter.
+    unsafe {
         CreateDXGIFactory1::<IDXGIFactory1>()
             .ok()
             .and_then(|factory| {
@@ -371,7 +354,24 @@ pub fn detect() -> Hardware {
                     .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
                     .find(|(_, desc)| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
             })
+    }
+}
+
+#[cfg(windows)]
+pub fn detect() -> Hardware {
+    use windows::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::{
+            Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3},
+            System::SystemInformation::OSVERSIONINFOW,
+        },
+        core::Interface,
     };
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    let adapter = preferred_adapter();
     let budget = adapter.as_ref().and_then(|(adapter, _)| {
         let adapter = adapter.cast::<IDXGIAdapter3>().ok()?;
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();

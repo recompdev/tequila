@@ -291,7 +291,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'optiscalerXefg',
     label: 'OptiScaler + dlssg-to-xefg MFG (NVIDIA / AMD / Intel)',
-    description: 'Experimental, off by default. Uses DLSS Frame Generation on NVIDIA, or an OptiScaler upscaler input with the complete Streamline runtime on AMD/Intel, to run Intel XeSS Multi-Frame Generation (2×–6×). Requires OptiScaler v10, dlssg-to-xefg, and Intel XeSS runtimes. Automatically disables MFG-Unlocker and XeMFG while active, and restores your files cleanly when turned off.',
+    description: 'Native uses the game’s DLSS-G input on both Radeon and GeForce. Choose DLSS frame generation in game. OptiScaler routes it to XeFG.',
     control: 'toggle',
   },
   {

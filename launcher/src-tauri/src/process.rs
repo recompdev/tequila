@@ -472,14 +472,11 @@ pub fn sync_optiscaler_xefg(root: &Path, config: &Config, vendor_id: Option<u32>
     {
         eprintln!("OptiScaler XeFG cleanup ({}): {error:#}", other.display());
     }
-    let Some(route) = optiscaler_xefg::route_for_vendor(vendor_id) else {
+    let Some(route) = optiscaler_xefg::route_for_engine(vendor_id, native::chosen(config)) else {
         return Some("OptiScaler XeFG was not activated because the GPU vendor is unsupported or unknown; the launcher will start without its override.".to_owned());
     };
     let Some(sources) = optiscaler_xefg::find_sources(root, &config.paths.game_dir, route) else {
-        return Some(
-            "OptiScaler + dlssg-to-xefg MFG is enabled, but one or more runtimes are missing (install OptiScaler, dlssg-to-xefg, Intel XeSS, and for AMD/Intel the complete Streamline runtime)."
-                .to_owned(),
-        );
+        return Some(optiscaler_xefg::missing_sources(root, &config.paths.game_dir, route));
     };
     if let Err(error) = optiscaler_xefg::install(active_dir, &sources, config.launch.optiscaler_xefg_multiplier) {
         return Some(format!("OptiScaler + dlssg-to-xefg could not be installed: {error:#}"));
@@ -987,6 +984,10 @@ pub fn preview_launch_command(config: &Config, base: &Path) -> Result<LaunchComm
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    prepare_command_with_opti(config, root, kind, &mut None)
+}
+
+fn prepare_command_with_opti(config: &Config, root: &Path, kind: Kind, opti_warning: &mut Option<String>) -> Result<Command> {
     let dry_run = is_dry_run();
     let paths = &config.paths;
     ensure!(
@@ -1178,14 +1179,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         // Strict mutual exclusion: OptiScaler + dlssg-to-xefg completely suppresses MFG-Unlocker and XeMFG standalone.
         if kind == Kind::Play {
             let optiscaler_ready = if dry_run {
-                optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id)
+                optiscaler_xefg::route_for_engine(crate::hardware::detect().vendor_id, native::chosen(config))
                     .and_then(|route| optiscaler_xefg::find_sources(root, &paths.game_dir, route))
                     .is_some()
             } else {
                 clean_xemfg();
                 match sync_optiscaler_xefg(root, config, crate::hardware::detect().vendor_id) {
                     Some(warning) => {
-                        eprintln!("OptiScaler XeFG: {warning}");
+                        *opti_warning = Some(warning);
+                        child.env_remove("LARP_OPTISCALER_XEFG");
                         false
                     }
                     None => true,
@@ -1199,9 +1201,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                         .clamp(optiscaler_xefg::MIN_MULTIPLIER, optiscaler_xefg::MAX_MULTIPLIER)
                         .to_string(),
                 );
-                if native::chosen(config) {
-                    child.env("LARP_NATIVE_STREAMLINE", "0");
-                }
             }
         }
     } else {
@@ -1965,7 +1964,8 @@ impl Runner {
         if kind == Kind::Play && !changes.is_empty() {
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let mut first = prepare_command(&config, &root, kind)?;
+        let mut opti_warning = None;
+        let mut first = prepare_command_with_opti(&config, &root, kind, &mut opti_warning)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
             crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
@@ -2003,10 +2003,9 @@ impl Runner {
             }
         }
         let no_xemfg = kind == Kind::Play && !config.launch.optiscaler_xefg && config.launch.xemfg_standalone && !first.get_envs().any(|(key, value)| key == "LARP_XEMFG" && value.is_some());
-        let optiscaler_missing = kind == Kind::Play
-            && config.launch.optiscaler_xefg
-            && optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id)
-                .is_none_or(|route| optiscaler_xefg::find_sources(&root, &config.paths.game_dir, route).is_none());
+        // Report the result of the actual deployment, not a second check of the download cache.
+        let opti_passed = first.get_envs().any(|(key, value)|
+            key == "LARP_OPTISCALER_XEFG" && value == Some(std::ffi::OsStr::new("1")));
         let own_int8 = (kind == Kind::Play)
             .then(|| {
                 let native = native::folder(&config.paths.larp_exe).filter(|_| native::chosen(&config));
@@ -2095,8 +2094,16 @@ impl Runner {
             if no_xemfg {
                 output.note("XeMFG is on but not used in this start. It needs Built-in MFG-Unlocker turned on, the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
             }
-            if optiscaler_missing {
-                output.note("OptiScaler + dlssg-to-xefg MFG is enabled, but OptiScaler, dlssg-to-xefg, or Intel XeSS runtime files are missing. Install them in Settings -> Upscaling or Runtimes. MFG-Unlocker stays disabled while this mode is on.");
+            if kind == Kind::Play && config.launch.optiscaler_xefg {
+                if let Some(warning) = opti_warning {
+                    output.note(format!("OptiScaler deployment FAILED: {warning}"));
+                } else if opti_passed && native::chosen(&config) {
+                    let dir = root.join(native::FOLDER);
+                    output.note(format!("OptiScaler Native deployment: LARP_OPTISCALER_XEFG=1, DLSS-G backend follows game, dxgi.dll={}, OptiScaler.ini={}, path={}",
+                        dir.join(optiscaler_xefg::PROXY_DLL).is_file(), dir.join(optiscaler_xefg::CONFIG_FILE).is_file(), dir.display()));
+                } else {
+                    output.note(format!("OptiScaler deployment: forwarded to host={opti_passed}"));
+                }
             }
             let named = if kind == Kind::Play && !benchmark && !testing && native::chosen(&config) {
                 runner.choose_player(&mut first, &config, &mut output)

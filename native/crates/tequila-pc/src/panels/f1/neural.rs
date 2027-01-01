@@ -64,6 +64,7 @@ fn choices(k: &str) -> Vec<String> {
     match k {
         "preset" => larp_game::settings::NR_PRESET_NAMES.iter().map(|name| (*name).into()).collect(),
         "style" => vec!["Standard".into(), "Natural".into(), "Cinematic".into(), "Style 3".into()],
+        "enabled" if crate::settings::plugin_nr().is_some() => vec!["Off".into(), "On".into()],
         "enabled" => vec!["Off".into(), "On".into(), "Force on".into()],
         "mask" | "ui" => vec!["Off".into(), "On".into()],
         _ => {
@@ -159,7 +160,9 @@ pub(super) fn row(key: &str) -> Row {
             None if key == "enabled" => enabled(),
             None => get(o, key),
         },
-        help: ROWS[idx(key)].2.into(),
+        help: if key == "enabled" && crate::settings::plugin_nr().is_some() {
+            "DLSSNR-AMD: [RenoDX] NeuralUplift (dlssnr-amd.ini). End: NR Control.".into()
+        } else { ROWS[idx(key)].2.into() },
     }
 }
 fn encode(o: Options) -> String {

@@ -52,6 +52,8 @@ pub(super) mod slot {
     pub(super) const SET_I32: usize = 3;
     pub(super) const SET_U32: usize = 4;
     pub(super) const SET_F32: usize = 6;
+    pub(super) const GET_POINTER: usize = 8;
+    pub(super) const GET_RESOURCE: usize = 9;
     pub(in super::super) const GET_I32: usize = 11;
     pub(in super::super) const GET_U32: usize = 12;
 }
@@ -89,6 +91,24 @@ impl Map {
     pub(super) fn pointer(self, name: &CStr, value: *const c_void) {
         // SAFETY: as above.
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, *const c_void)>(self.at(slot::SET_POINTER))(self.0, name.as_ptr(), value) }
+    }
+
+    // Read back only the borrowed pointer, using the same two Get overloads
+    // as DLSSNR-AMD. Never dereference or keep an address returned by NGX.
+    fn same_resource(self, name: &CStr, expected: *mut c_void) -> bool {
+        for kind in [slot::GET_RESOURCE, slot::GET_POINTER] {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: the documented Get(ID3D12Resource**) and Get(void**)
+            // methods share this ABI. Both write a single borrowed pointer.
+            let get = unsafe {
+                std::mem::transmute::<usize, unsafe extern "C" fn(*const Params, *const i8, *mut *mut c_void) -> u32>(self.at(kind))
+            };
+            // SAFETY: the live feature owns the map for this evaluation.
+            if unsafe { get(self.0, name.as_ptr(), &mut out) } == 1 && !out.is_null() {
+                return out == expected;
+            }
+        }
+        expected.is_null()
     }
 
     pub(super) fn get(self, slot: usize, name: &CStr) -> Option<u32> {
@@ -222,15 +242,32 @@ fn cores() -> Vec<String> {
     keys.into_iter().filter_map(read).collect()
 }
 
-/// Gets the driver's part ready. `models`: folders with `nvngx_dlss.dll`. An error says why DLSS is not to be had.
-pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+/// The host opts in only for the launcher's managed Native play session. Use the same
+/// NGX provider for SR, RR and DLSS-G, independent of the physical adapter and its caches.
+fn ngx_core() -> Result<(*mut c_void, String), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    if super::unlock::optiscaler_xefg_active() && std::env::var("TEQUILA_NATIVE_OPTI_NGX").as_deref() == Ok("1") {
+        let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("dxgi.dll");
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: terminated absolute path. Native imports DXGI for its whole lifetime.
+        let library = unsafe { GetModuleHandleW(name.as_ptr()) };
+        if library.is_null() {
+            return Err(format!("managed OptiScaler is not loaded at {}", path.display()));
+        }
+        return Ok((library, format!("OptiScaler NGX via {}", path.display())));
+    }
     // SAFETY: texts with an end; the driver's own library.
     let found = cores().into_iter().find_map(|path| {
         let library = unsafe { LoadLibraryExW(wide(&path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         (!library.is_null()).then_some((library, path))
     });
-    let (library, path) = found.ok_or("the driver has no part for it")?;
+    found.ok_or_else(|| "the driver has no part for it".into())
+}
+
+/// Gets the driver's part ready. `models`: folders with `nvngx_dlss.dll`. An error says why DLSS is not to be had.
+pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> Result<String, String> {
+    let (library, path) = ngx_core()?;
     let lookup = super::streamline::lookup();
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
@@ -358,7 +395,8 @@ impl Drop for Ahead {
     }
 }
 
-type SrKey = ([u32; 2], [u32; 2], Option<u32>);
+// A queued SR creation for the old exposure source cannot satisfy a new NR request.
+type SrKey = ([u32; 2], [u32; 2], Option<u32>, bool);
 
 struct SrReturn {
     key: SrKey,
@@ -370,6 +408,7 @@ struct Asked {
     flags: u32,
     most: [u32; 2],
     feature: Option<Feature>,
+    exposure_note: Option<(&'static str, bool)>,
     /// The one that takes the noise out of rays too ([`super::rr`]), and how many pictures in a row it made.
     rays: Option<Feature>,
     steady: u32,
@@ -893,10 +932,29 @@ fn creation_flags(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
     marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum()
 }
 
-/// Whether a feature serves a picture as to its exposure. One that finds it itself takes every picture; Ray Reconstruction never does, and takes them
-/// too: with the engine's where there is one.
-fn exposure_fits(made_auto: bool, rays: bool, wanted_auto: bool) -> bool {
-    rays || made_auto || !wanted_auto
+/// The FFX context may request metering even when this dispatch supplies its
+/// scene exposure (e.g. flags 0x29). Only a managed NR session prefers the
+/// actual dispatch texture. Never substitute a reflection-pass or display EV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExposureMode { Auto, Game, NrTexture }
+
+impl ExposureMode {
+    fn of(flags: u32, valid: bool, nr: bool) -> Self {
+        if !valid { Self::Auto }
+        else if nr { Self::NrTexture }
+        else if flags & AUTO_EXPOSURE != 0 { Self::Auto }
+        else { Self::Game }
+    }
+
+    fn fits(self, made_auto: bool, rays: bool) -> bool {
+        // RR always accepts a nullable texture. A prewarmed auto-SR feature
+        // ignores ExposureTexture, so it cannot serve an explicit NR texture.
+        rays || match self {
+            Self::Auto => made_auto,
+            Self::Game => true,
+            Self::NrTexture => !made_auto,
+        }
+    }
 }
 
 fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, asked: Option<u32>, model: u32, models: [u32; 6]) -> Result<Feature, String> {
@@ -1297,7 +1355,22 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
     map.resource(c"MotionVectors", told.vectors.as_raw());
     // A feature created with auto exposure can outlive the frame that had no
     // exposure texture. Keep its exposure source consistent across that gap.
-    map.resource(c"ExposureTexture", or_none(told.exposure.filter(|_| !f.auto_exposure)));
+    let exposure = told.exposure.filter(|_| !f.auto_exposure);
+    map.resource(c"ExposureTexture", or_none(exposure));
+    if crate::settings::plugin_nr().is_some() {
+        static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let state = (f.rays as u32) | (exposure.is_some() as u32) << 1 | (f.auto_exposure as u32) << 2;
+        let changed = LAST.load(Relaxed) != state && LAST.swap(state, Relaxed) != state;
+        if COUNT.fetch_add(1, Relaxed) % 300 == 0 || changed {
+            tracing::info!("NR exposure: NGX {} ExposureTexture={}, auto={}, pre={}",
+                if f.rays { "RR" } else { "SR" }, if exposure.is_some() { "bound" } else { "none" }, f.auto_exposure, told.numbers.before_exposure);
+            let check = |key: &CStr, t: &ID3D12Resource| map.same_resource(key, t.as_raw());
+            let meter = exposure.map(|t| check(c"ExposureTexture", t));
+            tracing::info!("NR OptiScaler parameters before evaluate: exposure match={meter:?}, motion match={}, depth match={}",
+                check(c"MotionVectors", told.vectors), check(c"Depth", told.depth));
+        }
+    }
     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", or_none(told.mask));
     let numbers = told.numbers;
     for (name, value) in [
@@ -1429,7 +1502,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let number = |offset: usize| unsafe { field::<f32>(desc, offset) };
     let texture = |offset: usize, what: &str| renderer.texture(at(offset), offset == 0x138).ok_or_else(|| format!("there is no {what} (object {:#x})", at(offset)));
     let (color, depth, vectors, out) = (texture(0x18, "picture")?, texture(0x48, "depth")?, texture(0x78, "movement")?, texture(0x138, "place for it")?);
-    let exposure = renderer.textures.get(at(0xA8));
+    let exposure_object = at(0xA8);
+    let exposure = renderer.textures.get(exposure_object);
     let (render, output) = (pair(0x178), pair(0x180));
     let supplied = Numbers {
         jitter: [number(0x168), number(0x16C)],
@@ -1469,16 +1543,37 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             masks[1] = None;
         }
     }
-    let exposure = exposure.filter(|t| asked.other.is_some() || (asked.flags & AUTO_EXPOSURE == 0 && t.resource != out.resource && dlss_inputs::exposure(t)));
-    let auto_exposure = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
+    // The ASI stays loaded when its network is off. Keep its inputs stable
+    // across NeuralUplift and placement changes, as in Vokka's NGX front.
+    let nr = asked.other.is_none() && crate::settings::plugin_nr().is_some();
+    let valid = exposure.as_ref().is_some_and(|t| t.resource != out.resource && dlss_inputs::exposure(t)
+        && (!nr || ![&color, &depth, &vectors].iter().any(|a| t.resource == a.resource)));
+    let mut meter = renderer.nr_meter.prepare(&renderer, nr, asked.flags & HDR != 0, exposure_object);
+    let mode = ExposureMode::of(asked.flags, valid || meter.is_some(), nr);
+    if nr {
+        let source = match &exposure {
+            None if exposure_object == 0 => "absent",
+            None => "unresolved",
+            Some(_) if !valid => "rejected (format, extent or alias)",
+            Some(_) => "valid",
+        };
+        let note = (source, meter.is_some());
+        if asked.exposure_note != Some(note) {
+            asked.exposure_note = Some(note);
+            let shape = exposure.as_ref().map(|t| (t.title.width, t.title.height, t.format));
+            tracing::info!("NR exposure: dispatch={source}, texture (width, height, DXGI)={shape:?}, engine flags={:#x}, game CPU meter={}", asked.flags, meter.is_some());
+        }
+    }
+    let exposure = exposure.filter(|_| asked.other.is_some() || mode != ExposureMode::Auto);
+    let auto_exposure = mode == ExposureMode::Auto;
     let request = Request::of(asked.flags, asked.most, render, output, auto_exposure);
     if asked.other.is_none() {
         rr::shows(request.render, output);
     }
     let fits = |f: &Feature, model: Option<u32>| {
-        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && exposure_fits(f.auto_exposure, f.rays, auto_exposure)
+        f.model == model && f.output == output && f.quality == request.quality && render[0] <= f.render[0] && render[1] <= f.render[1] && mode.fits(f.auto_exposure, f.rays)
     };
-    let sr_key = (render, output, asked_model());
+    let sr_key = (render, output, asked_model(), mode == ExposureMode::NrTexture);
     // (Those made ahead: whoever makes them is waited for only if there is nothing else.)
     if asked.other.is_none() {
         asked.poll_return(sr_key);
@@ -1657,15 +1752,17 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 let prepared = sharpen::between(&renderer.device, &out, output, hdr);
                 let between = prepared.as_ref().map(|p| &p.texture);
                 turn_pair(list, [Some(&out.resource), between], Is::Home, Is::Written);
+                let measured = meter.as_mut().and_then(|m| m.record(list));
+                let eval = Numbers { before_exposure: super::nr_meter::pre_exposure(measured.is_some(), numbers.before_exposure), ..numbers };
                 let told = Told {
                     color: &color,
                     depth: &depth,
                     vectors: &vectors,
-                    exposure: exposure.as_ref(),
+                    exposure: exposure.as_ref().or(measured.as_ref()),
                     mask: guides.mask,
                     out: between.unwrap_or(&out.resource),
                     render,
-                    numbers: &numbers,
+                    numbers: &eval,
                     reset: false,
                 };
                 let told = tell_guides(f, found, &guides, || tell(ngx, list, f, &told));
@@ -1783,15 +1880,17 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // What both of its kinds are told; the answer of the library.
         let mut history_reset = true;
         let mut make = |f: &Feature, fresh: bool, mask: Option<&ID3D12Resource>| {
+            let measured = meter.as_mut().and_then(|m| m.record(list));
+            let eval = Numbers { before_exposure: super::nr_meter::pre_exposure(measured.is_some(), numbers.before_exposure), ..numbers };
             let told = Told {
                 color: source,
                 depth: &depth.resource,
                 vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
-                exposure: exposure.as_ref().map(|t| &t.resource),
+                exposure: exposure.as_ref().map(|t| &t.resource).or(measured.as_ref()),
                 mask,
                 out: target,
                 render,
-                numbers: &numbers,
+                numbers: &eval,
                 reset: reset || fresh,
             };
             history_reset = told.reset;
@@ -2243,7 +2342,7 @@ mod tests {
 
     #[test]
     fn sr_return_is_polled_and_refusals_do_not_loop() {
-        let key = ([1280, 720], [1920, 1080], None);
+        let key = ([1280, 720], [1920, 1080], None, false);
         let (tx, rx) = mpsc::sync_channel(1);
         let mut asked = Asked { steady: UNWANTED, returning: Some((key, rx)), ..Asked::default() };
         asked.poll_return(key);
@@ -2276,13 +2375,13 @@ mod tests {
         let (_tx, rx) = mpsc::sync_channel(1);
         asked.sr_retries = 1;
         asked.returning = Some((key, rx));
-        asked.poll_return(([1920, 1080], [3840, 2160], Some(PRESET_K)));
+        asked.poll_return(([1920, 1080], [3840, 2160], Some(PRESET_K), false));
         assert!(asked.returning.is_none() && asked.sr_retries == 0);
     }
 
     #[test]
     fn sr_return_transfers_the_completed_handle_once_and_resets_history() {
-        let key = ([1280, 720], [1920, 1080], None);
+        let key = ([1280, 720], [1920, 1080], None, false);
         let (tx, rx) = mpsc::sync_channel(1);
         let mut asked = Asked { steady: 599, last: Some(false), returning: Some((key, rx)), ..Asked::default() };
         let feature = Feature { handle: 42, params: 0, render: [1280, 720], output: [1920, 1080], auto_exposure: false, model: None, accepted: 0, rays: false, quality: 2 };
@@ -2335,8 +2434,27 @@ mod tests {
         assert_eq!([creation_flags(flags, true, false), creation_flags(flags, false, false)], [1 | 2 | 8 | 64, 1 | 2 | 8]);
         assert_eq!([creation_flags(flags, true, true), creation_flags(flags, false, true)], [1 | 2 | 8; 2]);
         // Super Resolution made without it is made anew for a picture that needs it; Ray Reconstruction is not, or it would be at every picture.
-        assert!(!exposure_fits(false, false, true) && exposure_fits(true, false, true) && exposure_fits(false, false, false));
-        assert!(exposure_fits(false, true, true) && exposure_fits(false, true, false));
+        assert!(!ExposureMode::Auto.fits(false, false) && ExposureMode::Auto.fits(true, false) && ExposureMode::Game.fits(false, false));
+        assert!(ExposureMode::Auto.fits(false, true) && ExposureMode::Game.fits(false, true));
+    }
+
+    #[test]
+    fn nr_exposure_accepts_the_current_dispatch_even_with_engine_auto() {
+        for flags in [0x09, 0x29] {
+            let mode = ExposureMode::of(flags, true, true);
+            assert_eq!(mode, ExposureMode::NrTexture);
+            assert!(mode.fits(false, true) && mode.fits(false, false));
+            assert!(!mode.fits(true, false));
+            for rays in [false, true] {
+                assert_eq!(creation_flags(flags, mode == ExposureMode::Auto, rays), 0xb);
+                let missing = ExposureMode::of(flags, false, true);
+                assert_eq!(missing, ExposureMode::Auto);
+                assert_eq!(creation_flags(flags, missing == ExposureMode::Auto, rays), if rays { 0xb } else { 0x4b });
+            }
+        }
+        assert_eq!(ExposureMode::of(0x29, true, false), ExposureMode::Auto);
+        assert_eq!(ExposureMode::of(0x09, true, false), ExposureMode::Game);
+        assert!(ExposureMode::Game.fits(true, false));
     }
 
     #[test]

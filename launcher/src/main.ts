@@ -436,7 +436,7 @@ const nativeMfgTexts: Record<NativeMfg, string> = {
 
 /** That, or nothing where it is no question: the classic engine makes them without the file, an RTX 50 does by itself. */
 function nativeMfg(): NativeMfg | undefined {
-  if (config.launch.engine !== 'native' || !mfgStatus) return undefined
+  if (config.launch.engine !== 'native' || config.launch.optiscalerXefg || !mfgStatus) return undefined
   if (!isNvidiaGpu() || isRtx50Gpu()) return undefined
   if (['fsr', 'xess'].includes(settingValue('frame_generator'))) return undefined
   if (!mfgStatus.found) return 'missing'
@@ -538,7 +538,7 @@ function optiscalerXefgStackState(): {
   const optiscalerReady = ok('optiscaler')
   const pluginReady = ok('dlssg-to-xefg')
   const xessReady = ok('xess')
-  const streamlineReady = optiscalerXefgVendor() === 'nvidia' || ok('streamline')
+  const streamlineReady = config.launch.engine === 'native' || optiscalerXefgVendor() === 'nvidia' || ok('streamline')
   const missingIds: string[] = []
   if (!optiscalerReady) missingIds.push('optiscaler')
   if (!pluginReady) missingIds.push('dlssg-to-xefg')
@@ -579,6 +579,57 @@ function dlssFgStackState(): {
 
 type DimState = { disabled: boolean; offHint?: string }
 
+const rrKeys = ['ray_reconstruction', 'beer_rr', 'path_tracing', 'rrWater', 'rrPreset', 'rr_preset']
+const rrSwitches = ['ray_reconstruction', 'beer_rr', 'path_tracing']
+
+function usesOtterRr(): boolean {
+  return config.launch.engine === 'native' && config.launch.optiscalerXefg && optiscalerXefgVendor() === 'amd'
+}
+
+// Leave the original NVIDIA path intact. Only an active, known provider can
+// extend the RR controls to AMD. Never let Force on bypass this check.
+function rrUnavailable(key: string): string | undefined {
+  const vendor = optiscalerXefgVendor()
+  const plugin = optiPlugins.find(p => p.id === 'rr')
+  const managed = config.launch.engine === 'native' && config.launch.optiscalerXefg
+  if (vendor === 'nvidia') {
+    if (managed && plugin?.enabled) return t('Disable OtterRR in Runtimes to use native NVIDIA RR.')
+    return
+  }
+  if (vendor === 'unknown') return t('Waiting for GPU detection.')
+  if (vendor !== 'amd') return t('OtterRR requires AMD RDNA 3, 3.5 or 4.')
+  if (!managed) return t('Select Native and enable OptiScaler XeFG to use OtterRR.')
+  if (key === 'rrPreset' || key === 'rr_preset') return t('OtterRR ignores NVIDIA D/E/F. Choose a preset in OptiScaler → Plugins → OtterRR.')
+  if (!runtimesChecked || runtimeLoading) return t('Checking OtterRR…')
+  if (!plugin?.installed) return plugin?.missing.length ? t('Missing OtterRR.asi. Repair OtterRR in Runtimes.') : t('Install OtterRR in Runtimes.')
+  if (!plugin.enabled) return t('Enable OtterRR in Runtimes.')
+  if (plugin.version !== '2.1.3') return t('Only OtterRR 2.1.3 has been checked. Verify the ASI in Runtimes.')
+  if (!plugin.assets) return t('Repair the missing OtterRR files in Runtimes.')
+  const rr = plugin.rr
+  if (!rr?.configured) return t('Set Enabled=true under [OtterRR] in native\\OtterRR.ini.')
+  if (!rr.input) return t('Turn on DLSS input in OptiScaler.ini under [Inputs] with EnableDlssInputs=true.')
+  if (!rr.sources) return t('Install OptiScaler, dlssg-to-xefg and Intel XeSS in Runtimes.')
+  if (!rr.path) return t('Install the OtterRR model in Runtimes.')
+  if (!rr.version) return t('Check {0}. OtterRR needs nvngx_dlssd.dll 310.9.1 or 310.9.16.', rr.path)
+  if (rr.gpu === 'gpu') return t('OtterRR requires AMD RDNA 3, 3.5 or 4.')
+  if (rr.gpu === 'vulkan') return t('OtterRR needs Vulkan 1.3 and cooperative matrices on this GPU. Check the AMD driver.')
+  if (rr.gpu !== 'rr' && rr.gpu !== 'pt') return t('Could not confirm hardware ray tracing on this GPU.')
+  if (key === 'path_tracing' && rr.gpu !== 'pt') return t('Path tracing also requires DXR 1.1 and Shader Model 6.6.')
+  if (settingValue('ray_tracing') === 'off') return t('Turn on Ray Tracing first.')
+  if (key === 'rrWater' && settingValue('beer_rr') === 'on') return t('Max RT uses its own water reflections. Turn off Max RT first.')
+}
+
+function otterRrDescription(key: string): string | undefined {
+  if (!usesOtterRr()) return
+  switch (key) {
+    case 'ray_reconstruction': return t('OtterRR processes DLSS RR. Force on skips the game’s VRAM limit.')
+    case 'beer_rr': return t('Max RT sends raw reflections to OtterRR. Turning it on also selects DLSS and RR.')
+    case 'path_tracing': return t('The game traces the rays. OtterRR handles reconstruction. Turning this on also selects DLSS and RR.')
+    case 'rrWater': return t('Use water surface depth for RR to reduce flicker at night.')
+  }
+}
+
+
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
   // (First: with the native engine nothing else brings such a row to life.)
@@ -608,6 +659,10 @@ function getFieldDimState(key: string): DimState {
   if (key === 'dlssInt8' && config.launch.optiscalerXefg) {
     return { disabled: true, offHint: 'Disabled while OptiScaler + dlssg-to-xefg MFG is active.' }
   }
+  if (rrKeys.includes(key)) {
+    const offHint = rrUnavailable(key)
+    if (offHint) return { disabled: true, offHint }
+  }
   if (key === 'dlssPreset' || key === 'rrPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
     if (up === 'off' || up === 'fsr' || up === 'xess') {
       return { disabled: true, offHint: 'Only when Upscaler is set to DLSS or Auto.' }
@@ -616,8 +671,8 @@ function getFieldDimState(key: string): DimState {
   if (key === 'fgFillGaps' && (!isNvidiaGpu() || fgOff || ['fsr', 'xess'].includes(gen) || config.launch.optiscalerXefg || xemfgCounts())) {
     return { disabled: true, offHint: 'Only with DLSS Frame Generation on a GeForce RTX card.' }
   }
-  if (key === 'rrWater' && (!isNvidiaGpu() || ['off', 'fsr', 'xess'].includes(up) || !isRayReconstructionOn(settingValue('ray_reconstruction')))) {
-    return { disabled: true, offHint: 'Only with DLSS Ray Reconstruction on a GeForce RTX card.' }
+  if (key === 'rrWater' && (['off', 'fsr', 'xess'].includes(up) || !isRayReconstructionOn(settingValue('ray_reconstruction')))) {
+    return { disabled: true, offHint: t('Select DLSS and turn on RR first.') }
   }
   if ((key === 'path_tracing' || key === 'standalone_rtao') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use this DXR 1.1 feature.' }
@@ -637,12 +692,6 @@ function getFieldDimState(key: string): DimState {
   }
   if (key.startsWith('audio_') && config.launch.engine !== 'native') {
     return { disabled: true, offHint: 'Select Native to use the sound options.' }
-  }
-  if (key === 'path_tracing' && !isNvidiaGpu()) {
-    return { disabled: true, offHint: 'Requires DLSS Ray Reconstruction and DXR 1.1 hardware.' }
-  }
-  if (key === 'beer_rr' && !isNvidiaGpu()) {
-    return { disabled: true, offHint: 'Needs a GeForce RTX card: it runs on DLSS Ray Reconstruction.' }
   }
   if (notForThisGpu(key)) {
     return { disabled: true, offHint: 'Only for AMD Radeon GPUs.' }
@@ -1098,6 +1147,8 @@ const isRayReconstructionOn = (value: string | undefined): boolean => value === 
 const isNeuralRenderingOn = (value: string | undefined): boolean => value === 'on' || value === 'force on'
 
 function saveTitleSetting(key: string, nextValue: string, label?: string, debounceMs = 0): void {
+  // Recheck after a refresh or a preset change. A stale On can always be turned off.
+  if (rrSwitches.includes(key) && !['off', 'default'].includes(nextValue) && getFieldDimState(key).disabled) return
   // The switch of 0.8.0 (Force Ray Reconstruction) is a choice of this setting now: the choice counts alone.
   if (key === 'ray_reconstruction' && config.launch.rrForce) {
     config.launch.rrForce = false
@@ -1117,9 +1168,10 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
       (config.launch.engine === 'native' && losesRR && ['lite', 'full'].includes(settingValue('path_tracing')))) {
     values.path_tracing = pendingSettingWrites.path_tracing = 'off'
   }
-  if (enablePT || (key === 'beer_rr' && nextValue === 'on')) {
+  const enableRr = key === 'ray_reconstruction' && isRayReconstructionOn(nextValue)
+  if (enablePT || (key === 'beer_rr' && nextValue === 'on') || (usesOtterRr() && enableRr)) {
     const up = settingValue('upscaler')
-    if (up !== 'default' && up !== 'dlss') values.upscaler = pendingSettingWrites.upscaler = 'dlss'
+    if ((up !== 'default' || usesOtterRr()) && up !== 'dlss') values.upscaler = pendingSettingWrites.upscaler = 'dlss'
     if (!isRayReconstructionOn(settingValue('ray_reconstruction'))) {
       values.ray_reconstruction = pendingSettingWrites.ray_reconstruction = 'on'
     }
@@ -1520,7 +1572,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="clear-shaders-ask"]')) {
     btn.disabled = clearShadersDisabled()
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime], [data-plugin]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || btn.dataset.unavailable === 'true'
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"], [data-action="install-optiscaler-xefg"]')) {
@@ -1556,7 +1608,8 @@ function renderSegmentedHtml(
   return `<div class="segmented" role="radiogroup" aria-label="${esc(key)}">${options
     .map(opt => {
       const pressed = opt.matches ? opt.matches.includes(current) : current === opt.value
-      const isDisabled = disabled || Boolean(opt.disabled)
+      const canTurnOff = kind === 'setting' && rrSwitches.includes(key) && opt.value === 'off' && !pressed
+      const isDisabled = (disabled && !canTurnOff) || Boolean(opt.disabled)
       const titleAttr = opt.title ? ` title="${esc(opt.title)}"` : ''
       return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
     })
@@ -2176,8 +2229,10 @@ function renderMfgBannerOnPlay(): string {
             <strong>OptiScaler + dlssg-to-xefg (${mult}×)</strong>
             <span class="mfg-inline-sub">${
               ready
-                ? 'Active · MFG-Unlocker disabled to avoid conflicts'
-                : 'Install OptiScaler, dlssg-to-xefg, Intel XeSS, and the complete Streamline runtime for AMD/Intel.'
+                ? 'Runtime files found · Check launcher.log after Play for OptiScaler deployment.'
+                : config.launch.engine === 'native'
+                  ? 'Install OptiScaler, dlssg-to-xefg and Intel XeSS in Runtimes.'
+                  : 'Install OptiScaler, dlssg-to-xefg, Intel XeSS, and the complete Streamline runtime for AMD/Intel.'
             }</span>
           </span>
         </div>
@@ -2559,7 +2614,7 @@ function renderTitleSettingRow(def: Definition): string {
   const modified = isRes ? isLaunchModified('resolution') : isTitleModified(def.key)
   const dim = getFieldDimState(def.key)
   const id = 'setting-' + def.key
-  const desc = dim.disabled && dim.offHint ? dim.offHint : friendlyDescriptions[def.key] ?? def.description
+  const desc = dim.disabled && dim.offHint ? dim.offHint : otterRrDescription(def.key) ?? friendlyDescriptions[def.key] ?? def.description
 
   let controlHtml = ''
   let cellClass = 'setting-control-cell'
@@ -2690,7 +2745,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  let desc = dim.disabled && dim.offHint ? dim.offHint : otterRrDescription(field.key) ?? field.description
   let extraAction = ''
   if (field.key === 'asyncCompute' && !dim.disabled && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
     desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
@@ -2732,12 +2787,15 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     const opti = optiscalerXefgStackState()
     if (opti.checked) {
       if (opti.optiscalerReady && opti.pluginReady && opti.xessReady && opti.streamlineReady) {
+        const components = 'OptiScaler, dlssg-to-xefg, XeSS' + (config.launch.engine === 'native' || optiscalerXefgVendor() === 'nvidia' ? '' : ', Streamline')
         desc = config.launch.optiscalerXefg
-          ? `OptiScaler, dlssg-to-xefg, XeSS${optiscalerXefgVendor() === 'nvidia' ? '' : ', and Streamline'} verified — ${config.launch.optiscalerXefgMultiplier}× ready (MFG-Unlocker disabled).`
-          : `OptiScaler, dlssg-to-xefg, XeSS${optiscalerXefgVendor() === 'nvidia' ? '' : ', and Streamline'} verified — ready to enable (2×–6×).`
+          ? t('{0} verified. {1}× is ready. MFG-Unlocker is disabled.', components, config.launch.optiscalerXefgMultiplier)
+          : t('{0} verified. You can enable 2×–6×.', components)
       } else {
         const disabled = !config.paths.larpExe || runtimeBusy || isBusyProcess() || updateInstalling
-        desc = 'Requires OptiScaler, dlssg-to-xefg, Intel XeSS, and for AMD/Intel GPUs the complete Streamline runtime.'
+        desc = config.launch.engine === 'native'
+          ? 'Install OptiScaler, dlssg-to-xefg and Intel XeSS in Runtimes.'
+          : 'Requires OptiScaler, dlssg-to-xefg, Intel XeSS, and for AMD/Intel GPUs the complete Streamline runtime.'
         extraAction = `<button type="button" class="btn sm primary" data-action="install-optiscaler-xefg"${disabled ? ' disabled' : ''}>${icons.download}<span>Install OptiScaler XeFG</span></button>`
       }
     }
@@ -2815,7 +2873,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     controlHtml = `
       ${extraAction}
       <label class="switch">
-        <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${on ? ' checked' : ''}${dim.disabled ? ' disabled' : ''}>
+        <input id="${id}" type="checkbox" data-option="${esc(field.key)}"${on ? ' checked' : ''}${dim.disabled && !(field.key === 'rrWater' && on) ? ' disabled' : ''}>
         <span class="switch-track"></span>
       </label>`
   } else {
@@ -2980,7 +3038,7 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.spark}</span>
           <p class="callout-text">
-            <strong>OptiScaler + dlssg-to-xefg MFG (${config.launch.optiscalerXefgMultiplier}×):</strong> Uses DLSS Frame Generation input on GeForce GPUs or an OptiScaler upscaler input with compatible Streamline on AMD/Intel GPUs to produce Intel XeSS Multi-Frame Generation (2×–6×). <strong>MFG-Unlocker</strong> stays disabled while this mode is active.
+            <strong>OptiScaler + dlssg-to-xefg MFG (${config.launch.optiscalerXefgMultiplier}×):</strong> ${esc(t('Native uses the game’s DLSS-G input on Radeon and GeForce. Auto tries Streamline first and falls back to NGX. Select DLSS frame generation in game.'))} ${esc(t('MFG-Unlocker stays disabled while this mode is active.'))}
           </p>
         </div>
         <div class="callout-actions">
@@ -3046,7 +3104,7 @@ function renderDlssRuntimeCallouts(): string {
   const optiActive = config.launch.optiscalerXefg && !getFieldDimState('optiscalerXefg').disabled
   const xemfg = !optiActive && config.launch.xemfgStandalone && !getFieldDimState('xemfgStandalone').disabled
   const xessEngine = config.launch.dlssInt8FgEngine === 'xess' && !getFieldDimState('dlssInt8FgEngine').disabled
-  const nr = isNeuralRenderingOn(settingValue('neural_rendering'))
+  const nr = !managedNr() && isNeuralRenderingOn(settingValue('neural_rendering'))
   const gpu = hardware?.gpu ?? ''
   const features = [
     { enabled: settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: 'Reflex 2 Frame Warp' },
@@ -3056,7 +3114,7 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: optiActive, id: 'dlssg-to-xefg', label: 'dlssg-to-xefg' },
     { enabled: wantsXess || xemfg || optiActive, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: xemfg, id: 'mfg', label: 'MFG-Unlocker 1.8.2' },
-    { enabled: dlssAvailable && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
+    { enabled: optiscalerXefgVendor() === 'nvidia' && !getFieldDimState('ray_reconstruction').disabled && isRayReconstructionOn(settingValue('ray_reconstruction')), id: 'dlss-rr', label: 'DLSS Ray Reconstruction' },
     { enabled: dlssAvailable && config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: 'DLSS INT8 Accelerator', extras: xessEngine },
   ]
   const unavailable = !config.paths.larpExe
@@ -4101,6 +4159,10 @@ function drawSettingsTabContent(): void {
   }
   settingsSearch.stale()
   host.innerHTML = settingsTabHtml(settingsTab, search)
+  if (settingsTab === 'upscaling' && managedNr()) {
+    void syncNrPanel()
+    keepTimer('nr-control', true, pollNrSettings, 2000)
+  }
   lightFoundSetting()
   if (settingsTab === 'game' || settingsTab === 'interface') updateChrome()
   if (settingsTab === 'debug') debugTab.drawn()
@@ -4182,10 +4244,7 @@ function settingsTabHtml(id: SettingsTab, filter = ''): string {
         <h3 class="adv-section-title">Frame Generation &amp; Latency</h3>
         <div class="flat-rows">${frameGenFields.map(renderFieldByKey).join('')}</div>
       </div>
-      <div class="adv-section">
-        <h3 class="adv-section-title">Neural Rendering (DLSS 5)</h3>
-        <div class="flat-rows">${neuralRenderingFields.map(renderFieldByKey).join('')}</div>
-      </div>`
+      ${renderNeuralSettings()}`
   }
 
   if (id === 'raytracing') {
@@ -4543,6 +4602,338 @@ function standardRuntimes(): Package[] {
   return packages.filter(pkg => !isOptionalRuntime(pkg))
 }
 
+type OptiPlugin = {
+  id: 'sr' | 'rr' | 'nr'
+  folder: string
+  version: string | null
+  pin: string
+  installed: boolean
+  enabled: boolean
+  assets: boolean
+  missing: string[]
+  model: string
+  found: boolean
+  rr: {
+    path: string | null
+    version: string | null
+    configured: boolean
+    sources: boolean
+    input: boolean
+    gpu: 'unknown' | 'gpu' | 'vulkan' | 'dxr' | 'rr' | 'pt' | null
+  } | null
+  nr: {
+    mode: 'ready' | 'local' | 'extract' | 'auxiliary' | 'empty'
+    selected: string
+    target: string
+    files: string[]
+    path: string | null
+    dll: string | null
+    panel: NrPanel | null
+  } | null
+}
+type NrPanel = {
+  revision: string
+  model: string
+  section: string
+  controls: { key: string; value: number; min: number; max: number; step: number }[]
+}
+const nrLabels: Record<string, string> = {
+  NeuralUplift: 'DLSS 5 (plugin inference)',
+  NRHookPoint: 'Processing stage',
+  NRFollowInputRes: 'Use render resolution',
+  NRResolutionScale: 'NR resolution scale',
+  NRStyle: 'NR style',
+  NRIntensity: 'Enhancement strength',
+  NRLocalStructure: 'Local structure',
+  NRLocalTone: 'Local tone',
+  NRColorStrength: 'Color strength',
+  NRAutoMask: 'Automatic skin mask',
+  NRSkinStructure: 'Skin structure',
+  NRPassesMode: 'Pass mode',
+  NRPasses: 'NR passes',
+}
+const nrChoices: Record<string, string[]> = {
+  NRHookPoint: ['After upscaling', 'Before upscaling', 'At presentation'],
+  NRStyle: ['Standard', 'Natural', 'Cinematic'],
+  NRPassesMode: ['Legacy', 'Fast'],
+}
+
+function managedNr() {
+  return optiscalerXefgVendor() === 'amd' && config.launch.engine === 'native' && config.launch.optiscalerXefg
+    ? optiPlugins.find(p => p.id === 'nr' && p.enabled)?.nr : undefined
+}
+function nrReadout(key: string, value: number): string {
+  if (key === 'NRSkinStructure' && value < 0) return t('Default')
+  return key === 'NRPasses' ? String(value) : Math.round(value * 100) + '%'
+}
+
+function renderNrPanel(panel: NrPanel | null): string {
+  if (!panel) return `<p class="setting-desc">${esc(t('Cannot read dlssnr-amd.ini. Repair DLSSNR-AMD in Runtimes.'))}</p>`
+  const value = (key: string) => panel.controls.find(c => c.key === key)?.value
+  const rows = panel.controls.map(({ key, value: v, min, max, step }) => {
+    const id = 'plugin-nr-' + key
+    const dim = (key === 'NRResolutionScale' && value('NRFollowInputRes') === 1)
+      || (key === 'NRPasses' && value('NRPassesMode') === 1)
+      || (key === 'NRSkinStructure' && value('NRAutoMask') !== 1)
+    const attr = `id="${id}" data-nr-setting="${key}"${dim ? ' disabled' : ''}`
+    const options = nrChoices[key]
+    let control: string
+    if (options) {
+      control = `<div class="select-wrap"><select class="select-native" ${attr}>${options.map((name, i) =>
+        `<option value="${i}"${i === v ? ' selected' : ''}>${esc(t(name))}</option>`).join('')}</select>
+        <span class="select-chevron">${icons.chevron}</span></div>`
+    } else if (max === 1 && step === 1) {
+      control = `<label class="switch"><input type="checkbox" ${attr}${v ? ' checked' : ''}><span class="switch-track"></span></label>`
+    } else {
+      control = `<div class="slider-control"><input type="range" class="slider-input" ${attr} min="${min}" max="${max}" step="${step}" value="${v}">
+        <span class="slider-readout" id="${id}-value">${esc(nrReadout(key, v))}</span></div>`
+    }
+    const stageHint = key === 'NRHookPoint' && v === 2
+      ? `<p class="setting-desc">${esc(t('If Streamline and XeFG stutter at presentation, choose After upscaling so NR finishes before frame generation.'))}</p>`
+      : ''
+    return `<div class="setting-row${dim ? ' is-dimmed' : ''}" data-row-key="${id}">
+      <div class="setting-info"><label class="setting-label" for="${id}">${esc(t(nrLabels[key]))}</label>${stageHint}</div>
+      <div class="setting-control-cell${options ? ' wide' : ''}">${control}</div></div>`
+  })
+  return `<p class="setting-desc">${esc(t('The launcher and the in-game DLSS 5 switch share NeuralUplift. Off keeps the ASI loaded. The End menu can toggle NR for this session.'))}</p>
+    <p class="runtime-folder-tag">${esc(panel.model)} · dlssnr-amd.ini [${esc(panel.section)}]</p>
+    <div class="flat-rows">${rows.join('')}</div>`
+}
+
+function renderNeuralSettings(): string {
+  const nr = managedNr()
+  if (nr) return `<div class="adv-section"><h3 class="adv-section-title">DLSSNR-AMD · ${esc(t('Neural Rendering'))}</h3>
+    <div id="opti-nr-panel">${renderNrPanel(nr.panel)}</div></div>`
+  return `<div class="adv-section">
+    <h3 class="adv-section-title">Neural Rendering (DLSS 5)</h3>
+    <div class="flat-rows">${neuralRenderingFields.map(renderFieldByKey).join('')}</div>
+  </div>`
+}
+
+function pollNrSettings(): void {
+  if (tab !== 'Settings' || settingsTab !== 'upscaling' || !managedNr()) {
+    keepTimer('nr-control', false, pollNrSettings, 2000)
+  } else if (!document.hidden && !document.querySelector('[data-nr-setting]:active')) {
+    void syncNrPanel()
+  }
+}
+
+let nrPanelRequest = 0
+let nrWriting = false
+async function syncNrPanel(key?: string, value?: number): Promise<void> {
+  const nr = managedNr()
+  const larpExe = config.paths.larpExe
+  const host = el('opti-nr-panel')
+  if (!nr || !larpExe || !host || runtimeBusy || nrWriting || (key && !nr.panel)) return
+  const ticket = ++nrPanelRequest
+  const previous = nr.panel?.revision
+  if (key) {
+    nrWriting = true
+    savingCount++
+    updateSyncPill()
+    host.inert = true
+  }
+  const current = () => ticket === nrPanelRequest && config.paths.larpExe === larpExe && !!managedNr()
+  const paint = (panel: NrPanel | null) => {
+    const active = managedNr()
+    if (!active || !current()) return
+    active.panel = panel
+    const slot = el('opti-nr-panel')
+    if (slot) slot.innerHTML = renderNrPanel(panel)
+  }
+  try {
+    const panel = await invoke<NrPanel>('opti_nr_panel', {
+      larpExe, key: key ?? null, value: value ?? null, revision: key ? previous : null,
+    })
+    if (!current()) return
+    if (key || panel.revision !== previous) paint(panel)
+    if (key) flashSaved(t('Saved to dlssnr-amd.ini'))
+  } catch (error) {
+    if (!current()) return
+    if (key) {
+      const [reason] = String(error).split(': ', 1)
+      setNotice(t(reason) + String(error).slice(reason.length), true)
+      paint(await invoke<NrPanel>('opti_nr_panel', { larpExe, key: null, value: null, revision: null }).catch(() => null))
+    } else if (String(error).includes('Cannot read dlssnr-amd.ini')) {
+      paint(null)
+    }
+  } finally {
+    if (key) {
+      host.inert = false
+      nrWriting = false
+      savingCount--
+      updateSyncPill()
+    }
+  }
+}
+
+
+let optiPlugins: OptiPlugin[] = []
+let pluginAction = ''
+const pluginLatest = new Map<string, string>()
+async function loadOptiPlugins(larpExe: string): Promise<OptiPlugin[]> {
+  return larpExe ? invoke<OptiPlugin[]>('opti_plugin_status', { larpExe, gameDir: config.paths.gameDir }) : []
+}
+function renderOptiPlugins(): string {
+  if (!optiPlugins.length) return ''
+  return optiPlugins.map(p => {
+    const [title, description] = {
+      sr: ['OpenSR', 'DLSS super resolution when ray reconstruction is off.'],
+      rr: ['OtterRR', 'Handles DLSS Ray Reconstruction requests.'],
+      nr: ['DLSSNR-AMD', 'On Radeon, use the DLSS 5 switch under Upscaling or in game. End opens NR Control.'],
+    }[p.id]
+    const latest = pluginLatest.get(p.id)
+    const active = pluginAction === p.id
+    const partial = p.missing.length > 0
+    const detected = p.installed || partial
+    const state = !detected ? 'Not installed' : !p.installed ? 'Missing ASI' : !p.enabled ? 'Disabled' : partial ? 'Incomplete files' : 'Enabled'
+    const available = latest && latest !== p.version
+    const displayVersion = p.version ?? (p.installed ? t('Manual install') : partial ? '' : p.pin)
+    const missing = p.missing.map(file => 'native\\' + file.replaceAll('/', '\\')).join(' · ')
+    const btn = (action: string, label: string, primary = false) =>
+      `<button type="button" class="btn sm${primary ? ' primary' : ''}" data-plugin="${p.id}" data-plugin-action="${action}" data-unavailable="${!config.paths.larpExe}">${esc(label)}</button>`
+    const nr = p.nr
+    const rrReady = !p.rr || (p.version === '2.1.3' && p.rr.version && p.rr.configured && p.rr.input &&
+      p.rr.sources && (p.rr.gpu === 'pt' || p.rr.gpu === 'rr'))
+    const ready = p.found && p.enabled && p.assets && rrReady
+    let modelStatus = t(p.found ? 'Model file found' : 'Model file missing')
+    let modelPath = `native\\${p.folder}\\${p.model} / dlss\\`
+    let modelDetails = ''
+    let modelButtons = p.assets && !p.found && !nr ? btn('model', t('Install model'), true) : ''
+    if (p.rr?.path) {
+      modelPath = p.rr.path
+      modelStatus = p.rr.version ? 'DLSS RR ' + p.rr.version : t('Unsupported or damaged RR DLL')
+      if (!p.rr.version) {
+        modelButtons = p.assets && /^dlss[\\/]/i.test(modelPath) ? btn('model', t('Install model'), true) : ''
+        modelDetails = t('Check {0}. OtterRR needs nvngx_dlssd.dll 310.9.1 or 310.9.16.', modelPath)
+      }
+    }
+    if (nr) {
+      const path = nr.path || nr.dll || ''
+      const filename = path.split(/[\\/]/).pop() || nr.target
+      const canPrepare = p.assets && !p.found
+      modelDetails = [path, ...nr.files].filter(Boolean).join('\n')
+      modelPath = `native\\${p.folder}\\`
+      switch (nr.mode) {
+        case 'ready':
+          modelStatus = t('Model file found')
+          modelPath += filename
+          break
+        case 'local':
+          modelStatus = t('Local model available')
+          modelPath = t('Configured for {0}. Found {1}.', nr.selected, filename)
+          if (canPrepare) modelButtons = btn('model', t('Use local model'), true)
+          break
+        case 'extract':
+          modelStatus = t('Local NR DLL found')
+          modelPath = path
+          if (canPrepare) modelButtons = btn('model', t('Prepare from DLL'), true)
+          break
+        case 'auxiliary':
+          modelStatus = t('Missing a base model. Select a BIN or original DLL.')
+          modelPath = nr.files.join(' · ')
+          break
+        case 'empty':
+          modelStatus = t('No NR model or original DLL found')
+          if (canPrepare) modelButtons = btn('nr-download', t('Download and prepare (711 MiB)'))
+          break
+      }
+      if (p.installed && !p.found) {
+        modelButtons = btn('nr-import', t('Select local file'), !modelButtons || nr.mode === 'empty') + modelButtons
+      }
+    }
+    return `<article class="runtime-row opti-plugin-row">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${active ? 'live' : !detected ? 'hollow' : ready ? 'ok' : 'warn'}"></span>
+          <h2 class="runtime-title">${title} ${esc(displayVersion)}</h2>
+          <span class="runtime-folder-tag">OptiScaler · AMD</span>
+          <span class="runtime-tag">${esc(t(state))}</span>
+          ${!partial && latest === p.version ? `<span class="runtime-folder-tag">${esc(t('Up to date'))}</span>` : ''}
+        </div>
+        <p class="runtime-detail">${esc(t(description))}</p>
+        <p class="runtime-folder-tag">native\\OptiScaler\\plugins\\${esc(p.folder)}.asi${p.installed && !p.enabled ? '.disabled' : ''}</p>
+        ${partial ? `<p class="runtime-files-note">${esc(t('Missing or empty'))} · ${esc(missing)}</p>` : ''}
+        <p class="runtime-folder-tag" title="${esc(modelDetails)}">${esc(modelStatus)} · ${esc(modelPath)}</p>
+        ${active ? `<p class="runtime-detail" id="opti-plugin-progress">${esc(runtimeProgress?.message || t('Working…'))}</p>` : ''}
+      </div>
+      <div class="runtime-actions">
+        ${p.installed ? btn(p.enabled ? 'disable' : 'enable', t(p.enabled ? 'Disable' : 'Enable')) : ''}
+        ${modelButtons}
+        ${btn('check', t('Check for updates'))}
+        ${available ? btn('update', t('Install v{0}', latest), !partial) : ''}
+        ${!available || partial ? btn('install', t(detected ? 'Repair' : 'Install'), partial || !detected) : ''}
+      </div>
+    </article>`
+  }).join('')
+}
+
+function optiRuntimeHint(): string {
+  return optiscalerXefgVendor() === 'nvidia'
+    ? 'RTX 20/30 can use native DLSS-G input with XeFG. Keep native DLSS and RR and use the separate RTX NR runtime. These three plugins target Radeon.'
+    : 'Use Native and enable OptiScaler XeFG. Home opens OptiScaler. End opens NR Control. The plugins require compatible RDNA hardware.'
+}
+
+async function manageOptiPlugin(id: string, action: string): Promise<void> {
+  const larpExe = config.paths.larpExe
+  if (!larpExe || runtimeBusy || isBusyProcess() || updateInstalling) return
+  const nrModel = id === 'nr' && ['model', 'nr-download', 'nr-import'].includes(action)
+  const request = ++runtimeRequest
+  runtimeBusy = true
+  runtimeLoading = false
+  pluginAction = id
+  runtimeProgress = { id: 'opti-' + id, message: nrModel && action !== 'nr-download' ? t('Preparing local NR models…') : t('Preparing…'), bytes: 0, total: null }
+  setNotice()
+  renderPane()
+  updateChrome()
+  try {
+    if (action === 'check') {
+      const latest = await invoke<string>('opti_plugin_latest', { id })
+      if (request === runtimeRequest) {
+        pluginLatest.set(id, latest)
+        setNotice(t('Latest plugin version is {0}.', latest))
+      }
+    } else {
+      let file: string | null = null
+      if (action === 'nr-import') {
+        const chosen = await open({
+          title: t('Select an NR model, original DLL or ZIP'),
+          multiple: false,
+          filters: [{ name: t('NR files'), extensions: ['bin', 'dll', 'zip'] }],
+        })
+        if (!chosen || typeof chosen !== 'string') return
+        file = chosen
+      }
+      const result = await invoke<Package[]>('manage_opti_plugin', { larpExe, id, action, file, version: pluginLatest.get(id) ?? null })
+      const plugins = await loadOptiPlugins(larpExe)
+      if (request === runtimeRequest) {
+        packages = result
+        optiPlugins = plugins
+        runtimesChecked = true
+        if (nrModel) {
+          const ready = plugins.find(p => p.id === 'nr' && p.found)
+          if (ready?.nr) setNotice(t('NR model ready. The next Native launch will use {0}.', ready.nr.target))
+          else setNotice(t('The configured NR model is still unavailable. Check the model folder and INI.'), true)
+        } else {
+          setNotice(t('Plugin files updated. Changes take effect on the next Native launch.'))
+        }
+      }
+    }
+  } catch (error) {
+    const message = String(error)
+    const [reason] = message.split(': ', 1)
+    const translated = t(reason)
+    setNotice(translated === reason ? t(message) : translated + message.slice(reason.length), true)
+    if (request === runtimeRequest) await refreshRuntimes(false)
+  } finally {
+    runtimeBusy = false
+    pluginAction = ''
+    runtimeProgress = undefined
+    if (tab === 'Runtimes') renderPane()
+    updateChrome()
+  }
+}
+
 function renderRuntimes(): string {
   const root = larpRootDir()
   const standardPkgs = standardRuntimes()
@@ -4580,6 +4971,8 @@ function renderRuntimes(): string {
             <span class="runtime-folder-tag">${esc(folderDisp)}</span>
           </div>
           <p class="runtime-detail">${esc(pkg.detail)}</p>
+          ${pkg.id === 'optiscaler' ? `<p class="runtime-detail">${esc(t(optiRuntimeHint()))}</p>
+          <p class="runtime-folder-tag">${esc(t('Native copies {0} to {1} and reads {2}.', 'optiscaler-runtime\\OptiScaler.dll', 'native\\dxgi.dll', 'native\\OptiScaler.ini'))}</p>` : ''}
           ${missingNote ? `<p class="runtime-files-note">${esc(missingNote)}</p>` : ''}
           ${mismatchNote ? `<p class="runtime-files-note">${esc(mismatchNote)}</p>` : ''}
         </div>
@@ -4618,7 +5011,7 @@ function renderRuntimes(): string {
     : ''
 
   const listHtml = packages.length
-    ? standardPkgs.map(pkg => renderPkgRow(pkg, false)).join('') + optionalSection
+    ? standardPkgs.map(pkg => renderPkgRow(pkg, false) + (pkg.id === 'optiscaler' ? renderOptiPlugins() : '')).join('') + optionalSection
     : `<div class="empty-state">${runtimeLoading ? 'Verifying local runtime SHA-256 digests…' : 'Configure tequila.exe first to inspect runtimes.'}</div>`
 
   return `
@@ -4657,6 +5050,11 @@ function renderRuntimes(): string {
 }
 
 function drawRuntimeProgress(): void {
+  const current = el('opti-plugin-progress')
+  if (current && pluginAction && runtimeProgress) {
+    const { message, bytes, total } = runtimeProgress
+    current.textContent = [message, bytes ? formatBytes(bytes) : '', total ? '/ ' + formatBytes(total) : ''].filter(Boolean).join(' ')
+  }
   for (const pkg of packages) {
     const slot = el('progress-' + pkg.id)
     const badge = el('badge-' + pkg.id)
@@ -5466,6 +5864,8 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
     }
     if (key === 'larpExe') {
       packages = []
+      optiPlugins = []
+      pluginLatest.clear()
       runtimesChecked = false
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
@@ -5540,7 +5940,8 @@ async function mayPlayWithoutMaxRt(): Promise<boolean> {
       upscaler: settingValue('upscaler'),
       frameGeneration: settingValue('frame_generation'),
       forced: config.launch.rrForce,
-      nvidia: isNvidiaGpu(),
+      nvidia: optiscalerXefgVendor() === 'nvidia',
+      otterRr: usesOtterRr() && !rrUnavailable('beer_rr'),
       budgetBytes: hardware?.vramBudgetBytes,
       limitMib: config.launch.cardBudget,
     })
@@ -5659,9 +6060,13 @@ async function refreshRuntimes(rerender = true): Promise<void> {
   runtimeLoading = true
   if (rerender && tab === 'Runtimes') renderPane()
   try {
-    const next = await invoke<Package[]>('runtime_status', { larpExe: config.paths.larpExe })
+    const [next, plugins] = await Promise.all([
+      invoke<Package[]>('runtime_status', { larpExe: config.paths.larpExe }),
+      loadOptiPlugins(config.paths.larpExe),
+    ])
     if (request === runtimeRequest) {
       packages = next
+      optiPlugins = plugins
       runtimesChecked = true
       void refreshMfgStatus()
       void refreshBenchmarkAvailability()
@@ -5675,7 +6080,7 @@ async function refreshRuntimes(rerender = true): Promise<void> {
       else if (tab === 'Play') {
         updateQuickGraphics()
         updateFactsBar()
-      } else if (tab === 'Settings' && settingsTab === 'upscaling') {
+      } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'raytracing')) {
         drawSettingsTabContent()
         updateChrome()
       } else {
@@ -5701,6 +6106,7 @@ async function installRuntimeIds(ids: string[]): Promise<void> {
       drawRuntimeProgress()
       packages = await invoke<Package[]>('install_runtimes', { larpExe, id })
     }
+    optiPlugins = await loadOptiPlugins(larpExe)
     runtimesChecked = true
     setNotice('Installed and verified DLSS Frame Gen + MFG-Unlocker runtimes.')
   } catch (error) {
@@ -5756,6 +6162,7 @@ async function runRuntimeAction(act: string, id?: string): Promise<void> {
       act === 'import'
         ? await invoke<Package[]>('import_runtime', { larpExe, id, files })
         : await invoke<Package[]>('install_runtimes', { larpExe, id: act === 'all' ? null : act })
+    optiPlugins = await loadOptiPlugins(larpExe)
     runtimesChecked = true
     setNotice(act === 'import' ? 'Verified and imported runtime files.' : 'Runtime installation complete.')
   } catch (error) {
@@ -6188,7 +6595,7 @@ async function resetActiveSettingsTab(): Promise<void> {
     launchChanged = resetKeys(interfaceOverlayFields)
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling'
-    launchChanged = resetKeys(upscalingTabFields)
+    launchChanged = resetKeys(managedNr() ? [...upscalingCoreFields, ...frameGenFields] : upscalingTabFields)
   } else if (settingsTab === 'raytracing') {
     tabLabel = 'Ray Tracing'
     launchChanged = resetKeys(rayTracingTabFields)
@@ -7791,6 +8198,8 @@ function wireEvents(): void {
         await changePath(button.dataset.clearPath as keyof Paths | 'mfgUnlocker', '')
       } else if (button.dataset.process) {
         await launchProcess(button.dataset.process as ProcessKind)
+      } else if (button.dataset.plugin && button.dataset.pluginAction) {
+        await manageOptiPlugin(button.dataset.plugin, button.dataset.pluginAction)
       } else if (button.dataset.runtime) {
         await runRuntimeAction(button.dataset.runtime, button.dataset.package)
       } else if (button.dataset.openRuntimeFolder !== undefined) {
@@ -7867,6 +8276,9 @@ function wireEvents(): void {
     } else if (target.dataset.renderScale !== undefined) {
       saveTitleSetting('upscaler_mode', modeOfPercent(Number(target.value)))
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.nrSetting) {
+      const number = target.type === 'checkbox' ? Number((target as HTMLInputElement).checked) : Number(target.value)
+      void syncNrPanel(target.dataset.nrSetting, number)
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -7935,6 +8347,11 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement
 
     if (marketPage.input(target) || debugTab.input(target)) return
+    if (target.dataset.nrSetting) {
+      const readout = el(target.id + '-value')
+      if (readout) readout.textContent = nrReadout(target.dataset.nrSetting, Number(target.value))
+      return
+    }
     if (target.dataset.customRes === 'w' || target.dataset.customRes === 'h') {
       if (target.dataset.customRes === 'w') customResDraftW = target.value
       else customResDraftH = target.value
@@ -8149,6 +8566,10 @@ function wireEvents(): void {
 
   // What may have changed while the launcher was not in front.
   window.addEventListener('focus', () => {
+    if (tab === 'Settings' && settingsTab === 'raytracing' && usesOtterRr() && !runtimeBusy && !runtimeLoading && !gameRuns()) {
+      void refreshRuntimes(false)
+    }
+    void syncNrPanel()
     void refreshSettings()
     void syncPadMenu()
     void syncSteadyLight()
@@ -8445,7 +8866,7 @@ async function askHardware(): Promise<void> {
   if (tab === 'Play') {
     updateFactsBar()
     updateQuickGraphics()
-  } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics')) {
+  } else if (tab === 'Settings' && (settingsTab === 'upscaling' || settingsTab === 'graphics' || settingsTab === 'raytracing')) {
     drawSettingsTabContent()
   } else if (tab === 'Setup') {
     renderPane()
@@ -8567,7 +8988,9 @@ async function main(): Promise<void> {
       updateChrome()
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {
-      runtimeProgress = payload
+      if (pluginAction === 'nr' && payload.id !== 'opti-nr') return
+      if (payload.id === 'opti-nr' && pluginAction !== 'nr') return
+      runtimeProgress = { ...payload, message: t(payload.message) }
       updateTopbarLiveChip()
       if (tab === 'Runtimes') drawRuntimeProgress()
     }),
