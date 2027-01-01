@@ -39,8 +39,8 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -727,6 +727,47 @@ fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
+/// How many different warnings and errors of Streamline's are counted. Further ones are logged each time.
+const COUNTED_MESSAGES: usize = 64;
+
+/// Streamline's text without its leading `[time][streamline][error][tid:..][..us]`, which differs
+/// each time.
+fn message_body(text: &str) -> &str {
+    let mut body = text;
+    while let Some((_, rest)) = body.strip_prefix('[').and_then(|b| b.split_once(']')) {
+        body = rest;
+    }
+    body
+}
+
+/// Counts each warning and error, so that one Streamline gives at every present does not fill the
+/// log (under Proton, `setDynamicMFGParams failed with status 1` with DLSS frame generation).
+#[derive(Default)]
+struct Repeats(Vec<(String, u64)>);
+
+impl Repeats {
+    /// How often this message has come, where it is to be logged: the first time, then at 10, 100,
+    /// 1000 and so on.
+    fn count(&mut self, text: &str) -> Option<u64> {
+        let body = message_body(text);
+        let times = match self.0.iter_mut().find(|(seen, _)| seen == body) {
+            Some((_, times)) => {
+                *times += 1;
+                *times
+            }
+            None => {
+                if self.0.len() < COUNTED_MESSAGES {
+                    self.0.push((body.to_owned(), 1));
+                }
+                1
+            }
+        };
+        (times == 10u64.pow(times.ilog10())).then_some(times)
+    }
+}
+
+static REPEATS: Mutex<Repeats> = Mutex::new(Repeats(Vec::new()));
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -734,9 +775,18 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
+    // Warnings and errors only: the rest is not in the log by default.
+    let mut again = String::new();
+    if matches!(kind, 1 | 2) {
+        match REPEATS.lock().unwrap_or_else(PoisonError::into_inner).count(text) {
+            None => return,
+            Some(1) => {}
+            Some(times) => again = format!(" ({times} times so far)"),
+        }
+    }
     match kind {
-        2 => tracing::error!("Streamline: {text}"),
-        1 => tracing::warn!("Streamline: {text}"),
+        2 => tracing::error!("Streamline: {text}{again}"),
+        1 => tracing::warn!("Streamline: {text}{again}"),
         _ => tracing::debug!("Streamline: {text}"),
     }
 }
@@ -1590,6 +1640,8 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use super::{COUNTED_MESSAGES, Repeats, message_body};
+
     #[test]
     fn multiplier_mask_does_not_define_residency() {
         assert!(!super::unlocker_multiplier(false, None));
@@ -1843,5 +1895,35 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_at_powers_of_ten() {
+        let said = |us: u32| {
+            format!(
+                "[20-53-52][streamline][error][tid:812][62s:547ms:{us:03}us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+            )
+        };
+        assert_eq!(
+            message_body(&said(905)),
+            "rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        );
+        let mut repeats = Repeats::default();
+        let logged: Vec<u64> = (0..1000).filter_map(|us| repeats.count(&said(us))).collect();
+        assert_eq!(logged, [1, 10, 100, 1000]);
+        // Another message is counted for itself, also with the same time in front.
+        assert_eq!(repeats.count("[20-53-52][streamline][error]generic.cpp:1408[f] failed"), Some(1));
+    }
+
+    #[test]
+    fn a_streamline_message_past_the_counted_ones_is_always_logged() {
+        let mut repeats = Repeats::default();
+        for i in 0..COUNTED_MESSAGES {
+            assert_eq!(repeats.count(&format!("message {i}")), Some(1));
+        }
+        assert_eq!((repeats.count("one more"), repeats.count("one more")), (Some(1), Some(1)));
+        assert_eq!(repeats.0.len(), COUNTED_MESSAGES);
+        // Text without a prefix, or with a bracket left open.
+        assert_eq!((message_body("plain"), message_body("[open"), message_body("")), ("plain", "[open", ""));
     }
 }
