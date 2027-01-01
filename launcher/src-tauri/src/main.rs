@@ -1319,6 +1319,22 @@ fn play_and_exit(app: AppHandle, config: Result<Config>) {
     app.exit(i32::from(result.is_err()));
 }
 
+/// The colour behind the page, kept for the next start.
+const WINDOW_COLOR_FILE: &str = "window-color";
+
+#[tauri::command]
+fn set_window_color(
+    window: tauri::WebviewWindow,
+    state: State<'_, Launcher>,
+    color: [u8; 3],
+) -> std::result::Result<(), String> {
+    let [r, g, b] = color;
+    window
+        .set_background_color(Some(tauri::window::Color(r, g, b, 255)))
+        .map_err(|error| error.to_string())?;
+    fs::write(state.base.join(WINDOW_COLOR_FILE), color).map_err(|error| error.to_string())
+}
+
 fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
@@ -1356,6 +1372,9 @@ fn main() {
                 playtime.clone(),
             );
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
+            let saved_color = fs::read(base.join(WINDOW_COLOR_FILE))
+                .ok()
+                .and_then(|bytes| <[u8; 3]>::try_from(bytes).ok());
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -1374,10 +1393,13 @@ fn main() {
                 return Ok(());
             }
             let window = &app.config().app.windows[0];
-            let win = tauri::WebviewWindowBuilder::from_config(app, window)?
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
-                .center()
-                .build()?;
+                .center();
+            if let Some([r, g, b]) = saved_color {
+                builder = builder.background_color(tauri::window::Color(r, g, b, 255));
+            }
+            let win = builder.build()?;
             #[cfg(windows)]
             match win.hwnd() {
                 Ok(hwnd) => {
@@ -1403,6 +1425,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            set_window_color,
             get_playtime,
             hardware_info,
             audio::audio_outputs,
