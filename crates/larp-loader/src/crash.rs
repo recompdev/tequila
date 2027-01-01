@@ -15,21 +15,23 @@
 //! so the vectored handler reports it at once without allocating (see
 //! `heap_report`, from VK v0.9.2, GPL-3.0-or-later).
 
+use std::ffi::c_void;
 use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
@@ -169,6 +171,7 @@ pub fn report_unhandled_crashes() {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    within_limits();
     // SAFETY: the handler stays valid for the process lifetime.
     unsafe { AddVectoredExceptionHandler(0, Some(handler)) };
     // The title later installs its own filter and calls report_unhandled first.
@@ -1166,7 +1169,7 @@ fn report_details(
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    walk_frames(*context, low, high, |i, pc| {
+    walk_frames(within_limits(), *context, low, high, |_| true, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
     if code == EXCEPTION_BREAKPOINT
@@ -1210,7 +1213,7 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames);
+    unwind_into(context, low, high, |_| true, &mut frames);
     frames
 }
 
@@ -1218,19 +1221,227 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
+/// `RtlVirtualUnwind2` (Windows 11; windows-sys does not have it): as
+/// `RtlVirtualUnwind`, but told where the stack ends it reads nothing beyond,
+/// and says so.
+type WithinLimits = unsafe extern "system" fn(
+    handler_type: u32,
+    image: u64,
+    pc: u64,
+    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    context: *mut CONTEXT,
+    machine_frame: *mut u8,
+    handler_data: *mut *mut c_void,
+    frame: *mut u64,
+    pointers: *mut c_void,
+    low: *const u64,
+    high: *const u64,
+    handler: *mut *mut c_void,
+    flags: u32,
+) -> i32;
+
+/// It, if this Windows has it. Asked for once before a thread is stopped or
+/// something has crashed, because the first time takes the loader's lock.
+///
+/// A thread that is stopped just anywhere, and a crashed one, can have
+/// anything where the frame of its function should begin; the older function
+/// reads there all the same. That ended a game while it was looked at.
+pub(crate) fn within_limits() -> Option<WithinLimits> {
+    static IT: OnceLock<Option<WithinLimits>> = OnceLock::new();
+    *IT.get_or_init(|| {
+        // SAFETY: a module that is always there; the function has the
+        // signature above.
+        unsafe {
+            let it = GetProcAddress(
+                GetModuleHandleW(windows_sys::core::w!("ntdll.dll")),
+                c"RtlVirtualUnwind2".as_ptr().cast(),
+            )?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                WithinLimits,
+            >(it))
+        }
+    })
+}
+
 /// Unwind any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
-/// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+/// has that capacity (a thread that crashed may hold the heap).
+///
+/// The lookup of a function takes a lock the loader has while it enters or
+/// removes a module, so no other thread may be suspended meanwhile.
+///
+/// `hold` is given every address before what its module says of the function
+/// is read: the module may go meanwhile unless it is held. Where it says no,
+/// nothing more is read, and that frame is the last.
+pub(crate) fn unwind_into(
+    context: CONTEXT,
+    low: usize,
+    high: usize,
+    hold: impl FnMut(u64) -> bool,
+    frames: &mut Vec<u64>,
+) {
     let remaining = MAX_FRAMES.saturating_sub(frames.len());
-    walk_frames(context, low, high, |i, pc| {
+    walk_frames(within_limits(), context, low, high, hold, |i, pc| {
         if i < remaining {
             frames.push(pc);
         }
     });
 }
 
-fn walk_frames(context: CONTEXT, low: usize, high: usize, mut frame_at: impl FnMut(usize, u64)) {
+/// What the older unwinder reads for this function is between `low` and `high`.
+/// It is told of no limits, and a thread that is stopped just anywhere can have
+/// anything where the frame should begin. More than is read counts as read, so
+/// this may say no where nothing would happen; then the walk ends early.
+///
+/// # Safety
+/// `entry` is one of the loaded module at `image`.
+unsafe fn reads_within(
+    image: u64,
+    pc: u64,
+    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+    context: &CONTEXT,
+    low: u64,
+    high: u64,
+) -> bool {
+    /// It takes what follows for an epilogue if it looks like one. This would
+    /// put the next word in place of the stack pointer: no compiler writes it,
+    /// but it is the second byte of `pop r12`, where a wrong address can point.
+    const POP_RSP: u8 = 0x5C;
+    // SAFETY: the function's own code.
+    if unsafe { (pc as *const u8).read() } == POP_RSP {
+        return false;
+    }
+    /// More than any function has parts.
+    const PARTS: usize = 32;
+    let registers = [
+        context.Rax,
+        context.Rcx,
+        context.Rdx,
+        context.Rbx,
+        context.Rsp,
+        context.Rbp,
+        context.Rsi,
+        context.Rdi,
+        context.R8,
+        context.R9,
+        context.R10,
+        context.R11,
+        context.R12,
+        context.R13,
+        context.R14,
+        context.R15,
+    ];
+    // From where its frame begins on: what it takes of the stack, and as far as what it saved
+    // there goes.
+    let (mut taken, mut saved, mut lowest, mut highest) = (0u64, 0u64, context.Rsp, context.Rsp);
+    // SAFETY: the table's entry and what it refers to are in the module.
+    let [begin, _, mut about] = unsafe { entry.cast::<[u32; 3]>().read_unaligned() };
+    for part in 0..PARTS {
+        // SAFETY: as above; an entry may refer to another one.
+        let info = unsafe {
+            while about & 1 != 0 {
+                about = ((image + u64::from(about & !1) + 8) as *const u32).read_unaligned();
+            }
+            (image + u64::from(about)) as *const u8
+        };
+        // SAFETY: as above: version and flags, length of the prologue, number of codes, register
+        // of the frame and its offset.
+        let [kind, prologue, count, frame] = unsafe { info.cast::<[u8; 4]>().read() };
+        // SAFETY: as above: that many codes follow.
+        let code = |i: usize| unsafe { info.add(4 + 2 * i).cast::<u16>().read_unaligned() };
+        let far = |i: usize| u64::from(code(i)) | u64::from(code(i + 1)) << 16;
+        let (mut i, count, mut set) = (0, usize::from(count), None);
+        while i < count {
+            let what = code(i);
+            let more = u64::from(what >> 12);
+            i += match what >> 8 & 15 {
+                0 => {
+                    taken += 8;
+                    1
+                }
+                1 if more == 0 => {
+                    taken += u64::from(code(i + 1)) * 8;
+                    2
+                }
+                1 => {
+                    taken += far(i + 1);
+                    3
+                }
+                2 => {
+                    taken += more * 8 + 8;
+                    1
+                }
+                3 => {
+                    set = Some(u64::from(what & 0xff));
+                    1
+                }
+                4 => {
+                    saved = saved.max(u64::from(code(i + 1)) * 8 + 8);
+                    2
+                }
+                5 => {
+                    saved = saved.max(far(i + 1) + 8);
+                    3
+                }
+                // (Where an epilogue is, in the second version.)
+                6 if kind & 7 == 2 => 1,
+                8 => {
+                    saved = saved.max(u64::from(code(i + 1)) * 16 + 16);
+                    2
+                }
+                9 => {
+                    saved = saved.max(far(i + 1) + 16);
+                    3
+                }
+                10 => {
+                    taken += 48;
+                    1
+                }
+                _ => return false,
+            };
+        }
+        // (Before the prologue has set it, the register is still the caller's.)
+        let at = pc - image - u64::from(begin);
+        if frame & 15 != 0
+            && (part > 0
+                || at >= u64::from(prologue)
+                || kind & 0x20 != 0
+                || set.is_none_or(|set| at >= set))
+        {
+            let base = registers[usize::from(frame & 15)].wrapping_sub(u64::from(frame >> 4) * 16);
+            if base & 15 != 0 {
+                return false;
+            }
+            (lowest, highest) = (lowest.min(base), highest.max(base));
+        }
+        if kind & 0x20 == 0 {
+            // (And where it returns to.)
+            return lowest >= low
+                && highest
+                    .checked_add(taken.max(saved) + 8)
+                    .is_some_and(|end| end <= high);
+        }
+        // SAFETY: as above: the entry of the part it goes on with is behind the codes, of which
+        // there is always an even number.
+        about = unsafe {
+            info.add(4 + 2 * (count + 1 & !1) + 8)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+    }
+    false
+}
+
+fn walk_frames(
+    within: Option<WithinLimits>,
+    context: CONTEXT,
+    low: usize,
+    high: usize,
+    mut hold: impl FnMut(u64) -> bool,
+    mut frame_at: impl FnMut(usize, u64),
+) {
+    let limits = (low as u64, high as u64);
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -1246,6 +1457,9 @@ fn walk_frames(context: CONTEXT, low: usize, high: usize, mut frame_at: impl FnM
         if rsp < low || rsp_end > high {
             break;
         }
+        if !hold(context.Rip) {
+            break;
+        }
         let mut image = 0;
         // SAFETY: looks up the function table entry covering `Rip`, if any.
         let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
@@ -1259,18 +1473,45 @@ fn walk_frames(context: CONTEXT, low: usize, high: usize, mut frame_at: impl FnM
             context.Rsp = rsp_end as u64;
         } else {
             let (mut data, mut frame) = (null_mut(), 0);
+            let pc = context.Rip;
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
-                    null_mut(),
-                )
+                if let Some(within) = within {
+                    let (low, high) = (&raw const limits.0, &raw const limits.1);
+                    let (no, none) = (null_mut(), null_mut());
+                    let answer = within(
+                        UNW_FLAG_NHANDLER,
+                        image,
+                        pc,
+                        entry,
+                        context,
+                        no,
+                        &mut data,
+                        &mut frame,
+                        none,
+                        low,
+                        high,
+                        null_mut(),
+                        0,
+                    );
+                    if answer != 0 {
+                        break;
+                    }
+                } else {
+                    if !reads_within(image, pc, entry, context, limits.0, limits.1) {
+                        break;
+                    }
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image,
+                        pc,
+                        entry,
+                        context,
+                        &mut data,
+                        &mut frame,
+                        null_mut(),
+                    );
+                }
             };
         }
         if context.Rip == 0 {
@@ -1373,7 +1614,7 @@ mod heap_report {
     use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 
-    use super::{MAX_FRAMES, SEH_LOG, diagnostic_bytes, diagnostic_read, walk_frames};
+    use super::{MAX_FRAMES, SEH_LOG, diagnostic_bytes, diagnostic_read, walk_frames, within_limits};
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1648,7 +1889,7 @@ mod heap_report {
 
         let mut frames = [0u64; MAX_FRAMES];
         let mut count = 0;
-        walk_frames(*context, low, high, |i, pc| {
+        walk_frames(within_limits(), *context, low, high, |_| true, |i, pc| {
             frames[i] = pc;
             count = i + 1;
         });
@@ -2014,7 +2255,7 @@ mod report_tests {
         context.Rip = 0x1000;
         context.Rsp = rsp as u64;
         let mut frames = Vec::with_capacity(MAX_FRAMES);
-        unwind_into(context, low, high, &mut frames);
+        unwind_into(context, low, high, |_| true, &mut frames);
         frames
     }
 
@@ -2313,6 +2554,112 @@ mod report_tests {
         assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0xcc, 0xe8]));
         assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x3e42541", [0xcc, 0xeb]));
         assert!(!always_stepped_over("larp-image-0000000000000000.dll+0x2279daa", [0xcc, 0xeb]));
+    }
+
+    /// A thread stopped just anywhere can have anything in its registers.
+    #[test]
+    fn nothing_beyond_the_stack_is_read_whatever_the_registers_say() {
+        assert!(
+            within_limits().is_some(),
+            "this Windows has no RtlVirtualUnwind2"
+        );
+        let mut stack = vec![0u64; 512];
+        for (i, at) in stack.iter_mut().enumerate() {
+            *at = [0x29, 0, u64::MAX, 0x7fff_0000_0000][i % 4];
+        }
+        let low = stack.as_ptr() as usize;
+        let high = low + stack.len() * 8;
+        // SAFETY: modules that are always there, whose headers and tables of functions are mapped
+        // as they are described.
+        let functions = |module: &str| unsafe {
+            let name: Vec<u16> = module.encode_utf16().chain([0]).collect();
+            let image = GetModuleHandleW(name.as_ptr()) as usize;
+            let read = |at: usize| (at as *const u32).read_unaligned() as usize;
+            let directory = image + read(image + 0x3c) + 0x88 + 3 * 8;
+            let table = std::slice::from_raw_parts(
+                (image + read(directory)) as *const [u32; 3],
+                read(directory + 4) / 12,
+            );
+            table.iter().map(move |&function| (image, function))
+        };
+        let (mut framed, mut all) = (0, 0);
+        for (image, [begin, end, about]) in
+            functions("ntdll.dll").chain(functions("kernelbase.dll"))
+        {
+            // SAFETY: what the table says of a function, in the same module.
+            framed += usize::from(
+                about & 1 == 0
+                    && unsafe { ((image + about as usize + 3) as *const u8).read() } & 15 != 0,
+            );
+            all += 1;
+            for rsp in [low, low + 8 * 100, high - 8] {
+                // SAFETY: zeroed is a valid context.
+                let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+                context.Rip = (image + (begin + end) as usize / 2) as u64;
+                context.Rsp = rsp as u64;
+                for register in [
+                    &mut context.Rbp,
+                    &mut context.Rbx,
+                    &mut context.Rsi,
+                    &mut context.Rdi,
+                    &mut context.R12,
+                    &mut context.R13,
+                ] {
+                    *register = 0x29;
+                }
+                // (Windows 10 has the older function alone.)
+                for within in [within_limits(), None] {
+                    let mut frames = 0;
+                    walk_frames(within, context, low, high, |_| true, |_, _| frames += 1);
+                    assert!(frames > 0);
+                }
+            }
+        }
+        assert!(framed > 20 && all > 5000, "{framed} of {all}");
+    }
+
+    /// Where the older function can read, it is let.
+    #[test]
+    fn without_the_newer_function_the_frames_are_the_same() {
+        #[inline(never)]
+        fn compared(calls: usize, large: bool) -> usize {
+            let much = std::hint::black_box([calls; 3000]);
+            if calls > 0 {
+                return std::panic::catch_unwind(|| compared(calls - 1, large)).unwrap()
+                    + usize::from(large) * much[calls];
+            }
+            // SAFETY: zeroed is a valid context; asks for this thread's own, and for the bounds
+            // of its stack.
+            let (context, low, high) = unsafe {
+                let (mut context, mut low, mut high) = (Aligned16(std::mem::zeroed()), 0, 0);
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureContext(&mut context.0);
+                GetCurrentThreadStackLimits(&mut low, &mut high);
+                (context.0, low, high)
+            };
+            let [new, old] = [within_limits(), None].map(|within| {
+                let mut frames = Vec::new();
+                walk_frames(
+                    within,
+                    context,
+                    low,
+                    high,
+                    |_| true,
+                    |_, pc| frames.push(pc),
+                );
+                frames
+            });
+            assert!(new.len() > 8);
+            assert_eq!(new, old);
+            1
+        }
+        for calls in [0, 1, 3, 12] {
+            assert!(
+                std::thread::spawn(move || compared(calls, true))
+                    .join()
+                    .unwrap()
+                    > 0
+            );
+        }
     }
 }
 
