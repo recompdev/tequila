@@ -2978,7 +2978,7 @@ fn split_lamp_dispatch_tracks_the_original_counts_across_queues() {
     unsafe {
         assert!(d.rec.begin());
         d.rec.open.as_mut().unwrap().touch = Some(Box::default());
-        assert!(d.rec.cut(None, address, false).is_some());
+        assert!(d.rec.cut(None, &[(address, false)], false).is_some());
     }
     let touch = d.rec.open.as_ref().unwrap().touch.as_deref().unwrap();
     assert_eq!(touch.bytes_read, [[va, va + 12, 0]]);

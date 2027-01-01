@@ -1231,6 +1231,9 @@ pub(crate) struct Recorder {
     first_word: Option<u32>,
     /// What the lamps' shadows are told for it.
     lamps: lamp_history::Dispatch,
+    waited: lamp_history::Waited,
+    /// Dispatches whose numbers were cut together ([`parts::Row`]).
+    row: parts::Row,
     /// How the chains of shadows go ([`raw_shadows`]).
     shadows: raw_shadows::Chains,
     /// What builds of structures work in.
@@ -1430,6 +1433,8 @@ impl Recorder {
             led: 0,
             first_word: None,
             lamps: Default::default(),
+            waited: Default::default(),
+            row: Default::default(),
             shadows: Default::default(),
             bench: None,
             batch: Default::default(),
@@ -2441,20 +2446,29 @@ impl Recorder {
                 self.mark_dispatch(object);
             }
             let hash = self.hashes()[0];
-            if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
+            let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
+            let (mut cut, mut pairs) = (None, 0);
+            let cuts = indirect.filter(|_| parts > 1 || made.paired);
+            // What the engine runs at once stays so: the numbers of the whole row were cut in front of its first dispatch.
+            let rows = cuts.is_some() && parts::at_once() && !self.compute_queue && !prove::on() && !super::sides::before("rows");
+            let goes_on = rows && self.tracker.is_quiet() && self.row.goes_on((self.number, self.tracker.counts.emitted));
+            if goes_on && let Some(address) = cuts {
+                cut = self.row.next(address, made.paired);
+            }
+            self.lamps.follows = cut.is_some();
+            if indirect.is_some() && cut.is_none() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
                 // Both stages are legal on a compute queue. Queue this before either
                 // emit_said below, including when no cutting is needed.
                 self.tracker.wait(LAMP_TILES);
             }
-            let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
-            let (mut cut, mut pairs) = (None, 0);
-            if (parts > 1 || made.paired)
-                && let Some(address) = indirect
-            {
-                // (What wrote the numbers is over before they are read here: a wait for the numbers is one for shaders too, [`Wait::of`].)
-                let Some(cmd) = commands(&self.open, list) else { return };
-                self.tracker.emit_said(cmd);
-                cut = self.cut(list, address, made.paired);
+            if let Some(address) = cuts {
+                if cut.is_none() {
+                    // (What wrote the numbers is over before they are read here: a wait for the numbers is one for shaders too, [`Wait::of`].)
+                    let Some(cmd) = commands(&self.open, list) else { return };
+                    self.tracker.emit_said(cmd);
+                    let all = if rows && !goes_on { self.row.begins(hash.unwrap_or(0), address, made.paired) } else { vec![(address, made.paired)] };
+                    cut = self.cut(list, &all, rows && !goes_on);
+                }
                 if cut.is_none() {
                     parts = 1;
                 } else if made.paired {
@@ -2476,6 +2490,9 @@ impl Recorder {
             }
             let Some(cmd) = commands(&self.open, list) else { return };
             self.tracker.emit_said(cmd);
+            if rows {
+                self.row.stays((self.number, self.tracker.counts.emitted));
+            }
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 // (A clear of ours, which the engine's waits do not speak of.)
@@ -2628,31 +2645,54 @@ impl Recorder {
         }
     }
 
-    /// Cuts the numbers of groups at a title address into parts: where those lie. The arguments of the engine's dispatch come after it.
-    unsafe fn cut<'a>(&mut self, list: impl Into<Commands<'a>>, address: u64, pairs: bool) -> Option<u64> {
+    /// Cuts the numbers of groups at title addresses into parts: where those of the first one lie. The arguments of the engine's dispatch come after it.
+    /// `row`: the others are those of the dispatches that will follow, and [`Self::row`] is told of all.
+    unsafe fn cut<'a>(&mut self, list: impl Into<Commands<'a>>, all: &[(u64, bool)], row: bool) -> Option<u64> {
         let list = list.into();
         let r = self.shared();
-        let address = r.space.title_address(address);
-        self.reach("arguments of the card's", address, 12);
-        let from = if self.recorder_opt {
-            // The window and shown allocation both retain the resource's VA.
-            r.space.buffer_place(address)?.3
-        } else {
-            let (buffer, at) = r.space.place(address)?;
-            // SAFETY: a live buffer; the caller's list.
-            unsafe { buffer.GetGPUVirtualAddress() + at }
-        };
+        let mut from = Vec::with_capacity(all.len());
+        for (i, &(address, pairs)) in all.iter().enumerate() {
+            let at = r.space.title_address(address);
+            if i == 0 {
+                self.reach("arguments of the card's", at, 12);
+            } else if !r.space.backed(at, 12) {
+                continue;
+            }
+            let place = if self.recorder_opt {
+                // The window and shown allocation both retain the resource's VA.
+                r.space.buffer_place(at).map(|p| p.3)
+            } else {
+                // SAFETY: a live buffer; the caller's list.
+                r.space.place(at).map(|(buffer, at)| unsafe { buffer.GetGPUVirtualAddress() } + at)
+            };
+            match place {
+                Some(place) => from.push((place, pairs, address)),
+                None if i == 0 => return None,
+                None => {}
+            }
+        }
         // Split lamp shadow and reflection dispatches bypass indirect(). The cutter reads
         // the original uint3, even though ExecuteIndirect reads only our private copy.
         if let Some(touch) = self.touch() && track_helper_reads() {
-            touch.bytes(from, 12, false);
+            from.iter().for_each(|f| touch.bytes(f.0, 12, false));
         }
-        // SAFETY: the caller's list and the same live argument buffer.
-        let cut = unsafe { r.parts.cut(commands(&self.open, list)?, from, pairs) };
+        let given: Vec<_> = from.iter().map(|f| (f.0, f.1)).collect();
+        let (mut n, mut first) = (0, None);
+        let told = &mut self.row;
+        // SAFETY: the caller's list and the same live argument buffers.
+        unsafe {
+            r.parts.cut_all(commands(&self.open, list)?, &given, |at| {
+                first.get_or_insert(at);
+                if row {
+                    told.was_cut((from[n].2, from[n].1), at);
+                }
+                n += 1;
+            });
+        }
         self.tracker.cut_arguments();
         self.state = 0;
         self.sets[1].anew(0);
-        Some(cut)
+        first
     }
 
     unsafe fn indirect<'a>(&mut self, list: impl Into<Commands<'a>>, kind: usize, address: u64) -> bool {
