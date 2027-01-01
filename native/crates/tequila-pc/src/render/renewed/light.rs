@@ -649,6 +649,57 @@ fn what_the_ceiling_costs() {
     }
 }
 
+/// Everything two builds write, bit for bit, on a picture where hardly two neighbours are alike: surfaces at a few depths, of all kinds, rough and smooth,
+/// that face this way and that, some of which move, under a view at rest and one that moves. `TEQUILA_LIGHT_PROGRAMS`: the two files, with the rows of
+/// their groups (`<file>,4;<file>,8`).
+#[test]
+#[ignore = "compares two files"]
+fn two_builds_do_the_same() {
+    let Some(gpu) = card() else { return };
+    let files = std::env::var("TEQUILA_LIGHT_PROGRAMS").expect("two files");
+    let builds: Vec<(Vec<u8>, u32)> =
+        files.split(';').map(|f| f.rsplit_once(',').unwrap()).map(|(f, rows)| (std::fs::read(f).unwrap(), rows.parse().unwrap())).collect();
+    const MANY: [u32; 2] = [328, 200];
+    let pixels = (MANY[0] * MANY[1]) as usize;
+    let chance = |seed: u32, x: u32, y: u32| (grain_at(seed, x * PATCH, y * PATCH) - 0.6) / 0.8;
+    // (Pieces of `size` pixels alike, so that every rule has pixels that keep it and pixels that do not.)
+    let picture = |of: &dyn Fn(u32, u32) -> Texel| -> Vec<Texel> { (0..MANY[1]).flat_map(|y| (0..MANY[0]).map(move |x| (x, y))).map(|(x, y)| of(x, y)).collect() };
+    let mut drawn = [0usize; WRITES];
+    for scene in 0..6u32 {
+        let step = [0.0, 0.0, 1.0, 2.7, 0.0, 9.0][scene as usize];
+        let size = [1, 3, 6, 11, 24, 40][scene as usize];
+        let piece = |seed: u32, x: u32, y: u32| chance(100 * scene + seed, x / size, y / size);
+        let mut walls: Vec<_> = builds.iter().map(|(code, rows)| Wall::seen_from(&gpu, code, *rows, MANY, REACH, [2.0 * step / MANY[0] as f32, 0.0], step)).collect();
+        for wall in &walls {
+            // The depth (some of it sky), the material's kinds, how rough it is, which way it faces, and what each pixel has of the three lights.
+            let depth = |x, y| if piece(1, x, y) < 0.06 { 0.0 } else { 0.5 + 0.12 * (piece(2, x, y) * 4.0).floor() + 0.004 * chance(3, x, y) };
+            fill(&gpu, MANY, &wall.read[0], false, &picture(&|x, y| f([depth(x, y); 4])));
+            let kinds = [0u32, 0, 0, 1, 2, 3, 64, 8, 5, 23, 72];
+            fill(&gpu, MANY, &wall.read[5], true, &picture(&|x, y| [kinds[(piece(4, x, y) * 10.99) as usize]; 4]));
+            fill(&gpu, MANY, &wall.read[3], true, &picture(&|x, y| [(piece(5, x, y) * 255.0) as u32; 4]));
+            let faces = |x, y| [chance(6, x, y) * 0.08, 0.5 + 0.1 * piece(7, x, y), 0.45 + 0.1 * piece(8, x, y), 0.0];
+            fill(&gpu, MANY, &wall.read[2], false, &picture(&|x, y| f(faces(x, y))));
+            fill(&gpu, MANY, &wall.read[12], true, &picture(&|x, y| [[12u32, 4, 8, 0][(piece(9, x, y) * 3.99) as usize]; 4]));
+            // Some things move by themselves.
+            let moves = |x, y| if piece(10, x, y) < 0.15 { (step + 14.0 * chance(11, x / size, y / size)) / MANY[0] as f32 } else { step / MANY[0] as f32 };
+            fill(&gpu, MANY, &wall.read[6], false, &picture(&|x, y| f([moves(x, y), 0.0, 0.0, 0.0])));
+        }
+        for n in 0..36 {
+            let level = |x, y| grain_at(n, x, y) * 0.5f32.powf(4.0 * piece(12, x, y)) * if chance(n, x, y) < 0.01 { 40.0 } else { 1.0 } * if n / 12 % 2 == 1 && piece(13, x, y) < 0.3 { 4.0 } else { 1.0 };
+            let light = lit(MANY, level);
+            walls.iter_mut().for_each(|w| _ = w.draw(&light));
+            for output in 0..WRITES {
+                let [a, b] = [0, 1].map(|i| walls[i].seen(output));
+                let wrong = a.iter().zip(&b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(wrong, 0, "scene {scene}, frame {n}, output {output}: {wrong} of {pixels} pixels differ");
+                drawn[output] += a.iter().filter(|v| v.to_bits() != 0).count();
+            }
+        }
+    }
+    println!("alike in all; pixels that were not nought, by output: {drawn:?}");
+    assert!(LIGHTS.iter().all(|&i| drawn[i] > pixels), "{drawn:?}");
+}
+
 // ---- A vehicle ------------------------------------------------------------------------------------------------------------------------------------
 
 const ROAD: [u32; 2] = [640, 16];

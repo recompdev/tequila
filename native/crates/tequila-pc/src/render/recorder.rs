@@ -200,9 +200,13 @@ const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 /// Only these verified DXIL binaries have been checked for the unconditional bounds test ahead of *all* stores.
 /// Check the DXBC digest and the thread counts in PSVRuntimeInfo2 (as in parts::group).
 fn shipped_resolve(code: &[u8]) -> bool {
-    const DIGESTS: [[u8; 16]; 2] = [
+    const DIGESTS: [[u8; 16]; 5] = [
         0x989c4f82_dafe26d3_63f92ad7_49a404ab_u128.to_be_bytes(), // shipped render.pack form 83
         0x3a62975e_3f5b4444_ba3872b2_c6dab976_u128.to_be_bytes(), // verified Ada override (b66c1b87)
+        // Steady light, with leaves too, and the short history (`renewed.rs`).
+        0x0d6e2951_8d4eea0b_a1cf31f6_d504239a_u128.to_be_bytes(),
+        0x7a62873c_465a7db0_b4a54dd4_51860561_u128.to_be_bytes(),
+        0x886284cf_454134a1_b58fc1a7_3d1e81b8_u128.to_be_bytes(),
     ];
     if code.get(..4) != Some(b"DXBC") || !DIGESTS.iter().any(|d| code.get(4..20) == Some(d.as_slice())) {
         return false;
