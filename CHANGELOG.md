@@ -12,6 +12,7 @@
 
 ### Performance
 - **The keyboard is read in an eighth of the time (Classic):** the game asked Windows about all 244 keys 250 times a second, also with only a controller in use. It asks for the keys in use and 16 of the others in turn now, as Native does (75 → 9 µs a look on one PC). `LARP_KEYS_IN_TURN=0` asks for all of them again. Not yet tried in the game.
+- **The launcher's window no longer stands still** while a start is prepared, or while the Mods page reads through the files of large mods.
 
 ## v1.1.0 (2026-12-31)
 

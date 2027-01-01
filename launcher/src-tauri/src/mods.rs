@@ -244,12 +244,13 @@ fn folder_to_open(config: &Config) -> Result<PathBuf> {
     Ok(dir)
 }
 
-#[tauri::command]
+/// `(async)` runs it and the changes below beside the window: the list reads the files of every enabled mod through.
+#[tauri::command(async)]
 pub fn list_mods(config: Config) -> Reply<ModList> {
     reply(mods_dir(&config).and_then(snapshot))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mod_enabled(config: Config, name: String, enabled: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
         Ok(larp_modman::set_enabled(dir, &name, enabled)?)
@@ -275,19 +276,19 @@ pub fn install_mods(
     })())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_mod(config: Config, name: String) -> Reply<ModList> {
     reply(change(&config, |dir| install::remove(dir, &name)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn move_mod(config: Config, name: String, position: usize) -> Reply<ModList> {
     reply(change(&config, |dir| {
         Ok(larp_modman::set_position(dir, &name, position)?)
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mods_off(config: Config, off: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
         Ok(larp_modman::set_all_off(dir, off)?)
@@ -313,7 +314,7 @@ pub fn open_mods_folder(config: Config) -> Reply<()> {
 #[cfg(test)]
 pub(crate) mod tests;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModList> {
     reply(change(&config, |dir| compat::toggle(dir, &id, enabled)))
 }
