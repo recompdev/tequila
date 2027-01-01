@@ -923,8 +923,8 @@ pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(S
 /// keep showing the one picked now.
 pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
-/// The package prefix of the live classes the right stick's own sprites show
-/// ([`STICK_ICONS`]). A movie can place such a sprite itself and never look its
+/// The package prefix of the live classes the own sprites of the right stick
+/// ([`STICK_ICONS`]) and of the buttons ([`PAD_ICONS`]) show. A movie can place such a sprite itself and never look its
 /// class up by name: the lookup hook gives it no live icon, so the sprite holds one.
 const PLACED_PLATFORM: &[u8] = b"platform_placed";
 
@@ -1122,7 +1122,7 @@ fn live_base(
         if classes.len() != count {
             continue;
         }
-        let placed = has_stick_look(*number, classes).then_some(PLACED_PLATFORM);
+        let placed = placed_live(*number, classes).then_some(PLACED_PLATFORM);
         for platform in [LIVE_PLATFORM].into_iter().chain(placed) {
             let name = abc.class_name(&icon_class(platform, *number))?;
             let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
@@ -1150,9 +1150,11 @@ fn live_base(
     Some(())
 }
 
-/// Whether live icon `number`, made of `classes`, has the look of [`show_stick_keys`].
-fn has_stick_look(number: u32, classes: &[Vec<u8>]) -> bool {
+/// Whether live icon `number`, made of `classes`, changes with what the keys do now: the look of
+/// [`show_stick_keys`], or a button's caps in the layout of [`KeyCapLayout::show`]. Its own sprite is live then, too.
+fn placed_live(number: u32, classes: &[Vec<u8>]) -> bool {
     STICK_ICONS.contains(&number) && classes.len() == STICK_LOOK + 1
+        || PAD_ICONS.contains(&number) && classes.len() == LOOK_MARKERS.len()
 }
 
 fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, driving_icons: u64) {
@@ -1314,11 +1316,11 @@ pub(crate) fn with_alternates(
     live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
-    // The right stick's own sprites show their live icon, for a movie that places them.
+    // The right stick's and the buttons' own sprites show their live icon, for a movie that places them.
     let mut placed: Vec<(u16, Vec<u8>)> = Vec::new();
     for (sprite, name) in movie.classes().ok_or(Refusal::Unreadable)? {
         let number = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name));
-        if let Some((number, _)) = live.iter().find(|(n, classes)| Some(*n) == number && has_stick_look(*n, classes))
+        if let Some((number, _)) = live.iter().find(|(n, classes)| Some(*n) == number && placed_live(*n, classes))
             && !placed.iter().any(|&(other, _)| other == sprite)
         {
             placed.push((sprite, icon_class(PLACED_PLATFORM, *number)));
@@ -2255,8 +2257,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stick_icon_a_movie_places_itself_is_live_too() {
-        use super::{ICON_CLASS, PLACED_PLATFORM, STICK_ICONS, Style, icon_class, labels_for, with_alternates};
+    fn a_stick_or_button_icon_a_movie_places_itself_is_live_too() {
+        use super::{ICON_CLASS, PAD_ICONS, PLACED_PLATFORM, STICK_ICONS, Style, icon_class, labels_for, with_alternates};
         use larp_formats::gfx::{Change, Movie};
         use PadControl as C;
 
@@ -2287,8 +2289,14 @@ mod tests {
             // Without those keys there is no other look to follow.
             assert_eq!(places(&without, number), places(&base, number), "{number}");
         }
+        // A button's key cap goes by the layout: X is R and not Space while R presses it.
+        for number in PAD_ICONS {
+            let [instance] = places(&served, number)[..] else { panic!("{number}") };
+            let class = icon_class(PLACED_PLATFORM, number);
+            assert!(served.classes().unwrap().contains(&(instance, class.as_slice())), "{number}");
+        }
         // Every other icon is as it was.
-        for number in [4, 12, 18, 25, 30, 33, 34, 37] {
+        for number in [12, 18] {
             assert_eq!(places(&served, number), places(&base, number), "{number}");
         }
     }
