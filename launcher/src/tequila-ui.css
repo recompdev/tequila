@@ -4323,3 +4323,79 @@ html[data-game-running="true"] :is(.top-tab-glass, .teq-shell .seg-glass-thumb) 
 .top-tabs > .top-notes-btn:not([hidden]) + .rail-footer {
   margin-top: 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * Older-version selector beside the update button
+ * ------------------------------------------------------------------------ */
+.rail-update-row {
+  display: flex;
+  gap: 4px;
+}
+
+.rail-update-row > #rail-update-btn {
+  flex: 1;
+  width: auto;
+}
+
+.rail-update-row > .rail-version-caret {
+  flex: none;
+  justify-content: center;
+  width: 32px;
+  padding: 0;
+}
+
+.rail-version-caret svg {
+  width: 14px;
+  height: 14px;
+}
+
+.version-menu {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 220px;
+  max-height: min(320px, calc(100vh - 16px));
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #131a38;
+  color: #e6ebfa;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+}
+
+:root:not([data-theme="sunset"]) .version-menu {
+  background: var(--sheet-solid, #1b1b1f);
+  color: var(--fg);
+}
+
+.version-menu-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.version-menu-item:hover,
+.version-menu-item:focus-visible {
+  background: rgb(96 165 250 / 0.18);
+}
+
+.version-menu-item small,
+.version-menu-note {
+  opacity: 0.65;
+}
+
+.version-menu-note {
+  margin: 0;
+  padding: 8px 10px;
+}

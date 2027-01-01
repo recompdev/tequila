@@ -6777,40 +6777,136 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     }
     case 'switch-release': {
-      if (updateInstalling) break
-      if (isBusyProcess()) {
-        setNotice('Stop TEQUILA before switching versions.', true)
-        break
-      }
-      if (runtimeBusy) {
-        setNotice('Wait for runtime installation to finish before switching versions.', true)
-        break
-      }
-      const entry = releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0]
-      if (!entry || entry.isCurrent) break
-      if (!(await askBeforeVersionSwitch(entry))) break
-      closeReleaseNotes()
-      updateInstalling = true
-      updateDismissed = false
-      updateProgress = { stage: 'checking', message: `Switching to TEQUILA v${entry.version}…`, bytes: 0, total: null }
-      updateChrome()
-      try {
-        await configQueue
-        await invoke<UpdateInfo>('install_release', {
-          larpExe: config.paths.larpExe,
-          tag: entry.tag,
-          assetUrl: entry.assetUrl,
-          checksumsUrl: entry.checksumsUrl,
-        })
-      } catch (error) {
-        updateInstalling = false
-        updateProgress = undefined
-        setNotice(error, true)
-        updateChrome()
-        if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
-      }
+      await switchToRelease(releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0])
       break
     }
+    case 'older-versions':
+      if (triggerBtn) await toggleVersionMenu(triggerBtn)
+      break
+  }
+}
+
+/** Confirms, then installs the chosen release. Used by Settings and by the rail's version menu. */
+async function switchToRelease(entry: ReleaseEntry | undefined): Promise<void> {
+  if (updateInstalling) return
+  if (isBusyProcess()) {
+    setNotice('Stop TEQUILA before switching versions.', true)
+    return
+  }
+  if (runtimeBusy) {
+    setNotice('Wait for runtime installation to finish before switching versions.', true)
+    return
+  }
+  if (!entry || entry.isCurrent) return
+  if (!(await askBeforeVersionSwitch(entry))) return
+  closeReleaseNotes()
+  updateInstalling = true
+  updateDismissed = false
+  updateProgress = { stage: 'checking', message: `Switching to TEQUILA v${entry.version}…`, bytes: 0, total: null }
+  updateChrome()
+  try {
+    await configQueue
+    await invoke<UpdateInfo>('install_release', {
+      larpExe: config.paths.larpExe,
+      tag: entry.tag,
+      assetUrl: entry.assetUrl,
+      checksumsUrl: entry.checksumsUrl,
+    })
+  } catch (error) {
+    updateInstalling = false
+    updateProgress = undefined
+    setNotice(error, true)
+    updateChrome()
+    if (tab === 'Settings' && settingsTab === 'game') drawSettingsTabContent()
+  }
+}
+
+/** Numeric comparison of "1.2.0"-style versions: negative when a is older than b. */
+function compareVersions(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true })
+}
+
+let closeVersionMenu: (() => void) | undefined
+
+async function toggleVersionMenu(caret: HTMLButtonElement): Promise<void> {
+  if (closeVersionMenu) {
+    closeVersionMenu()
+    return
+  }
+  const menu = document.createElement('div')
+  menu.className = 'version-menu'
+  menu.setAttribute('role', 'menu')
+  menu.setAttribute('data-no-i18n', '')
+
+  const place = (): void => {
+    const rect = caret.getBoundingClientRect()
+    const left = Math.min(rect.right + 8, window.innerWidth - menu.offsetWidth - 8)
+    const top = Math.max(8, Math.min(rect.bottom - menu.offsetHeight, window.innerHeight - menu.offsetHeight - 8))
+    menu.style.left = `${left}px`
+    menu.style.top = `${top}px`
+  }
+  const onPointer = (event: Event): void => {
+    const target = event.target as Node
+    if (!menu.contains(target) && !caret.contains(target)) close()
+  }
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') return
+    event.stopPropagation()
+    close()
+    caret.focus()
+  }
+  const close = (): void => {
+    menu.remove()
+    document.removeEventListener('pointerdown', onPointer, true)
+    document.removeEventListener('keydown', onKey, true)
+    window.removeEventListener('resize', close)
+    caret.setAttribute('aria-expanded', 'false')
+    closeVersionMenu = undefined
+  }
+  const note = (text: string): void => {
+    menu.innerHTML = `<p class="version-menu-note">${esc(text)}</p>`
+    place()
+  }
+
+  closeVersionMenu = close
+  document.body.append(menu)
+  caret.setAttribute('aria-expanded', 'true')
+  document.addEventListener('pointerdown', onPointer, true)
+  document.addEventListener('keydown', onKey, true)
+  window.addEventListener('resize', close)
+  note(t('Loading…'))
+
+  try {
+    await configQueue
+    const list = releasesList ?? (await invoke<ReleaseEntry[]>('list_releases'))
+    releasesList = list
+    if (!menu.isConnected) return
+    const current = boot?.appVersion || packageVersion
+    const older = list
+      .filter(r => !r.isCurrent && compareVersions(r.version, current) < 0)
+      .sort((a, b) => compareVersions(b.version, a.version))
+    if (older.length === 0) {
+      note(t('No older versions found.'))
+      return
+    }
+    menu.innerHTML = older
+      .map(
+        r => `<button type="button" role="menuitem" class="version-menu-item" data-tag="${esc(r.tag)}">
+          <span>v${esc(r.version)}${r.prerelease ? ` · ${esc(t('Pre-release'))}` : ''}</span>
+          <small>${esc(r.publishedAt ? r.publishedAt.slice(0, 10) : '')}</small>
+        </button>`,
+      )
+      .join('')
+    menu.addEventListener('click', event => {
+      const item = (event.target as Element).closest<HTMLElement>('[data-tag]')
+      if (!item) return
+      close()
+      void switchToRelease(older.find(r => r.tag === item.dataset.tag)).catch(error => setNotice(error, true))
+    })
+    place()
+    menu.querySelector<HTMLButtonElement>('button')?.focus()
+  } catch (error) {
+    if (menu.isConnected) note(String(error))
   }
 }
 
@@ -6836,6 +6932,9 @@ function drawUpdateUi(): void {
       railBtn.title = `TEQUILA v${version} — click to check for updates`
     }
   }
+
+  const caretBtn = el<HTMLButtonElement>('rail-version-caret')
+  if (caretBtn) caretBtn.disabled = updateInstalling
 
   const banner = el('update-banner')
   const show = updateInstalling || (Boolean(updateInfo?.updateAvailable) && !updateDismissed)
@@ -7645,9 +7744,14 @@ function mountShell(): void {
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Patch notes</span>
           </button>
           <div class="rail-footer">
+            <div class="rail-update-row">
             <button type="button" class="top-ver-btn rail-footer-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
               <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>
             </button>
+            <button type="button" class="top-ver-btn rail-footer-btn rail-version-caret" id="rail-version-caret" data-action="older-versions" title="Install an older version" aria-label="Install an older version" aria-haspopup="menu" aria-expanded="false">
+              ${icons.chevron}
+            </button>
+            </div>
             <button type="button" class="top-report-btn rail-footer-btn" data-action="report-problem" title="Create a report zip with logs and crash records and copy it to the clipboard">
               ${icons.report}<span>Report a problem</span>
             </button>
