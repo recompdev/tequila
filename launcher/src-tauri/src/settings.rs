@@ -1259,7 +1259,9 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
 pub fn reset(data_dir: &Path) -> Result<Values> {
     let values: Values =
         file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    // (The Resolution chosen in the game too, which `rewrite` leaves to the player.)
+    let at_launch = |key: &str| file_settings().any(|def| def.at_launch && def.key == key);
+    backup_and_write(data_dir, |text| rewrite(&without_keys(&without_native_quality(text), at_launch), &values))
 }
 
 fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
@@ -1475,10 +1477,10 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             out.push(line.to_owned());
             continue;
         };
-        let Some(def) = defs.get(key) else {
+        if !defs.contains_key(key) {
             out.push(line.to_owned());
             continue;
-        };
+        }
 
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
@@ -1499,10 +1501,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch
-            || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
-        {
+        } else if explicit_defaults.contains(key) || value.eq_ignore_ascii_case(DEFAULT) {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
@@ -2132,7 +2131,8 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        // The Resolution chosen in the game counts while the launcher's is on Auto ([`chosen_resolution`]).
+        assert!(updated.contains("resolution = 1280x720 ; launch only\r\n"));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }

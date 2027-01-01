@@ -84,6 +84,45 @@ fn auto_leaves_a_resolution_chosen_in_the_game_alone() {
 }
 
 #[test]
+fn a_resolution_chosen_in_the_game_outlives_a_change_in_the_launcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    shader_fixture(root);
+    fs::write(root.join(GAME_EXE), b"exe").unwrap();
+    let mut cfg = Config::default();
+    cfg.paths.game_dir = root.into();
+    cfg.paths.larp_exe = root.join("tequila.exe");
+    cfg.paths.cache_dir = root.join("cache");
+    cfg.paths.data_dir = root.join("data");
+    cfg.launch.console = "series-x".into();
+    let dir = cfg.paths.data_dir.clone();
+    let file = crate::settings::path(&dir);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let chosen = || crate::settings::chosen_resolution(&dir).unwrap();
+    let hdr = crate::settings::Values::from([("hdr".into(), "off".into())]);
+    let changes: [(&str, &dyn Fn()); 3] = [
+        ("one option", &|| drop(crate::settings::save(&dir, &hdr).unwrap())),
+        ("options with a backup", &|| drop(crate::settings::save_with_backup(&dir, &hdr).unwrap())),
+        ("a console's preset", &|| drop(crate::settings::apply_console_preset(&dir, "series-x").unwrap())),
+    ];
+    for (what, change) in changes {
+        fs::write(&file, "[picture]\nresolution = 3200x1350 # mine\nhdr = on\n").unwrap();
+        change();
+        assert_eq!(chosen().as_deref(), Some("3200x1350"), "{what}");
+        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+            cfg.launch.engine = engine.into();
+            let cmd = prepare_command(&cfg, root, Kind::Play).unwrap();
+            assert!(!cmd.get_envs().any(|(k, v)| k == OsStr::new("LARP_RESOLUTION") && v.is_some()), "{what}, {engine}");
+        }
+    }
+    // "Reset all" puts this one back too, and its undo brings it again.
+    crate::settings::reset(&dir).unwrap();
+    assert_eq!(chosen(), None);
+    crate::settings::restore_settings_backup(&dir).unwrap();
+    assert_eq!(chosen().as_deref(), Some("3200x1350"));
+}
+
+#[test]
 fn a_stream_budget_brought_along_must_fit_a_small_card() {
     let fit = |budget: Option<u64>, vram_mib: u64, keep: bool| {
         let mut launch = config::LaunchOptions { stream_budget: budget, card_budget: Some(5000), ..Default::default() };
