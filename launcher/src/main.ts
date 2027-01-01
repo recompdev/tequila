@@ -7584,6 +7584,22 @@ async function syncWindowMaxState(): Promise<void> {
   }
 }
 
+/** Gives the native window the theme's colour whenever the theme or a colour changes. */
+function syncWindowColor(): void {
+  const probe = document.createElement('i')
+  probe.style.color = 'var(--header)'
+  document.documentElement.appendChild(probe)
+  const color = getComputedStyle(probe).color.match(/\d+/g)?.slice(0, 3).map(Number)
+  probe.remove()
+  if (color?.length !== 3) return
+  void invoke('set_window_color', { color }).catch(error => console.warn('window colour:', error))
+}
+
+new MutationObserver(syncWindowColor).observe(document.documentElement, {
+  attributes: true,
+  attributeFilter: ['data-theme', 'style'],
+})
+
 function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame teq-shell" id="app-frame" data-tab="${tab}">
