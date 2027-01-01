@@ -986,6 +986,13 @@ pub fn preview_launch_command(config: &Config, base: &Path) -> Result<LaunchComm
     })
 }
 
+/// (The game starts without it as well, with what it can read.)
+fn as_utf8(file: &Path) {
+    if let Err(error) = crate::settings::keep_as_utf8(file) {
+        eprintln!("launcher: {} stays in its encoding: {error:#}", file.display());
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let dry_run = is_dry_run();
     let paths = &config.paths;
@@ -1027,6 +1034,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     if !dry_run {
         fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+        if paths.data_dir.is_absolute() {
+            as_utf8(&crate::settings::path(&paths.data_dir));
+        }
     }
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
@@ -1116,6 +1126,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         // (Without a file each version looks beside its own program: both are to have the same one.)
         let bindings_file = bindings_file.or_else(|| native::chosen(config).then(|| root.join("bindings.ini")));
         if let Some(bindings) = bindings_file {
+            if !dry_run {
+                as_utf8(&bindings);
+            }
             child.env("LARP_MNK_BINDINGS", bindings);
         }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));

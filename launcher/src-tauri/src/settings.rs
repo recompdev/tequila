@@ -898,9 +898,38 @@ fn parse(text: &str) -> Values {
     values
 }
 
+/// What stands in the player's file, whichever way an editor wrote it down: the native version reads it so too
+/// (`larp_core::text::read`). Notepad and PowerShell can save it with two bytes for each letter, older programs with one.
+pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
+    let wide = |read: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|two| read([two[0], two[1]])).collect::<Vec<_>>())
+    };
+    let text = match bytes[..] {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8(bytes).unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect()),
+    };
+    ensure!(!text.contains('\0'), "It has bytes that are no text");
+    Ok(text)
+}
+
+/// Writes a file of the player's that is no UTF-8 anew as such, its text the same: the classic version reads no other.
+pub fn keep_as_utf8(file: &Path) -> Result<()> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", file.display())),
+    };
+    if std::str::from_utf8(&bytes).is_ok() {
+        return Ok(());
+    }
+    let text = text_of(bytes).with_context(|| format!("Reading {}", file.display()))?;
+    atomic_write(file, text.as_bytes())
+}
+
 pub fn read_optional(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
+    match fs::read(path) {
+        Ok(bytes) => text_of(bytes).with_context(|| format!("Reading {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
@@ -1269,7 +1298,8 @@ fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
-    let after = new(&String::from_utf8_lossy(&before))?;
+    let text = text_of(before.clone()).with_context(|| format!("Reading {}", current.display()))?;
+    let after = new(&text)?;
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
@@ -1959,6 +1989,66 @@ mod tests {
         assert_eq!(fs::read(path(dir)).unwrap(), original.as_bytes());
         assert!(!backup.exists());
         assert!(!has_settings_backup(dir).unwrap());
+    }
+
+    /// `text` as Notepad's "ANSI" and its two kinds of "Unicode" write it.
+    fn other_encodings(text: &str) -> [Vec<u8>; 3] {
+        let wide = |mark: [u8; 2], two: fn(u16) -> [u8; 2]| [mark.to_vec(), text.encode_utf16().flat_map(two).collect()].concat();
+        [text.chars().map(|c| c as u8).collect(), wide([0xff, 0xfe], u16::to_le_bytes), wide([0xfe, 0xff], u16::to_be_bytes)]
+    }
+
+    #[test]
+    fn a_file_saved_in_another_encoding_is_read_and_changed_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let own = "; größer, más nítido\r\n[picture]\r\nhdr = on ; für den Fernseher\r\nnewer_key = é\r\n";
+        for bytes in other_encodings(own) {
+            fs::write(&file, &bytes).unwrap();
+            assert_eq!(load(dir.path()).unwrap(), parse(own));
+            // One choice changes its line alone.
+            save(dir.path(), &Values::from([("hdr".into(), "off".into())])).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), own.replace("hdr = on", "hdr = off"));
+            // A preset keeps the player's lines, and the way back has the very bytes.
+            fs::write(&file, &bytes).unwrap();
+            let applied = apply_ps5_pro_preset_for(dir.path(), None).unwrap();
+            assert_eq!(applied.get("hdr").map(String::as_str), Some("on"));
+            let text = fs::read_to_string(&file).unwrap();
+            for line in ["; größer, más nítido\r\n", "hdr = on ; für den Fernseher\r\n", "newer_key = é\r\n"] {
+                assert!(text.contains(line), "{line}");
+            }
+            restore_settings_backup(dir.path()).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            // For the classic version.
+            keep_as_utf8(&file).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), own);
+        }
+        for bytes in other_encodings("resolution = 2560x1440 ; für mich\r\n") {
+            fs::write(&file, &bytes).unwrap();
+            assert_eq!(chosen_resolution(dir.path()).unwrap().as_deref(), Some("2560x1440"));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_text_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        keep_as_utf8(&file).unwrap();
+        assert!(!file.exists(), "none is made");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for bytes in [b"h\0d\0r\0".as_slice(), b"\xe9h\0d\0r\0"] {
+            fs::write(&file, bytes).unwrap();
+            assert!(load(dir.path()).is_err());
+            assert!(apply_ps5_pro_preset_for(dir.path(), None).is_err());
+            assert!(save(dir.path(), &Values::from([("hdr".into(), "off".into())])).is_err());
+            assert!(!has_settings_backup(dir.path()).unwrap());
+            let _ = keep_as_utf8(&file);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        // What is UTF-8 stays as it is, its mark too.
+        fs::write(&file, "\u{feff}hdr = on ; é\n").unwrap();
+        keep_as_utf8(&file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), "\u{feff}hdr = on ; é\n".as_bytes());
     }
 
     #[test]

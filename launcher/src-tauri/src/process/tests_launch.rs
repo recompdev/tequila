@@ -43,6 +43,38 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
 }
 
 #[test]
+fn play_makes_the_players_files_readable_for_both_versions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    shader_fixture(root);
+    fs::write(root.join(GAME_EXE), b"exe").unwrap();
+    let mut cfg = Config::default();
+    cfg.paths.game_dir = root.into();
+    cfg.paths.larp_exe = root.join("tequila.exe");
+    cfg.paths.cache_dir = root.join("cache");
+    cfg.paths.data_dir = root.join("data");
+    let settings = crate::settings::path(&cfg.paths.data_dir);
+    let bindings = root.join("bindings.ini");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let wide = |text: &str| [vec![0xff, 0xfe], text.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+    let (picture, keys) = ("[picture]\r\nupscaler = fsr ; für mich\r\n", "# größer\r\nMoveUp = Up\r\n");
+    for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
+        cfg.launch.engine = engine.into();
+        fs::write(&settings, wide(picture)).unwrap();
+        fs::write(&bindings, wide(keys)).unwrap();
+        // A look at the command changes nothing.
+        {
+            let _dry_run = DryRunGuard::enter();
+            prepare_command(&cfg, root, Kind::Play).unwrap();
+        }
+        assert_eq!((fs::read(&settings).unwrap(), fs::read(&bindings).unwrap()), (wide(picture), wide(keys)));
+        prepare_command(&cfg, root, Kind::Play).unwrap();
+        assert_eq!(fs::read_to_string(&settings).unwrap(), picture, "{engine}");
+        assert_eq!(fs::read_to_string(&bindings).unwrap(), keys, "{engine}");
+    }
+}
+
+#[test]
 fn auto_leaves_a_resolution_chosen_in_the_game_alone() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

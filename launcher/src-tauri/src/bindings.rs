@@ -600,11 +600,11 @@ pub fn format_ini(b: &Bindings) -> String {
 }
 
 pub fn load(path: &Path, compat: bool) -> Result<BindingsPayload> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(BindingsPayload {
+    match fs::read(path) {
+        Ok(bytes) => Ok(BindingsPayload {
             path: path.to_owned(),
             exists: true,
-            bindings: parse_file(&text, compat)?,
+            bindings: parse_file(&settings::text_of(bytes).with_context(|| format!("Reading {}", path.display()))?, compat)?,
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BindingsPayload {
             path: path.to_owned(),
@@ -645,6 +645,20 @@ mod tests {
         assert!(saved.contains("MoveUp = Up, CustomKey\n"));
         assert!(saved.ends_with("[TrueKeys]\nEnabled = 1\nINPUT_JUMP = Space ; note\n[Other]\nINPUT_JUMP = F\n"));
         assert_eq!(format_ini(&parse(&saved).unwrap()), saved);
+    }
+
+    #[test]
+    fn a_file_saved_in_another_encoding_is_read_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bindings.ini");
+        let own = "# für größere Hände\r\nMoveUp = Up\r\n[Mod]\r\nname = é\r\n";
+        let wide = [vec![0xff, 0xfe], own.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+        for bytes in [own.chars().map(|c| c as u8).collect(), wide] {
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(load(&file, true).unwrap().bindings, parse(own).unwrap());
+        }
+        fs::write(&file, b"M\0o\0").unwrap();
+        assert!(load(&file, true).is_err());
     }
 
     #[test]
