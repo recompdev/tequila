@@ -7,16 +7,16 @@ body:
       value: |
         Thanks for reporting! Reports with **logs and specs** get fixed far faster; without them we usually can't do anything.
 
-        **Before you post:** update to the latest TEQUILA (launcher sidebar → Check updates) and open **PC Setup** in the launcher; it fixes the most common causes of crashes (pagefile, NVIDIA profile, GPU choice).
+        **Before you post:** try the latest release and check for an existing report. On Windows, review any relevant checks in the launcher's **PC Setup**.
 
-        TEQUILA is **NVIDIA only**. On AMD, please use [LarpCity's AMD build](https://github.com/larpcity/larp/releases).
+        NVIDIA RTX is recommended. AMD Radeon and Intel Arc support is experimental. Include the exact GPU and driver so maintainers can identify hardware-specific problems.
 
   - type: input
     id: version
     attributes:
       label: TEQUILA version
-      description: Shown at the bottom of the launcher sidebar.
-      placeholder: v0.4.13
+      description: Shown next to the version menu in the launcher.
+      placeholder: v1.1.0
     validations:
       required: true
 
@@ -31,9 +31,8 @@ body:
   - type: input
     id: driver
     attributes:
-      label: NVIDIA driver version
-      description: Shown in PC Setup, or NVIDIA App → Drivers.
-      placeholder: "621.47"
+      label: Graphics driver version
+      description: Copy the installed version from your graphics driver or system tools.
     validations:
       required: true
 
@@ -46,10 +45,23 @@ body:
       required: true
 
   - type: input
-    id: windows
+    id: platform
     attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2
+      label: Operating system and version
+      description: On Linux, also include the Proton or Wine version in use.
+      placeholder: Windows 11 24H2 or Linux distribution and Proton version
+    validations:
+      required: true
+
+  - type: dropdown
+    id: renderer
+    attributes:
+      label: Renderer
+      options:
+        - Classic
+        - Native PC
+        - Both
+        - Launcher only / unknown
     validations:
       required: true
 
@@ -60,6 +72,7 @@ body:
       options:
         - Series S
         - Series X
+        - Not applicable / unknown
     validations:
       required: true
 
@@ -109,10 +122,9 @@ body:
     attributes:
       label: Logs (required)
       description: |
-        **Drag and drop the files into this box** (zip them if GitHub refuses a file):
-        - `launcher.log`: launcher → **Console → Open Logs Folder**
-        - `crashes.log` (if it crashed): `<your data folder>\7952987A\crashes.log` (data folder is in Settings → Game & Paths)
-      placeholder: Drop launcher.log and crashes.log here
+        In the launcher, open **Console → Report a problem** and review the generated ZIP before attaching it here.
+        If the report button is unavailable, use **Console → Open Logs Folder** to find `launcher.log` and `tequila-native.log` (for Native issues), or explain why logs are unavailable.
+      placeholder: Attach the report ZIP or relevant logs here
     validations:
       required: true
 
@@ -123,7 +135,5 @@ body:
       options:
         - label: I'm on the latest TEQUILA version.
           required: true
-        - label: I opened PC Setup and applied the recommended fixes (or say below why not).
+        - label: I reviewed the relevant PC Setup checks on Windows, where applicable.
           required: false
-        - label: I use an NVIDIA graphics card.
-          required: true
