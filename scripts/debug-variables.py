@@ -29,7 +29,18 @@ def sources(folder):
         folders[:] = sorted(f for f in folders if f not in SKIP)
         for name in sorted(files):
             if name.endswith('.rs') and 'test' not in name:
-                yield read(at, name)
+                yield os.path.join(at, name)
+
+
+def shared():
+    """What the native version has of the classic one's: crates by its Cargo.toml, files by `#[path]`."""
+    for crate in re.findall(r'path = "\.\./(crates/[^"]+)"', read('native', 'Cargo.toml')):
+        yield from sources(crate)
+    for source in sources('native/crates'):
+        for path in re.findall(r'^[ \t]*#\[path = "([^"]+)"\]', without_tests(read(source)), re.M):
+            path = os.path.normpath(os.path.join(os.path.dirname(source), path))
+            if not path.startswith(os.path.join(ROOT, 'native')):
+                yield path
 
 
 def without_tests(text):
@@ -78,9 +89,9 @@ def owned():
 
 def main():
     engines, about, example = collections.defaultdict(set), {}, {}
-    for engine, folder in (('native', 'native/crates'), ('classic', 'crates'), ('classic', 'apps')):
-        for text in sources(folder):
-            text = without_tests(text)
+    for engine, files in (('native', sources('native/crates')), ('native', shared()), ('classic', sources('crates')), ('classic', sources('apps'))):
+        for source in files:
+            text = without_tests(read(source))
             code = re.sub(r'^[ \t]*//.*$', '', text, flags=re.M)
             for name in re.findall(rf'"({NAME})"', code):
                 engines[name].add(engine)

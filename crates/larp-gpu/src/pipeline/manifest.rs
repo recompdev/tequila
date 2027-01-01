@@ -240,6 +240,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MOUSE_RAW_THREAD",
     "LARP_TRUEKEYS",
     "LARP_INPUT_SCRIPT",
+    // `LARP_KEYS_IN_TURN=0`: each look at the keyboard asks for all keys, not for those in use and some of the others in turn.
+    // `LARP_KEYS_ON_EVENT=1`: the keys are asked for only after a keyboard or mouse event.
     "LARP_KEYS_IN_TURN",
     "LARP_KEYS_ON_EVENT",
     "LARP_PROMPTS",

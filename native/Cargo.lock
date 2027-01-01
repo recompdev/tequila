@@ -121,14 +121,14 @@ dependencies = [
 
 [[package]]
 name = "larp-deflate"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-formats"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "fast-bcpack",
 ]
@@ -168,14 +168,14 @@ version = "1.1.0"
 
 [[package]]
 name = "larp-opus"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-pe"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "object",
  "thiserror",

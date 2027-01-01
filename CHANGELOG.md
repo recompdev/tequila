@@ -14,6 +14,9 @@
 - **The keyboard is read in an eighth of the time (Classic):** the game asked Windows about all 244 keys 250 times a second, also with only a controller in use. It asks for the keys in use and 16 of the others in turn now, as Native does (75 → 9 µs a look on one PC). `LARP_KEYS_IN_TURN=0` asks for all of them again. Not yet tried in the game.
 - **The launcher's window no longer stands still** while a start is prepared, or while the Mods page reads through the files of large mods.
 
+### Under the hood
+- **One copy of four shared crates** (Opus, libdeflate, PE reading, texture formats) and of the two C libraries under them, for Native and Classic. Nothing changes in the game.
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.

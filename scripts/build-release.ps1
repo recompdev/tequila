@@ -478,8 +478,8 @@ $copies = [ordered]@{
     'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
     'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
-    'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
-    'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
+    'licenses/libdeflate-LICENSE.txt' = 'third-party\libdeflate-1.27\COPYING'
+    'licenses/opus-LICENSE.txt' = 'third-party\opus-1.5.2\COPYING'
     'licenses/RenoDX-LICENSE.txt' = 'third-party\renodx\LICENSE'
     'licenses/faster-startup-LICENSE.txt' = 'native\third-party\faster-startup\LICENSE'
 }
