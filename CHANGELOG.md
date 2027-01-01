@@ -1,5 +1,10 @@
 # Changelog — Tequila
 
+## Unreleased
+
+### Input
+- **Shift no longer looks like the up key (Classic and Native):** the Shift keys' button prompts have their name under the arrow, and Enter's arrow is larger and clearer.
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.
