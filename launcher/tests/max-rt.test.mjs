@@ -49,3 +49,12 @@ test('the player\'s own limit counts like a smaller card', () => {
   assert.equal(maxRtLoss({ ...native, budgetBytes: GB12, limitMib: null }), null)
   assert.equal(maxRtLoss({ ...native, budgetBytes: null, limitMib: 8192 }), null)
 })
+
+test('Only a verified Native OtterRR route extends the Max RT budget warning to AMD', () => {
+  const amd = { ...native, nvidia: false }
+  assert.equal(maxRtLoss(amd), null)
+  assert.equal(maxRtLoss({ ...amd, otterRr: true }), 'off')
+  assert.equal(maxRtLoss({ ...amd, otterRr: true, budgetBytes: GB12 }), null)
+  assert.equal(maxRtLoss({ ...amd, otterRr: true, forced: true }), null)
+  assert.equal(maxRtLoss({ ...amd, engine: 'classic', frameGeneration: '2x', otterRr: true }), null)
+})

@@ -10,6 +10,7 @@ export function maxRtLoss(now: {
   frameGeneration: string
   forced?: boolean
   nvidia?: boolean
+  otterRr?: boolean
   budgetBytes: number | null | undefined
   limitMib?: number | null
 }): MaxRtLoss | null

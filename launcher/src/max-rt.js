@@ -5,10 +5,10 @@ export const RR_MIN_BUDGET = 19 * 2 ** 29
 /** What becomes of Max Ray Tracing in the run that starts now: `'off'` (Native does not start it), `'paused'` (Classic,
  *  while frames are generated), or `null` where there is nothing to warn of, or nothing is known. */
 export function maxRtLoss({
-  engine, maxRt, rayReconstruction, upscaler, frameGeneration, forced = false, nvidia = true, budgetBytes, limitMib,
+  engine, maxRt, rayReconstruction, upscaler, frameGeneration, forced = false, nvidia = true, otterRr = false, budgetBytes, limitMib,
 }) {
   // (Without Ray Reconstruction or DLSS it is not the memory that is missing, and forcing would not help.)
-  if (maxRt !== 'on' || rayReconstruction !== 'on' || forced || !nvidia) return null
+  if (maxRt !== 'on' || rayReconstruction !== 'on' || forced || (!nvidia && !(engine === 'native' && otterRr))) return null
   if (upscaler !== 'default' && upscaler !== 'dlss') return null
   if (!(budgetBytes > 0)) return null
   // The player's own limit for the game's graphics memory counts like a smaller card.

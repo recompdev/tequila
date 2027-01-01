@@ -4959,3 +4959,8 @@ html[data-game-running="true"] :is(.top-tab-glass, .teq-shell .seg-glass-thumb) 
     animation: none !important;
   }
 }
+
+.opti-plugin-row .runtime-folder-tag { overflow-wrap: anywhere; }
+@media (min-width: 981px) {
+  .opti-plugin-row { grid-template-columns: minmax(0, 1fr) minmax(0, 44%); }
+}
