@@ -182,6 +182,20 @@ class VisualCompareTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             visual_compare.check_rendering(dict(ready=True), self.root)
 
+    def test_invalid_manifest_numbers_leave_a_readable_report(self):
+        self.captures()
+        for role, value in zip(visual_compare.ROLES, ("NaN", "1e309", "-1")):
+            path = self.root / role / "run.json"
+            text = path.read_text()
+            if role == "candidate":
+                text = text.replace("[[5.0,", f"[[{value},")
+            else:
+                text = text.replace('"resolution":', f'"invalid": {value}, "resolution":')
+            path.write_text(text)
+        report = self.report(code=2)
+        self.assertEqual(report["flags"], ["invalid_capture"])
+        self.assertEqual({e["role"] for e in report["errors"]}, set(visual_compare.ROLES))
+
     def test_unrounded_drop_rejects_rounded_zero_and_bad_interval_logs(self):
         self.captures()
         folder = self.root / "candidate"
