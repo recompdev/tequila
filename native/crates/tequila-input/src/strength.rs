@@ -4,8 +4,6 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-
 /// A full press: today's behaviour.
 pub const FULL: f32 = 100.0;
 /// The least a strength can be: a key that presses nothing would be unbound.
@@ -175,7 +173,7 @@ pub(crate) fn frame() {
         return;
     }
     // SAFETY: a plain query.
-    let held = |i: usize| bound[i].iter().any(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0);
+    let held = |i: usize| bound[i].iter().any(|&vk| crate::host_keys::async_key_state(vk.into()) < 0);
     let Some((lt, rt)) = poll([(held(0), held(1)), (held(2), held(3)), (held(4), held(5))]) else { return };
     tracing::info!("input: keys press the triggers with {} and {}", shown(lt), shown(rt));
     let keep = move || {

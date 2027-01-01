@@ -12,6 +12,7 @@ use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 /// Our library, beside the program, and the function of it the program begins with.
 pub const LIBRARY: &str = "tequila_native.dll";
 pub const START: &str = "tequila_start";
+const HOST_KEY_IMPORTS: [&str; 3] = ["GetAsyncKeyState", "GetKeyState", "GetKeyboardState"];
 
 /// Libraries Windows has too, but which only ours may answer: the network (the game stays on this computer) and the gamepads.
 const OURS: [&str; 3] = ["ws2_32.dll", "winhttp.dll", "gameinput.dll"];
@@ -242,6 +243,40 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
             rows.push(asked(&mut data, &module.dll, &run));
         }
     }
+    let has_emitted = |dll: &str, name: &str| {
+        info.imports.iter().any(|m| {
+            m.dll.eq_ignore_ascii_case(dll)
+                && m.entries.iter().any(|e| {
+                    matches!(&e.symbol, ImportSymbol::Name { name: n, .. } if n == name)
+                        && has(&m.dll, &e.symbol)
+                })
+        })
+    };
+    let host_key_names: Vec<&str> = HOST_KEY_IMPORTS
+        .iter()
+        .copied()
+        .filter(|name| {
+            let sym = ImportSymbol::Name { hint: 0, name: (*name).to_owned() };
+            !has_emitted("USER32.dll", name) && has("USER32.dll", &sym)
+        })
+        .collect();
+    if !host_key_names.is_empty() {
+        let user32_slots = data.room(8, (host_key_names.len() + 1) * 8);
+        let entries: Vec<ImportEntry> = host_key_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ImportEntry {
+                symbol: ImportSymbol::Name { hint: 0, name: (*name).to_owned() },
+                iat_slot_rva: user32_slots + 8 * i as u32,
+            })
+            .collect();
+        let row = asked(&mut data, "USER32.dll", &entries);
+        let ilt_rva = row[0];
+        rows.push(row);
+        let user32_ilt = (ilt_rva - data.rva) as usize;
+        let user32_ilt_bytes = data.bytes[user32_ilt..user32_ilt + 8 * host_key_names.len()].to_vec();
+        data.set(user32_slots, &user32_ilt_bytes);
+    }
     let table_len = size_of::<[u32; 5]>() * (rows.len() + 1);
     let imports = data.room(4, table_len);
     for (at, word) in (imports..).step_by(4).zip(rows.iter().flatten()) {
@@ -363,7 +398,7 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     if !ours || made.imports.len() != rows.len() || made.entry_rva != code.rva || made.sections.len() != count + 2 {
         return Err("the program made does not read back as it was meant".to_owned());
     }
-    let from_windows = made.import_count() - 1;
+    let from_windows = made.import_count().saturating_sub(1 + host_key_names.len());
     Ok(Made { bytes: out, from_windows, from_us: info.import_count() - from_windows })
 }
 
@@ -649,10 +684,17 @@ mod tests {
                 for row in &imports {
                     assert_ne!(((base + row.entries[0].iat_slot_rva as usize) as *const u64).read(), 0, "{}: Windows would pass over it", row.dll);
                 }
-                // The others put their addresses where the original wants them, each its own.
+                for key_fn in HOST_KEY_IMPORTS {
+                    assert!(
+                        imports.iter().any(|m| m.dll.eq_ignore_ascii_case("USER32.dll") && m.entries.iter().any(|e| e.symbol.to_string() == key_fn)),
+                        "missing host compatibility import USER32.dll!{key_fn}"
+                    );
+                }
+                // The others put their addresses where the original wants them, each its own (plus synthetic USER32 host-key imports).
                 let wanted: Vec<_> = own.info.imports.iter().flat_map(|m| m.entries.iter().map(|e| (m.dll.clone(), e.symbol.to_string(), e.iat_slot_rva))).collect();
                 for (dll, symbol, slot) in imports[1..].iter().flat_map(|m| m.entries.iter().map(|e| (m.dll.clone(), e.symbol.to_string(), e.iat_slot_rva))) {
-                    assert!(wanted.contains(&(dll.clone(), symbol.clone(), slot)), "{dll} {symbol} {slot:#x}");
+                    let is_host_key = dll.eq_ignore_ascii_case("USER32.dll") && HOST_KEY_IMPORTS.contains(&symbol.as_str());
+                    assert!(is_host_key || wanted.contains(&(dll.clone(), symbol.clone(), slot)), "{dll} {symbol} {slot:#x}");
                 }
             }
         });

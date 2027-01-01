@@ -24,6 +24,7 @@ mod gameinput_shim;
 mod generic;
 mod gin_feel;
 mod haptics;
+mod host_keys;
 pub mod hotkeys;
 pub mod impulse;
 mod joined;
