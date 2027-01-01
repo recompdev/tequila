@@ -510,6 +510,25 @@ bool steady_search(Texture2D<float4> zTex, Texture2D<float4> nTex, Texture2D<flo
 #define HOLD_RATIO_LIGHTS 3.0f
 #define HOLD_LONE 4.0f
 #define HOLD_GONE 6.0f
+// What a car does to the light of the road goes further than HOLD_REACH: the next lane and the pavement were never beside it, kept a whole history of its
+// shade and showed that behind it for a second. The rings of hold_beside also end after 160 pixels, which is less than a metre close to the camera. So
+// something fast, and only that, is looked for further out as well (hold_wake): within HOLD_REACH it counts as beside, up to WAKE_REACH metres (or
+// WAKE_PIXELS, as the probes are 32 pixels apart and mix what is between them) no more than WAKE_FRAMES frames are kept. The count stays at WAKE_STORED
+// there, so that what is left of the shade is halved in each of the first frames after it, as with what was beside it: with a count of 5 or more half of
+// it was still there after eight frames. (A lower count than that says that something was beside until just now: then it is two frames, as ever.)
+// Eight places on each of two rings, other ones in each of eight frames: with the same places in every frame there were strips of road from which a car
+// was never seen, and with these the low count outlasts the frames in between.
+#define WAKE_NEAREST 2.9f
+#define WAKE_REACH 6.3f
+#define WAKE_PIXELS 48.0f
+// (Of the picture's width, at the most.)
+#define WAKE_SCREEN 0.25f
+#ifndef WAKE_STORED
+#define WAKE_STORED 2
+#endif
+#ifndef WAKE_FRAMES
+#define WAKE_FRAMES 4
+#endif
 static const int HOLD_WHOLE = 7;
 static const int HOLD_COUNT = 15;
 
@@ -649,6 +668,75 @@ uint hold_beside(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<floa
     }
     return beside;
 }
+
+#if !SHORT_HISTORY
+// Something fast further off than hold_beside sees it: 2 within HOLD_REACH, 1 within WAKE_REACH or WAKE_PIXELS, else 0. The nearest ring that has one says it.
+uint hold_wake(Texture2D<float4> mvTex, Texture2D<float4> zTex, Texture2D<float4> matTex, SamplerState s, int2 pix, int2 last,
+               float4 screenParams, float2 mvScale, float2 viewStep, float z, float metre, bool rests, HoldView v, uint round)
+{
+    static const float2 AT[8] = { float2(1.0f, 0.0f), float2(0.7071f, 0.7071f), float2(0.0f, 1.0f), float2(-0.7071f, 0.7071f),
+                                  float2(-1.0f, 0.0f), float2(-0.7071f, -0.7071f), float2(0.0f, -1.0f), float2(0.7071f, -0.7071f) };
+    // The rings step outward over four frames (first, third, second, fourth place), and by turns one of the two is turned by half the way between two places.
+    float step = 0.125f * (WAKE_REACH - WAKE_NEAREST) * (8.0f / 7.0f) * (float)(((round & 1u) << 1u) | ((round >> 1u) & 1u));
+    float middle = 0.5f * (WAKE_REACH - WAKE_NEAREST) * (8.0f / 7.0f);
+    bool  first = (((round >> 2u) + round) & 1u) != 0u;
+    float4 rings = float4(0.5f * HOLD_REACH, HOLD_REACH, WAKE_NEAREST + step, WAKE_NEAREST + middle + step);
+    float most = max(160.0f, WAKE_SCREEN * screenParams.x);
+    float fast = max(HOLD_MOVES, HOLD_FAST * metre);
+    // hold_beside has seen the first two where they are no more than 160 pixels.
+    [loop]
+    for (uint ring = select(HOLD_REACH * metre > 160.0f, 0u, 2u); ring < 4u; ring++)
+    {
+        float reach = rings[ring] * metre;
+        reach = min(select(ring < 2u, reach, max(reach, WAKE_PIXELS * (rings[ring] / WAKE_REACH))), most);
+        float deep = 1.5f * max(HOLD_REACH, reach / metre);
+        [loop]
+        for (uint k = 0u; k < 8u; k++)
+        {
+            // (Cosine and sine of 22.5 degrees.)
+            bool   turned = (ring >= 2u) & ((ring == 2u) == first);
+            float2 way = select(turned, float2(AT[k].x * 0.9239f - AT[k].y * 0.3827f, AT[k].x * 0.3827f + AT[k].y * 0.9239f), AT[k]);
+            int2   p = pix + int2(floor(way * reach + 0.5f));
+            [branch]
+            if (all(p >= 0) & all(p <= last))
+            {
+                float2 at = (float2(p) + 0.5f) * screenParams.zw;
+                float2 motion = mvTex.SampleLevel(s, at, 0.0f).xy * mvScale;
+                float2 own = motion * screenParams.xy - viewStep;
+                [branch]
+                if (!rests | (dot(own, own) >= fast * fast))
+                {
+                    float d = zTex.Load(int3(p, 0)).x;
+                    float there = v.cam8.x / ((v.cam8.y + 1.0f) - d);
+                    bool  near = (d != 0.0f) & (abs(there - z) < deep);
+                    [branch]
+                    if (near & !rests)
+                    {
+                        float2 ndc = float2(mad(at.x, 2.0f, -1.0f), mad(at.y, -2.0f, 1.0f));
+                        float3 pos = there * float3(
+                            mad(v.cam8.z,  ndc.x, mad(v.cam8.w,  ndc.y, v.cam24.x)),
+                            mad(v.cam24.y, ndc.x, mad(v.cam24.z, ndc.y, v.cam24.w)),
+                            mad(v.cam40.x, ndc.x, mad(v.cam40.y, ndc.y, v.cam40.z)));
+                        float3 clip = pos.x * v.r0.xyw + pos.y * v.r1.xyw + pos.z * v.r2.xyw + v.r3.xyw;
+                        near = clip.z > 0.0f;
+                        float2 before = clip.xy / max(clip.z, 9.99999975e-06f);
+                        own = (motion - (float2(mad(0.5f, before.x, 0.5f), mad(-0.5f, before.y, 0.5f)) - at)) * screenParams.xy;
+                    }
+                    [branch]
+                    if (near & (dot(own, own) >= fast * fast))
+                    {
+                        if ((asuint(matTex.Load(int3(p, 0)).y) & 8u) == 0u)
+                        {
+                            return (reach <= 1.001f * HOLD_REACH * metre) ? 2u : 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0u;
+}
+#endif
 
 // As steady_search, but the best like pixel of each quarter of the six by six is kept (x: left, right; y: upper,
 // lower), with its score as its weight.
@@ -1264,6 +1352,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool   beside = false;
     bool   besideFast = false;
     bool   nearbyMotion = false;
+    bool   wake = false;
     int    secondaryReset = 0;
     // Where a change of light brought the history to the new brightness (WIDE_RATIO): what the glossy and the translucent one are multiplied by.
     float2 lightsToNew = 1.0f;
@@ -1334,6 +1423,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
                                      viewStep, linearZ, metre, holdRests, view, ownStep, false, nearbyMotion);
             beside = moves != 0u;
             besideFast = moves == 2u;
+#if !SHORT_HISTORY
+            [branch]
+            if (!besideFast)
+            {
+                uint further = hold_wake(mvTex, depthTex, gbufMatTex, s0, int2(pix), int2(maxCoord), screenParams, mvScale,
+                                         viewStep, linearZ, metre, holdRests, view, cbMain_d[2].z);
+                besideFast = further == 2u;
+                beside = beside | besideFast;
+                nearbyMotion = nearbyMotion | besideFast;
+                wake = further == 1u;
+            }
+#endif
         }
 
         float maxPrevDepth = max(max(gPrevDepth.w, gPrevDepth.z), max(gPrevDepth.x, gPrevDepth.y));
@@ -1838,6 +1939,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 // (only where the view moves: a history the nearest like pixel gave, a pixel or two off)
                 effHistCount = select(searched, min(effHistCount, STEADY_FRAMES), effHistCount);
                 holdStored = select(beside, min(holdStored, select(besideFast, HOLD_BESIDE_STORED, HOLD_SLOWLY)), holdStored);
+                // Further off from something fast (hold_wake).
+                effHistCount = select(wake & !contact & (holdTop >= WAKE_STORED), WAKE_FRAMES, effHistCount);
+                holdStored = select(wake, min(holdStored, WAKE_STORED), holdStored);
                 holdLong = (effHistCount >= HOLD_COUNT) & !eased;
                 prevUse = brought ? steady_expand(steady_comp(prevDiff) * toNew) : prevDiff;
                 // With next to no history the gather is averaged over its neighbours, as above.
