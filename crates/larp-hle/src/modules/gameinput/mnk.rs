@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContextEx;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -3196,6 +3197,24 @@ fn pressed_key(vk: u8, lparam: isize) -> u8 {
     }
 }
 
+/// Set `LARP_DISABLE_GAME_IME=1` to disable input method composition in the game window while keeping the current keyboard layout.
+pub(crate) fn disable_game_ime(hwnd: HWND) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if hwnd.is_null() || !*ENABLED.get_or_init(|| std::env::var("LARP_DISABLE_GAME_IME").as_deref() == Ok("1")) {
+        return;
+    }
+
+    // SAFETY: the focus notification runs on the window's owning thread.
+    // A null context with zero flags disassociates only this window.
+    unsafe {
+        if wm::GetAncestor(hwnd, wm::GA_ROOTOWNER) == hwnd
+            && ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0) == 0
+        {
+            tracing::warn!("input: could not disable IME for the game window");
+        }
+    }
+}
+
 /// The windows' message handler (`larp_gpu::on_window_input`): mouse
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
 /// the cursor hidden over the client area while the look holds it. Every
@@ -3203,6 +3222,9 @@ fn pressed_key(vk: u8, lparam: isize) -> u8 {
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
         super::xbox_led::on_focus_regained();
+    }
+    if message == wm::WM_SETFOCUS {
+        disable_game_ime(hwnd);
     }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);

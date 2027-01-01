@@ -244,6 +244,7 @@
 {"name": "LARP_DIRECT_SLAB", "in": "classic"},
 {"name": "LARP_DIRTY_4K", "in": "classic", "about": "Whether refreshes of stale write-watched pages copy only the 4 KiB sub-pages reported by GetWriteWatch (LARP_DIRTY_4K=0 disables)", "value": "0"},
 {"name": "LARP_DISABLE_ECOQOS", "in": "native+classic", "about": "1 also experiments with distinct ideal processors for draw and recording threads. - LARP_DISABLE_ECOQOS=0: the threads do not each ask for full speed (the program as a whole does, system::threads).", "value": "0"},
+{"name": "LARP_DISABLE_GAME_IME", "in": "native+classic", "about": "Set LARP_DISABLE_GAME_IME=1 to disable input method composition in the game window while keeping the current keyboard layout.", "value": "1"},
 {"name": "LARP_DISCARD_ZERO", "in": "classic", "about": "Upgrades an eligible UAV-only alias-pool texture description to include D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET when LARP_S3_FAST_CLEAR is enabled and LARP_DISCARD_ZERO=all needs non-pooled clears.", "value": "all"},
 {"name": "LARP_DISTANT_RT_SHADOWS", "in": "native", "about": "The rows darner run hands to the layer as variables: (row, variable)."},
 {"name": "LARP_DIV4_PATCH", "in": "native+classic", "about": "AVX2 128-byte vptest sparse scan replacing 0x4da9ec0's two qword loops (same callback order, same zeroing). - LARP_DIV4_PATCH=0|1 (default 1): 0x4d9f2f8 div rcx (constant divisor 4, proven from the helper and table) -> shr eax, 2."},

@@ -13,6 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromRect, MonitorFromWindow,
 };
+use windows_sys::Win32::UI::Input::Ime::ImmAssociateContextEx;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -334,6 +335,7 @@ extern "system" fn create(
     // SAFETY: the engine's class and name; a window of the thread that asks for it.
     let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     if !window.is_null() {
+        disable_game_ime(window);
         WHOLE.store(whole, Release);
         remember_screen(its_screen(window));
         WINDOW.store(window as isize, Release);
@@ -345,6 +347,17 @@ extern "system" fn create(
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
+}
+
+/// Set `LARP_DISABLE_GAME_IME=1` to disable input method composition in the game window while keeping the current keyboard layout.
+fn disable_game_ime(window: HWND) {
+    if std::env::var("LARP_DISABLE_GAME_IME").as_deref() == Ok("1") {
+        // SAFETY: this is the game window we just created on this thread.
+        // A null context with zero flags disassociates only this window.
+        if unsafe { ImmAssociateContextEx(window, std::ptr::null_mut(), 0) } == 0 {
+            tracing::warn!("input: could not disable IME for the game window");
+        }
+    }
 }
 
 /// (It is shown, and comes to the front, however the engine wishes to show it.)
