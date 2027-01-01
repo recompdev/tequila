@@ -505,7 +505,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   function sourcesBody(own: SourcePanel): string {
     const busy = own.busy || addingDefaults ? 'disabled' : ''
     const tested = own.tested && `
-      <div class="market-tested" role="status">
+      <div class="market-tested" role="status" data-market-source-feedback>
         <strong>${icons.check}<span>${fill(own.tested.hasMore ? strings.foundMore : strings.found, own.tested.count)}</span></strong>
         <small><span>${FORMATS[own.tested.format]}</span> · <span data-no-i18n>${esc(own.tested.name)}</span></small>
         <ul data-no-i18n>${own.tested.sample.map(title => `<li>${esc(title)}</li>`).join('')}</ul>
@@ -527,7 +527,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
               ${(Object.keys(FORMATS) as Format[]).map(id => `<option value="${id}" ${own.format === id ? 'selected' : ''}>${FORMATS[id]}</option>`).join('')}
             </select><span class="select-chevron">${icons.chevron}</span></span></label>
         </div>
-        ${own.failed ? note(`<span>${esc(own.failed)}</span>`) : ''}
+        ${own.failed ? `<div data-market-source-feedback>${note(`<span>${esc(own.failed)}</span>`)}</div>` : ''}
         ${tested ?? ''}
         <div class="market-buttons">
           <button type="submit" class="btn primary" ${busy}>${save}</button>
@@ -587,6 +587,12 @@ export function createMarketPage(host: MarketHost): MarketPage {
     }
     own.busy = undefined
     if (panel === own) drawSources()
+  }
+
+  function clearSourceFeedback(own: SourcePanel): void {
+    own.tested = undefined
+    own.failed = undefined
+    for (const feedback of drawer().querySelectorAll('[data-market-source-feedback]')) feedback.remove()
   }
 
   async function addDefaultSources(): Promise<void> {
@@ -1284,7 +1290,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
           .then(show)
           .then(() => enabled ? syncAll(sources().filter(own => own.id === marketSource && own.stale)) : undefined)
       } else if (marketField === 'format' && panel?.kind === 'sources') {
-        panel.format = input.value as Format | ''
+        if (panel.format !== input.value) {
+          panel.format = input.value as Format | ''
+          clearSourceFeedback(panel)
+        }
       } else {
         return !!marketField
       }
@@ -1292,9 +1301,11 @@ export function createMarketPage(host: MarketHost): MarketPage {
     },
     input(input) {
       const field = input.dataset.marketField
-      if (field && panel?.kind === 'sources') {
-        if (field === 'url') panel.url = input.value
-        else if (field === 'name') panel.name = input.value
+      if ((field === 'url' || field === 'name') && panel?.kind === 'sources') {
+        if (panel[field] !== input.value) {
+          panel[field] = input.value
+          clearSourceFeedback(panel)
+        }
         return true
       }
       if (input.id !== 'market-search') return false
