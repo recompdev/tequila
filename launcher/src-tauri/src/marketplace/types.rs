@@ -376,6 +376,7 @@ pub struct Conflict {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledMarketplaceMod {
+    pub managed: bool,
     pub key: ModKey,
     pub source_name: String,
     pub title: String,
@@ -402,6 +403,7 @@ pub struct Candidate {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallReport {
+    pub mod_manager: bool,
     pub installed: Option<InstalledMarketplaceMod>,
     pub conflicts: Vec<Conflict>,
     pub candidate: Option<Candidate>,

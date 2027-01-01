@@ -110,6 +110,7 @@ export interface Progress {
 }
 
 export interface InstalledMod {
+  managed?: boolean
   key: string
   sourceName: string
   title: string
@@ -122,6 +123,7 @@ export interface InstalledMod {
 
 /** With `conflicts` or a `candidate` nothing was installed: the player has to agree first. */
 export interface InstallReport {
+  modManager: boolean
   installed: InstalledMod | null
   conflicts: { path: string; owner: string | null }[]
   /** A file that came to Downloads and may be the mod. */

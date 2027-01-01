@@ -2,6 +2,7 @@
 //! never execute package contents. Unmanaged files are inventoried in place.
 use super::*;
 mod bundle;
+pub(crate) mod market;
 use crate::marketplace::installer;
 use larp_modman::catalog;
 use serde::Deserialize;
@@ -595,7 +596,7 @@ fn placements(pkg: &Map<String, Package>) -> Result<Map<String, (String, String)
     Ok(files)
 }
 fn config_file(rel: &str) -> bool {
-    install::has_extension(rel, install::SETTINGS)
+    !market::resource(rel) && install::has_extension(rel, install::SETTINGS)
 }
 /// `merged` are settings whose new content is to be written over the player's
 /// file, which every other settings file is safe from, deleted files to put
@@ -833,6 +834,8 @@ fn releases(l: &Library) -> Vec<Release> {
             out.push(item)
         }
     }
+    // An older bundled loader is not an update to a newer GitHub install.
+    out.retain(|r| !market::older_loader(l, r));
     out
 }
 fn inputs(

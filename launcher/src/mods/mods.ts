@@ -97,6 +97,7 @@ export interface ModsHost {
   /** The Mods page is the one on screen. */
   active?(): boolean
   changed?(value: string): void
+  versionsChanged?(): void
   visible(): boolean
   /** Draws the current page again. */
   redraw(): void
@@ -508,6 +509,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     }
     if(result){
       notes=result.notes
+      if (op === "rollback" || op === "install" || op === "remove") host.versionsChanged?.()
       if(op==='install'||op==='rollback') section='Installed'
       else if(op==='remove') notes=['Removed. Restore from Updates → Version history.']
       redraw()

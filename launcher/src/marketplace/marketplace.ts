@@ -759,7 +759,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       const rows = report.conflicts.map(({ path, owner }) =>
         `<li data-no-i18n>${esc(owner ? fill(t(strings.conflictOwner), path, owner) : path)}</li>`)
       html += note(
-        `<strong>${strings.conflictTitle}</strong><ul class="mods-notes">${rows.join('')}</ul><span>${strings.conflictText}</span>`,
+        `<strong>${strings.conflictTitle}</strong><ul class="mods-notes">${rows.join('')}</ul><span>${report.modManager ? strings.libraryConflictText : strings.conflictText}</span>`,
         button('replace', strings.replace, 'primary') + button('dismiss', strings.cancel),
       )
     } else if (report?.notes.length) {
@@ -792,6 +792,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
       </div>`
     }
 
+    if (have?.managed) {
+      const button = update ? `<button type="button" class="btn sm primary" data-market="install" data-key="${esc(key)}">${esc(fill(strings.updateTo, update.version ?? ''))}</button>` : ''
+      return html + `<div class="market-own"><span>${esc(have.version ?? '')} · Mod Manager</span>${button}</div>`
+    }
     if (have) {
       html += `
       <div class="market-own">
@@ -969,6 +973,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       }
     }
     await readInstalled()
+    if (report?.installed) redraw()
     afterChange(key)
   }
 
@@ -1072,6 +1077,8 @@ export function createMarketPage(host: MarketHost): MarketPage {
     await Promise.all([browse(), readInstalled()])
     redraw()
     await syncAll(sources().filter(own => own.stale))
+    await checkUpdates(false).catch(() => undefined)
+    redraw()
   }
 
   /** Another choice of what is shown starts at its beginning. */

@@ -133,6 +133,7 @@
 
   "candidate": "{0} came to your Downloads folder. Is this the mod?",
   "candidateYes": "Install it",
+  "libraryConflictText": "Replace these files? You can restore the previous copies in Mods > Updates > Version history.",
   "conflictTitle": "These files are there already:",
   "conflictOwner": "{0} (from {1})",
   "conflictText": "Replace them? The old copies are moved to mods\\removed.",

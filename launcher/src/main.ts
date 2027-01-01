@@ -5222,6 +5222,9 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
  * ============================================================================ */
 
 const modsPage = createModsPage({
+  versionsChanged: () => {
+    void marketPage.start().catch(error => console.warn('Marketplace updates', error))
+  },
   config: () => config,
   visible: () => tab === 'Mods',
   active: () => gameRuns() || isBusyProcess(),
