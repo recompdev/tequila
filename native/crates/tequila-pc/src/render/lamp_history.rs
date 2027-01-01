@@ -70,7 +70,13 @@ pub(super) struct Dispatch {
     pub(super) raw: bool,
     /// Of the atlas and of the table of tiles.
     places: [Option<Places>; 2],
+    /// It goes on with a row the engine has run at once ([`super::super::parts::Row`]).
+    pub(super) follows: bool,
 }
+
+/// The histories (their addresses) the last dispatch of a row had, of the atlas and of the table of tiles: those that go on with it need not wait for
+/// them again. Each writes the tiles of its own list alone, there as in the atlas, and the engine sets no wait between them either.
+pub(super) type Waited = [[usize; 3]; 2];
 
 /// Places in the view heap, for this dispatch.
 #[derive(Clone, Copy, Default)]
@@ -202,8 +208,13 @@ impl Recorder {
             NumBarriers: count as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: barriers.as_ptr() },
         };
-        // SAFETY: different textures, which stay in this layout as long as they live.
-        unsafe { commands(&self.open, list)?.Barrier(&[group]) };
+        let i = usize::from(of == Of::Table);
+        let these = all.map(|t| t.map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+        if !self.lamps.follows || self.waited[i] != these {
+            // SAFETY: different textures, which stay in this layout as long as they live.
+            unsafe { commands(&self.open, list)?.Barrier(&[group]) };
+            self.waited[i] = these;
+        }
         Some(Places { source: places[0], target: places[1], twin: places[2] })
     }
 }

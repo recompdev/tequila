@@ -992,6 +992,12 @@ impl Tracker {
         self.dirty.shaders(graphics, vertices, indices, indirect, uav, rays);
     }
 
+    /// Nothing waits in front of the next command.
+    #[inline]
+    pub(super) fn is_quiet(&self) -> bool {
+        self.waits.none() && self.pending.changes.is_empty()
+    }
+
     pub(super) fn cut_arguments(&mut self) {
         self.dirty.shaders(false, false, false, false, true, false);
     }

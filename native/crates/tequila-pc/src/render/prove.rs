@@ -552,7 +552,7 @@ impl Recorder {
                         && let Some(address) = indirect
                     {
                         self.tracker.emit(list);
-                        cut = self.cut(list, address, made.paired);
+                        cut = self.cut(list, &[(address, made.paired)], false);
                         (parts, pairs) = match cut {
                             None => (1, 0),
                             Some(_) if made.paired => (parts.div_ceil(2), parts::PAIRED),

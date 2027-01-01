@@ -1148,8 +1148,11 @@ float3 gloss_smooth(Texture2D<float4> tex, Texture2D<float4> histTex, Texture2D<
     return light * select(young, wide_limit(dot(light, LUMA_WEIGHTS), had / max(hadBy, 1.0f), hadBy), 1.0f);
 }
 
+// Two of the title's groups in one, each in a wave of its own: NVIDIA's cards keep 24 groups in a part of theirs that has 48 places for waves, so with
+// one wave a group half of it is empty. A pixel is SV_DispatchThreadID.xy as before; the recorder starts half as many rows (`resolve_rows`), and without
+// that those past the picture leave at the first test below.
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 pix = dtid.xy;

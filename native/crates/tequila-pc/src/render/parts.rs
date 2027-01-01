@@ -177,7 +177,17 @@ impl Parts {
     /// # Safety
     /// An open list; three numbers are at `from`, and what wrote them is waited for.
     pub(super) unsafe fn cut(&self, list: &ID3D12GraphicsCommandList7, from: u64, pairs: bool) -> u64 {
-        let at = self.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
+        let mut at = 0;
+        // SAFETY: the caller's.
+        unsafe { self.cut_all(list, &[(from, pairs)], |place| at = place) };
+        at
+    }
+
+    /// The same for several dispatches at once ([`Row`]), with one wait behind them all: `places` is told where the numbers of each lie.
+    ///
+    /// # Safety
+    /// As [`Self::cut`], for all of them.
+    pub(super) unsafe fn cut_all(&self, list: &ID3D12GraphicsCommandList7, from: &[(u64, bool)], mut places: impl FnMut(u64)) {
         let wait = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
@@ -189,13 +199,16 @@ impl Parts {
         unsafe {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.program);
-            list.SetComputeRootShaderResourceView(0, from);
-            list.SetComputeRootUnorderedAccessView(1, self.numbers.GetGPUVirtualAddress() + at);
-            list.SetComputeRoot32BitConstant(2, pairs.into(), 0);
-            list.Dispatch(1, 1, 1);
+            for &(from, pairs) in from {
+                let at = self.next.fetch_add(1, Relaxed) % SLOTS * SLOT;
+                list.SetComputeRootShaderResourceView(0, from);
+                list.SetComputeRootUnorderedAccessView(1, self.numbers.GetGPUVirtualAddress() + at);
+                list.SetComputeRoot32BitConstant(2, pairs.into(), 0);
+                list.Dispatch(1, 1, 1);
+                places(at);
+            }
             list.Barrier(&[group]);
         }
-        at
     }
 
     /// Where the numbers of a part lie, the first one's being at `at`.
@@ -204,9 +217,175 @@ impl Parts {
     }
 }
 
+/// The most dispatches of a row whose numbers are cut together.
+pub(super) const TOGETHER: usize = 8;
+
+/// `LARP_PC_ROWS_AT_ONCE=0`: the numbers of each dispatch are cut in front of it, behind all work before. So it is on other cards than NVIDIA's unless
+/// asked for (`1`): on Radeon cards the lamps' traces stopped the card once when a wait was missing, and nobody has tried this there.
+pub(super) fn at_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_PC_ROWS_AT_ONCE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => super::is_nvidia(),
+    })
+}
+
+/// Dispatches one behind the other whose numbers of groups are cut, and between which the engine sets no wait: it has the card run them at once, as the
+/// six traces of the lamps' shadows. To cut the numbers of the second is to wait for the first, though, and so on. As nothing waits between them, the
+/// numbers of all were there before the first began. So they are cut in front of it, all together: which they are is known from the time before, by the
+/// program a row begins with and how far from its numbers those of the others lie. That is only ever a guess, which costs a small dispatch if it is
+/// wrong: what was cut counts for a dispatch only if its own numbers lie at that address and nothing was waited for since ([`Self::goes_on`]).
+#[derive(Default)]
+pub(super) struct Row {
+    /// The list, and how many barriers had been set when its last dispatch was recorded.
+    stands: (u64, u64),
+    /// The program it began with, and the address of its numbers.
+    first: (u64, u64),
+    /// The addresses of the numbers that were cut, whether for pairs, and where they lie now.
+    cut: Vec<(u64, bool, u64)>,
+    /// What came so far, by how far its numbers lie from the first ones.
+    came: Vec<(i64, bool)>,
+    known: std::collections::HashMap<u64, Vec<(i64, bool)>>,
+}
+
+impl Row {
+    /// Whether a dispatch goes on with the row: in the same list, and no barrier since. `stands` as in [`Self::stays`].
+    pub(super) fn goes_on(&self, stands: (u64, u64)) -> bool {
+        !self.came.is_empty() && self.stands == stands
+    }
+
+    /// The next one of the row has its numbers at `address`; where they lie if they were cut with the first one's.
+    pub(super) fn next(&mut self, address: u64, pairs: bool) -> Option<u64> {
+        if self.came.len() < TOGETHER {
+            self.came.push((address.wrapping_sub(self.first.1) as i64, pairs));
+        }
+        self.cut.iter().find(|c| (c.0, c.1) == (address, pairs)).map(|c| c.2)
+    }
+
+    /// A row begins with this program. The addresses to cut with its own, which comes first.
+    pub(super) fn begins(&mut self, hash: u64, address: u64, pairs: bool) -> Vec<(u64, bool)> {
+        self.ends();
+        self.first = (hash, address);
+        self.came.push((0, pairs));
+        let mut all = vec![(address, pairs)];
+        let others = self.known.get(&hash).into_iter().flatten().map(|&(by, pairs)| (address.wrapping_add_signed(by), pairs));
+        for one in others {
+            if !all.contains(&one) {
+                all.push(one);
+            }
+        }
+        all
+    }
+
+    /// Nothing goes on with it.
+    pub(super) fn ends(&mut self) {
+        let mut came = std::mem::take(&mut self.came);
+        self.cut.clear();
+        if came.is_empty() {
+            return;
+        }
+        came.remove(0);
+        let known = self.known.entry(self.first.0).or_default();
+        if *known != came {
+            *known = came;
+        }
+    }
+
+    /// These numbers were cut in front of its first dispatch, and lie at `at`.
+    pub(super) fn was_cut(&mut self, (address, pairs): (u64, bool), at: u64) {
+        self.cut.push((address, pairs, at));
+    }
+
+    /// A dispatch of it was recorded in list `stands.0`, which has had so many barriers of the engine's by now.
+    pub(super) fn stays(&mut self, stands: (u64, u64)) {
+        self.stands = stands;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_is_cut_together_from_the_second_time_on() {
+        let mut row = Row::default();
+        let go = |row: &mut Row, list: u64, first: u64| {
+            assert!(!row.goes_on((list, 7)));
+            let all = row.begins(1, first, false);
+            all.iter().enumerate().for_each(|(i, &c)| row.was_cut(c, 100 + i as u64));
+            row.stays((list, 7));
+            assert!(row.goes_on((list, 7)));
+            let next = [row.next(first + 0x20, false), row.next(first + 0x40, true)];
+            (all.len(), next)
+        };
+        assert_eq!(go(&mut row, 1, 0x1000), (1, [None, None]));
+        // (Wherever the numbers lie the next time.)
+        assert_eq!(go(&mut row, 2, 0x5000), (3, [Some(101), Some(102)]));
+        // Another kind of cut is not this one, and what lies elsewhere neither.
+        assert_eq!(row.next(0x5020, true), None);
+        assert_eq!(row.next(0x5060, false), None);
+    }
+
+    #[test]
+    fn a_row_ends_with_a_barrier_and_with_its_list() {
+        let mut row = Row::default();
+        assert!(!row.goes_on((0, 0)));
+        row.begins(1, 0x1000, false);
+        row.stays((3, 9));
+        assert!(row.goes_on((3, 9)));
+        assert!(!row.goes_on((3, 10)));
+        assert!(!row.goes_on((4, 9)));
+        row.ends();
+        assert!(!row.goes_on((3, 9)));
+    }
+
+    #[test]
+    fn a_row_that_became_shorter_is_known_as_it_was_last() {
+        let mut row = Row::default();
+        row.begins(1, 0x1000, false);
+        row.next(0x1020, false);
+        row.next(0x1040, false);
+        assert_eq!(row.begins(1, 0x1000, false).len(), 3);
+        row.next(0x1020, false);
+        assert_eq!(row.begins(2, 0x9000, true), [(0x9000, true)]);
+        assert_eq!(row.begins(1, 0x1000, false), [(0x1000, false), (0x1020, false)]);
+    }
+
+    /// Numbers cut together are those cut one by one: more groups than one part has, none, a few, and for pairs.
+    #[test]
+    fn a_row_has_the_numbers_of_each_cut_alone() {
+        use crate::render::testgpu::{Gpu, committed};
+        let Some(gpu) = Gpu::get() else { return };
+        let parts = Parts::new(&gpu.device).expect("what cuts");
+        let given = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let all = [([150_000u32, 1, 1], false), ([0, 1, 1], false), ([33, 1, 1], true), ([33, 1, 1], false)];
+        for (i, (groups, _)) in all.iter().enumerate() {
+            groups.iter().enumerate().for_each(|(n, v)| gpu.write_buffer(&given, 32 * i as u64 + 4 * n as u64, &v.to_le_bytes()));
+        }
+        // SAFETY: a live buffer.
+        let va = unsafe { given.GetGPUVirtualAddress() };
+        let from: Vec<_> = all.iter().enumerate().map(|(i, a)| (va + 32 * i as u64, a.1)).collect();
+        let (mut together, mut alone) = (Vec::new(), Vec::new());
+        // SAFETY: a list that runs to its end before what it uses goes.
+        gpu.run(|l| unsafe {
+            parts.cut_all(l, &from, |at| together.push(at));
+            alone.extend(from.iter().map(|&(from, pairs)| parts.cut(l, from, pairs)));
+        });
+        let cut = |at: &u64| gpu.read_buffer(&parts.numbers, *at, EACH * u64::from(MOST)).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect::<Vec<_>>();
+        let [together, alone] = [together, alone].map(|all| all.iter().map(cut).collect::<Vec<_>>());
+        assert_eq!(together, alone);
+        assert_eq!(together[0][..9], [PART, 1, 1, PART, 1, 1, 150_000 - 2 * PART, 1, 1]);
+        assert_eq!([together[1][0], together[2][0], together[3][0]], [0, 17, 33]);
+    }
+
+    #[test]
+    fn a_row_has_an_end() {
+        let mut row = Row::default();
+        row.begins(1, 0, false);
+        (1..40).for_each(|i| _ = row.next(i * 0x20, false));
+        assert_eq!(row.begins(1, 0, false).len(), TOGETHER);
+    }
 
     #[test]
     fn only_complete_gather_tiles_can_pair() {

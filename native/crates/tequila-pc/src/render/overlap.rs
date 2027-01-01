@@ -225,6 +225,8 @@ pub(super) fn queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
 
 /// Ray Reconstruction, among the programs that read textures.
 pub(super) const RAYS: u64 = 1;
+/// The title's own copies of a depth buffer, among them as well: such a copy can take ours in its place ([`Instead::gate`]).
+pub(super) const COPIES: u64 = 2;
 
 /// What reads a texture.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -251,6 +253,9 @@ pub(super) struct Instead {
     /// Where the view is, and how it shows the texture.
     pub(super) at: D3D12_CPU_DESCRIPTOR_HANDLE,
     pub(super) words: [u32; 10],
+    /// It is no view but a copy of the title's, recorded twice: from ours as long as this word, in memory the card reads, is not nought, and else from the
+    /// texture. (Where the view is and what it shows then says nothing.)
+    pub(super) gate: Option<(Arc<super::views::Mapped>, usize)>,
 }
 
 // SAFETY: a place in a heap of ours, and a texture.
@@ -258,7 +263,11 @@ unsafe impl Send for Instead {}
 
 impl Instead {
     /// The view shows the texture itself after all. (Lists read it when they run: tables of ours may change until then.)
-    fn shows_itself(&self, device: &ID3D12Device) {
+    pub(super) fn shows_itself(&self, device: &ID3D12Device) {
+        if let Some((_, word)) = &self.gate {
+            // SAFETY: a word of our own in memory that is kept with it; the card reads it when the list runs, which was not sent yet.
+            return unsafe { (*word as *mut u64).write_volatile(0) };
+        }
         let desc = as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&self.words);
         // SAFETY: a view of a live texture in our own heap, in a place no list that was sent reads.
         unsafe { device.CreateShaderResourceView(&self.tex.resource, Some(&desc), self.at) };

@@ -20,6 +20,50 @@ use super::super::{rings, shelf};
 use super::super::textures::{GRAPHICS, Rows, Shape, Tex, UNORDERED};
 use super::*;
 
+/// A copy of ours that a copy of the title's takes in place of a depth buffer, and the word that says so ([`overlap::Instead::gate`]).
+pub(super) struct StandIn {
+    twin: Arc<overlap::Twin>,
+    room: Arc<Mapped>,
+    at: u64,
+}
+
+/// `LARP_PC_STAND_IN_COPIES=0`: the title's copies always take the depth buffer itself. With DLAA it copies the one it draws with at the end of a frame,
+/// and the next frame, which begins with that, waited for all of the end.
+fn stands_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::super::dlss_inputs::says("LARP_PC_STAND_IN_COPIES"))
+}
+
+impl StandIn {
+    pub(super) fn new(twin: Arc<overlap::Twin>, (room, at): (Arc<Mapped>, u64)) -> Option<StandIn> {
+        // SAFETY: eight bytes of our own in mapped memory, which no list reads yet.
+        unsafe { ((room.cpu + at as usize) as *mut u64).write_volatile(1) };
+        Some(StandIn { twin, room, at })
+    }
+
+    pub(super) fn instead(&self, tex: &Arc<Tex>) -> overlap::Instead {
+        let gate = Some((self.room.clone(), self.room.cpu + self.at as usize));
+        overlap::Instead { tex: tex.clone(), twin: self.twin.clone(), program: overlap::COPIES, at: Default::default(), words: [0; 10], gate }
+    }
+
+    /// Records a copy: from the texture (`None`), or once from either, of which the card runs one.
+    ///
+    /// # Safety
+    /// `list` is open, and `copy` records nothing but copies that are right for it.
+    pub(super) unsafe fn copies(this: Option<&StandIn>, list: &ID3D12GraphicsCommandList7, copy: impl Fn(Option<&ID3D12Resource>)) {
+        let Some(s) = this else { return copy(None) };
+        // (What stands behind is left out where the word is as the call says.)
+        // SAFETY: the caller's; a word in memory that lives until the card is through with the frame.
+        unsafe {
+            list.SetPredication(&s.room.resource, s.at, D3D12_PREDICATION_OP_EQUAL_ZERO);
+            copy(Some(&s.twin.twin));
+            list.SetPredication(&s.room.resource, s.at, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            copy(None);
+            list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        }
+    }
+}
+
 /// Memory the processor puts the bytes of its own copies into: pieces that go round.
 const CHUNK: u64 = 4 << 20;
 /// Frames after which no list reads such a piece.
@@ -80,7 +124,7 @@ impl Uploads {
     }
 
     /// Room for bytes of one list: the buffer and the place in it.
-    fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
+    pub(super) fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
         if bytes > 0 && bytes <= PAGE / 4 && matches!(align, 16 | 512) && optimized() && files::dma_files_v2() {
             return self.small(bytes, align);
         }
@@ -915,6 +959,17 @@ impl Recorder {
         }
     }
 
+    /// What the end of a frame may copy in place of this depth buffer, which the next frame begins to write at once. When the list is recorded nobody
+    /// knows whether it belongs to an end: so the copy is recorded from both, and [`overlap::End::sorts_out`] says which one runs.
+    fn stand_in(&mut self, from: &Side) -> Option<StandIn> {
+        let Side::Ours(t) = from else { return None };
+        if !t.depth() || self.compute_queue || !overlap::live() || !stands_in() || self.touch().is_none() {
+            return None;
+        }
+        let twin = self.known.1.twin(t.id, overlap::COPIES).filter(|twin| !twin.late).cloned()?;
+        StandIn::new(twin, self.shared().uploads.take(8, 8).ok()?)
+    }
+
     /// Rows of the processor's into a texture.
     unsafe fn rows_in(&mut self, to: usize, from: usize) -> Result<(), String> {
         // SAFETY: the caller's; the processor's rows are there for the call.
@@ -984,7 +1039,9 @@ impl Recorder {
             {
                 let whole = |s: &Side| parts(u32::MAX, s.shape());
                 let sides = [(&to_side, whole(&to_side)), (&from_side, whole(&from_side))];
-                self.visit(&sides)?.CopyResource(&a.resource, &b.resource);
+                let stands = self.stand_in(&from_side);
+                let list = self.visit_for(&sides, stands.as_ref())?;
+                StandIn::copies(stands.as_ref(), &list, |other| list.CopyResource(&a.resource, other.unwrap_or(&b.resource)));
                 self.wrote(&to_side);
                 self.leave(&sides);
                 return Ok(());
@@ -1034,13 +1091,17 @@ impl Recorder {
                 }
                 cut => cut,
             };
-            let list = self.visit(&sides)?;
+            let stands = self.stand_in(&from_side);
+            let list = self.visit_for(&sides, stands.as_ref())?;
             if matches!(to_side, Side::Rows(..)) {
                 self.release_for_write(Some(&list));
             }
-            for (a, b) in &spots {
-                list.CopyTextureRegion(a, x, y, 0, b, cut.as_ref().map(std::ptr::from_ref));
-            }
+            StandIn::copies(stands.as_ref(), &list, |other| {
+                for (a, b) in &spots {
+                    let instead = other.map(|resource| Spot { resource, rows: None, part: b.Anonymous.SubresourceIndex }.api());
+                    list.CopyTextureRegion(a, x, y, 0, instead.as_ref().unwrap_or(b), cut.as_ref().map(std::ptr::from_ref));
+                }
+            });
             if reuse {
                 give_back(&SPOTS, spots);
             }
@@ -1173,12 +1234,22 @@ impl Recorder {
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
     fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Result<ID3D12GraphicsCommandList7, &'static str> {
+        self.visit_for(sides, None)
+    }
+
+    /// The same for a copy from the second side into the first, which `stands` in for.
+    fn visit_for(&mut self, sides: &[(&Side, [[u32; 2]; 3])], stands: Option<&StandIn>) -> Result<ID3D12GraphicsCommandList7, &'static str> {
         let list = self.list().ok_or("no list for a texture copy")?;
-        for (side, part) in sides {
+        let alone = self.compute_queue;
+        for (n, (side, part)) in sides.iter().enumerate() {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
-                if let Some(touch) = self.touch() {
-                    touch.reads(t.id, By::Copy);
+                let Some(touch) = self.touch() else { continue };
+                match stands.filter(|_| n == 1) {
+                    Some(s) => touch.instead.push(s.instead(t)),
+                    // (Whoever keeps the next frame waiting is told by this what could stand in for it.)
+                    None if n == 1 && t.depth() && !alone && stands_in() => touch.reads(t.id, By::View(overlap::COPIES)),
+                    None => touch.reads(t.id, By::Copy),
                 }
             }
         }
