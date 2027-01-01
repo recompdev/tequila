@@ -141,6 +141,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   let installedFailed = false
   let updates = new Map<string, ModUpdate>()
   let installedRequest = 0
+  let updateRequest = 0
   /** Mods seen so far, so that an installed one has its card. */
   const known = new Map<string, MarketplaceMod>()
 
@@ -929,8 +930,10 @@ export function createMarketPage(host: MarketHost): MarketPage {
   }
 
   async function checkUpdates(report: boolean): Promise<void> {
+    const mine = ++updateRequest
     if (!installed.size) return
     const check = await invoke<UpdateCheck>('marketplace_check_updates', { config: host.config() })
+    if (mine !== updateRequest) return
     updates = new Map(check.updates.filter(({ key }) => installed.has(key)).map(update => [update.key, update]))
     host.badge()
     if (report && check.failed.length) host.notice(fill(strings.failedChecks, check.failed.join(', ')), true)
@@ -1106,6 +1109,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       void tellLanguage().then(readAll)
     },
     languageChanged() {
+      updateRequest++
       void tellLanguage().then(async changed => {
         if (!changed) return
         closePanel()
@@ -1118,7 +1122,9 @@ export function createMarketPage(host: MarketHost): MarketPage {
     },
     left: closePanel,
     reset() {
-      updates.clear()
+      installedRequest++
+      updateRequest++
+      setInstalled([])
       answers.clear()
       void tellLanguage().then(readInstalled).then(async () => {
         await checkUpdates(false).catch(() => undefined)
