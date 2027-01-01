@@ -10,10 +10,14 @@
 //! The lists run on queues that do not wait for each other, and two of those may never write one buffer at a time, wherever in it ("simultaneous access"
 //! in D3D12's words). So each list has a buffer of its own for its two answers ([`Room`]), made by whoever asks and never by a thread that records.
 //!
+//! **A few frames speak for all.** A timestamp at both ends of each of some 160 lists, and fetching it, keeps the card from going on: 0.7 to 0.9 ms of a
+//! 20 ms frame (RTX 5080, 4K, 2026-12-31), as long as a panel is open. So [`TIMED`] frames in a row have a clock, and then none for [`EVERY`]
+//! milliseconds. `LARP_PC_RENDER_WORK=all`: every frame has one, as before.
+//!
 //! What other programs draw is not in it. `LARP_CARD_BUSY=driver`: the driver is asked too, once a second, whether anybody sees the figure or not.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -36,6 +40,12 @@ const FRAMES: u32 = 30;
 /// So long after the last work known all before it is known, in milliseconds. (Lists of several queues run beside each other, and the window's are heard
 /// of when they are used again.)
 const KNOWN: f64 = 250.0;
+
+/// So many frames in a row have a clock, and so long after one such row the next begins, in milliseconds.
+const TIMED: u32 = 8;
+const EVERY: u64 = 1500;
+/// So long after a row its lists are all through and told, in milliseconds.
+const LANDS: u64 = 300;
 
 /// Where a list is with its clock.
 const NONE: u8 = 0;
@@ -106,9 +116,67 @@ struct Sums {
     /// Up to where the card's work is counted (nought: none is yet).
     last: u64,
     answer: Option<f32>,
+    row: Row,
+}
+
+/// Where the clock is between two rows of timed frames.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Row {
+    /// The next one begins then ([`time`]).
+    #[default]
+    Due,
+    Waits(u64),
+    /// So many frames of it are over.
+    Runs(u32),
+    /// Its lists are on the card until then at the latest.
+    Lands(u64),
 }
 
 impl Sums {
+    /// A frame is over at `now`, and one usually takes `usual`: whether the next one's lists have a clock.
+    fn turn(&mut self, now: u64, usual: Duration) -> bool {
+        self.row = match self.row {
+            Row::Waits(until) if now < until => self.row,
+            Row::Due | Row::Waits(_) => {
+                // (What is told late of the row before.)
+                self.ran.clear();
+                Row::Runs(0)
+            }
+            Row::Runs(frames) if frames + 1 < TIMED => Row::Runs(frames + 1),
+            Row::Runs(_) => Row::Lands(now + LANDS),
+            Row::Lands(until) if now < until => self.row,
+            Row::Lands(_) => {
+                self.answer = self.of_row(usual).or(self.answer);
+                Row::Waits(now + EVERY - LANDS)
+            }
+        };
+        matches!(self.row, Row::Runs(_))
+    }
+
+    /// How much of the time the card worked in the middle of a row, in percent. At its ends some lists of a frame have no clock: they were recorded before
+    /// the row or behind it. `None`: there is too little of it, or a pause was in it.
+    fn of_row(&mut self, usual: Duration) -> Option<f32> {
+        let usual = usual.as_secs_f64() * 1000.0 * self.rate;
+        let mut all = std::mem::take(&mut self.ran).into_sorted_vec();
+        all.reverse();
+        let (first, last) = (all.first()?.0.0, all.iter().map(|ran| ran.0.1).max()?);
+        let edge = (1.5 * usual) as u64;
+        let (from, to) = (first + edge, last.saturating_sub(edge));
+        if usual <= 0.0 || (to.saturating_sub(from) as f64) < 1.9 * usual {
+            return None;
+        }
+        let (mut busy, mut at) = (0, from);
+        for Reverse((a, b)) in all {
+            if a.min(to).saturating_sub(at) as f64 > usual {
+                return None;
+            }
+            let (a, b) = (a.max(at), b.min(to));
+            busy += b.saturating_sub(a);
+            at = at.max(b);
+        }
+        Some((busy as f64 / (to - from) as f64 * 100.0).min(100.0) as f32)
+    }
+
     /// The card worked from one tick to the other. (Told in any order; what overlaps counts once.)
     fn worked(&mut self, from: u64, to: u64) {
         if from < to {
@@ -130,6 +198,9 @@ impl Sums {
 
     /// How much of a frame the card works, in percent, if one usually takes `usual`.
     fn share(&mut self, usual: Duration) -> Option<f32> {
+        if self.row != Row::Due {
+            return self.answer;
+        }
         if self.frames >= FRAMES && self.rate > 0.0 && !usual.is_zero() {
             let each = self.busy as f64 / self.rate / f64::from(self.frames);
             self.answer = Some((each / (usual.as_secs_f64() * 1000.0) * 100.0).min(100.0) as f32);
@@ -263,6 +334,20 @@ fn asked() -> bool {
     until > 0 && time() < until
 }
 
+/// The lists of this frame have a clock ([`Sums::turn`]).
+static NOW: AtomicBool = AtomicBool::new(false);
+
+/// Whether only some frames have a clock.
+fn in_rows() -> bool {
+    static ROWS: OnceLock<bool> = OnceLock::new();
+    *ROWS.get_or_init(|| !std::env::var("LARP_PC_RENDER_WORK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all")))
+}
+
+/// A list that begins now is to have a clock.
+fn timed() -> bool {
+    if in_rows() { NOW.load(Relaxed) } else { asked() }
+}
+
 fn there() -> Option<&'static Work> {
     WORK.get()?.as_ref()
 }
@@ -275,7 +360,7 @@ pub(super) fn begins(open: &Open) {
     }
     // (The places behind those are the window's.)
     if let Some(work) = there().filter(|_| open.number < LISTS) {
-        work.begins(&open.list, open.number, asked());
+        work.begins(&open.list, open.number, timed());
     }
 }
 
@@ -299,7 +384,7 @@ pub(super) fn landed(kind: usize, number: usize) {
 pub(super) fn window_begins(list: &ID3D12GraphicsCommandList7, number: usize, computes: bool) {
     if let Some(work) = there().filter(|work| number < WINDOWS && (!computes || work.one_clock)) {
         work.landed(LISTS + number);
-        work.begins(list, LISTS + number, asked());
+        work.begins(list, LISTS + number, timed());
     }
 }
 
@@ -320,7 +405,14 @@ pub(super) fn window_discarded(number: usize) {
 pub(super) fn frame() {
     if let Some(work) = there() {
         let mut sums = work.sums();
-        if asked() { sums.frame() } else { sums.forget() }
+        match (asked(), in_rows()) {
+            (true, true) => NOW.store(sums.turn(time(), super::frames::usual()), Relaxed),
+            (true, false) => sums.frame(),
+            (false, _) => {
+                NOW.store(false, Relaxed);
+                sums.forget();
+            }
+        }
     }
 }
 
@@ -411,6 +503,40 @@ mod tests {
         assert_eq!((busier(Some(98.0), Some(25.0)), busier(None, Some(25.0)), busier(Some(40.0), None), busier(None, None)), (Some(98.0), Some(25.0), Some(40.0), None));
         sums.forget();
         assert_eq!((sums.share(usual), sums.rate), (None, 1000.0));
+    }
+
+    /// Eight frames of every second and a half have a clock, and say the same as all would.
+    #[test]
+    fn a_few_frames_speak_for_all() {
+        let usual = Duration::from_millis(20);
+        // (A thousand ticks are a millisecond here; lists land two frames later.)
+        let run = |pause: Option<u32>| {
+            let mut sums = Sums { rate: 1000.0, ..Sums::default() };
+            let (mut now, mut timed, mut with, mut late, mut said) = (1_000_000u64, false, 0, Vec::new(), Vec::new());
+            for frame in 0..600u32 {
+                if timed {
+                    with += 1;
+                    // Two lists on the engine's queue, and one beside the second of them.
+                    late.extend([(now, now + 9_000), (now + 9_500, now + 18_000), (now + 12_000, now + 19_000)]);
+                }
+                if frame % 2 == 1 {
+                    late.drain(..).for_each(|(from, to)| sums.worked(from, to));
+                }
+                now += if Some(frame) == pause { 400_000 } else { 20_000 };
+                timed = sums.turn(now / 1000, usual);
+                said.extend(sums.share(usual));
+            }
+            (with, said)
+        };
+        let (with, said) = run(None);
+        assert!((40..=80).contains(&with), "{with} of 600 frames had a clock");
+        assert!(said.len() > 550 && said.iter().all(|s| (s - 92.5).abs() < 1.5), "{said:?}");
+        // A pause in the middle of a row is no answer: the one before stays.
+        let (_, said) = run(Some(78));
+        assert!(said.iter().all(|s| (s - 92.5).abs() < 1.5), "{said:?}");
+        // Nothing to go by.
+        let mut sums = Sums { rate: 1000.0, ..Sums::default() };
+        assert_eq!((sums.of_row(usual), sums.share(usual)), (None, None));
     }
 
     /// Queues beside each other: what runs at the same time counts once, in whatever order it is heard of.
