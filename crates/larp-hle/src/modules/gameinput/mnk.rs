@@ -486,6 +486,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "ToggleCursorLock", aliases: &[], label: "Release Mouse (Hotkey)", about: "Releases the mouse from the game's window and takes it back. Delete frees the key.", default_text: "F6" },
     ControlMeta { key: "ToggleFirstPerson", aliases: &[], label: "First Person (Hotkey)", about: "Changes between first and third person. Delete frees the key.", default_text: "F7" },
     ControlMeta { key: "CycleAutoCenter", aliases: &[], label: "Vehicle Auto-Center (Hotkey)", about: "Goes through the vehicle camera's auto-center modes. Delete frees the key.", default_text: "F8" },
+    ControlMeta { key: "CloseGame", aliases: &[], label: "Close Game (Hold)", about: "Held for a second, closes the game. Save first: progress since the last save is lost. Delete frees the key.", default_text: "Home" },
 ];
 
 /// What Tequila itself does at a key. Which key is the player's to say, as for the game's controls.
@@ -496,15 +497,17 @@ pub(crate) enum Own {
     CursorLock,
     FirstPerson,
     AutoCenter,
+    CloseGame,
 }
 
 /// The line of each and its usual key.
-const OWN: [(&str, u8); 5] = [
+const OWN: [(&str, u8); 6] = [
     ("ToggleNeuralRendering", 0x72),
     ("ToggleOnFoot", 0x74),
     ("ToggleCursorLock", 0x75),
     ("ToggleFirstPerson", 0x76),
     ("CycleAutoCenter", 0x77),
+    ("CloseGame", 0x24),
 ];
 
 fn own_line(name: &str) -> Option<usize> {
@@ -522,7 +525,7 @@ const DEFAULT_AIM_SENSITIVITY: f32 = 0.0015;
 const DEFAULT_BINDINGS_INI: &str = "\
 # Save to reload bindings while playing, or use F10 -> Controls.
 # Restart to change Enabled, NativeAim, MenuMouse or prompt icons.
-# Live hotkeys: [/] = AimSensitivity, and the last five lines
+# Live hotkeys: [/] = AimSensitivity, and the last six lines
 Sensitivity = 0.135
 NativeAim = 1
 AimSensitivity = 0.0015
@@ -581,6 +584,7 @@ ToggleOnFoot = F5
 ToggleCursorLock = F6
 ToggleFirstPerson = F7
 CycleAutoCenter = F8
+CloseGame = Home
 ";
 
 /// The native look's settings; `None` while mouse and keyboard is off.
@@ -3185,6 +3189,34 @@ fn update_led_focus(focused_flag: &AtomicBool, message: u32, wparam: usize) -> b
     }
 }
 
+/// How long [`Own::CloseGame`]'s key is held until the game closes, so that no slip ends it.
+const CLOSE_HOLD_US: u64 = 1_000_000;
+/// Since when it is held (0: it is not).
+static CLOSE_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the key that closes the game has been held long enough, by the repeats Windows sends of a key held down.
+fn close_key_held(message: u32, wparam: usize, lparam: isize, now: u64) -> bool {
+    match message {
+        wm::WM_KEYDOWN if !menu_open() && own_key_held(Own::CloseGame, &[pressed_key(wparam as u8, lparam)]) => {
+            if lparam & (1 << 30) == 0 {
+                CLOSE_SINCE.store(now.max(1), Relaxed);
+                return false;
+            }
+            let since = CLOSE_SINCE.load(Relaxed);
+            let held = since != 0 && now.saturating_sub(since) >= CLOSE_HOLD_US;
+            if held {
+                CLOSE_SINCE.store(0, Relaxed);
+            }
+            held
+        }
+        wm::WM_KEYDOWN | wm::WM_KEYUP | wm::WM_KILLFOCUS => {
+            CLOSE_SINCE.store(0, Relaxed);
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The key of a message, with its side.
 fn pressed_key(vk: u8, lparam: isize) -> u8 {
     let extended = lparam & 1 << 24 != 0;
@@ -3201,6 +3233,13 @@ fn pressed_key(vk: u8, lparam: isize) -> u8 {
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if close_key_held(message, wparam, lparam, super::now()) {
+        tracing::info!("mouse and keyboard: the close key was held");
+        // As the window's close button does (`lifecycle::end_title`).
+        // SAFETY: a plain Win32 call on the window's thread.
+        unsafe { wm::PostMessageW(hwnd, wm::WM_CLOSE, 0, 0) };
+        return Some(0);
+    }
     if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
         super::xbox_led::on_focus_regained();
     }
@@ -5465,16 +5504,16 @@ mod tests {
 
     #[test]
     fn tequilas_own_keys_are_the_players_to_choose() {
-        const ALL: [Own; 5] = [Own::NeuralRendering, Own::OnFoot, Own::CursorLock, Own::FirstPerson, Own::AutoCenter];
+        const ALL: [Own; 6] = [Own::NeuralRendering, Own::OnFoot, Own::CursorLock, Own::FirstPerson, Own::AutoCenter, Own::CloseGame];
         let keys = |b: &Bindings| ALL.map(|which| b.own_keys(which).collect::<Vec<_>>());
-        let usual = [vec![0x72], vec![0x74], vec![0x75], vec![0x76], vec![0x77]];
+        let usual = [vec![0x72], vec![0x74], vec![0x75], vec![0x76], vec![0x77], vec![0x24]];
         // A file from before has none of the lines.
         for file in [DEFAULT_BINDINGS_INI, "MoveUp = W\n", ""] {
             assert_eq!(keys(&parse(file).unwrap()), usual);
         }
         let own = |file: &str| keys(&parse(&format!("MoveUp = W\n{file}")).unwrap());
-        assert_eq!(own("togglefirstperson = Home, F2"), [vec![0x72], vec![0x74], vec![0x75], vec![0x24, 0x71], vec![0x77]]);
-        assert_eq!(own("ToggleNeuralRendering = none\nCycleAutoCenter = 0x91"), [vec![], vec![0x74], vec![0x75], vec![0x76], vec![0x91]]);
+        assert_eq!(own("togglefirstperson = Home, F2"), [vec![0x72], vec![0x74], vec![0x75], vec![0x24, 0x71], vec![0x77], vec![0x24]]);
+        assert_eq!(own("ToggleNeuralRendering = none\nCycleAutoCenter = 0x91"), [vec![], vec![0x74], vec![0x75], vec![0x76], vec![0x91], vec![0x24]]);
         // A file with nothing else in it gets the usual controls, and keeps what it says of these.
         let b = parse("ToggleNeuralRendering = none").unwrap();
         assert_eq!((b.axes[5].clone(), keys(&b)[0].len()), (vec![b'W'], 0));
@@ -5553,6 +5592,28 @@ mod tests {
             assert!(set_binding("ToggleNeuralRendering", Some(vk)).unwrap_err().contains(why), "{vk}");
         }
         assert_eq!(std::fs::read_to_string(&ini).unwrap(), before);
+    }
+
+    #[test]
+    fn the_close_key_has_to_be_held() {
+        if alone_with("close", DEFAULT_BINDINGS_INI, "1").is_none() {
+            return;
+        }
+        const HOME: usize = 0x24;
+        const REPEAT: isize = 1 << 30;
+        let down = |vk, lparam, now| close_key_held(wm::WM_KEYDOWN, vk, lparam, now);
+        assert!(!down(HOME, 0, 5) && !down(HOME, REPEAT, CLOSE_HOLD_US), "not yet");
+        assert!(down(HOME, REPEAT, CLOSE_HOLD_US + 5));
+        assert!(!down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "once");
+        // Let go, or the focus lost: it begins anew.
+        for ends in [wm::WM_KEYUP, wm::WM_KILLFOCUS] {
+            assert!(!down(HOME, 0, 5) && !close_key_held(ends, HOME, 0, 6));
+            assert!(!down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "{ends}");
+        }
+        // Another key does not close, nor does the key once it is freed.
+        assert!(!down(HOME, 0, 5) && !down(b'W'.into(), REPEAT, 9 * CLOSE_HOLD_US));
+        set_binding("CloseGame", None).unwrap();
+        assert!(!down(HOME, 0, 5) && !down(HOME, REPEAT, 9 * CLOSE_HOLD_US));
     }
 
     /// Who plays with a pad alone has these keys too.
