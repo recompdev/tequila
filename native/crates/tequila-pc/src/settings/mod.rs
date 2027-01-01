@@ -8,6 +8,8 @@
 //! The file is the player's: a key is only ever replaced in its line, when the player changes it here. An environment variable that says the same
 //! wins over it.
 mod controller;
+mod amd_nr;
+pub(crate) use amd_nr::{at_present as nr_at_present, refresh as refresh_nr, selected as plugin_nr};
 mod file;
 mod foreign;
 mod held;
@@ -454,6 +456,9 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
+    if of.target == Target::NeuralRendering && plugin_nr().is_some() {
+        return amd_nr::save(pick.is_some_and(|i| of.choices[i].value != 0.0));
+    }
     if sound::is(of) {
         let output = pick.and_then(sound::output);
         let [id, name] = output.map_or([const { String::new() }; 2], |output| [output.id, output.name]);
@@ -546,6 +551,7 @@ pub fn load(path: PathBuf) {
     pad_menu::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
     let turned_off = without_what_lost_the_card(&path, &mut opts);
+    amd_nr::bind(&mut opts);
     path_tracing_brings_its_denoiser(&mut opts);
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -666,8 +672,11 @@ fn tell(o: &Opt) {
         Target::NrColorTone => crate::render::neural::ask_color(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => {
-            crate::render::neural::ask_force(value == Some(2.0));
-            crate::render::neural::ask(value.is_some_and(|v| v != 0.0));
+            // The ASI already evaluates the model. Never start a second
+            // NGX NeuralRendering feature for the plugin's menu switch.
+            let native = plugin_nr().is_none();
+            crate::render::neural::ask_force(native && value == Some(2.0));
+            crate::render::neural::ask(native && value.is_some_and(|v| v != 0.0));
         }
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.map_or(crate::render::neural::USUAL_PART, |part| part as f32)),
         Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
@@ -889,6 +898,7 @@ fn layer_default(target: Target) -> Option<&'static str> {
 
 /// All options that do something here and can be chosen while the game runs.
 pub(crate) fn shown() -> Vec<Shown> {
+    amd_nr::refresh();
     let guard = state();
     let output = guard.as_ref().and_then(|s| s.output);
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
@@ -992,6 +1002,10 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
         return Err(format!("{} in the environment says it", variable(by)));
     }
+    // Importing "force on" from an NVIDIA profile means simply on here.
+    let pick = if o.def.target == Target::NeuralRendering && plugin_nr().is_some() {
+        Some(usize::from(pick.unwrap_or(0) != 0))
+    } else { pick };
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
     }
@@ -1133,6 +1147,7 @@ fn keep_later_value(path: PathBuf, def: &'static Setting, value: &'static str) -
 /// Its key: neural rendering on or off, at once; the file keeps it, as the menu's row does.
 fn change_neural_rendering() {
     const KEY: &str = "neural_rendering";
+    amd_nr::refresh();
     let on = wanted(Target::NeuralRendering).is_none_or(|v| v == 0.0);
     match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
         Ok((path, def)) => {

@@ -27,7 +27,7 @@ pub(crate) fn now(output: [u32; 2], window: Option<(u32, u32)>) -> Now {
             _ => None,
         },
         ray_reconstruction: who == upscaler::Who::Dlss && dlss::last_was_rays(),
-        neural_asked: neural::asked(),
+        neural_asked: crate::settings::plugin_nr().unwrap_or_else(neural::asked),
         neural: neural::works(),
         generated_each: count,
         generator: Some(by.name()),

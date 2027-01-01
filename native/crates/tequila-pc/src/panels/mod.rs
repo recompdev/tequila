@@ -518,6 +518,7 @@ impl Panels {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
+            crate::settings::refresh_nr();
             self.turn(event, Instant::now());
             // (Of keys in quick succession each is done, and what comes of them painted once.)
             while let Ok(event) = heard.try_recv() {

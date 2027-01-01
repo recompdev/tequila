@@ -49,6 +49,19 @@ fn overlaps() -> bool {
     *ON.get_or_init(|| !std::env::var("LARP_FRAME_GENERATION_OVERLAP").is_ok_and(|v| v.trim() == "0"))
 }
 
+// Streamline owns its own presentation. For direct NGX, OptiScaler can
+// finish both interpolated pictures close to the next engine frame. The
+// second would be thrown out by catch_up() even with two sets of textures.
+// Reuse the existing one-frame overlap only with the independent queues.
+fn managed_opti() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| super::super::unlock::optiscaler_xefg_active() && std::env::var("TEQUILA_NATIVE_OPTI_NGX").as_deref() == Ok("1"))
+}
+
+fn can_overlap(who: Generator, opti: bool, separate_compute: bool, proxy: bool) -> bool {
+    who == Generator::Fsr || (who == Generator::Dlss && opti && separate_compute && !proxy)
+}
+
 /// A queue for that.
 fn beside_queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // (Before the engine's: what the player sees next waits for it.)
@@ -172,6 +185,10 @@ pub(super) struct Generated {
     wake: Arc<Condvar>,
     paced: bool,
     made: u64,
+    // Count the generated pictures submitted to the window separately from
+    // successful evaluations. A pending set can still be in flight.
+    submitted: u64,
+    measured_sets: u64,
     /// The picture as neural rendering made it, of a frame that came to nothing here afterwards: it is shown as it is, and that works on it once.
     pub(super) worked: Option<(ID3D12Resource, DXGI_FORMAT)>,
 }
@@ -488,9 +505,11 @@ impl State {
         self.begins_to_show(next)
     }
 
-    /// Whether that is so for `request`: the pictures lie in a set of their own then, and the window has its own queue, which waits for no later frame.
+    /// Only allow a pending set when the two texture sets and the window have independent fences.
     pub(super) fn overlaps(&self, request: (u32, Generator)) -> bool {
-        overlaps() && request.1 == Generator::Fsr && request.0 > 0 && self.generated.on() && self.presents.is_some()
+        overlaps() && request.0 > 0 && self.generated.on() && self.presents.is_some()
+            && can_overlap(request.1, managed_opti(), self.beside.is_some() && !self.generated.no_queue,
+                self.chain.as_ref().is_none_or(|chain| chain.streamline.is_some() || chain.intel.is_some()))
     }
 
     /// The first of its pictures is shown, now or a little later, and the others wait.
@@ -664,6 +683,12 @@ impl State {
             tracing::info!("frame generation: the first pictures are made: {}x, {made_for:?}, interface {}", each + 1, if of.over.is_some() { "beside it" } else { "none or in the picture" });
         }
         g.made += u64::from(each);
+        if managed_opti() && who == Generator::Dlss {
+            g.measured_sets += 1;
+            if g.measured_sets == 1 || g.measured_sets % 300 == 0 {
+                tracing::info!("OptiScaler direct NGX: MultiFrameCount={each}, overlap={overlaps}, DLSS-G sets={}, generated submitted={} (pending sets excluded)", g.measured_sets, g.submitted);
+            }
+        }
         if self.generated.pace.next().is_some() {
             next.frame.marked = Some(reflex::submitted());
             self.generated.next = Some(next);
@@ -912,6 +937,8 @@ impl State {
         }
         if one == One::Real {
             self.generated.pace.ends(Instant::now());
+        } else if managed_opti() && matches!(self.generated.maker, Some(Maker::Dlss(_))) {
+            self.generated.submitted += 1;
         }
         Ok(Some(Ready { out, one, alone, marked }))
     }

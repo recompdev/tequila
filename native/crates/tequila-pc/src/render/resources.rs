@@ -335,6 +335,9 @@ extern "system" fn let_go(this: *const Resource) -> u32 {
     let of = unsafe { &*this };
     let left = of.head.references.fetch_sub(1, AcqRel) - 1;
     if left == 0 {
+        if of.of.desc[4] == 1 {
+            super::nr_meter::released(this as usize, &of.of.desc);
+        }
         if atlas(&of.of) {
             ATLASES.lock().unwrap_or_else(PoisonError::into_inner).retain(|a| a.0 != this as usize);
         }
@@ -359,6 +362,10 @@ extern "system" fn opened(this: &Resource, _part: u32, _reads: usize, out: *mut 
     }
     this.ask(Way::Lock);
     if !out.is_null() {
+        // Only the actual CPU lock, never an address query or a GPU copy.
+        if _part == 0 && this.of.desc[4] == 1 {
+            super::nr_meter::opened(std::ptr::from_ref(this) as usize, &this.of.desc, this.of.address);
+        }
         // SAFETY: the engine's place for the address.
         unsafe { out.write(this.of.address) };
     }

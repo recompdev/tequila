@@ -37,6 +37,8 @@ use crate::title::get;
 #[path = "screen_generated.rs"]
 mod generated;
 use generated::{Engines, Generated};
+#[path = "nr_present.rs"]
+mod nr_present;
 #[path = "screen_over.rs"]
 mod over;
 #[path = "screen_streamline.rs"]
@@ -168,6 +170,7 @@ struct State {
     sheets: Sheets,
     pass: Pass,
     air: Air,
+    nr_sync: nr_present::Sync,
     chain: Option<Chain>,
     /// Whose turn it is with the window's buffers and its queue: from the choice of a buffer to the end of its present, which need not keep the rest
     /// waiting ([`generated`]). Taken only by who has the lock of all this; let go without it.
@@ -210,6 +213,7 @@ impl Screen {
             pass: Pass::new(device)?,
             _antilag: super::antilag::attach(device),
             air: Air::new(device)?,
+            nr_sync: nr_present::Sync::default(),
             chain: None,
             turn: Arc::default(),
             generated: Generated::default(),
@@ -708,6 +712,11 @@ impl State {
         if let Some(through) = &mut chain.streamline {
             through.asks(told.as_mut());
         }
+        let makes = told.as_ref().is_some_and(Turn::makes);
+        // The submitted list includes both the finished picture and the
+        // HUD-less input. NR updates those *inside* the first DLSS-G evaluate.
+        // Do not advance the Reflex Present marker before the inputs are ready.
+        self.nr_sync.before(chain.streamline.is_some(), makes, &self.air.fences[whose as usize], self.air.last[whose as usize]);
         super::antilag::rendered();
         let marked = match &told {
             // (Streamline was told of the frame by this number.)
@@ -718,7 +727,6 @@ impl State {
             None => reflex::present_begin(),
         };
         tickhold::presented(marked, number);
-        let makes = told.as_ref().is_some_and(Turn::makes);
         let out = Out { loose: dlss && chain.streamline.is_some() && through::unsynced(), ..chain.out() };
         tickhold::synced_to(if makes || chain.intel.is_some() || out.loose { None } else { refresh::waited(chain.window) });
         let began = Instant::now();

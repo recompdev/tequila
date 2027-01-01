@@ -21,6 +21,7 @@ mod card;
 mod follow;
 mod list;
 mod making;
+mod optiscaler;
 mod parts;
 mod prepare;
 #[cfg(feature = "native-pack")]
@@ -648,6 +649,17 @@ impl Native<'_> {
     fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<Start> {
         let mut run = Command::new(program);
         self.around(&mut run, luid);
+        let nr_log = if std::env::var("LARP_OPTISCALER_XEFG").as_deref() == Ok("1") {
+            let settings = crate::translate::settings_path(self.config, &[self.title.to_owned()]);
+            optiscaler::configure(&mut run, self.folder, Some(&settings_text(&settings)))?;
+            let vendor = card::cards().ok().and_then(|cards| cards.into_iter()
+                .find(|(_, desc)| card::luid(desc.AdapterLuid) == luid).map(|(_, desc)| desc.VendorId));
+            optiscaler::select_nr(&mut run, self.folder, vendor);
+            self.logs.log.parent().and_then(|logs| optiscaler::keep_previous_logs(&run, self.folder, logs))
+        } else {
+            optiscaler::configure(&mut run, self.folder, None)?;
+            None
+        };
         run.env("TEQUILA_MOD_OVERLAYS",overlays);
         configure_fastermp(
             &mut run, self.run.game, self.beside, self.folder, &self.logs.log,
@@ -672,7 +684,11 @@ impl Native<'_> {
         if self.beside.join("dxgi.dll").is_file() && !self.folder.join("dxgi.dll").is_file() {
             println!("native         For Native mode, install ReShade or other DXGI overlays directly to {} (DirectX 12).", program.display());
         }
-        let code = match watch(&mut running, &log)? {
+        let started = watch(&mut running, &log);
+        if nr_log.is_some_and(|log| log.failed()) {
+            eprintln!("native         DLSSNR-AMD: D3D12 initialization failed (MH_ERROR_MEMORY_ALLOC). NR remains loaded. See native\\dlssnr-amd.log.");
+        }
+        let code = match started? {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,
         };
@@ -1052,6 +1068,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn present_sync_respects_the_managed_adapter_and_explicit_overrides() {
+        const SYNC: &str = "TEQUILA_NR_PRESENT_SYNC";
+        let dir = Scratch::new("nr-sync");
+        let asi = dir.0.join("OptiScaler/plugins/dlssnr-amd.asi");
+        std::fs::create_dir_all(asi.parent().unwrap()).unwrap();
+        let check = |vendor, managed: bool, explicit: Option<&str>, expected: Option<&str>| {
+            let mut run = std::process::Command::new("tequila.exe");
+            if managed {
+                run.env("TEQUILA_NATIVE_OPTI_NGX", "1");
+            }
+            if let Some(value) = explicit {
+                run.env(SYNC, value);
+            }
+            optiscaler::select_nr(&mut run, &dir.0, vendor);
+            let value = run.get_envs().find(|(key, _)| *key == SYNC).and_then(|(_, v)| v);
+            assert_eq!(value, expected.map(std::ffi::OsStr::new));
+        };
+        check(Some(0x1002), true, None, None);
+        std::fs::write(asi, b"test").unwrap();
+        check(Some(0x1002), false, None, None);
+        check(Some(0x10de), true, None, None);
+        check(Some(0x8086), true, None, None);
+        check(None, true, None, None);
+        check(Some(0x1002), true, Some("0"), Some("0"));
+        check(Some(0x1002), true, None, std::env::var_os(SYNC).is_none().then_some("1"));
     }
 
     #[test]

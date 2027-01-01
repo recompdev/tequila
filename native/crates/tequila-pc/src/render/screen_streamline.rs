@@ -612,7 +612,9 @@ impl Through {
         // After tagging, Pass::draw only samples the direct picture as an SRV in COMMON.
         // State::show writes the back buffer and presents on the engine queue before any of
         // these textures can be written again. The flight retains them through submission.
-        let direct = direct_hudless() && apart && own.is_none() && !picture.bright && white == 0.0 && picture.format == format
+        // An external ASI can write the HUD-less input at any time. Keep it
+        // independent of the game's texture for the entire managed session.
+        let direct = direct_hudless() && crate::settings::plugin_nr().is_none() && apart && own.is_none() && !picture.bright && white == 0.0 && picture.format == format
             // SAFETY: the caller keeps the picture alive for the list.
             && matches_window(unsafe { picture.texture.GetDesc() }, format, size, canvas, (pass.wanted)());
         let hudless = if direct { Ok(picture.texture.clone()) } else { self.bare(device, canvas.size, format) };

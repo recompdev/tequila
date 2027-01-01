@@ -49,6 +49,7 @@ mod detile_eh;
 mod desc_eh;
 pub(crate) mod dlss;
 mod dlss_inputs;
+mod nr_meter;
 mod dlss_resets;
 pub(crate) mod neural;
 mod neural_direct;
