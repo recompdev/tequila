@@ -4,6 +4,7 @@
 
 ### Input
 - **Shift no longer looks like the up key (Classic and Native):** the Shift keys' button prompts have their name under the arrow, and Enter's arrow is larger and clearer.
+- **Enter confirms and Shift sprints by default (Classic, Native and the launcher):** new key files have `A = Enter, Shift` and `Sprint = Shift`, so accept prompts show Enter, and holding Shift while moving is a full sprint. Both keys still press A. Files that exist stay as they are; Reset takes the new keys.
 
 ## v1.1.0 (2026-12-31)
 

@@ -188,11 +188,11 @@ The six presentation rows below are **not** classic settings.ini keys. H/setting
 | `MoveDown` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:442 | I/mnk.rs:342 | same — live rebind, default S |
 | `MoveLeft` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:443 | I/mnk.rs:343 | same — live rebind, default A |
 | `MoveRight` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:444 | I/mnk.rs:344 | same — live rebind, default D |
-| `Sprint` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:445 | I/mnk.rs:345 | same — live rebind, default none |
+| `Sprint` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:445 | I/mnk.rs:345 | same — live rebind, default Shift |
 | `Walk` | F10 Controls · bindings.ini | — | I/mnk.rs:346 | differs — extra native binding, unbound by default |
 | `RT` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:446 | I/mnk.rs:347 | same — live rebind, default Mouse1 |
 | `LT` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:447 | I/mnk.rs:348 | same — live rebind, default Mouse2 |
-| `A` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:448 | I/mnk.rs:349 | same — live rebind, default Shift, Enter |
+| `A` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:448 | I/mnk.rs:349 | same — live rebind, default Enter, Shift |
 | `B` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:449 | I/mnk.rs:350 | same — live rebind, default R, Backspace |
 | `X` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:450 | I/mnk.rs:351 | same — live rebind, default Space, X |
 | `Y` | F10 Controls · bindings.ini · launcher | H/modules/gameinput/mnk.rs:451 | I/mnk.rs:352 | same — live rebind, default F |

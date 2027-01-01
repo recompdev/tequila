@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::controls_ini::{keys, no_key};
-use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, is_own, key, rewrite, with_lines};
+use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, is_own, key, rewrite, with_lines, with_old_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -63,7 +63,9 @@ const MADE_OF: &[(&str, &[Names])] = &[
     ("MoveDown", &[&["move_down", "movedown"]]),
     ("MoveLeft", &[&["move_left", "moveleft"]]),
     ("MoveRight", &[&["move_right", "moveright"]]),
-    ("A", &[&["sprint", "a"], &["confirm"]]),
+    ("Sprint", &[&["sprint", "a"]]),
+    // (Prompts show the first key.)
+    ("A", &[&["confirm"], &["sprint", "a"]]),
     ("B", &[&["reload", "b"], &["cancel"]]),
     ("X", &[&["jump", "x"], &["melee"]]),
     ("Y", &[&["enter_vehicle", "y"]]),
@@ -221,7 +223,10 @@ impl Layout {
 
 /// The layout the keys in use are of.
 pub fn layout() -> Layout {
-    let is = |layout: &Layout| has_the_keys_of(&with_lines(DEFAULT_BINDINGS_INI, layout.lines()));
+    let is = |layout: &Layout| {
+        let text = with_lines(DEFAULT_BINDINGS_INI, layout.lines());
+        has_the_keys_of(&text) || has_the_keys_of(&with_old_keys(&text))
+    };
     [Layout::Usual, Layout::Classic, Layout::Modern].into_iter().find(is).unwrap_or(Layout::Custom)
 }
 
@@ -280,7 +285,7 @@ mod tests {
     #[test]
     fn the_classic_layout() {
         let is = |line| of(Layout::Classic, line);
-        assert_eq!(["A", "B", "X", "Y"].map(is), ["Shift, Enter", "Backspace", "Space, B", "F, E"]);
+        assert_eq!(["A", "B", "X", "Y"].map(is), ["Enter, Shift", "Backspace", "Space, B", "F, E"]);
         assert_eq!(["LT", "RT", "Menu", "View", "RB"].map(is), ["Mouse2, Z", "Mouse1, X", "Esc, P", "V, M", "Q, Mouse3"]);
         assert_eq!(["Horn", "Walk", "QuickThrow", "SwitchShoulder", "AutoPadLayout"].map(is), ["G", "G", "none", "none", "0"]);
         assert_eq!(["AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "Dive"].map(is), ["Num7", "Num9", "Num8, I", "Ctrl"]);
