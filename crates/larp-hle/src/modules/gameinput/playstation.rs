@@ -172,6 +172,9 @@ pub(super) fn env_flag(name: &str) -> bool {
 /// [`present`] at startup and updated dynamically by the HID scan/reader
 /// threads when pads connect or disconnect after launch).
 static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a DualSense (not DualShock 4) is open now; gates PS5 haptic-only
+/// feel hooks that suppress Xbox rumble tracks on pads without voice-coil actuators.
+static CONNECTED_DUALSENSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set when the process is exiting so every open pad sends a trigger release
 /// (`0x05`) and motor stop `(0, 0)` before termination.
@@ -543,6 +546,7 @@ pub(super) fn install_hook() {
         return;
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
+    CONNECTED_DUALSENSE.store(dualsense_present(), Ordering::Release);
     if !hooks_enabled() && !xbox_led::enabled() {
         return;
     }
@@ -1305,6 +1309,25 @@ pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
 }
 
+/// Whether a DualSense (or DualSense Edge) is present on HID at startup.
+#[cfg(windows)]
+pub(super) fn dualsense_present() -> bool {
+    mode() != Mode::Off
+        && hid_paths()
+            .iter()
+            .any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense))
+}
+
+/// Whether a PlayStation pad is open now, as the readers keep it noted: no listing of the devices.
+pub(super) fn open_now() -> bool {
+    CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether a DualSense (or DualSense Edge) is open now; false when only a DualShock 4 is open.
+pub(super) fn dualsense_open_now() -> bool {
+    CONNECTED_DUALSENSE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The PlayStation pad a HID device path names by its vendor and product
 /// id: `vid_054c&pid_0ce6` on USB, `vid&0002054c_pid&0ce6` on Bluetooth.
 pub(super) fn in_path(path: &str) -> Option<Sony> {
@@ -1379,7 +1402,7 @@ mod host {
 
     use super::super::Motors;
     use super::{
-        AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
+        AudioPath, CONNECTED_DUALSENSE, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers,
         apply_split_click, audio_path, clear_effects, dongle_empty, effect_off, enabled,
         headphones_in, lightbar, mac, output_report, parse, raw_clicks, release_report,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
@@ -1533,6 +1556,7 @@ mod host {
     pub(in super::super) fn stop_rumble() -> bool {
         RELEASING.store(true, Ordering::Release);
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
         wake_scan();
         sync_active_hooks();
         clear_effects();
@@ -1568,6 +1592,10 @@ mod host {
         true
     }
 
+    fn any_dualsense(pads: &[Pad]) -> bool {
+        pads.iter().any(|pad| pad.wired_dualsense || pad.bluetooth_dualsense)
+    }
+
     /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
     /// PlayStation pad remains connected.
@@ -1578,6 +1606,7 @@ mod host {
             pads.retain(|pad| pad.id != id);
             let any = !pads.is_empty();
             CONNECTED_NOW.store(any, Ordering::Release);
+            CONNECTED_DUALSENSE.store(any_dualsense(&pads), Ordering::Release);
             RELEASED.notify_all();
             (any, spoke)
         };
@@ -1600,11 +1629,13 @@ mod host {
     pub(super) fn clear_pads_for_test() {
         lock().clear();
         CONNECTED_NOW.store(false, Ordering::Release);
+        CONNECTED_DUALSENSE.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(super) fn insert_transport_test_pad(id: u64, wired: bool, bluetooth: bool) {
-        lock().push(Pad {
+        let mut pads = lock();
+        pads.push(Pad {
             id,
             handle: 0,
             path: Vec::new(),
@@ -1618,6 +1649,7 @@ mod host {
             headphones: Arc::new(AtomicBool::new(false)),
         });
         CONNECTED_NOW.store(true, Ordering::Release);
+        CONNECTED_DUALSENSE.store(any_dualsense(&pads), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -2247,6 +2279,9 @@ mod host {
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
             let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+            if pad == Sony::DualSense {
+                CONNECTED_DUALSENSE.store(true, Ordering::Release);
+            }
             sync_active_hooks();
             super::super::haptics::on_playstation_connected();
             if !was_connected && enabled() {
@@ -2267,7 +2302,11 @@ mod host {
         // If a paired-but-asleep Bluetooth pad was listed at startup without
         // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
         // controllers keep their stock rumble curve while no PS pad is awake.
-        let any_open = !lock().is_empty();
+        let (any_open, any_ds) = {
+            let pads = lock();
+            (!pads.is_empty(), any_dualsense(&pads))
+        };
+        CONNECTED_DUALSENSE.store(any_ds, Ordering::Release);
         if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
             sync_active_hooks();
         }
@@ -3364,6 +3403,24 @@ mod tests {
         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
         assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    /// A DualShock 4 has no voice coils: it keeps the title's rumble tracks, which the PS5 feel leaves out.
+    #[cfg(windows)]
+    #[test]
+    fn a_dualshock_4_alone_is_no_dualsense() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        host::clear_pads_for_test();
+        let now = || (open_now(), dualsense_open_now());
+        assert_eq!(now(), (false, false));
+        host::insert_transport_test_pad(7001, false, false);
+        assert_eq!(now(), (true, false));
+        host::insert_transport_test_pad(7002, true, false);
+        assert_eq!(now(), (true, true));
+        host::on_pad_disconnected(7002);
+        assert_eq!(now(), (true, false));
+        host::on_pad_disconnected(7001);
+        assert_eq!(now(), (false, false));
     }
 
     pub(super) static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

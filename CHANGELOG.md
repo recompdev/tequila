@@ -5,6 +5,7 @@
 ### Input
 - **Numpad `*`, `+`, `-`, `.` and `/` can be bound (Classic, Native and Launcher):** the F1 panel wrote names for these keys that `bindings.ini` was not read with, and the launcher did not take the keys at all. The launcher now also reads the names the game writes for punctuation keys, such as `Semicolon`.
 - **A PlayStation controller no longer misses a change when a report to it fails (Classic):** vibration, trigger effects and the light bar are sent again after a short pause, as in Native. A lost report could leave the motors running until the next change.
+- **A DualShock 4 keeps its vibration (Classic):** it was taken for a DualSense, whose finer haptics replace the game's rumble, so with a DualShock 4 some rumble was left out, in vehicles too. As in Native. Not yet tried with a controller.
 
 ## v1.1.0 (2026-12-31)
 
