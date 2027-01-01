@@ -386,11 +386,11 @@ pub const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "MoveDown", aliases: &[], label: "Back / Brake (LS Down)", about: "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.", default_text: "S" },
     ControlMeta { key: "MoveLeft", aliases: &[], label: "Strafe / Steer Left", about: "Left stick left.", default_text: "A" },
     ControlMeta { key: "MoveRight", aliases: &[], label: "Strafe / Steer Right", about: "Left stick right.", default_text: "D" },
-    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.", default_text: "none" },
+    ControlMeta { key: "Sprint", aliases: &[], label: "Auto-Sprint (Optional)", about: "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Shift by default.", default_text: "Shift" },
     ControlMeta { key: "Walk", aliases: &[], label: "Walk (hold)", about: "On foot: hold to walk slowly (WalkScale of the left stick, 0.4).", default_text: "none" },
     ControlMeta { key: "RT", aliases: &[], label: "Shoot / Right Trigger", about: "Hold O for half RT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 9/0 lower/raise. Release O to reset. Free keys only.", default_text: "Mouse1" },
     ControlMeta { key: "LT", aliases: &[], label: "Aim / Left Trigger", about: "Hold U for half LT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 7/8 lower/raise. Release U to reset. Free keys only.", default_text: "Mouse2" },
-    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).", default_text: "Shift, Enter" },
+    ControlMeta { key: "A", aliases: &[], label: "Sprint / Confirm (A)", about: "Xbox A button: sprint/run, swim faster, confirm in menus (Enter + Shift by default; prompts show the first).", default_text: "Enter, Shift" },
     ControlMeta { key: "B", aliases: &[], label: "Reload / Cancel (B)", about: "Xbox B button (reload, cancel/back).", default_text: "R, Backspace" },
     ControlMeta { key: "X", aliases: &[], label: "Jump / Melee (X)", about: "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).", default_text: "Space, X" },
     ControlMeta { key: "Y", aliases: &[], label: "Enter / Exit Vehicle (Y)", about: "Xbox Y button.", default_text: "F" },
@@ -473,11 +473,11 @@ MoveUp = W
 MoveDown = S
 MoveLeft = A
 MoveRight = D
-Sprint = none
+Sprint = Shift
 SprintMode = tap
 RT = Mouse1
 LT = Mouse2
-A = Shift, Enter
+A = Enter, Shift
 B = R, Backspace
 X = Space, X
 Y = F
@@ -997,6 +997,11 @@ fn keep_old(path: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
+/// A layout's file as versions up to v1.1.0 wrote it: Shift before Enter, and no key for Sprint.
+pub(crate) fn with_old_keys(text: &str) -> String {
+    upsert_ini_key(&upsert_ini_key(text, "Sprint", &[], "none"), "A", &[], "Shift, Enter")
+}
+
 /// What the file says, all of it understood.
 #[cfg(test)]
 fn parse(file: &str) -> Result<Bindings, String> {
@@ -1017,9 +1022,12 @@ fn understood(file: &str, live: bool) -> Result<(Bindings, Vec<String>), String>
         // Old custom files may already encode the player's preset. Compare
         // effective keys after legacy defaults, independently of INI order,
         // key aliases and unrelated preferences such as mouse sensitivity.
-        static STOCK: OnceLock<Bindings> = OnceLock::new();
-        let stock = STOCK.get_or_init(|| decode_bindings(DEFAULT_BINDINGS_INI).b);
-        b.auto_pad_layout = b.same_keys(stock);
+        // Or those of a new file before Enter came first and Sprint had Shift.
+        static STOCK: OnceLock<[Bindings; 2]> = OnceLock::new();
+        let stock = STOCK.get_or_init(|| {
+            [DEFAULT_BINDINGS_INI, &with_old_keys(DEFAULT_BINDINGS_INI)].map(|text| decode_bindings(text).b)
+        });
+        b.auto_pad_layout = stock.iter().any(|stock| b.same_keys(stock));
     }
     if live && !b.enabled {
         return Err("disabling keyboard input requires a restart".to_owned());
@@ -3925,10 +3933,12 @@ mod tests {
             .filter(|line| !["AutoPadLayout", "Horn", "AircraftPitch", "AircraftGear"]
                 .iter().any(|name| line.starts_with(name)))
             .collect::<Vec<_>>().join("\n");
-        let stock = legacy.replace("Shift, Enter", "0x10, Return").replace("Ctrl", "Control")
+        let stock = legacy.replace("Enter, Shift", "Return, 0x10").replace("Ctrl", "Control")
             .replace("MoveUp = W", "MoveUp = 0x57").replace("0.135", "0.2");
         assert!(parse(&stock).unwrap().auto_pad_layout);
         assert!(!parse(&format!("{stock}\nAutoPadLayout = 0")).unwrap().auto_pad_layout);
+        let old = legacy.replace("Sprint = Shift", "Sprint = none").replace("A = Enter, Shift", "A = Shift, Enter");
+        assert!(old != legacy && parse(&old).unwrap().auto_pad_layout, "the keys of an older version");
         for custom in [
             legacy.replace("B = R, Backspace", "B = C, Backspace"),
             legacy.replace("LS = Ctrl", "LS = none"),
@@ -4966,7 +4976,7 @@ mod tests {
 
     #[test]
     fn rescans_distinguish_modifier_sides_sprint_gaps_and_vehicle_contexts() {
-        let b = parse(&DEFAULT_BINDINGS_INI.replace("Sprint = none", "Sprint = Z")).unwrap();
+        let b = parse(&DEFAULT_BINDINGS_INI.replace("Sprint = Shift", "Sprint = Z")).unwrap();
         let classic = PadLayout::default();
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         let mut state = HeldLayout::default();
@@ -5081,7 +5091,7 @@ mod tests {
         let b = parse(DEFAULT_BINDINGS_INI).unwrap();
         let normal = bound_keys_of(&b);
         let driving = driving_keys_of(&b);
-        for (seat, a_key, x_key) in [(Seat::Driver, 0x20, b'X'), (Seat::Passenger, 0x10, 0x20)] {
+        for (seat, a_key, x_key) in [(Seat::Driver, 0x20, b'X'), (Seat::Passenger, 13, 0x20)] {
             let caps = if seat == Seat::Driver {
                 driving_caps(&b, seat, PadLayout::default())
             } else {
@@ -5272,12 +5282,14 @@ mod tests {
         assert_eq!((shift.buttons, shift.left_y), (0, 1.0));
 
         let normal = bound_keys_of(&b);
-        assert!(normal.contains(&(C::A, vec![0x10, VK_RETURN])));
+        assert!(normal.contains(&(C::A, vec![VK_RETURN, 0x10])));
         for (seat, ui) in [(Seat::Passenger, UiMode::None), (Seat::Driver, UiMode::Menu)] {
             assert_eq!(drive(&b, seat, ui, 0xA0).buttons, A);
             assert_eq!(drive(&b, seat, ui, 0x20).buttons, X);
         }
-        assert_eq!(driving_caps(&b, Seat::BoatDriver, layout).driving_label(6), Some(6));
+        // A boat's ordinary prompt shows Enter, which presses A there.
+        assert_eq!(driving_caps(&b, Seat::BoatDriver, layout).driving_label(6), None);
+        assert_eq!(drive(&b, Seat::BoatDriver, UiMode::None, VK_RETURN).buttons, A);
         assert_eq!(drive(&b, Seat::BoatDriver, UiMode::None, 0x20).buttons, X);
 
         let b = parse("Handbrake = J\nHorn = H\nSprint = P\nA = Shift, J, H, Ctrl, WheelDown, K, L").unwrap();
@@ -5301,7 +5313,7 @@ mod tests {
     fn literal_driving_prompts_skip_lean_and_horn_even_without_a_handbrake() {
         use larp_core::pad::{PadControl as C, VK_RETURN};
         for (seat, text) in [
-            (Seat::BoatDriver, DEFAULT_BINDINGS_INI),
+            (Seat::BoatDriver, with_old_keys(DEFAULT_BINDINGS_INI).as_str()),
             (Seat::Driver, "Handbrake = none\nA = Shift, Enter\nX = Space, X"),
         ] {
             let b = parse(text).unwrap();
@@ -5317,6 +5329,11 @@ mod tests {
             }
             assert_eq!(flight_pad(&b, &[], seat, UiMode::None), PadState::default());
         }
+        // With Enter first, a boat's ordinary prompt already has a key that works there.
+        let b = parse(DEFAULT_BINDINGS_INI).unwrap();
+        assert_eq!(driving_caps(&b, Seat::BoatDriver, PadLayout::default()).driving_label(6), None);
+        assert_eq!(bound_keys_of(&b).iter().find(|(c, _)| *c == C::A).unwrap().1[0], VK_RETURN);
+        assert_eq!(flight_pad(&b, &[VK_RETURN], Seat::BoatDriver, UiMode::None).buttons, A);
         let b = parse("Horn = H\nB = H, R\nX = Ctrl, K").unwrap();
         let keys = driving_keys_of(&b);
         assert!(keys.contains(&(C::B, vec![b'R'])));
@@ -6251,7 +6268,7 @@ mod tests {
         assert!(parsed.vehicle.keyboard_driving);
         assert_eq!(parsed.vehicle.auto_center, AutoCenterMode::Auto);
         assert_eq!(parsed.sprint_mode, SprintMode::TapA);
-        assert!(parsed.sprint.is_empty());
+        assert_eq!(parsed.sprint, [0x10]);
         assert_eq!(parsed.focus, vec![0x14, 5]);
         assert_eq!(parsed.aircraft_yaw_left, b'Q');
         assert_eq!(parsed.aircraft_yaw_right, b'E');
@@ -6267,7 +6284,7 @@ mod tests {
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&parsed);
         let keys_of = |c: C| bound.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).unwrap_or_default();
-        assert_eq!(keys_of(C::A), vec![16, 13], "A prompts show Shift first, then Enter");
+        assert_eq!(keys_of(C::A), vec![13, 16], "A prompts show Enter first, then Shift");
         assert_eq!(keys_of(C::X), vec![32, b'X']);
         assert_eq!(keys_of(C::Y), vec![b'F']);
         assert_eq!(keys_of(C::RightTrigger), vec![1]);

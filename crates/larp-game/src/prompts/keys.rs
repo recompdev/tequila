@@ -201,6 +201,16 @@ mod tests {
     }
 
     #[test]
+    fn shift_has_its_name_under_its_arrow() {
+        // The arrow alone was taken for the up key's.
+        for label in ["Shift", "LShift", "RShift"] {
+            let layers = picture(&[C::A], &[label]).unwrap();
+            let named = (0..128).filter(|x| colour(&layers, f64::from(x * 10), 950.0) == Some(BLACK)).count();
+            assert!(named > 20, "{label}: {named}");
+        }
+    }
+
+    #[test]
     fn a_group_has_its_keys_where_the_keyboard_does() {
         // The upper left of each face, clear of the lettering: up, left, down, right.
         let faces = |controls: &[C], labels: &[&str]| {

@@ -196,7 +196,7 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **Zlizz3R** ([faster-startup](https://github.com/Zlizz3R/faster-startup) v1.2.0, MIT, Copyright (c) 2026 Zlizz3R) wrote the startup optimizations adapted for Native. The [MIT license](native/third-party/faster-startup/LICENSE) ships as `licenses/faster-startup-LICENSE.txt`.
 - **EngineHook** (`git.gtahub.st/EngineHook/EngineHook`, `dfd0ad8`, GPL-3.0-or-later): NVIDIA's shader heap setting is read on a thread of its own, so the start does not wait for the driver's database of profiles (`crates/enginehook-d3d12/src/card_probe.rs`, `card_probe/shader_heap.rs`; here `native/crates/tequila-pc/src/render/driver_cache_eh.rs`). EngineHook names **Darner** by TrustNo1 (`git.gtahub.st/TrustNo1/Darner`, GPL-3.0-or-later) and larp as the source of the setting's number, the driver's interface ids and the structure sizes.
 - **Tequila v0.8.2-rc5** community and team contributions:
-  - **Kole**: the drawings of the PlayStation button, stick and direction pad prompts, and of the keyboard and mouse prompts.
+  - **Kole**: the drawings of the PlayStation button, stick and direction pad prompts, and of the keyboard and mouse prompts (Tequila redrew Enter, and put the name on the Shift keys with Kole's letters).
   - **AeroWeak**: the drawing of the PlayStation triangle prompt, and of the keyboard and mouse prompts Kole's set has none of (signs, number pad signs, Print Screen, Scroll Lock, Num Lock, Pause, Win, Menu, the mouse wheel).
   - **jorjanion** (Ememas07/tequila #9): RTX 50 dark sky/cloud/fog block fix (`gather_classified` cloud-shadow bounds guard).
   - **GIN TONIC AMERICA**: DualSense opt-in USB haptics feel, boosts, touchpad map, and background pads.

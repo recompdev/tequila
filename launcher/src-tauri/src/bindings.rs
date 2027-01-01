@@ -144,12 +144,11 @@ impl Default for Bindings {
             ("MoveDown", &["S"][..]),
             ("MoveLeft", &["A"][..]),
             ("MoveRight", &["D"][..]),
-            // Default is empty because A = Shift, Enter maps Shift directly to
-            // Run/Sprint on the game's Classic scheme without crouching.
-            ("Sprint", &[][..]),
+            ("Sprint", &["Shift"][..]),
             ("RT", &["Mouse1"][..]),
             ("LT", &["Mouse2"][..]),
-            ("A", &["Shift", "Enter"][..]),
+            // Prompts show the first key: Enter confirms.
+            ("A", &["Enter", "Shift"][..]),
             ("B", &["R", "Backspace"][..]),
             ("X", &["Space", "X"][..]),
             ("Y", &["F"][..]),
@@ -671,8 +670,8 @@ mod tests {
         assert!(text.contains("VehicleAutoCenter = auto"));
         assert!(text.contains("NativeActions = 1"));
         assert!(text.contains("WheelWeaponSwitch = 1"));
-        assert!(text.contains("Sprint = none"));
-        assert!(text.contains("A = Shift, Enter"));
+        assert!(text.contains("Sprint = Shift"));
+        assert!(text.contains("A = Enter, Shift"));
         let parsed = parse(&text).expect("default ini should parse cleanly");
         assert_eq!(parsed, def);
     }
