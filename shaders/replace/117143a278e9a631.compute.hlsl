@@ -129,7 +129,10 @@ Slice integrate(Search s, float3 normal, float2 axis, float2 radius)
     float facing = orderedDot(float3(mad(eye.yx, -tangent, axis.yx), -eye.z * tangent), n);
     // The sign is exactly -1, 0 or 1. Its product with the angle
     // rounds exactly, so all the slice bounds can reuse one tilt.
-    float side = facing > 0 ? 1 : (facing < 0 ? -1 : 0);
+    // Two 0/1 values, not a nested choice of -1: DXC makes that `sitofp i1`,
+    // which AMD's driver returns as +1. Flat ground then hides itself from
+    // the light around it and shade turns black (found by zadyma).
+    float side = float(facing > 0) - float(facing < 0);
     float p = mad(asfloat(0xbc996e30), c, asfloat(0x3d981627));
     p = mad(c, p, asfloat(0xbe593484));
     p = mad(c, p, asfloat(0x3fc90da4));

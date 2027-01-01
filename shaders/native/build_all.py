@@ -202,9 +202,7 @@ def others():
         "programs/34fb51b8a0312e82.compute")
     # As programs/build_bent_cones.py makes it, from the source of the classic version.
     programs.append(Program(f"{SHADERS}/programs/117143a278e9a631.dxil", "shaders/replace/117143a278e9a631.compute.hlsl",
-                            "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),
-                            pre=(("float side = facing > 0 ? 1 : (facing < 0 ? -1 : 0);",
-                                  "float side = float(facing > 0) - float(facing < 0);"),)))
+                            "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split()))
     # As programs/build_night_shadows.py makes it, from the source of the classic version.
     night_gain = (
         "\n// Exposure is a proxy for lighting conditions. Preserve black and leave\n"
@@ -319,10 +317,8 @@ of `dxc -dumpbin`, and `native/tools/meshes/asm.cpp` assembles, validates and si
 
 ## The step before dxc
 
-`programs/117143a278e9a631.dxil` is `shaders/replace/117143a278e9a631.compute.hlsl` with the one line rewritten that
-works out the side a surface faces. `programs/build_bent_cones.py` makes it; the command in the table alone gives the
-program without that change. `--verify-compile` rewrites the line in a temporary copy first. The tracked program
-came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and other bytes.
+`programs/117143a278e9a631.dxil` is `shaders/replace/117143a278e9a631.compute.hlsl` as it stands, and
+`programs/build_bent_cones.py` checks it too. The tracked program came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and other bytes.
 
 `programs/7c649c422f6208e4.pixel.dxil` is `shaders/replace/7c649c422f6208e4.pixel.hlsl` with `nightGain` inserted and
 applied to dark colors before the optional power curve. `programs/build_night_shadows.py` makes it; `--verify-compile`
