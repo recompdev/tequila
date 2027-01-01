@@ -616,10 +616,38 @@ fn path_in_exe_dir(module_path: &std::path::Path, exe_path: &std::path::Path) ->
     !mod_dir.is_empty() && mod_dir.eq_ignore_ascii_case(&exe_dir)
 }
 
+/// Whether the file has `OptiScaler` in it, as plain or as UTF-16 text. Other
+/// programs use the name `dxgi.dll` too, ReShade above all (issue 568). `None`:
+/// it could not be read.
+fn names_optiscaler(mut file: impl std::io::Read) -> Option<bool> {
+    const NAME: &[u8] = b"OptiScaler";
+    let wide: Vec<u8> = NAME.iter().flat_map(|&b| [b, 0]).collect();
+    // What a name cut by the end of one part may need is kept for the next.
+    let keep = wide.len() - 1;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut held = 0;
+    loop {
+        let got = match file.read(&mut buf[held..]) {
+            Ok(0) => return Some(false),
+            Ok(got) => got,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let end = held + got;
+        let part = &buf[..end];
+        if part.windows(NAME.len()).any(|at| at == NAME) || part.windows(wide.len()).any(|at| at == wide) {
+            return Some(true);
+        }
+        held = end.min(keep);
+        buf.copy_within(end - held..end, 0);
+    }
+}
+
 /// Whether OptiScaler is active in this process: either `LARP_OPTISCALER_XEFG`
-/// is set truthy or `dxgi.dll` is already loaded from the executable's own
-/// directory. Loading `dlssg_sm86.dll` alongside OptiScaler collides on NGX
-/// and DXGI hooks and crashes at startup.
+/// is set truthy or an OptiScaler `dxgi.dll` is already loaded from the
+/// executable's own directory (one that cannot be read counts as such).
+/// Loading `dlssg_sm86.dll` alongside OptiScaler collides on NGX and DXGI
+/// hooks and crashes at startup.
 fn optiscaler_active() -> bool {
     if optiscaler_env_active(std::env::var("LARP_OPTISCALER_XEFG").ok().as_deref()) {
         return true;
@@ -642,7 +670,14 @@ fn optiscaler_active() -> bool {
         return false;
     }
     let module_path = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
-    path_in_exe_dir(&module_path, &exe)
+    if !path_in_exe_dir(&module_path, &exe) {
+        return false;
+    }
+    let optiscaler = std::fs::File::open(&module_path).ok().and_then(names_optiscaler);
+    if optiscaler == Some(false) {
+        tracing::info!("dxgi.dll beside the program is not OptiScaler: DLSS INT8 stays available");
+    }
+    optiscaler != Some(false)
 }
 
 /// The INT8 interposer must be loaded before Streamline or NGX initializes.
@@ -1770,6 +1805,46 @@ mod tests {
         assert!(!super::path_in_exe_dir(Path::new(r"C:\Windows\System32\dxgi.dll"), exe));
         assert!(!super::path_in_exe_dir(Path::new(r"C:\Games\Tequila\sub\dxgi.dll"), exe));
         assert!(!super::path_in_exe_dir(Path::new("dxgi.dll"), exe));
+    }
+
+    #[test]
+    fn only_an_optiscaler_dxgi_counts_as_optiscaler() {
+        use super::names_optiscaler;
+        /// Hands out at most `.1` bytes at a time.
+        struct Slow<'a>(&'a [u8], usize);
+        impl std::io::Read for Slow<'_> {
+            fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.1.min(to.len()).min(self.0.len());
+                to[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let wide: Vec<u8> = "OptiScaler".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for name in [b"OptiScaler".as_slice(), &wide] {
+            // At the start, across the border of two reads, and as the last bytes.
+            for before in [0, 3, (1 << 20) - 5, (1 << 20) - 1, 1 << 20, (2 << 20) + 7] {
+                let mut file = vec![0x5A; before];
+                file.extend_from_slice(name);
+                assert_eq!(names_optiscaler(file.as_slice()), Some(true), "{before}");
+                file.pop();
+                assert_eq!(names_optiscaler(file.as_slice()), Some(false), "{before}: cut short");
+            }
+            let mut file = vec![0; 50];
+            file.extend_from_slice(name);
+            for step in [1, 7, 19] {
+                assert_eq!(names_optiscaler(Slow(&file, step)), Some(true), "{step} at a time");
+            }
+        }
+        assert_eq!(names_optiscaler(b"ReShade crosire https://reshade.me".as_slice()), Some(false));
+        assert_eq!(names_optiscaler([].as_slice()), Some(false));
+        assert_eq!(names_optiscaler(Broken), None);
     }
 
     #[test]
