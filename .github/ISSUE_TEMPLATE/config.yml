@@ -3,6 +3,3 @@ contact_links:
   - name: Questions and help
     url: https://fluxer.gg/KWtkSeP9
     about: Setup questions and quick help on the TEQUILA Fluxer server.
-  - name: AMD graphics cards
-    url: https://github.com/larpcity/larp/releases
-    about: TEQUILA is NVIDIA only. On AMD, please use LarpCity's AMD build.
