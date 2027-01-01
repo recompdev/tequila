@@ -98,7 +98,7 @@ pub(crate) mod hdr;
 mod hdr_hooks;
 mod hitch_chain;
 mod hooks;
-pub use hooks::{handset_geometry, handset_texture};
+pub use hooks::{handset_geometry, handset_texture, refresh_geometry};
 pub(crate) mod kept;
 pub(crate) mod labels;
 pub(crate) mod laid;

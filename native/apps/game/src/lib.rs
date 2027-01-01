@@ -73,3 +73,10 @@ pub extern "system" fn tequila_handset_geometry_v1(object: usize, cpu: usize, le
 pub extern "system" fn tequila_handset_texture_v1(key: usize) -> i32 {
     tequila_pc::render::handset_texture(key)
 }
+
+/// Called by mods such as Modmee's face editor after modifying CPU-side vertex/mesh
+/// buffers (`larp_refresh` ABI: returns 1 on success, 0 on invalid/unbacked range).
+#[unsafe(no_mangle)]
+pub extern "system" fn tequila_refresh_geometry_v1(address: u64, length: usize) -> i32 {
+    i32::from(tequila_pc::render::refresh_geometry(address, length))
+}

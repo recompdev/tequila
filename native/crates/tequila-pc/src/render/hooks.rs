@@ -217,6 +217,15 @@ pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
 }
 
+/// Re-uploads `length` CPU bytes at `address` into the GPU buffer copy (`larp_refresh`).
+pub fn refresh_geometry(address: u64, length: usize) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(s) = STATE.get() else { return false };
+        s.r.buffers.refresh_range(address, length)
+    }))
+    .unwrap_or(false)
+}
+
 type Contexts = RwLock<HashMap<usize, &'static Context>>;
 
 fn registered(contexts: &Contexts, ctx: usize) -> &'static Context {

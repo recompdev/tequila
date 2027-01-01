@@ -1530,6 +1530,43 @@ impl Buffers {
         }
     }
 
+    /// Re-uploads `length` modified CPU bytes at `cpu` into an already-backed GPU buffer range
+    /// (the `larp_refresh` compatibility API used by character-mesh editors such as Modmee).
+    pub(super) fn refresh_range(&self, cpu: u64, length: usize) -> bool {
+        const MAX_REFRESH_BYTES: usize = 16 * 1024 * 1024;
+        if !(1..=MAX_REFRESH_BYTES).contains(&length) {
+            return false;
+        }
+        let len = length as u64;
+        let address = self.space.title_address(cpu);
+        if self.space.in_arena(address) {
+            let mut probe = [0u8; 1];
+            if !files::copied(cpu, &mut probe) || !files::copied(cpu + len - 1, &mut probe) {
+                return false;
+            }
+            self.space.in_place(address, len);
+            return true;
+        }
+        if !self.space.backed(address, len) {
+            return false;
+        }
+        if self.shown(address, len) {
+            let mut probe = [0u8; 1];
+            if !files::copied(cpu, &mut probe) || !files::copied(cpu + len - 1, &mut probe) {
+                return false;
+            }
+            self.invalidate(address, len);
+            return true;
+        }
+        let mut data = vec![0u8; length];
+        if !files::copied(cpu, &mut data) {
+            return false;
+        }
+        self.invalidate(address, len);
+        // SAFETY: `data` is an owned disjoint buffer of `length` initialized bytes.
+        unsafe { self.put(address, data.as_ptr() as usize, len) == len }
+    }
+
     /// Whether a buffer both use lies in memory that was opened for the card when it was new. Opened later, by its address, a page of streamed memory
     /// would never go back to Windows, and what others write into it at that moment could be lost.
     fn may_be_shown(&self, s: &Seen, piece: Option<u64>) -> bool {
