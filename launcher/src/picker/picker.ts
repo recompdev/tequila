@@ -64,10 +64,10 @@ function heading(text: string): HTMLElement {
 
 function fill(field: Field, panel: HTMLElement): Choice[] {
   const choices: Choice[] = []
-  const add = (option: HTMLOptionElement) => {
+  const add = (option: HTMLOptionElement, groupDisabled = false) => {
     const row = document.createElement('div')
     row.className = 'picker-option'
-    row.id = `${panel.id}-${choices.length}`
+    row.id = `${panel.id}-${panel.childElementCount}`
     row.setAttribute('role', 'option')
     const label = option.label || option.value
     const picture = shape(label)
@@ -77,7 +77,7 @@ function fill(field: Field, panel: HTMLElement): Choice[] {
     row.append(text)
     const chosen = option.value === field.value
     row.setAttribute('aria-selected', String(chosen))
-    if (option.disabled) {
+    if (option.disabled || groupDisabled) {
       row.setAttribute('aria-disabled', 'true')
       panel.append(row)
       return
@@ -90,7 +90,7 @@ function fill(field: Field, panel: HTMLElement): Choice[] {
   for (const child of source?.children ?? []) {
     if (child instanceof HTMLOptGroupElement) {
       panel.append(heading(child.label))
-      for (const option of child.children) if (option instanceof HTMLOptionElement) add(option)
+      for (const option of child.children) if (option instanceof HTMLOptionElement) add(option, child.disabled)
     } else if (child instanceof HTMLOptionElement) add(child)
   }
   return choices
