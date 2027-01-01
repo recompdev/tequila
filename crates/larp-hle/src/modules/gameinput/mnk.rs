@@ -486,7 +486,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "ToggleCursorLock", aliases: &[], label: "Release Mouse (Hotkey)", about: "Releases the mouse from the game's window and takes it back. Delete frees the key.", default_text: "F6" },
     ControlMeta { key: "ToggleFirstPerson", aliases: &[], label: "First Person (Hotkey)", about: "Changes between first and third person. Delete frees the key.", default_text: "F7" },
     ControlMeta { key: "CycleAutoCenter", aliases: &[], label: "Vehicle Auto-Center (Hotkey)", about: "Goes through the vehicle camera's auto-center modes. Delete frees the key.", default_text: "F8" },
-    ControlMeta { key: "CloseGame", aliases: &[], label: "Close Game (Hold)", about: "Held for a second, closes the game. Save first: progress since the last save is lost. Delete frees the key.", default_text: "Home" },
+    ControlMeta { key: "CloseGame", aliases: &[], label: "Close Game (Hold)", about: "Held for a second, closes the game. Save first: progress since the last save is lost. Does nothing on a key that has another use. Delete frees the key.", default_text: "Home" },
 ];
 
 /// What Tequila itself does at a key. Which key is the player's to say, as for the game's controls.
@@ -3194,10 +3194,16 @@ const CLOSE_HOLD_US: u64 = 1_000_000;
 /// Since when it is held (0: it is not).
 static CLOSE_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `pressed` closes the game: not if it is also another of Tequila's keys.
+fn is_close_key(pressed: u8) -> bool {
+    const OTHERS: [Own; 5] = [Own::NeuralRendering, Own::OnFoot, Own::CursorLock, Own::FirstPerson, Own::AutoCenter];
+    own_key_held(Own::CloseGame, &[pressed]) && !OTHERS.into_iter().any(|which| own_key_held(which, &[pressed]))
+}
+
 /// Whether the key that closes the game has been held long enough, by the repeats Windows sends of a key held down.
 fn close_key_held(message: u32, wparam: usize, lparam: isize, now: u64) -> bool {
     match message {
-        wm::WM_KEYDOWN if !menu_open() && own_key_held(Own::CloseGame, &[pressed_key(wparam as u8, lparam)]) => {
+        wm::WM_KEYDOWN if !menu_open() && is_close_key(pressed_key(wparam as u8, lparam)) => {
             if lparam & (1 << 30) == 0 {
                 CLOSE_SINCE.store(now.max(1), Relaxed);
                 return false;
@@ -5609,6 +5615,13 @@ mod tests {
         for ends in [wm::WM_KEYUP, wm::WM_KILLFOCUS] {
             assert!(!down(HOME, 0, 5) && !close_key_held(ends, HOME, 0, 6));
             assert!(!down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "{ends}");
+        }
+        // Nor does it close on a key that does something else, whether or not the file has a line for it.
+        for other in ["ToggleFirstPerson", "RS"] {
+            set_binding(other, Some(0x24)).unwrap();
+            assert!(!down(HOME, 0, 5) && !down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "{other}");
+            set_binding(other, None).unwrap();
+            assert!(!down(HOME, 0, 5) && down(HOME, REPEAT, CLOSE_HOLD_US + 5), "{other}");
         }
         // Another key does not close, nor does the key once it is freed.
         assert!(!down(HOME, 0, 5) && !down(b'W'.into(), REPEAT, 9 * CLOSE_HOLD_US));

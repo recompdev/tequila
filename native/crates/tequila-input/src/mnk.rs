@@ -433,7 +433,7 @@ pub const CONTROLS: &[ControlMeta] = &[
     ControlMeta { key: "ToggleCursorLock", aliases: &[], label: "Release Mouse (Hotkey)", about: "Releases the mouse from the game's window and takes it back. Delete frees the key.", default_text: "F6" },
     ControlMeta { key: "ToggleFirstPerson", aliases: &[], label: "First Person (Hotkey)", about: "Changes between first and third person. Delete frees the key.", default_text: "F7" },
     ControlMeta { key: "CycleAutoCenter", aliases: &[], label: "Vehicle Auto-Center (Hotkey)", about: "Goes through the vehicle camera's auto-center modes. Delete frees the key.", default_text: "F8" },
-    ControlMeta { key: "CloseGame", aliases: &[], label: "Close Game (Hold)", about: "Held for a second, closes the game. Save first: progress since the last save is lost. Delete frees the key.", default_text: "Home" },
+    ControlMeta { key: "CloseGame", aliases: &[], label: "Close Game (Hold)", about: "Held for a second, closes the game. Save first: progress since the last save is lost. Does nothing on a key that has another use. Delete frees the key.", default_text: "Home" },
 ];
 
 /// How far the left stick goes while Walk is held, without a line `WalkScale`: as in Darner.
@@ -3562,10 +3562,18 @@ const CLOSE_HOLD_US: u64 = 1_000_000;
 /// Since when it is held (0: it is not).
 static CLOSE_SINCE: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `pressed` closes the game: not if it is also another of Tequila's keys, or the one for a screenshot.
+fn is_close_key(pressed: u8) -> bool {
+    const OTHERS: [Own; 5] = [Own::NeuralRendering, Own::OnFoot, Own::CursorLock, Own::FirstPerson, Own::AutoCenter];
+    is_own_key(Own::CloseGame, pressed)
+        && !OTHERS.into_iter().any(|which| is_own_key(which, pressed))
+        && !crate::screenshot_keys().iter().any(|&vk| key_sides(vk).contains(&pressed))
+}
+
 /// Whether the key that closes the game has been held long enough, by the repeats Windows sends of a key held down.
 fn close_key_held(message: u32, wparam: usize, lparam: isize, now: u64) -> bool {
     match message {
-        wm::WM_KEYDOWN if !crate::held_out() && !crate::mod_key(wparam) && is_own_key(Own::CloseGame, keys::key(wparam as u8, lparam)) => {
+        wm::WM_KEYDOWN if !crate::held_out() && !crate::mod_key(wparam) && is_close_key(keys::key(wparam as u8, lparam)) => {
             if lparam & (1 << 30) == 0 {
                 CLOSE_SINCE.store(now.max(1), Relaxed);
                 return false;
@@ -6099,6 +6107,17 @@ mod tests {
             assert!(!down(HOME, 0, 5) && !close_key_held(ends, HOME, 0, 6));
             assert!(!down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "{ends}");
         }
+        // Nor does it close on a key that does something else, whether or not the file has a line for it.
+        for other in ["ToggleFirstPerson", "RS"] {
+            set_binding(other, Some(0x24)).unwrap();
+            assert!(!down(HOME, 0, 5) && !down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "{other}");
+            set_binding(other, None).unwrap();
+            assert!(!down(HOME, 0, 5) && down(HOME, REPEAT, CLOSE_HOLD_US + 5), "{other}");
+        }
+        set_screenshot_line("Home").unwrap();
+        assert!(!down(HOME, 0, 5) && !down(HOME, REPEAT, 9 * CLOSE_HOLD_US), "the screenshot's");
+        set_screenshot_line("none").unwrap();
+        assert!(!down(HOME, 0, 5) && down(HOME, REPEAT, CLOSE_HOLD_US + 5));
         // Another key does not close, nor does the key once it is freed.
         assert!(!down(HOME, 0, 5) && !down(b'W'.into(), REPEAT, 9 * CLOSE_HOLD_US));
         set_binding("CloseGame", None).unwrap();
