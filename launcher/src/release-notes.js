@@ -309,11 +309,12 @@ export function parseReleaseNotes(raw) {
       const closing = '`'.repeat(openFence)
       const codeLines = []
       i++
-      while (i < lines.length && !lines[i].trim().startsWith(closing)) {
-        codeLines.push(lines[i])
-        i++
+      while (i < lines.length) {
+        const line = lines[i++]
+        const trimmed = line.trim()
+        if (trimmed.startsWith(closing) && /^`+$/.test(trimmed)) break
+        codeLines.push(line)
       }
-      if (i < lines.length) i++
       blocks.push({ type: 'code', text: codeLines.join('\n') })
       continue
     }

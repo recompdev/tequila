@@ -170,6 +170,14 @@ test('parseReleaseNotes normalizes CRLF, handles blocks, unclosed fences, inline
   assert.equal(blocks[6].text, 'unclosed fence line')
 })
 
+test('a closing fence can contain more backticks but cannot have trailing text', () => {
+  const markdown = ['````md', '```', '````example', '`````` ', 'After the example'].join('\n')
+  assert.deepEqual(parseReleaseNotes(markdown).blocks, [
+    { type: 'code', text: '```\n````example' },
+    { type: 'paragraph', runs: [{ type: 'text', text: 'After the example' }] },
+  ])
+})
+
 test('parseReleaseNotes enforces char, block, inline-run, and surrogate-safe truncation limits', () => {
   const line = '- **Entry:** steady frame pacing on RTX cards.\n'
   const big = line.repeat(Math.ceil((MAX_NOTES_CHARS + 500) / line.length))
