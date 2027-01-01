@@ -1,5 +1,10 @@
 # Changelog — Tequila
 
+## Unreleased
+
+### Input
+- **Numpad `*`, `+`, `-`, `.` and `/` can be bound (Classic, Native and Launcher):** the F1 panel wrote names for these keys that `bindings.ini` was not read with, and the launcher did not take the keys at all. The launcher now also reads the names the game writes for punctuation keys, such as `Semicolon`.
+
 ## v1.1.0 (2026-12-31)
 
 - **Shader compatibility:** Native rebuilds `render.pack` automatically once at the next start, and Classic refreshes changed programs automatically (#502, `tequila-dev#349`). No reinstall is required.

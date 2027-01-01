@@ -324,6 +324,23 @@ pub fn normalize_key(token: &str) -> Result<String> {
         "UP" => "Up",
         "RIGHT" => "Right",
         "DOWN" => "Down",
+        // Names the game writes. The page knows these keys by their codes, which the game reads as well.
+        "NUMMULTIPLY" | "NUMPADMULTIPLY" | "NUM*" => "0x6A",
+        "NUMADD" | "NUMPADADD" | "NUMPLUS" | "NUM+" => "0x6B",
+        "NUMSUBTRACT" | "NUMPADSUBTRACT" | "NUMMINUS" | "NUM-" => "0x6D",
+        "NUMDECIMAL" | "NUMPADDECIMAL" | "NUM." => "0x6E",
+        "NUMDIVIDE" | "NUMPADDIVIDE" | "NUM/" => "0x6F",
+        "SEMICOLON" => "0xBA",
+        "EQUALS" | "PLUS" => "0xBB",
+        "COMMA" => "0xBC",
+        "MINUS" => "0xBD",
+        "PERIOD" | "DOT" => "0xBE",
+        "SLASH" => "0xBF",
+        "GRAVE" | "TILDE" => "0xC0",
+        "LBRACKET" => "0xDB",
+        "BACKSLASH" => "0xDC",
+        "RBRACKET" => "0xDD",
+        "QUOTE" | "APOSTROPHE" => "0xDE",
         _ => bail!("Unsupported key binding: {trimmed}"),
     };
     Ok(named.to_owned())
@@ -808,6 +825,9 @@ mod tests {
         assert_eq!(normalize_key("capslock").unwrap(), "CapsLock");
         assert_eq!(normalize_key("f8").unwrap(), "F8");
         assert_eq!(normalize_key("numpad4").unwrap(), "Num4");
+        for (name, code) in [("NumMultiply", "0x6A"), ("NumDivide", "0x6F"), ("Semicolon", "0xBA"), ("Quote", "0xDE")] {
+            assert_eq!(normalize_key(name).unwrap(), code);
+        }
         assert_eq!(normalize_key("0xa2").unwrap(), "0xA2");
         assert!(normalize_key("0x00").is_err());
         assert!(normalize_key("0xFF").is_err());
