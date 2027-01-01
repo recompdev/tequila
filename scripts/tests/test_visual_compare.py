@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 
 import numpy as np
 from PIL import Image
@@ -68,6 +70,19 @@ class VisualCompareTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report["flags"], [])
         self.assertGreater(report["frames"][0]["control"]["mae_rgb"], 0)
+
+    def test_rejects_high_bit_depth_rgb_instead_of_quantizing_it(self):
+        def chunk(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+        path = self.root / "candidate" / "001.png"
+        header = struct.pack(">IIBBBBB", 1, 1, 16, 2, 0, 0, 0)
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+                         + chunk(b"IDAT", zlib.compress(b"\x00\x12\x34\x56\x78\x9a\xbc")) + chunk(b"IEND", b""))
+        with Image.open(path) as image:
+            self.assertEqual(image.mode, "RGB")
+        with self.assertRaisesRegex(ValueError, "8 bits per channel"):
+            visual_compare.read_png(path)
 
     def test_local_shadow_and_partial_edge_window(self):
         candidate = self.base.copy()

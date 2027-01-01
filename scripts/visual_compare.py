@@ -38,12 +38,20 @@ LIMITS = {
 
 
 def read_png(path):
-    with Image.open(path, formats=["PNG"]) as image:
-        image.verify()
-    with Image.open(path, formats=["PNG"]) as image:
-        if image.n_frames != 1 or image.mode.startswith("I"):
-            raise ValueError("expected a single 8-bit screenshot")
-        return image.convert("RGB")
+    with path.open("rb") as stream:
+        # Pillow reports 16-bit RGB PNGs as RGB and reduces them to 8 bits on load.
+        # The IHDR bit-depth byte follows the signature, chunk header, width and height.
+        header = stream.read(25)
+        if len(header) == 25 and header[12:16] == b"IHDR" and header[24] > 8:
+            raise ValueError("expected a PNG with at most 8 bits per channel")
+        stream.seek(0)
+        with Image.open(stream, formats=["PNG"]) as image:
+            image.verify()
+        stream.seek(0)
+        with Image.open(stream, formats=["PNG"]) as image:
+            if image.n_frames != 1:
+                raise ValueError("expected a single screenshot")
+            return image.convert("RGB")
 
 
 def window_sum(values):
