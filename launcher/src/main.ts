@@ -7602,9 +7602,6 @@ function mountShell(): void {
           <button type="button" class="top-bmc-btn" data-action="open-link" data-link="bmc" title="Buy Me a Coffee — buymeacoffee.com/recompdev">
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
-          <button type="button" class="top-notes-btn" id="rail-notes-btn" data-action="show-release-notes" title="View release patch notes" hidden>
-            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Patch notes</span>
-          </button>
           <div class="win-controls" aria-label="Window controls">
             <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>
             <button type="button" class="win-btn" id="win-max-btn" data-action="win-max" title="Maximize" aria-label="Maximize window">${icons.winMax}</button>
@@ -7628,6 +7625,9 @@ function mountShell(): void {
               </span>
             </button>`,
           ).join('')}
+          <button type="button" class="top-notes-btn rail-footer-btn" id="rail-notes-btn" data-action="show-release-notes" title="View release patch notes" hidden>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg><span>Patch notes</span>
+          </button>
           <div class="rail-footer">
             <button type="button" class="top-ver-btn rail-footer-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
               <span class="rail-update-ver">v${esc(boot?.appVersion || packageVersion)}</span>

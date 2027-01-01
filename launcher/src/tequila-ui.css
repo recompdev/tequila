@@ -4311,3 +4311,15 @@ html[data-game-running="true"] :is(.top-tab-glass, .teq-shell .seg-glass-thumb) 
     animation: none !important;
   }
 }
+
+/* Patch notes sits above the rail footer's divider line, and takes over the
+   push to the bottom of the column while it is shown. */
+.top-tabs > .top-notes-btn {
+  flex: none;
+  margin-top: auto;
+  margin-bottom: 3px; /* with the column's 4px gap: 7px, as in the footer */
+}
+
+.top-tabs > .top-notes-btn:not([hidden]) + .rail-footer {
+  margin-top: 0;
+}
