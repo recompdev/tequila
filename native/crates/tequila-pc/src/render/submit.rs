@@ -382,6 +382,8 @@ struct Going {
     idle_since: Option<u64>,
     /// The signal of the queue beside this one behind builds that no list here has waited for yet (0: there are none).
     beside: u64,
+    /// Latest paths signal for retirement, independent of BLAS joins.
+    beside_paths: u64,
     /// The last list left textures where its next one takes them up ([`Open::leads`]).
     led: Option<(u64, Box<Split>)>,
     /// What the engine's graphics queue is given is the end of a frame, and goes to the queue for that.
@@ -502,6 +504,8 @@ pub(crate) struct Submission {
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
     cards: [Card; CARDS],
+    /// Published after the BESIDE signal is queued. Each consumer queue waits independently.
+    beside_paths: AtomicU64,
     /// How far the graphics queue is with what builds beside it read.
     laid: ID3D12Fence,
     /// (Taken behind [`Card::going`].)
@@ -557,6 +561,7 @@ impl Submission {
         let signals = Signals::new(device, last.done.clone())?;
         let coalesce = super::dlss_inputs::says("LARP_PC_QUEUE_COALESCE");
         Ok(Submission {
+            beside_paths: AtomicU64::new(0),
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?, compute()?, compute()?, last],
             end: Mutex::default(),
             overlaps: overlap::Counts::default(),
@@ -610,6 +615,9 @@ impl Submission {
                         self.join(&mut g);
                     }
                     self.late(which, &mut g);
+                    if open.reads_vipt_paths {
+                        self.join_paths(which, &mut g);
+                    }
                     if prepared == 0 {
                         prepared = self.prepare_runs(card.kind, &mut open, orders.as_mut_slice());
                     }
@@ -793,7 +801,12 @@ impl Submission {
         b.batch.ran.push((open.number, open.marks));
         card.enqueue(&mut b.batch, Landing { n, ..Default::default() }, self.options.reuse);
         card.signal(n);
-        g.beside = n;
+        if open.vipt_paths {
+            g.beside_paths = n;
+            self.beside_paths.store(n, Release);
+        } else {
+            g.beside = n;
+        }
     }
 
     /// The end of a frame begins: Ray Reconstruction runs on a queue of its own, behind all the engine's queue was given so far, and what comes behind it
@@ -879,7 +892,7 @@ impl Submission {
                 tracing::info!("PC renderer: at the end of a frame: a list of copies goes on from list {}, or another from it ({}, {:?})", open.behind, open.leads.is_some(), g.led.as_ref().map(|l| l.0));
             }
         }
-        alone && !open.traces && open.touch.as_deref().is_some_and(|t| t.may_go_ahead() && lock(&self.end).of.leaves_alone(t))
+        alone && !open.traces && !open.reads_vipt_paths && open.touch.as_deref().is_some_and(|t| t.may_go_ahead() && lock(&self.end).of.leaves_alone(t))
     }
 
     /// The engine can pass several lists to one runs() call. Only carry a group into
@@ -1140,6 +1153,24 @@ impl Submission {
         }
     }
 
+    fn join_paths(&self, which: usize, g: &mut Going) {
+        let p = self.beside_paths.load(Acquire);
+        let producer = &self.cards[BESIDE];
+        if p == 0 || producer.reached(p, self.options.fences) {
+            return;
+        }
+        // Flush the independent prefix before the wait, including coalesced lists.
+        self.flush(which, g);
+        labels::went("joins paths", which, 0, p);
+        // SAFETY: the published signal is already queued and the fence lives with self.
+        unsafe {
+            let _ = self.cards[which].queue.Wait(&producer.done, p);
+            if which == 0 && g.end {
+                let _ = self.cards[LAST].queue.Wait(&producer.done, p);
+            }
+        }
+    }
+
     fn end_split(&self, g: &mut Going) -> Result<(), String> {
         let Some((_, split)) = &g.led else { return Ok(()) };
         let end = self.open(false)?;
@@ -1218,7 +1249,7 @@ impl Submission {
         let of_end = which == 0 && g.end;
         let n = g.signalled + u64::from(!of_end);
         labels::went("ends", which, word.address(), value);
-        let mut landing = Landing { n, word: Some((word.clone(), value)), beside: g.beside, ..Default::default() };
+        let mut landing = Landing { n, word: Some((word.clone(), value)), beside: g.beside.max(g.beside_paths), ..Default::default() };
         // Always publish the landing before its signal. Otherwise work() can pass it and sleep until an unrelated submission.
         if of_end {
             let mut end = lock(&self.end);
@@ -1636,7 +1667,7 @@ impl Lists for Submission {
                 (p.begun, p.since) = (true, Instant::now());
                 p.list.clone()
             };
-            let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            let open = Open::new(list, number);
             super::trail::begins(&open, compute);
             return Ok(open);
         }
@@ -1656,7 +1687,7 @@ impl Lists for Submission {
             pairs.push(pair);
             pairs.len() - 1
         };
-        let open = Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+        let open = Open::new(list, number);
         super::trail::begins(&open, compute);
         Ok(open)
     }

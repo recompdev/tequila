@@ -59,7 +59,9 @@ fn passes() -> Vec<(&'static str, &'static str, Groups)> {
     put("cells", &RAYS);
     put("cells", &[("cellsSettle", cells), ("tallyNone", Of([1; 3]))]);
     put("picture", &[("aim", Picture)]);
-    put("picture", &RAYS);
+    let mut picture_rays = RAYS;
+    picture_rays[1].0 = "shootPic";
+    put("picture", &picture_rays);
     put("picture", &[("settle", Picture), ("choose", Picture), ("look", Picture), ("mix", Picture), ("evenFind", Picture), ("even", Picture), ("skin", Picture)]);
     put("haze", &[("fog", Of([16, 9, 6]))]);
     all
@@ -97,7 +99,7 @@ fn sources(of: &str, to: &Path) -> PathBuf {
 
 /// (The options are those of `build_vipt.rs`.)
 fn compile(from: &Path, file: &Path, entry: &str, more: &[&str], level: usize, to: &Path) -> Vec<u8> {
-    let size: &[&str] = [&[][..], &["-DWIDE"], &["-DLARGE"]][level];
+    let size: &[&str] = [&[][..], &["-DWIDE"], &["-DLARGE"], &["-DUHD"]][level];
     let mut call = Command::new(dxc().expect("a compiler"));
     call.args(["-T", "cs_6_6", "-O3", "-Ges", "-HV", "2021", "-E", entry, "-I"]).arg(from).args(more).args(size).arg("-Fo").arg(to).arg(file);
     let said = call.output().unwrap();
@@ -110,6 +112,7 @@ fn programs(from: &Path, level: usize, to: &Path) -> HashMap<&'static str, Vec<u
     let mut names: Vec<_> = passes().iter().map(|p| p.1).collect();
     names.sort_unstable();
     names.dedup();
+    let specialized = std::fs::read_to_string(from.join("stages.hlsl")).unwrap().contains("#ifndef NO_CELL");
     let one = |name: &'static str| {
         let file = match name {
             "settings" | "ready" | "grid" => "trace.hlsl",
@@ -117,12 +120,15 @@ fn programs(from: &Path, level: usize, to: &Path) -> HashMap<&'static str, Vec<u
             _ => "stages.hlsl",
         };
         let more: &[&str] = match name {
+            "shoot" => &["-DSHOOT"],
+            "shootPic" if specialized => &["-DSHOOT", "-DNO_CELL", "-DONE_WALK"],
             "shade" => &["-DLIGHT_ONES"],
             "shadeHeavy" => &["-DHEAVY"],
             "goOn" => &["-DGOING"],
             _ => &[],
         };
-        (name, compile(from, &from.join(file), name, more, level, &to.join(format!("{name}.dxil"))))
+        let entry = if name == "shootPic" { "shoot" } else { name };
+        (name, compile(from, &from.join(file), entry, more, level, &to.join(format!("{name}.dxil"))))
     };
     std::thread::scope(|s| {
         let all: Vec<_> = names.iter().map(|&name| s.spawn(move || one(name))).collect();
@@ -399,10 +405,21 @@ static const uint P[23] = { PLACES };
     o.Store4(92, uint4(OFF_END, OFF_LAMP, OFF_SLOT, OFF_FINE));
 }
 bool marked(uint i, uint side) { return (a.Load(pathAt(i, side) + 12u) & 0xfc7f0000u) == peopleMark(a.Load(0) - (side ^ (a.Load(0) & 1u))); }
-void compare(uint at, bool after)
+void compare(uint at, bool after, bool shot = false)
 {
     if (at >= OFF_END) return;
     uint4 v = a.Load4(at), w = b.Load4(at);
+    // Misses have no barycentrics or instance. Compare the path words as
+    // usual, but ignore unused held bytes only for misses on the written side.
+    if (shot && at >= OFF_HELD && at < OFF_CACHE)
+    {
+        uint i = (at - OFF_HELD) / 8u, side = i / PIXELS;
+        if (side == (a.Load(0) & 1u))
+        {
+            if (!a.Load(pathAt(i % PIXELS, side))) v.xy = w.xy;
+            if (!a.Load(pathAt(i % PIXELS + 1u, side))) v.zw = w.zw;
+        }
+    }
     if (after && at >= OFF_RAYS + 64u && at < OFF_STUFF - 15u) return;
     if (after && at >= OFF_HELD && at < OFF_CACHE)
     {
@@ -416,6 +433,7 @@ void compare(uint at, bool after)
     o.InterlockedAdd(k * 4u, n);
     o.InterlockedMin(128u + k * 4u, at);
 }
+[RootSignature(RS)] [numthreads(64, 1, 1)] void differShot(uint3 g : SV_GroupID, uint l : SV_GroupIndex) { compare(((g.y * 32768u + g.x) * 64u + l) * 16u, false, true); }
 [RootSignature(RS)] [numthreads(64, 1, 1)] void differ(uint3 g : SV_GroupID, uint l : SV_GroupIndex) { compare(((g.y * 32768u + g.x) * 64u + l) * 16u, false); }
 [RootSignature(RS)] [numthreads(64, 1, 1)] void differAfter(uint3 g : SV_GroupID, uint l : SV_GroupIndex) { compare(((g.y * 32768u + g.x) * 64u + l) * 16u, true); }
 [RootSignature(RS)] [numthreads(8, 8, 1)] void rays(uint3 id : SV_DispatchThreadID)
@@ -437,7 +455,7 @@ struct Bench<'a> {
     signature: ID3D12RootSignature,
     heap: ID3D12DescriptorHeap,
     own_signature: ID3D12RootSignature,
-    own: [ID3D12PipelineState; 4],
+    own: [ID3D12PipelineState; 5],
     world: ID3D12Resource,
     /// The memory as it was before a pass, and as one version of it left it.
     before: ID3D12Resource,
@@ -538,7 +556,7 @@ fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8])
     unsafe { device.CreateComputePipelineState(&desc) }.expect("a pipeline")
 }
 
-fn bench<'a>(gpu: &'a Gpu, street: &[[V3; 2]], signed: [&[u8]; 2], helpers: &[Vec<u8>; 4], words: [u32; 16], groups: [u32; 2], length: u64) -> Bench<'a> {
+fn bench<'a>(gpu: &'a Gpu, street: &[[V3; 2]], signed: [&[u8]; 2], helpers: &[Vec<u8>; 5], words: [u32; 16], groups: [u32; 2], length: u64) -> Bench<'a> {
     let device = &gpu.device;
     let buffer = |bytes: u64| committed(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     let corners = triangles(street);
@@ -615,7 +633,7 @@ fn the_passes_leave_what_they_left_before() {
     let codes = [programs(&old, level, &folder.join("0")), programs(&new, level, &folder.join("1"))];
     std::fs::write(folder.join("helper.hlsl"), HELPER).unwrap();
     let places = format!("-DPLACES={}", PLACES.join(","));
-    let helpers = ["places", "differ", "rays", "differAfter"].map(|entry| compile(&new, &folder.join("helper.hlsl"), entry, &[&places], level, &folder.join(format!("{entry}.dxil"))));
+    let helpers = ["places", "differ", "rays", "differAfter", "differShot"].map(|entry| compile(&new, &folder.join("helper.hlsl"), entry, &[&places], level, &folder.join(format!("{entry}.dxil"))));
 
     let (street, lamps) = (boxes(), lamps());
     // (Without what is put right on top of them since: that is to change the light.)
@@ -695,7 +713,8 @@ fn the_passes_leave_what_they_left_before() {
                 run(0);
                 gpu.run(|l| bench.copy(l, &bench.left, &bench.world));
                 run(other);
-                let n = bench.helper(if many > 1 { 3 } else { 1 }, [32768, (bench.bytes / 1024 / 32768 + 1) as u32]);
+                let helper = if many > 1 { 3 } else if matches!(name, "shoot" | "shootPic") { 4 } else { 1 };
+                let n = bench.helper(helper, [32768, (bench.bytes / 1024 / 32768 + 1) as u32]);
                 let all = PLACES.iter().enumerate().filter(|(i, _)| n[*i] != 0).map(|(i, p)| format!("{p}+{:#x} {}", n[32 + i] - at[i], n[i]));
                 let rays = (name == "aim").then(|| bench.helper(2, bench.groups)[..3].to_vec());
                 (all.collect::<Vec<_>>().join(", "), rays, n[..PLACES.len()].iter().sum::<u32>())

@@ -380,7 +380,7 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
             if !joint {
                 clean = Some(dlss_inputs::clean(&gpu.device, &batch, [(&color, SIZE), (&vectors, SIZE)]));
             }
-            guides_in(&gpu.device, &batch, &found, SIZE, &beside, distance.clone(), joint.then_some((&vectors, &mut clean))).unwrap();
+            guides_in(&gpu.device, &batch, &found, SIZE, &beside, distance.clone(), joint.then_some((&vectors, &mut clean)), false).unwrap();
             let complaints = gpu.complaints();
             assert!(complaints.is_empty(), "raw={raw}, joint={joint}: {complaints:?}");
         };

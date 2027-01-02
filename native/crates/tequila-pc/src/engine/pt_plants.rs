@@ -48,6 +48,7 @@ struct PlantSettings {
 }
 
 impl PlantSettings {
+    #[cfg_attr(not(test), allow(dead_code))]
     const EVERY_PLANT_SWAYING: Self = Self {
         wind: 1,
         reach: PLANT_WIND_METRES,
@@ -75,11 +76,26 @@ impl PlantSettings {
     }
 }
 
+fn plant_wind_metres() -> f32 {
+    static REACH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("LARP_PT_PLANT_WIND_REACH")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (8.0..=128.0).contains(&v))
+            .unwrap_or(PLANT_WIND_METRES)
+    })
+}
+
 unsafe fn shape_plants(scene: usize, sun_needs_every_plant: bool) -> PlantSettings {
     // SAFETY: caller holds the live main scene before INSERT reads INSERTED_BVH_SETTINGS.
     unsafe {
         let plants = if sun_needs_every_plant {
-            PlantSettings::EVERY_PLANT_SWAYING
+            PlantSettings {
+                wind: 1,
+                reach: plant_wind_metres(),
+                cell: 0.0,
+            }
         } else {
             PlantSettings::of(scene + REQUESTED_BVH_SETTINGS)
         };

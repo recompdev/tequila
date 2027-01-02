@@ -371,6 +371,24 @@ void putGleam(uint3 id : SV_DispatchThreadID)
 #endif
 #endif
     float part = share(id.xy, full);
+#if defined(BLUR) || defined(GIVEN)
+    // CUT_BLUR / CUT_RAW. No vanilla color exists to blend with, even in the far fade.
+#ifdef BLUR
+    const uint resolveCut = 8u;
+#else
+    const uint resolveCut = 16u;
+#endif
+    [branch] if ((cut() & (2u | resolveCut)) == (2u | resolveCut))
+    {
+        if (any(id.xy >= full)) return;
+        float3 color = 0.0;
+        if (part > 0.0 && (world.Load(OFF_PATH + 392u) & 4u))
+            color = part * unpackHalf4(world.Load2(OFF_GLOW + (id.y * full.x + id.x) * 8u)).rgb;
+        if (packed) gleamPacked[id.xy] = asfloat(pack9e5(color)).xxxx;
+        else gleamFloat[id.xy] = float4(color, 0.0);
+        return;
+    }
+#endif
     if ((cut() & 2u) && bare(id.xy, full)) { if (packed) gleamPacked[id.xy] = asfloat(pack9e5(0.0)).xxxx; else gleamFloat[id.xy] = 0.0; }
     if (part <= 0.0) return;
     float3 was = packed ? unpack9e5(asuint(gleamPacked[id.xy].x)) : gleamFloat[id.xy].rgb;
@@ -441,11 +459,11 @@ void lampsKnown(uint3 id : SV_DispatchThreadID)
     float3 place = asfloat(first.xyz);
     if (all(place == 0.0) || !all(isfinite(place))) return;
     world.InterlockedAdd(OFF_PATH + 508u, 1u);
-    uint count = min(world.Load(76), 256u);
+    uint count = min(world.Load(76), MAX_LAMPS);
     float nearest = 3e38;
     // The two lists name the same lamp differently: its reach, cone and size tell.
     uint3 own = uint3(asuint(f16tof32(first.w & 65535u)), second.w, third.w);
-    uint mark = 0u, which = 255u, type = second.z >> 30;
+    uint mark = 0u, which = 0xffffu, type = second.z >> 30;
     bool beside = false;
     // Both lists are of this frame: the same lamp lies in the very same place.
     // (Four at a time: few threads run here, and each waited for the memory once for every lamp there is.)
@@ -479,7 +497,7 @@ void lampsKnown(uint3 id : SV_DispatchThreadID)
     if (mark == 0u || (mark & 1u)) return;
     uint slot;
     world.InterlockedAdd(OFF_PATH + 396u, 1u, slot);
-    if (slot >= 256u) return;
+    if (slot >= MAX_LAMPS) return;
     // Its place in the world, for the next frame's light to shine with it. The
     // title stops only once ours did: neither both nor none, or it flickers.
     // (The lowest bit: it throws no shadow in the title. Only this list says so.)
@@ -498,7 +516,7 @@ void lampsTaken(uint3 id : SV_DispatchThreadID)
     uint range = asuint(tiles[uint3(id.xy, 0u)].x);
     if (range == 0xffffffffu) return;
     uint last = min(range >> 16, 31u);
-    uint2 fit = world.Load2(fitAt(id.xy, world.Load(16)));
+    uint4 fit = world.Load4(fitAt(id.xy, world.Load(16)));
     [loop] for (uint k = range & 65535u; k <= last; k++)
     {
         if (k + 1u >= size.z) return;
@@ -510,7 +528,7 @@ void lampsTaken(uint3 id : SV_DispatchThreadID)
         if (any(fit != 0xffffffffu)) for (uint rest = taken; rest; rest &= rest - 1u)
         {
             uint bit = firstbitlow(rest), name = world.Load(OFF_NAME + (k * 32u + bit) * 4u);
-            [unroll] for (uint f = 0u; f < 8u; f++) if (name < 255u && ((fit[f >> 2] >> ((f & 3u) * 8u)) & 255u) == name) taken &= ~(1u << bit);
+            [unroll] for (uint f = 0u; f < 8u; f++) if (name < MAX_LAMPS && ((fit[f >> 1] >> ((f & 1u) * 16u)) & 0xffffu) == name) taken &= ~(1u << bit);
         }
         uint left = v & ~taken;
         if (left != v) tiles[at] = asfloat(left).xxxx;
@@ -524,27 +542,11 @@ void lampsTaken(uint3 id : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void lampsSame(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= min(world.Load(76), 256u)) return;
-    uint a = OFF_LAMP + id.x * LAMP_SIZE, v = world.Load(a + 76u), count = min(world.Load(OFF_PATH + 396u), 256u);
+    if (id.x >= min(world.Load(76), MAX_LAMPS)) return;
+    uint a = OFF_LAMP + id.x * LAMP_SIZE, v = world.Load(a + 76u);
     float3 p = asfloat(world.Load3(a)) + asfloat(world.Load3(80));
-    bool gone = false, same = false, plain = false;
-    // (Four at a time, as in "lampsKnown".)
-    [loop] for (uint k = 0; k < count && !same; k += 4u)
-    {
-        uint4 four[4];
-        uint i;
-        [unroll] for (i = 0u; i < 4u; i++) four[i] = world.Load4(OFF_GONE + (k + i) * 16u);
-        [unroll] for (i = 0u; i < 4u; i++)
-        {
-            uint4 g = four[i];
-            if (same || k + i >= count) continue;
-            float away = distance(asfloat(g.xyz), p);
-            same = (g.w & ~3u) == (v & ~3u) && away < SAME_LAMP;
-            if (same || (away < 0.1 && !gone)) plain = (g.w & 1u) != 0u;
-            gone = gone || same || away < 0.1;
-        }
-    }
-    world.Store(a + 76u, gone ? v & ~2u : v | 2u);
+    bool plain;
+    world.Store(a + 76u, lampHandoff(world, p, v, world.Load(OFF_PATH + 396u), plain));
     if (plain) world.Store(OFF_CLIP + id.x * 256u, world.Load(OFF_CLIP + id.x * 256u) | LAMP_PLAIN);
 }
 #endif
@@ -559,12 +561,20 @@ void noProbes(uint3 id : SV_DispatchThreadID)
 {
     uint2 count = cbTile_d[4].xy;
     if (all(id.xy == 0u)) { MARK(9u) }
-    if (any(id.xy >= count)) return;
+    if (count.x == 0u || count.y == 0u) return;
+    // The probe buffer holds count.x * count.y * layers (4x at 1920x1088 = 8160),
+    // not just count.x * count.y (2040). Clear every 12-byte probe record in bounds
+    // so 100% of vanilla screen probes exit immediately and OF_PROBES can be pruned.
+    uint totalBytes;
+    probes.GetDimensions(totalBytes);
 #ifdef NUMBERS
-    probes.Store((id.y * count.x + id.x) * 12u + startOf(11u) + 4u, 0xbf800000u);
+    uint shift = startOf(11u);
 #else
-    probes.Store((id.y * count.x + id.x) * 12u + ((ud[1].z >> 20) & 12u) + 4u, 0xbf800000u);
+    uint shift = (ud[1].z >> 20) & 12u;
 #endif
+    uint p = id.y * 512u + id.x;
+    uint at = p * 12u + shift + 4u;
+    if (at + 4u <= totalBytes) probes.Store(at, 0xbf800000u);
 }
 #endif
 
@@ -634,10 +644,14 @@ void farLamps(uint3 id : SV_DispatchThreadID)
         world.InterlockedCompareExchange(head, 0u, key, was);
         if (was != 0u && was != key) continue;
         uint2 past = world.Load2(head + 4u);
-        world.Store2(head + 4u, uint2(now, was == 0u ? 1u : min(past.y + 1u, 255u)));
+        uint seen = was == 0u ? 1u : min(past.y + 1u, 255u);
+        world.Store2(head + 4u, uint2(now, seen));
         world.Store4(head + 16u, uint4(asuint(place), what));
         uint body = OFF_FAR_BODY + slot * FAR_SIZE;
-        lampKeep(at, body, body + LAMP_SIZE, body + 128u, pos, rgb, r2, bounce, 255u, true);
+        uint w24 = lightWord(at + 24), type = w24 >> 30, beam = lightWord(at + 48) & 0xffffffu;
+        // Leave moving lights with the title until their cell is stable.
+        bool keep = seen < 4u || (beam != 0u && type == 3u) || (w24 & 0xC20000u);
+        lampKeep(at, body, body + LAMP_SIZE, body + 128u, pos, rgb, r2, bounce, 256u + slot, keep);
         return;
     }
 }

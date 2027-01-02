@@ -26,16 +26,16 @@ pub(super) const RAYS: u64 = 2;
 
 /// The bytes of all of it: `OFF_END` of `shared.hlsli`.
 pub(super) const fn size_for(pixels: u64) -> u64 {
-    const HEAD: u64 = 65536;
+    const HEAD: u64 = 98304;
     // The marks of tiles, clouds, the sky for mirrors, clips, the haze, the grid of lamps and the lamps taken over.
-    const SMALL: u64 = 4096 + 256 * 256 * 8 + 256 * 256 * 8 + 256 * 256 + (64 + 64 * 36 * 24 * 16) + (48 * 48 * 12 * 32 + 1088);
+    const SMALL: u64 = 8192 + 256 * 256 * 8 + 256 * 256 * 8 + 512 * 256 + (64 + 64 * 36 * 24 * 16) + (48 * 48 * 12 * 64 + 4160);
     let surfaces = pixels * 40 + pixels / 16 + SMALL + pixels * 56;
     let cache = 256 + CELLS * 56 + CELLS_LIT * 4;
     let rays = 64 + RAYS * pixels * 16 + pixels * 4;
     let hints = HINTS * (16 + 512 + 512 + 32 + 4 + 8);
     // What each small square of the picture remembers: its lamps, and the light that bounces on it; then the lamps, close together, and where water lies.
-    let known = 256 + pixels / 4 * 16 + 16384 * 16 + pixels / 4 * 3 + 49152 + 17664 + 133120 + pixels * 4;
-    let glass = 256 + pixels * 36 + pixels / 8 + 8192 + 4096;
+    let known = 256 + pixels / 4 * 16 + 16384 * 16 + pixels / 4 * 3 + 49152 + 35072 + 133120 + pixels * 4;
+    let glass = 256 + pixels * 36 + pixels / 4 + 16384 + 4096;
     let rises = 16 + pixels / 4 + 16384;
     let water = 256 + pixels * 16;
     // By how much the trees lean in the wind; the lamps far off.

@@ -221,7 +221,7 @@ mod tests {
         let clock = Clock::new(&gpu.device).and_then(|c| c.for_journal(&gpu.device, true, true)).expect("a clock");
         let mut marks = Vec::new();
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+            let mut open = Open::new(list.cast().unwrap(), 5);
             for (kind, fine) in [(100, 21), (100, 22), (200, 23), (100, 21)] {
                 clock.mark_fine(&mut open, kind, || format!("draws to {kind}"), fine, || format!("draws ps={fine} to {kind}"));
             }
@@ -250,7 +250,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), behind: 0, leads: None, traces: false, touch: None, holds: Vec::new() };
+                let mut open = Open::new(list.cast().unwrap(), number);
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

@@ -294,6 +294,13 @@ pub(super) fn clean(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32;
     sanitize(device, batch, of, fill)
 }
 
+/// Fused guides clean colour themselves. Keep motion in its usual cache slot and
+/// use the single-input shader with the motion flags, including for joint batches.
+pub(super) fn clean_vectors(device: &ID3D12Device, batch: &Batch, vectors: (&Arc<Tex>, [u32; 2])) -> Clean {
+    let (on, fill) = cleans();
+    if on { sanitize_in(device, batch, [None, Some(vectors)], fill, None) } else { [None, None] }
+}
+
 fn batch_inputs() -> bool {
     static BATCH: OnceLock<bool> = OnceLock::new();
     *BATCH.get_or_init(|| says("LARP_PC_DLSS_SANITIZE_BATCH"))
@@ -344,7 +351,7 @@ pub(super) fn guide_barriers(list: &ID3D12GraphicsCommandList7, guides: &[ID3D12
 /// uses the usual guide-only barriers, including on allocation or pipeline failure.
 pub(super) fn clean_for_guides(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], guides: &[ID3D12Resource; 5]) -> Clean {
     let (on, fill) = cleans();
-    if on { sanitize_in(device, batch, of, fill, Some(guides)) } else { [None, None] }
+    if on { sanitize_in(device, batch, of.map(Some), fill, Some(guides)) } else { [None, None] }
 }
 
 pub(super) fn joint_guides() -> bool {
@@ -357,22 +364,22 @@ fn clean_with(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: [(&A
 }
 
 fn sanitize(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool) -> [Option<ID3D12Resource>; 2] {
-    sanitize_in(device, batch, of, fill, None)
+    sanitize_in(device, batch, of.map(Some), fill, None)
 }
 
-fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]); 2], fill: bool, guides: Option<&[ID3D12Resource; 5]>) -> Clean {
+fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [Option<(&Arc<Tex>, [u32; 2])>; 2], fill: bool, guides: Option<&[ID3D12Resource; 5]>) -> Clean {
     let list = batch.list;
     ahead(device);
     let mut made = held(&MADE);
     let Some(made) = made.as_mut() else { return [None, None] };
     let copies = [0, 1].map(|i| {
-        let (tex, _) = of[i];
+        let (tex, _) = of[i]?;
         let format = of_numbers(tex.format)?;
         let size = [tex.title.width as u32, tex.title.height];
         Some((once("a clean copy", made.texture(device, i, (size, format)))?, format))
     });
     // The requested corners can differ even when the allocations match (output-resolution motion).
-    let areas = of.map(|(t, a)| [a[0].min(t.title.width as u32), a[1].min(t.title.height)]);
+    let areas = of.map(|input| input.map_or([0, 0], |(t, a)| [a[0].min(t.title.width as u32), a[1].min(t.title.height)]));
     let pair = match (&copies, &mut made.clean_pair) {
         ([Some(c), Some(v)], Some(pass)) if areas[0] == areas[1] && super::ab::ab_on!("LARP_DLSS_CLEAN_PAIR") => Some((pass, c, v)),
         _ => None,
@@ -392,14 +399,14 @@ fn sanitize_in(device: &ID3D12Device, batch: &Batch, of: [(&Arc<Tex>, [u32; 2]);
     }
     if let Some((pass, (color, cf), (vectors, vf))) = pair {
         let area = areas[0];
-        let reads = [Some((&of[0].0.resource, *cf)), Some((&of[1].0.resource, *vf))];
+        let reads = [of[0].map(|(t, _)| (&t.resource, *cf)), of[1].map(|(t, _)| (&t.resource, *vf))];
         pass.run_with(device, batch, &[area[0], area[1], flags], &reads, &[(color, *cf), (vectors, *vf)], &[], area.map(|s| s.div_ceil(8)));
     } else if let Some(pass) = &mut made.clean {
         for (i, copy) in copies.iter().enumerate() {
             let Some((copy, format)) = copy else { continue };
             let area = areas[i];
             let words = [area[0], area[1], if i == 0 { flags } else { 0 }];
-            pass.run_with(device, batch, &words, &[Some((&of[i].0.resource, *format))], &[(copy, *format)], &[], area.map(|s| s.div_ceil(8)));
+            pass.run_with(device, batch, &words, &[of[i].map(|(t, _)| (&t.resource, *format))], &[(copy, *format)], &[], area.map(|s| s.div_ceil(8)));
         }
     }
     if guides.is_none() {

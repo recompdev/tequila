@@ -47,7 +47,9 @@ pub(in crate::render) mod hash {
     pub const SUN_LAST: u64 = 0xf133_e35e_fed2_a48a;
     /// Those of its light probes, which nobody needs where every pixel has light of its own: they trace, shade, sort and keep what the rays find.
     /// ([`PROBE_TRACE`] is the first of them.)
-    #[cfg(test)]
+    // Only [1], [5], [8] have audited negative-depth exits before any UAV write.
+    // [0] selects samples and updates counters, [6] maintains tile moments.
+    // [2..=4] and [7] lack a verified side-effect contract in this pack.
     pub const OF_PROBES: [u64; 9] = [
         0x39f0_e9ae_b156_a61c,
         0xcb6a_dcc6_da26_13ff,
@@ -60,7 +62,6 @@ pub(in crate::render) mod hash {
         0x17e7_3620_4a05_a105,
     ];
     /// Traces what the picture mirrors, with rays of screen space and without.
-    #[cfg(test)]
     pub const MIRROR_TRACES: [u64; 2] = [0x7168_dd78_1ca7_efb9, 0xfd83_93c7_f4e0_e3da];
     /// What ends the engine's mirrors where Ray Reconstruction has them raw ([`rr::filters`](super::super::super::rr)): it keeps nothing of earlier
     /// frames then, so in place of [`PANES`], [`WATERS`] and [`GLEAM_FILTER`] there are its resolves of this frame's rays alone.

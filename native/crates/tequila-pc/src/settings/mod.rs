@@ -283,6 +283,24 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
                 Some(1.0)
             }
         },
+        // Legacy zero restores the stock budget. The menu uses zero internally for Auto.
+        Target::Ours(Ours::ViptBounces | Ours::ViptCells) => match word.as_str() {
+            "auto" => Some(0.0),
+            "0" | "stock" | "default" | "off" => Some(255.0),
+            n if of.target == Target::Ours(Ours::ViptCells) => {
+                n.strip_suffix('k').unwrap_or(n).parse::<u8>().ok().filter(|v| (8..=128).contains(v)).map(f64::from)
+            }
+            n => n.parse::<u8>().ok().filter(|v| (1..=8).contains(v)).map(f64::from),
+        },
+        Target::Ours(Ours::ViptHalfPaths) => match word.as_str() {
+            "auto" => Some(0.0),
+            "0" | "off" | "false" | "no" | "stock" => Some(1.0),
+            "1" | "on" | "true" | "yes" => Some(2.0),
+            _ => None,
+        },
+        Target::Ours(Ours::RtHighDetail) => engine::high_detail_radius(text).map(f64::from),
+        Target::Ours(Ours::ViptLocalShadowCap) => engine::csm_tuning::parse_local_cap(Some(text)).map(f64::from),
+        Target::Ours(Ours::ViptLocalShadows) if word == "stock" => Some(0.0),
         Target::Ours(Ours::PadFirstPerson) => tequila_input::pad_camera::Bind::parse(text).map(|bind| f64::from(bind.choice())),
         // larp-gpu's mip_bias::configured: the launcher can send offsets between menu steps.
         Target::MipBias => match word.as_str() {
@@ -868,6 +886,14 @@ fn tell_rain(of: Target, value: Option<f64>) {
 /// (What is only asked for, [`wanted`], needs no word: the threads' and the pictures' folder.)
 fn tell_ours(what: Ours, value: Option<f64>) {
     match what {
+        Ours::ViptVanillaSun => crate::render::vipt::ask_vanilla_sun(value != Some(0.0)),
+        Ours::ViptBounces => crate::render::vipt::ask_bounces(value.unwrap_or(0.0) as u8),
+        Ours::ViptHalfPaths => crate::render::vipt::ask_half_paths(value.unwrap_or(0.0) as u8),
+        Ours::ViptCells => crate::render::vipt::ask_cells(value.unwrap_or(0.0) as u8),
+        Ours::ViptFusedGuides => crate::render::vipt::ask_fused_guides(value != Some(0.0)),
+        Ours::RtHighDetail => engine::ask_high_detail(value.unwrap_or(24.0) as f32),
+        Ours::ViptLocalShadows => engine::csm_tuning::ask_vipt_local_shadows(value != Some(0.0)),
+        Ours::ViptLocalShadowCap => engine::csm_tuning::ask_vipt_local_shadow_cap(value.unwrap_or(10.0) as u8),
         Ours::PadFirstPerson => tequila_input::pad_camera::set_binding(value.unwrap_or(0.0) as u8),
         Ours::Adapter => crate::render::choose_card(value.map(|v| v as usize)),
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
@@ -1897,6 +1923,37 @@ mod tests {
         }
         for (key, invalid) in [("color_temperature", "-101%"), ("darkening_strength", "nan"), ("nr_passes", "0"), ("nr_color_tone", "120%")] {
             assert!(named(key, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn vipt_picture_settings_round_trip_and_accept_legacy_overrides() {
+        for (key, default) in [
+            ("vipt_vanilla_sun", "on"),
+            ("vipt_bounces", "auto"),
+            ("vipt_half_paths", "auto"),
+            ("vipt_cells", "auto"),
+            ("vipt_fused_guides", "on"),
+            ("rt_high_detail", "24m"),
+            ("vipt_local_shadows", "on"),
+            ("vipt_local_shadow_cap", "10"),
+        ] {
+            let def = setting(key);
+            assert_eq!(def.target.layer_default(), Some(default));
+            assert_eq!(when_of(def), When::Now);
+            for c in def.choices {
+                let mut all = opts(&format!("[picture]\n{key} = {}\n", c.text));
+                assert_eq!(opt(&mut all, key).value(), Some(c.value), "{key} = {}", c.text);
+                assert_eq!(meant(def, c.text), Some(c.value), "{key} = {}", c.text);
+            }
+        }
+        for (key, raw, expected) in [
+            ("vipt_bounces", "0", 255.0), ("vipt_cells", "0", 255.0), ("vipt_cells", "32", 32.0),
+            ("vipt_half_paths", "0", 1.0), ("vipt_half_paths", "1", 2.0),
+            ("rt_high_detail", "on", 24.0), ("rt_high_detail", "48", 48.0),
+            ("vipt_local_shadow_cap", "stock", 0.0), ("vipt_local_shadows", "false", 0.0),
+        ] {
+            assert_eq!(meant(setting(key), raw), Some(expected), "{key}={raw}");
         }
     }
 

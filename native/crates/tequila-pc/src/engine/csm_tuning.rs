@@ -1,6 +1,7 @@
 //! Sun (CSM) and nighttime local-light shadow tuning for the verified retail build.
 //!
-//! By default only one thing is changed: the title's switch to a sun shadow map of half the size (2048 -> 1024 at High), which it makes in some
+//! With full-screen VIPT, local shadows use lower tiers and a smaller bubble by default (LARP_VIPT_LOCAL_SHADOWS=0 opts out).
+//! The title's switch to a sun shadow map of half the size (2048 -> 1024 at High), which it makes in some
 //! scenes and just after the world is entered, is left out, for its shadows are visibly blocky. The map of the full size is there in any case.
 //! `LARP_CSM_NO_HALFRES=0` gives the title its switch back.
 //!
@@ -86,6 +87,17 @@ const LOCAL_BUBBLE_SPHERE_ENTRY: [u8; 10] = [
     0x48, 0x81, 0xEC, 0xE0, 0x00, 0x00, 0x00, // sub rsp, 0xE0
 ];
 const LOCAL_BUBBLE_RATIO_GLOBAL_RVA: usize = 0x0849_C024;
+// Retail CParaboloidShadow pick budget, in lamps (one byte).
+const LOCAL_SHADOW_ROOM_RVA: usize = 0x06AD_D8F4;
+const VIPT_LOCAL_SHADOW_CAP_DEFAULT: u8 = 10;
+const VIPT_LOCAL_BUBBLE_SCALE_DEFAULT: f32 = 0.65;
+static VIPT_LOCAL_SHADOW_CAP: AtomicU8 = AtomicU8::new(VIPT_LOCAL_SHADOW_CAP_DEFAULT);
+static VIPT_LOCAL_SHADOWS_SET: AtomicBool = AtomicBool::new(false);
+static VIPT_LOCAL_SHADOW_CAP_SET: AtomicBool = AtomicBool::new(false);
+static LOCAL_ROOM_STOCK: AtomicU8 = AtomicU8::new(0);
+static LOCAL_ROOM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LOCAL_ROOM_WRITABLE: AtomicU8 = AtomicU8::new(0); // unchecked, writable, rejected
+static LOCAL_ROOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Retail build local-shadow Tier 3 -> Tier 2 demotion (`cmovne ecx, edx` at +0x01519270).
 const LOCAL_NO_DEMOTE_RVA: usize = 0x0151_9270;
@@ -121,11 +133,13 @@ static CSM_LAST_C0_HALF_M: AtomicU32 = AtomicU32::new(u32::MAX);
 static CSM_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 static CSM_HALFRES_ORIG: AtomicUsize = AtomicUsize::new(0);
 static CSM_HALFRES_BLOCKED: AtomicU64 = AtomicU64::new(0);
+static VIPT_LOCAL_SHADOWS: AtomicBool = AtomicBool::new(true);
+static VIPT_LOCAL_BUBBLE_SCALE_BITS: AtomicU32 = AtomicU32::new(VIPT_LOCAL_BUBBLE_SCALE_DEFAULT.to_bits());
 static LOCAL_TIER_ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_TIER_BOOST_BITS: AtomicU32 = AtomicU32::new(0);
 static LOCAL_TIER_BOOSTED: AtomicU64 = AtomicU64::new(0);
 static LOCAL_BUBBLE_SPHERE_ORIG: AtomicUsize = AtomicUsize::new(0);
-static LOCAL_BUBBLE_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+static LOCAL_BUBBLE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static LOCAL_BUBBLE_LAST_SCALE_BITS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 thread_local! {
@@ -161,10 +175,28 @@ struct Plan {
     local_no_demote: bool,
     local_tier_boost: Option<f32>,
     local_bubble_scale: Option<f32>,
+    vipt_local_shadows: bool,
+    vipt_local_shadow_cap: u8,
+    vipt_local_bubble_scale: f32,
 }
 
 impl Plan {
-    fn from_env<F: Fn(&str) -> Option<String>>(get: F) -> Self {
+    #[cfg(test)]
+    fn from_env(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::with_settings(get, None, None)
+    }
+
+    fn with_settings(
+        get: impl Fn(&str) -> Option<String>,
+        saved_on: Option<bool>,
+        saved_cap: Option<u8>,
+    ) -> Self {
+        let vipt_local_shadows = parse_bool(get("LARP_VIPT_LOCAL_SHADOWS").as_deref())
+            .or(saved_on)
+            .unwrap_or(true);
+        let vipt_local_shadow_cap = parse_local_cap(get("LARP_VIPT_LOCAL_SHADOW_CAP").as_deref())
+            .or(saved_cap)
+            .unwrap_or(if vipt_local_shadows { VIPT_LOCAL_SHADOW_CAP_DEFAULT } else { 0 });
         let preset = parse_bool(get("LARP_SHADOW_FIX").as_deref()).unwrap_or(false);
         let keep_density = parse_bool(get("LARP_CSM_KEEP_DENSITY").as_deref()).unwrap_or(true);
         // (What the player names is taken as it is.)
@@ -185,10 +217,17 @@ impl Plan {
             local_res: resolve_opt(get("LARP_LOCAL_RES").as_deref(), parse_local_shadow_res, preset.then_some(1024)),
             local_no_demote: parse_bool(get("LARP_LOCAL_NO_DEMOTE").as_deref()).unwrap_or(preset),
             local_tier_boost: resolve_opt(get("LARP_LOCAL_TIER_BOOST").as_deref(), parse_local_tier_boost, preset.then_some(2.5)),
+            vipt_local_shadows,
+            vipt_local_shadow_cap,
+            vipt_local_bubble_scale: get("LARP_VIPT_LOCAL_BUBBLE_SCALE")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|scale| (0.15..=1.0).contains(scale))
+                .unwrap_or(VIPT_LOCAL_BUBBLE_SCALE_DEFAULT),
             local_bubble_scale: resolve_opt(get("LARP_LOCAL_BUBBLE_SCALE").as_deref(), parse_local_bubble_scale, preset.then_some(2.50)),
         }
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.csm_res.is_none()
             && self.csm_lambda.is_none()
@@ -198,6 +237,7 @@ impl Plan {
             && !self.local_no_demote
             && self.local_tier_boost.is_none()
             && self.local_bubble_scale.is_none()
+            && !self.vipt_local_shadows
     }
 }
 
@@ -211,6 +251,72 @@ fn resolve_opt<T, P: Fn(Option<&str>) -> Option<T>>(raw: Option<&str>, parse: P,
         Some(trimmed) if is_off_token(trimmed) => None,
         Some(trimmed) => parse(Some(trimmed)).or(default),
     }
+}
+
+// SAFETY: hold LOCAL_ROOM_LOCK and supply the stable retail ROOM byte.
+unsafe fn update_local_room(room: *mut u8, active: bool) {
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE,
+        VirtualQuery,
+    };
+
+    let cap = VIPT_LOCAL_SHADOW_CAP.load(Ordering::Relaxed);
+    let want_cap = active && cap > 0;
+    if !want_cap {
+        if LOCAL_ROOM_ACTIVE.swap(false, Ordering::AcqRel) {
+            let stock = LOCAL_ROOM_STOCK.swap(0, Ordering::Relaxed);
+            if stock != 0 {
+                // SAFETY: only a validated writable byte can have a saved value.
+                unsafe { room.write_volatile(stock) };
+            }
+        }
+        return;
+    }
+    if !LOCAL_ROOM_ACTIVE.swap(true, Ordering::AcqRel) {
+        if LOCAL_ROOM_WRITABLE.load(Ordering::Relaxed) == 0 {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            let size = size_of::<MEMORY_BASIC_INFORMATION>();
+            // SAFETY: VirtualQuery writes only to the supplied local structure.
+            let got = unsafe { VirtualQuery(Some(room.cast_const().cast()), &mut info, size) };
+            let writable = got == size
+                && info.State == MEM_COMMIT
+                && info.Protect.0 & PAGE_GUARD.0 == 0
+                && info.Protect.0 & (PAGE_READWRITE.0 | PAGE_EXECUTE_READWRITE.0) != 0;
+            LOCAL_ROOM_WRITABLE.store(if writable { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        if LOCAL_ROOM_WRITABLE.load(Ordering::Relaxed) == 1 {
+            // SAFETY: committed retail data, checked above.
+            let cur = unsafe { room.read_volatile() };
+            if (1..=20).contains(&cur) {
+                LOCAL_ROOM_STOCK.store(cur, Ordering::Relaxed);
+                unsafe { room.write_volatile(cur.min(cap)) };
+            }
+        }
+    } else {
+        let stock = LOCAL_ROOM_STOCK.load(Ordering::Relaxed);
+        // SAFETY: nonzero stock implies a validated capture on this activation.
+        if (1..=20).contains(&stock) && unsafe { room.read_volatile() } != stock.min(cap) {
+            unsafe { room.write_volatile(stock.min(cap)) };
+        }
+    }
+}
+
+pub(crate) fn parse_local_cap(value: Option<&str>) -> Option<u8> {
+    let raw = value?.trim();
+    if is_off_token(raw) {
+        return Some(0);
+    }
+    raw.parse::<u8>().ok().filter(|cap| (1..=17).contains(cap))
+}
+
+pub(crate) fn ask_vipt_local_shadow_cap(cap: u8) {
+    VIPT_LOCAL_SHADOW_CAP.store(cap.min(17), Ordering::Relaxed);
+    VIPT_LOCAL_SHADOW_CAP_SET.store(true, Ordering::Release);
+}
+
+pub(crate) fn ask_vipt_local_shadows(on: bool) {
+    VIPT_LOCAL_SHADOWS.store(on, Ordering::Relaxed);
+    VIPT_LOCAL_SHADOWS_SET.store(true, Ordering::Release);
 }
 
 fn parse_bool(value: Option<&str>) -> Option<bool> {
@@ -343,6 +449,18 @@ pub(crate) fn half_wanted() -> u64 {
 }
 
 extern "system" fn csm_no_halfres_detour(mgr: *const c_void) -> u8 {
+    static VIPT_CSM_HALFRES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static VIPT_HALF_LOGGED: AtomicBool = AtomicBool::new(false);
+    let vipt_half = *VIPT_CSM_HALFRES.get_or_init(|| {
+        std::env::var("LARP_VIPT_CSM_HALFRES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    });
+    if vipt_half && crate::render::vipt::runs() && !crate::render::vipt::split() {
+        if !VIPT_HALF_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!("csm_tuning: native PT active -> switching CSM to half-res (0x03282450 -> 1, LARP_VIPT_CSM_HALFRES=0 to disable)");
+        }
+        return 1;
+    }
     type Original = extern "system" fn(*const c_void) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx -> al`).
     let original: Original = unsafe { std::mem::transmute(CSM_HALFRES_ORIG.load(Ordering::Acquire)) };
@@ -359,6 +477,50 @@ extern "system" fn csm_no_halfres_detour(mgr: *const c_void) -> u8 {
     0
 }
 
+fn vipt_local_active() -> bool {
+    VIPT_LOCAL_SHADOWS.load(Ordering::Relaxed)
+        && crate::render::vipt::on()
+        && crate::render::vipt::runs()
+        && !crate::render::vipt::split()
+}
+
+fn bubble_scale(active: bool, vipt: f32, normal: f32) -> f32 {
+    if active { vipt } else { normal }
+}
+
+fn vipt_tier(tier: u8, force: u8) -> u8 {
+    // The retail atlas has no tier-0 maps.
+    if force != 0 { tier.min(2) } else { tier.min(1) }
+}
+
+/// Restore local shadows even when daylight skips the next lamp sphere.
+pub(crate) fn sync_vipt_state() {
+    sync_local_shadows();
+}
+
+fn sync_local_shadows() -> (f32, bool) {
+    let base = CSM_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return (1.0, false);
+    }
+    // Serialize the state snapshot and both writes with overlapping lamp views and toggles.
+    let _guard = LOCAL_ROOM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let active = vipt_local_active();
+    // SAFETY: only the guarded retail hook publishes this module base.
+    unsafe { update_local_room((base + LOCAL_SHADOW_ROOM_RVA) as *mut u8, active) };
+    let effective = bubble_scale(
+        active,
+        f32::from_bits(VIPT_LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed)),
+    );
+    let changed = LOCAL_BUBBLE_LAST_SCALE_BITS.swap(effective.to_bits(), Ordering::Relaxed) != effective.to_bits();
+    if changed {
+        // SAFETY: the verified title's writable keep-alive ratio.
+        unsafe { std::ptr::write_unaligned((base + LOCAL_BUBBLE_RATIO_GLOBAL_RVA) as *mut f32, 2.25 * effective) };
+    }
+    (effective, changed)
+}
+
 extern "system" fn local_bubble_sphere_detour(out_sphere: *mut [f32; 4], arg1: f32, arg2: f32) -> u8 {
     type Original = extern "system" fn(*mut [f32; 4], f32, f32) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx, xmm1, xmm2 -> al`).
@@ -368,28 +530,15 @@ extern "system" fn local_bubble_sphere_detour(out_sphere: *mut [f32; 4], arg1: f
         return if Frustum::full(CSM_FRUSTUM.load(Ordering::Relaxed), gain()) { 0 } else { original(out_sphere, arg1, arg2) };
     }
     let ok = original(out_sphere, arg1, arg2);
-    if LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed) == 0 {
-        return ok;
-    }
+    let (effective, changed) = sync_local_shadows();
     if ok != 0 && !out_sphere.is_null() {
-        let scale = f32::from_bits(LOCAL_BUBBLE_SCALE_BITS.load(Ordering::Relaxed));
-        let effective = if scale > 1.0 && scale.is_finite() { scale } else { 1.0 };
-        let prev_bits = LOCAL_BUBBLE_LAST_SCALE_BITS.swap(effective.to_bits(), Ordering::Relaxed);
-        let base = CSM_BASE.load(Ordering::Acquire);
-        if prev_bits != effective.to_bits() && base != 0 {
-            let ratio = 2.25f32 * effective;
-            // SAFETY: `0x0849C024` is the title's writable `.bss` keep-alive ratio float.
-            unsafe {
-                std::ptr::write_unaligned((base + LOCAL_BUBBLE_RATIO_GLOBAL_RVA) as *mut f32, ratio);
-            }
-        }
         // SAFETY: `out_sphere` is the title's live 16-byte aligned sphere `(x, y, z, radius)`.
         let sphere = unsafe { &mut *out_sphere };
         let stock_r = sphere[3];
-        if effective > 1.0 && stock_r > 0.0 && stock_r.is_finite() {
+        if effective > 0.0 && (effective - 1.0).abs() > 1e-4 && stock_r > 0.0 && stock_r.is_finite() {
             sphere[3] = stock_r * effective;
         }
-        if prev_bits != effective.to_bits() && stock_r > 0.0 && stock_r.is_finite() {
+        if changed && stock_r > 0.0 && stock_r.is_finite() {
             tracing::info!(
                 stock_radius = stock_r,
                 scaled_radius = sphere[3],
@@ -402,10 +551,13 @@ extern "system" fn local_bubble_sphere_detour(out_sphere: *mut [f32; 4], arg1: f
     ok
 }
 
-extern "system" fn local_tier_boost_detour(reserved: u32, score: f32, flags: u32, force: u8) -> u8 {
+extern "system" fn local_tier_detour(reserved: u32, score: f32, flags: u32, force: u8) -> u8 {
     type Original = extern "system" fn(u32, f32, u32, u8) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`ecx, xmm1, r8d, r9b -> al`).
     let original: Original = unsafe { std::mem::transmute(LOCAL_TIER_ORIG.load(Ordering::Acquire)) };
+    if vipt_local_active() {
+        return vipt_tier(original(reserved, score * 0.25, flags, force), force);
+    }
     let boost = f32::from_bits(LOCAL_TIER_BOOST_BITS.load(Ordering::Relaxed));
     let boosted = if score > 0.0 { score * boost } else { score };
     let tier = original(reserved, boosted, flags, force);
@@ -459,13 +611,23 @@ extern "system" fn csm_pssm_detour(stock_lambda: f32) {
 
 /// Applies sun (CSM) and nighttime local-light shadow tuning before the title starts.
 pub(super) fn install(blake3_hex: &str, base: usize) {
-    if blake3_hex != RETAIL_BUILD {
+    if blake3_hex != RETAIL_BUILD || base == 0 {
         return;
     }
-    let plan = Plan::from_env(|k| std::env::var(k).ok());
-    if plan.is_empty() {
-        return;
-    }
+    // Valid environment overrides take precedence over previously loaded F1 settings.
+    let saved_on = VIPT_LOCAL_SHADOWS_SET.load(Ordering::Acquire)
+        .then(|| VIPT_LOCAL_SHADOWS.load(Ordering::Relaxed));
+    let saved_cap = VIPT_LOCAL_SHADOW_CAP_SET.load(Ordering::Acquire)
+        .then(|| VIPT_LOCAL_SHADOW_CAP.load(Ordering::Relaxed));
+    let cap_env = std::env::var("LARP_VIPT_LOCAL_SHADOW_CAP").ok();
+    let plan = Plan::with_settings(
+        |key| match key {
+            "LARP_VIPT_LOCAL_SHADOW_CAP" => cap_env.clone(),
+            _ => std::env::var(key).ok(),
+        },
+        saved_on,
+        saved_cap,
+    );
     CSM_BASE.store(base, Ordering::Release);
 
     if let Some(res) = plan.csm_res {
@@ -532,7 +694,14 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
         }
     }
 
-    if let Some(boost) = plan.local_tier_boost {
+    VIPT_LOCAL_SHADOWS.store(plan.vipt_local_shadows, Ordering::Release);
+    // An implicit zero while disabled must not erase the default for a later F1 enable.
+    if plan.vipt_local_shadows || saved_cap.is_some() || parse_local_cap(cap_env.as_deref()).is_some() {
+        VIPT_LOCAL_SHADOW_CAP.store(plan.vipt_local_shadow_cap, Ordering::Release);
+    }
+    VIPT_LOCAL_BUBBLE_SCALE_BITS.store(plan.vipt_local_bubble_scale.to_bits(), Ordering::Release);
+    {
+        let boost = plan.local_tier_boost.unwrap_or(1.0);
         LOCAL_TIER_BOOST_BITS.store(boost.to_bits(), Ordering::Release);
         // SAFETY: verified 10-byte prologue at `+0x00117AB0` with no RIP-relative operands.
         match unsafe {
@@ -540,18 +709,16 @@ pub(super) fn install(blake3_hex: &str, base: usize) {
                 base + LOCAL_TIER_RVA,
                 &LOCAL_TIER_ENTRY,
                 &[],
-                local_tier_boost_detour as *const () as usize,
+                local_tier_detour as *const () as usize,
                 &LOCAL_TIER_ORIG,
             )
         } {
-            Ok(()) => tracing::info!(boost, "csm_tuning: local shadow tier boost installed (0x00117AB0)"),
+            Ok(()) => tracing::info!(boost, vipt = plan.vipt_local_shadows, "csm_tuning: local shadow tier detour installed (0x00117AB0)"),
             Err(error) => tracing::warn!(%error, "csm_tuning: could not install local shadow tier boost detour"),
         }
     }
 
-    if plan.full_frustum != Frustum::Stock || plan.local_bubble_scale.is_some() {
-        install_bubble(base, &plan);
-    }
+    install_bubble(base, &plan);
 
     if let Some(lres) = plan.local_res {
         let mut patched = LOCAL_RES_TABLE_STOCK;
@@ -579,7 +746,7 @@ fn install_bubble(base: usize, plan: &Plan) {
     }
     CSM_FRUSTUM.store(plan.full_frustum as u8, Ordering::Release);
     let scale = plan.local_bubble_scale;
-    LOCAL_BUBBLE_SCALE_BITS.store(scale.map_or(0, f32::to_bits), Ordering::Release);
+    LOCAL_BUBBLE_SCALE_BITS.store(scale.unwrap_or(1.0).to_bits(), Ordering::Release);
     // SAFETY: verified 10-byte prologue at `+0x002EE0F0` with no RIP-relative operands.
     match unsafe {
         larp_loader::detour(
@@ -598,6 +765,74 @@ fn install_bubble(base: usize, plan: &Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_shadow_cap_env() {
+        for (raw, expected) in [
+            ("", 10), ("  ", 10), ("0", 0), ("Off", 0), ("false", 0), ("no", 0),
+            (" stock ", 0), ("1", 1), (" 17 ", 17), ("18", 10), ("-1", 10), ("256", 10),
+        ] {
+            let plan = Plan::from_env(|k| (k == "LARP_VIPT_LOCAL_SHADOW_CAP").then(|| raw.into()));
+            assert_eq!(plan.vipt_local_shadow_cap, expected, "{raw:?}");
+        }
+        let off = Plan::from_env(|k| (k == "LARP_VIPT_LOCAL_SHADOWS").then(|| "off".into()));
+        assert_eq!(off.vipt_local_shadow_cap, 0);
+        let saved = Plan::with_settings(|_| None, Some(false), Some(6));
+        assert_eq!((saved.vipt_local_shadows, saved.vipt_local_shadow_cap), (false, 6));
+        let forced = Plan::with_settings(
+            |k| match k {
+                "LARP_VIPT_LOCAL_SHADOWS" => Some("on".into()),
+                "LARP_VIPT_LOCAL_SHADOW_CAP" => Some("stock".into()),
+                _ => None,
+            },
+            Some(false),
+            Some(6),
+        );
+        assert_eq!((forced.vipt_local_shadows, forced.vipt_local_shadow_cap), (true, 0));
+    }
+
+    #[test]
+    fn local_shadow_requests_and_room_edges() {
+        let on = VIPT_LOCAL_SHADOWS.load(Ordering::Relaxed);
+        let cap = VIPT_LOCAL_SHADOW_CAP.load(Ordering::Relaxed);
+        let on_set = VIPT_LOCAL_SHADOWS_SET.load(Ordering::Relaxed);
+        let cap_set = VIPT_LOCAL_SHADOW_CAP_SET.load(Ordering::Relaxed);
+        let writable = LOCAL_ROOM_WRITABLE.swap(0, Ordering::Relaxed);
+        ask_vipt_local_shadows(false);
+        assert!(VIPT_LOCAL_SHADOWS_SET.load(Ordering::Acquire));
+        assert!(!VIPT_LOCAL_SHADOWS.load(Ordering::Relaxed));
+        ask_vipt_local_shadows(true);
+        assert!(VIPT_LOCAL_SHADOWS.load(Ordering::Relaxed));
+        ask_vipt_local_shadow_cap(8);
+        assert!(VIPT_LOCAL_SHADOW_CAP_SET.load(Ordering::Acquire));
+        let _guard = LOCAL_ROOM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut room = 14u8;
+        // SAFETY: stand-in writable byte lives through every activation and restore.
+        unsafe {
+            update_local_room(&mut room, true);
+            assert_eq!(room, 8);
+            ask_vipt_local_shadow_cap(255);
+            assert_eq!(VIPT_LOCAL_SHADOW_CAP.load(Ordering::Relaxed), 17);
+            update_local_room(&mut room, true);
+            assert_eq!(room, 14);
+            ask_vipt_local_shadow_cap(4);
+            update_local_room(&mut room, true);
+            assert_eq!(room, 4);
+            ask_vipt_local_shadow_cap(0);
+            update_local_room(&mut room, true);
+            assert_eq!(room, 14);
+            room = 21;
+            ask_vipt_local_shadow_cap(8);
+            update_local_room(&mut room, true);
+            update_local_room(&mut room, false);
+            assert_eq!(room, 21);
+        }
+        LOCAL_ROOM_WRITABLE.store(writable, Ordering::Relaxed);
+        VIPT_LOCAL_SHADOWS.store(on, Ordering::Relaxed);
+        VIPT_LOCAL_SHADOW_CAP.store(cap, Ordering::Relaxed);
+        VIPT_LOCAL_SHADOWS_SET.store(on_set, Ordering::Release);
+        VIPT_LOCAL_SHADOW_CAP_SET.store(cap_set, Ordering::Release);
+    }
 
     #[test]
     fn env_parsers_validate_bounds() {
@@ -630,10 +865,24 @@ mod tests {
     }
 
     #[test]
-    fn by_itself_only_the_half_size_map_is_left_out() {
-        assert_eq!(Plan::from_env(|_| None), Plan { no_halfres: true, ..Plan::default() });
+    fn default_hooks_and_vipt_local_overrides() {
+        assert_eq!(Plan::from_env(|_| None), Plan { no_halfres: true, vipt_local_shadows: true, vipt_local_shadow_cap: 10, vipt_local_bubble_scale: 0.65, ..Plan::default() });
         for off in ["0", "off"] {
-            assert!(Plan::from_env(|k| (k == "LARP_CSM_NO_HALFRES").then(|| off.to_owned())).is_empty());
+            assert!(Plan::from_env(|k| matches!(k, "LARP_CSM_NO_HALFRES" | "LARP_VIPT_LOCAL_SHADOWS").then(|| off.to_owned())).is_empty());
+        }
+    }
+
+    #[test]
+    fn vipt_bubble_and_tiers_follow_the_active_renderer() {
+        for (raw, expected) in [("0.15", 0.15), ("1", 1.0), ("0.6", 0.6), ("0.14", 0.65), ("1.1", 0.65), ("NaN", 0.65)] {
+            let plan = Plan::from_env(|k| (k == "LARP_VIPT_LOCAL_BUBBLE_SCALE").then(|| raw.to_owned()));
+            assert_eq!(plan.vipt_local_bubble_scale, expected);
+            assert_eq!(bubble_scale(true, plan.vipt_local_bubble_scale, 2.5), expected);
+            assert_eq!(bubble_scale(false, plan.vipt_local_bubble_scale, 2.5), 2.5);
+        }
+        assert_eq!(bubble_scale(false, 0.4, 1.0), 1.0);
+        for force in [0, 1, 255] {
+            assert_eq!([1, 2, 3].map(|tier| vipt_tier(tier, force)), if force == 0 { [1, 1, 1] } else { [1, 2, 2] });
         }
     }
 
@@ -693,6 +942,9 @@ mod tests {
                 local_no_demote: true,
                 local_tier_boost: Some(2.5),
                 local_bubble_scale: Some(2.50),
+                vipt_local_shadows: true,
+                vipt_local_shadow_cap: 10,
+                vipt_local_bubble_scale: 0.65,
             }
         );
 

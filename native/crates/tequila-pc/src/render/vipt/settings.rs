@@ -1,7 +1,7 @@
 //! What the player chooses, and what the programs are told of it. The numbers are VIPT 0.4.2's: its four profiles, and for all else the values it
 //! begins with.
 use std::sync::{LazyLock, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::{Acquire, Relaxed, Release}};
 
 /// How much a profile spends.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,6 +48,9 @@ pub(crate) fn ask(on: bool) {
         tracing::info!("VIPT: {}", if on { "asked for" } else { "off" });
     }
     SEEN.fetch_or(on, Relaxed);
+    if !on {
+        crate::engine::csm_tuning::sync_vipt_state();
+    }
 }
 
 /// Before [`ask`]: its key turns it off. Whoever compares wants it back at once, so what it holds stays a while.
@@ -113,15 +116,282 @@ pub(in crate::render) fn fast_barriers() -> bool {
     *FAST
 }
 
+// Low bits of root word 7, independent of the quality mask at bit 8.
+// Also applies tailored runtime sunReach cap and native half-rate water tracing
+// without changing the vanilla unit-test contracts of words/pane_words/sun_words.
+pub(in crate::render) fn runtime_words(mut words: [u32; 16], active_rr: bool) -> [u32; 16] {
+    static FLAGS: LazyLock<u32> = LazyLock::new(|| {
+        let on = |key| u32::from(fast_wanted(std::env::var(key).ok().as_deref()));
+        let opt_in = |key| u32::from(opted_in(key));
+        let foliage = on("LARP_VIPT_FOLIAGE");
+        let sun_half = opt_in("LARP_VIPT_SUN_HALF");
+        (foliage << 1) | (on("LARP_VIPT_SER") << 2) | (opt_in("LARP_VIPT_RR_BYPASS") << 3) | (sun_half << 5)
+    });
+    words[7] |= *FLAGS & if active_rr { 0x2e } else { 0x06 };
+    words
+}
+
+/// Tailored `sunReach` (word 13) cap by profile: keeps full reflection/sky `reach`
+/// (word 12) untouched while avoiding wasted 1.2–2.0 km BVH traversal on shadow rays.
+pub(in crate::render) fn runtime_sun_reach(mut words: [u32; 16], p: &Profile) -> [u32; 16] {
+    static OVERRIDE: LazyLock<Option<f32>> = LazyLock::new(|| {
+        std::env::var("LARP_VIPT_SUN_REACH").ok().and_then(|s| s.trim().parse::<f32>().ok()).filter(|&v| v.is_finite() && v >= 50.0)
+    });
+    let cap = match *OVERRIDE {
+        Some(v) => v,
+        None => match p.name {
+            "Light" => 400.0,
+            "Normal" => 600.0,
+            "High" => 900.0,
+            _ => p.reach,
+        },
+    };
+    let cur = f32::from_bits(words[13]);
+    if cur > cap {
+        words[13] = cap.to_bits();
+    }
+    words
+}
+
+/// Native VIPT half-rate water tracing (`samples & 3 == 2`, `LARP_VIPT_HALF_WATER=0` disables):
+/// cuts water ray count by 50% using VIPT's built-in 3x3 spatial + motion-reprojected temporal `glassMix`.
+pub(in crate::render) fn runtime_water_words(mut words: [u32; 16], water: bool) -> [u32; 16] {
+    static HALF_WATER: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_HALF_WATER").ok().as_deref()));
+    if water && *HALF_WATER {
+        words[1] = (words[1] & !3u32) | 2u32;
+    }
+    words
+}
+
+// Before settings load, preserve the standalone renderer's environment defaults.
+static VANILLA_SUN: AtomicBool = AtomicBool::new(true);
+static VANILLA_SUN_SET: AtomicBool = AtomicBool::new(false);
+static BOUNCES: AtomicU8 = AtomicU8::new(0);
+static BOUNCES_SET: AtomicBool = AtomicBool::new(false);
+static HALF_PATHS: AtomicU8 = AtomicU8::new(0);
+static HALF_PATHS_SET: AtomicBool = AtomicBool::new(false);
+static CELLS: AtomicU8 = AtomicU8::new(0);
+static CELLS_SET: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ask_vanilla_sun(on: bool) {
+    VANILLA_SUN.store(on, Relaxed);
+    VANILLA_SUN_SET.store(true, Release);
+}
+
+pub(crate) fn ask_bounces(val: u8) {
+    BOUNCES.store(val, Relaxed);
+    BOUNCES_SET.store(true, Release);
+}
+
+pub(crate) fn ask_half_paths(mode: u8) {
+    HALF_PATHS.store(mode, Relaxed);
+    HALF_PATHS_SET.store(true, Release);
+}
+
+pub(crate) fn ask_cells(val: u8) {
+    CELLS.store(val, Relaxed);
+    CELLS_SET.store(true, Release);
+}
+
+/// None follows tuning, Some(None) restores the profile's original budget.
+fn budget(value: u8) -> Option<Option<u32>> {
+    match value {
+        0 => None,
+        255 => Some(None),
+        n => Some(Some(u32::from(n))),
+    }
+}
+
+/// Runtime path-tracing tuning for `Steps::paths` (preserving `PROFILES` / `words()` unit-test contracts).
+/// On `Normal`, defaults to 4 bounces (`LARP_VIPT_BOUNCES`), checkerboard temporal reservoir reuse
+/// (`HALF = 0x1000`, `LARP_VIPT_HALF_PATHS=0` disables), and 32k Light Cache cells/frame (`LARP_VIPT_CELLS`).
+/// `High` / `Max` keep stock values unless explicitly overridden.
+pub(in crate::render) fn paths_tuning(p: &Profile) -> (u32, bool, u32) {
+    static BOUNCES_ENV: LazyLock<Option<Option<u32>>> = LazyLock::new(|| {
+        let raw = std::env::var("LARP_VIPT_BOUNCES").ok()?;
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        if matches!(t.as_str(), "0" | "stock" | "default" | "off") {
+            return Some(None);
+        }
+        t.parse::<u32>().ok().filter(|&v| (1..=8).contains(&v)).map(Some)
+    });
+    static HALF_ENV: LazyLock<Option<bool>> = LazyLock::new(|| {
+        let raw = std::env::var("LARP_VIPT_HALF_PATHS").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" | "stock" => Some(false),
+            _ => None,
+        }
+    });
+    static CELLS_ENV: LazyLock<Option<Option<u32>>> = LazyLock::new(|| {
+        let raw = std::env::var("LARP_VIPT_CELLS").ok()?;
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        if matches!(t.as_str(), "0" | "stock" | "default" | "off") {
+            return Some(None);
+        }
+        t.parse::<u32>().ok().filter(|&v| (8..=128).contains(&v)).map(Some)
+    });
+    let is_normal = p.name == "Normal";
+    let bounces = if BOUNCES_SET.load(Acquire) { budget(BOUNCES.load(Relaxed)) } else { *BOUNCES_ENV };
+    let bounces = match bounces {
+        Some(Some(v)) => v,
+        Some(None) => p.bounces,
+        None => if is_normal { 4 } else { p.bounces },
+    };
+    let half = if HALF_PATHS_SET.load(Acquire) {
+        match HALF_PATHS.load(Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    } else {
+        *HALF_ENV
+    };
+    let half = match half {
+        Some(v) => v,
+        None => if is_normal { true } else { p.half },
+    };
+    let cells = if CELLS_SET.load(Acquire) { budget(CELLS.load(Relaxed)) } else { *CELLS_ENV };
+    let cells = match cells {
+        Some(Some(v)) => v,
+        Some(None) => p.cells,
+        None => if is_normal { 32 } else { p.cells },
+    };
+    (bounces, half, cells)
+}
+
+pub(in crate::render) fn runtime_paths_words(mut words: [u32; 16], p: &Profile) -> [u32; 16] {
+    let (bounces, half, cells) = paths_tuning(p);
+    words[0] = bounces;
+    if half {
+        words[14] |= HALF;
+    } else {
+        words[14] &= !HALF;
+    }
+    words[15] = (words[15] & !0x000f_ff00) | (((cells * 16) & 4095) << 8);
+    words
+}
+
+/// Tell full-screen light and reflection replacements which vanilla targets have no valid input.
+pub(in crate::render) fn runtime_cut_words(mut words: [u32; 16], split: bool) -> [u32; 16] {
+    if !split && prune() {
+        if prune_gather() {
+            words[6] |= CUT_LIGHT << 16;
+        }
+        if prune_gleam() {
+            words[6] |= CUT_BLUR << 16;
+            if prune_raw_gleam() {
+                words[6] |= CUT_RAW << 16;
+            }
+        }
+    }
+    words
+}
+
+pub(in crate::render) fn overlap() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_ASYNC").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_probes() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_PROBES").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_gather() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_GATHER").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_water() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_WATER").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_glass() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_GLASS").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_gleam() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_GLEAM").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_motion() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_VIPT_PRUNE_MOTION").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+pub(in crate::render) fn prune_raw_gleam() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_RAW_GLEAM").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_sun_distant() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE_SUN_DISTANT").ok().as_deref()));
+    *ON && !vanilla_sun()
+}
+
+/// Keep the title's native PCSS/CSM/contact sun shadows (`LARP_VIPT_VANILLA_SUN=0` re-enables VIPT PT sun shadows):
+/// uses VIPT's built-in `strength = 0.0` fast path in `sunTrace` (zero rays, populates `OFF_SUN` from vanilla
+/// for GI bounces & RR relief guides) and skips `sunCompose`, eliminating TLAS proxy-foliage blobs/noise and
+/// saving ~1.8 ms GPU + dynamic wind-plant BLAS overhead while keeping full PTGI, local-lamp PTDI, and PTRR.
+pub(in crate::render) fn vanilla_sun() -> bool {
+    if VANILLA_SUN_SET.load(Acquire) {
+        return VANILLA_SUN.load(Relaxed);
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_VANILLA_SUN").ok().as_deref()));
+    *ON
+}
+
+pub(in crate::render) fn prune_lamps() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("LARP_VIPT_PRUNE_LAMPS").is_ok_and(|s| s.trim() == "1"));
+    *ON
+}
+
+/// Optionally skip VIPT's 8x8-tile temporal irradiance `even` blur with RR bypass
+/// (keeps `evenFind` running so `freshWays` disocclusion ray boosting remains intact).
+pub(in crate::render) fn skip_even() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| opted_in("LARP_VIPT_SKIP_EVEN"));
+    *ON
+}
+
+/// Replace `SYNC_ALL / ACCESS_COMMON` barriers around compute-only VIPT hooks with compute-scoped barriers.
+pub(in crate::render) fn scoped_barriers() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_SCOPED_BARRIERS").ok().as_deref()));
+    *ON
+}
+
+/// Offload `Steps::paths` onto Tequila's dedicated `BESIDE` hardware `COMPUTE` queue when recorded on graphics.
+pub(in crate::render) fn async_queue() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_ASYNC_QUEUE").ok().as_deref()));
+    *ON
+}
+
+fn opted_in(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn fast_wanted(said: Option<&str>) -> bool {
     !said.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// What of the frame's light is ours: paths on every pixel, the lamps, what mirrors, what glows. (They count on each other: all or nothing.)
 const WHOLE: u32 = 1 | 2 | 4 | 8;
-/// What of the engine's own light is left out for it: 1 its probes, 2 its rays for mirrors.
+/// What of the engine's own light is left out for it: 1 its probes, 2 its rays for mirrors, 4 its GI gather.
 const CUT_PROBES: u32 = 1;
 const CUT_MIRRORS: u32 = 2;
+const CUT_LIGHT: u32 = 4;
+// instead.hlsl must fade against black when the corresponding resolve was skipped.
+const CUT_BLUR: u32 = 8;
+const CUT_RAW: u32 = 16;
 const CUT: u32 = CUT_PROBES | CUT_MIRRORS;
 /// Where ours begins when both are shown, as a share of the picture's width.
 const HALF_WAY: f32 = 0.5;
@@ -226,18 +496,18 @@ pub(in crate::render) fn pane_words(p: &Profile, near: bool, split: bool, water:
     words
 }
 
-/// Keep one phase per 8x8 group in both sun passes. A zero mask restores the original 64-pixel repetition.
-fn sun_tile_mask(setting: Option<&str>) -> u32 {
-    if setting.is_some_and(|s| s.trim() == "0" || s.trim().eq_ignore_ascii_case("off")) { 0 } else { !7 }
+pub(in crate::render) fn prune() -> bool {
+    static PRUNE: LazyLock<bool> = LazyLock::new(|| fast_wanted(std::env::var("LARP_VIPT_PRUNE").ok().as_deref()));
+    *PRUNE
 }
 
 /// And for the sun's shade. `seconds`: the wind in the leaves goes by the clock, not by the frames.
 pub(in crate::render) fn sun_words(p: &Profile, near: bool, split: bool, seconds: f32, [x, y]: [u32; 2], fixes: u32) -> [u32; 16] {
-    static MASK: OnceLock<u32> = OnceLock::new();
+    static SCRAMBLE: OnceLock<u32> = OnceLock::new();
     let mut words = [0; 16];
     // (The engine's shade of trees that are solid lumps in the scene of the rays; its own shade of the sun does not count beside that.)
     words[1] = 1;
-    words[3] = *MASK.get_or_init(|| sun_tile_mask(std::env::var("LARP_VIPT_SUN_SCRAMBLE").ok().as_deref()));
+    words[3] = *SCRAMBLE.get_or_init(|| u32::from(fast_wanted(std::env::var("LARP_VIPT_SUN_SCRAMBLE").ok().as_deref())));
     words[4] = 1f32.to_bits();
     words[5] = if split { HALF_WAY } else { 0.0 }.to_bits();
     words[7] = second(near, fixes);
@@ -260,17 +530,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sun_tiles_keep_local_samples_together_without_repeating_every_64_pixels() {
-        // Input to the shader's hash32, a permutation of u32.
-        let tile = |x: u32, y: u32, mask: u32| (x & mask) | ((y & mask) << 16);
-        let mask = sun_tile_mask(None);
-        for (x, y) in [(0, 0), (128, 64), (1640, 888)] {
-            let key = tile(x, y, mask);
-            assert_eq!(key, tile(x + 7, y + 7, mask));
-            assert_ne!(key, tile(x + 8, y, mask));
-            assert_ne!(key, tile(x + 64, y, mask));
-            assert_ne!(key, tile(x, y + 64, mask));
-            assert_eq!(tile(x, y, sun_tile_mask(Some("0"))), 0);
+    fn runtime_switches_preserve_scene_and_quality_bits() {
+        for near in [false, true] {
+            let base = words(&PROFILES[1], near, false, FIXES);
+            let plain = runtime_words(base, false);
+            let rr = runtime_words(base, true);
+            assert_eq!(plain[7] & !0x06, base[7]);
+            assert_eq!(rr[7] & !0x28, plain[7]);
+            let bypass = std::env::var("LARP_VIPT_RR_BYPASS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+            assert_eq!(rr[7] & 8 != 0, bypass);
+        }
+    }
+
+    #[test]
+    fn runtime_paths_tuning_preserves_other_word_bits() {
+        for p in &PROFILES {
+            let base = words(p, true, false, FIXES);
+            let tuned = runtime_paths_words(base, p);
+            let (bounces, half, cells) = paths_tuning(p);
+            assert_eq!(tuned[0], bounces);
+            assert_eq!(tuned[14] & !HALF, base[14] & !HALF);
+            assert_eq!((tuned[14] & HALF) != 0, half);
+            assert_eq!(tuned[15] & !0x000f_ff00, base[15] & !0x000f_ff00);
+            assert_eq!((tuned[15] >> 8) & 4095, cells * 16);
+        }
+    }
+
+    #[test]
+    fn resolve_cuts_preserve_split_and_other_mode_bits() {
+        for split in [false, true] {
+            let base = words(&PROFILES[1], false, split, FIXES);
+            let mode = runtime_cut_words(base, split)[6];
+            let blur = !split && prune() && prune_gleam();
+            assert_eq!(mode & (CUT_BLUR << 16) != 0, blur);
+            assert_eq!(mode & (CUT_RAW << 16) != 0, blur && prune_raw_gleam());
+            assert_eq!(mode & !((CUT_LIGHT | CUT_BLUR | CUT_RAW) << 16), base[6]);
         }
     }
 
@@ -278,6 +572,12 @@ mod tests {
     fn side_by_side_unless_told_not_to() {
         assert!(fast_wanted(None) && fast_wanted(Some("1")) && fast_wanted(Some("")));
         assert!(!["0", " off ", "FALSE", "no"].into_iter().any(|v| fast_wanted(Some(v))));
+    }
+
+    #[test]
+    fn sun_scramble_word_is_a_switch() {
+        let enabled = fast_wanted(std::env::var("LARP_VIPT_SUN_SCRAMBLE").ok().as_deref());
+        assert_eq!(sun_words(&PROFILES[1], true, false, 1.0, [320, 180], 0)[3], u32::from(enabled));
     }
 
     /// The words VIPT 0.4.2 itself makes of its settings (`words` in its `full_pt.rs`), written down from there.

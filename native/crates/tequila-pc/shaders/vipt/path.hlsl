@@ -509,7 +509,10 @@ bool onward(Hit h, uint b, float spread, inout float3 through, inout float3 ligh
         if (n_ > 0.0) { light += through * INV_PI * all_ / n_; return false; }
     }
     // Dark surfaces send little on: fewer paths go on from them, each for more.
-    float keep = REFERENCE ? 1.0 : clamp(max(through.x, max(through.y, through.z)) * (b == 0u ? 2.5 : 1.5), 0.05, 1.0);
+    // Slightly tighter unbiased Russian Roulette on tail bounces (b >= 1) trims
+    // low-contribution secondary rays while preserving full energy via through /= keep.
+    float peak = max(through.x, max(through.y, through.z));
+    float keep = REFERENCE ? 1.0 : clamp(peak * (b == 0u ? 2.0 : 1.15), 0.05, b == 0u ? 0.95 : 0.85);
     if (rnd() >= keep) return false;
     through /= keep;
     d = cosineSample(h.normal, rnd2());
@@ -692,7 +695,7 @@ float3 inside(uint i, Pixel s, float3 r, float3 l, out float3 soft)
     if (all(isfinite(u))) soft = lerp(1.0, max(u, 0.0), float(w.y & 255u) / 255.0);
     return all(isfinite(t)) ? clamp(t, 0.0, 100.0) : 1.0;
 }
-groupshared uint gsList[256], gsListed, gsZlo, gsZhi;
+groupshared uint gsList[MAX_LAMPS], gsListed, gsZlo, gsZhi;
 // How much a lamp counts at a place, unseen what stands between: the lamps are
 // chosen by it.
 float weigh(uint i, Pixel s, float3 r, bool two, Pixel c, float3 rc)
@@ -715,11 +718,12 @@ float weigh(uint i, Pixel s, float3 r, bool two, Pixel c, float3 rc)
 // go where it is not known. Whatever is known, right or wrong, only changes how
 // much noise is left: each ray corrects what was taken for granted.
 #define SEEN_LEAST 0.12
-#define NO_LAMP 255u
+#define NO_LAMP 1023u
 groupshared uint2 gsRec[SEEN_N];
 groupshared uint gsRecAt[SEEN_N]; // which of our lamps
-float seenMean(uint2 e) { return float((e.x >> 8) & 4095u) / 4095.0; }
-float seenSure(uint2 e) { return smoothstep(0.85, 0.97, float(e.x >> 20) / 4095.0) * saturate((float(e.y & 255u) - 12.0) / 24.0); }
+float seenMean(uint2 e) { return float((e.x >> 10) & 2047u) / 2047.0; }
+float seenLow(uint2 e) { return float(e.x >> 21) / 2047.0; }
+float seenSure(uint2 e) { return smoothstep(0.85, 0.97, seenLow(e)) * saturate((float(e.y & 255u) - 12.0) / 24.0); }
 // How often a ray has to ask for it.
 float seenNeed(uint2 e)
 {
@@ -752,7 +756,7 @@ bool recallPath(Pixel s, out float3 way, out float far, out float3 face, out flo
 {
     way = s.n; face = -s.n; far = 0.0; came = 0.0; stands = 0.0; age = 0.0;
     uint side = (gTick & 1u) ^ 1u;
-    if (world.Load(OFF_SLOT + 1032u + 4u * side) + 1u != gTick) return false;
+    if (world.Load(OFF_SLOT + 4104u + 4u * side) + 1u != gTick) return false;
     Camera old = camera(side);
     float3 moved = old.position - gCam.position, p = s.p - moved;
     axes(old);
@@ -986,14 +990,14 @@ void paths(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex, uint3 grou
     loadLamps();
     if (lane < 4u) gsSum[lane] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    if (all(group.xy == 0u) && lane == 0u) { MARK(3u) world.Store(OFF_PATH + 400u, gTick); if (KEEP_PATHS) world.Store(OFF_SLOT + 1032u + 4u * (gTick & 1u), gTick); }
+    if (all(group.xy == 0u) && lane == 0u) { MARK(3u) world.Store(OFF_PATH + 400u, gTick); if (KEEP_PATHS) world.Store(OFF_SLOT + 4104u + 4u * (gTick & 1u), gTick); }
     uint index = id.y * gFull.x + id.x;
     uint4 g = all(id.xy < gFull) ? world.Load4(OFF_FG + index * 16u) : 0u;
     float z = asfloat(g.x);
     if (z > 0.0 && z < farFade)
     {
         // The sun's pass came before the frame was counted.
-        bool asked = world.Load(OFF_SLOT + 1040u) + 1u == gTick && world.Load(896) == 1u && all(world.Load2(900) == gFull);
+        bool asked = world.Load(OFF_SLOT + 4112u) + 1u == gTick && world.Load(896) == 1u && all(world.Load2(900) == gFull);
         Place o = place(id.xy, index, g, z, asked);
         Pixel s = o.s, c = o.c;
         float start = s.person ? 0.03 : 0.0, top = clampMax * gLevel / max(gCam.exposure, 1e-20);
@@ -1303,19 +1307,19 @@ void skin(uint3 id : SV_DispatchThreadID)
 // What light there is in the air before the camera, but for what comes there
 // straight from the sun, the sky and the lamps, which the title has: what
 // walls, streets and signs send into it. "fogLight" shows it.
+groupshared uint gsFogTrace;
 [RootSignature(RS)]
 [numthreads(4, 4, 4)]
 void fog(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     header();
-    loadLamps();
-    if (any(id >= uint3(FOG_X, FOG_Y, FOG_Z)) || gFull.x * gFull.y > PIXELS) return;
+    bool valid = all(id < uint3(FOG_X, FOG_Y, FOG_Z)) && gFull.x * gFull.y <= PIXELS;
     uint side = gTick & 1u;
     // What this place had in the last frame.
     float4 past = 0.0;
     Camera old = camera(side ^ 1u);
     float2 grid = float2(FOG_X, FOG_Y);
-    if (world.Load(OFF_FOG + 4u * (side ^ 1u)) + 1u == gTick && old.exposure > 0.0)
+    if (valid && world.Load(OFF_FOG + 4u * (side ^ 1u)) + 1u == gTick && old.exposure > 0.0)
     {
         float2 middle = (float2(id.xy) + 0.5) / grid;
         float3 p = (gCam.x * (middle.x * 2.0 - 1.0) + gCam.y * (1.0 - 2.0 * middle.y) + gCam.z) * fogDepth(float(id.z) + 0.5) + gCam.position - old.position;
@@ -1345,7 +1349,8 @@ void fog(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     gDimension = 0u;
     float2 u = rnd2(), way = rnd2();
     uint2 pixel = min(uint2((float2(id.xy) + u) / grid * float2(gFull)), gFull - 1u);
-    float near = fogDepth(float(id.z)), z = fogDepth(float(id.z) + rnd()), ground = depthAt(int2(pixel));
+    float near = fogDepth(float(id.z)), z = fogDepth(float(id.z) + rnd()), ground = 0.0;
+    if (valid) ground = depthAt(int2(pixel));
     float4 now = past;
     // Well behind what is seen no light is asked for. But "fogLight" reads a cell half a cell beyond its sides too:
     // where the roof of a house hides it here and the sky is open next to that, it is asked from there. (Other points
@@ -1358,11 +1363,18 @@ void fog(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         float there = depthAt(int2(q));
         if (there <= 0.0 || near < 1.25 * there) { seen = true; pixel = q; ground = there; }
     }
+    bool doTrace = valid && seen && (past.w < 2.0 || ((id.x ^ id.y ^ id.z ^ gTick) & 1u));
+    if (lane == 0u) gsFogTrace = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveAnyTrue(doTrace) && WaveIsFirstLane()) InterlockedOr(gsFogTrace, 1u);
+    GroupMemoryBarrierWithGroupSync();
+    if (gsFogTrace != 0u) loadLamps();
+    if (!valid) return;
     // What nobody sees is forgotten within some 50 frames, slower than what is seen now and then learns. It kept the
     // light it had for good: that of the day, or of a flash, came back at night as a bright rim of haze around whatever hid it.
     if (!seen) now = past.w > 0.25 ? float4(past.rgb, past.w - 0.25) : 0.0;
     // Each cell has its turn every other frame, unless it is new.
-    else if (past.w < 2.0 || ((id.x ^ id.y ^ id.z ^ gTick) & 1u))
+    else if (doTrace)
     {
         if (ground > 0.0) z = min(z, 0.97 * ground);
         float up = 1.0 - 2.0 * way.x, r = sqrt(max(1.0 - up * up, 0.0)), phi = 6.28318530718 * way.y, first;
@@ -1458,13 +1470,6 @@ void farKeep(uint3 id : SV_DispatchThreadID)
 void farAge(uint e : SV_DispatchThreadID)
 {
     if (e >= FAR_N) return;
-    // And room for the lamps the title draws from now on, once each tick.
-    uint now = world.Load(0);
-    if (world.Load(OFF_LOT) != now)
-    {
-        if (e == 0u) world.Store(OFF_LOT + 4u + (now & 1u) * 4u, 0u);
-        [loop] for (uint c = e; c < PENS; c += FAR_N) world.Store2(penAt(now & 1u, c), 0u);
-    }
     uint at = OFF_FAR_HEAD + e * 32u;
     uint4 a = world.Load4(at), b = world.Load4(at + 16u);
     if (a.x == 0u) return;
@@ -1488,7 +1493,7 @@ void farAge(uint e : SV_DispatchThreadID)
     }
     if (gone) { world.Store(at, 0u); return; }
     // The title's rays know it now: it is there already.
-    uint body = OFF_FAR_BODY + e * FAR_SIZE, ours = min(world.Load(OFF_FAR + 4u), 256u);
+    uint body = OFF_FAR_BODY + e * FAR_SIZE, ours = min(world.Load(OFF_FAR + 4u), MAX_LAMPS);
     uint3 own = uint3(world.Load(body + 12u), world.Load(body + 28u), world.Load(body + 56u));
     float3 there = asfloat(b.xyz) - asfloat(world.Load3(80));
     bool known = false;
@@ -1505,22 +1510,40 @@ void farAge(uint e : SV_DispatchThreadID)
 void farAdd(uint e : SV_DispatchThreadID)
 {
     if (e >= FAR_N) return;
-    if (e == 0u) world.Store(OFF_LOT, world.Load(0));
+    // farKeep reads these pens concurrently with farAge. ready publishes the tick.
+    // And room for the lamps the title draws from now on, once each tick.
+    uint now = world.Load(0);
+    if (world.Load(OFF_LOT) != now)
+    {
+        if (e == 0u) world.Store(OFF_LOT + 4u + (now & 1u) * 4u, 0u);
+        [loop] for (uint c = e; c < PENS; c += FAR_N) world.Store2(penAt(now & 1u, c), 0u);
+    }
     uint at = OFF_FAR_HEAD + e * 32u;
     float counts = world.Load(at) ? asfloat(world.Load(at + 12u)) : 0.0;
     if (!(counts > 0.0)) return;
-    uint slot = min(world.Load(OFF_FAR + 4u), 256u);
+    uint slot = min(world.Load(OFF_FAR + 4u), MAX_LAMPS);
     [loop] for (uint j = 0; j < FAR_N; j++)
     {
         uint4 a = world.Load4(OFF_FAR_HEAD + j * 32u);
         float other = a.x ? asfloat(a.w) : 0.0;
         if (other > counts || (other == counts && j < e)) slot++;
     }
-    if (slot >= 255u) return;
+    if (slot >= MAX_LAMPS) return;
     uint body = OFF_FAR_BODY + e * FAR_SIZE, to = OFF_LAMP + slot * LAMP_SIZE, k;
     world.InterlockedMax(76, slot + 1u);
     [unroll] for (k = 0u; k < 6u; k++) world.Store4(to + k * 16u, world.Load4(body + k * 16u));
-    world.Store3(to, asuint(asfloat(world.Load3(at + 16u)) - asfloat(world.Load3(80))));
+    float3 place = asfloat(world.Load3(at + 16u));
+    world.Store3(to, asuint(place - asfloat(world.Load3(80))));
+    // settings precedes promotion. Publish the stable far number here too.
+    if (!EARLY) world.Store(OFF_SLOT + (world.Load(body + 72u) & 1023u) * 4u, slot);
+    bool plain;
+    // gather.begin snapshots the count at 388 and clears 396 after lampsSame.
+    uint prev396 = world.Load(OFF_PATH + 396u);
+    uint previous = EARLY ? (prev396 != 0u ? prev396 : world.Load(OFF_PATH + 388u)) : world.Load(OFF_PATH + 388u);
+    world.Store(to + 76u, lampHandoff(world, place, world.Load(body + 76u), previous, plain));
     [unroll] for (k = 0u; k < 2u; k++) world.Store4(OFF_BEAM + slot * 32u + k * 16u, world.Load4(body + LAMP_SIZE + k * 16u));
-    [loop] for (k = 0u; k < 16u; k++) world.Store4(OFF_CLIP + slot * 256u + k * 16u, world.Load4(body + 128u + k * 16u));
+    uint4 clip = world.Load4(body + 128u);
+    clip.x = plain ? clip.x | LAMP_PLAIN : clip.x & ~LAMP_PLAIN;
+    world.Store4(OFF_CLIP + slot * 256u, clip);
+    [loop] for (k = 1u; k < 16u; k++) world.Store4(OFF_CLIP + slot * 256u + k * 16u, world.Load4(body + 128u + k * 16u));
 }

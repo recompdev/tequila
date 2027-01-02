@@ -414,6 +414,44 @@ fn a_missing_tail_needs_a_wait_before_an_independent_list() {
     b.quiet();
 }
 
+#[test]
+fn paths_wait_at_readers_on_each_queue_and_at_retirement() {
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0, 9, 0]);
+    let Order::Run(mut paths) = b.copy(true, 0, 1) else { unreachable!() };
+    paths.vipt_paths = true;
+    let Order::Run(mut trace) = b.copy(false, 4, 5) else { unreachable!() };
+    trace.traces = true;
+    let word = AtomicU64::new(0);
+    let graphics = Arc::<Word>::default();
+    let compute = Arc::<Word>::default();
+    // SAFETY: the fence, word and buffers live through completion on all queues.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { b.s.cards[BESIDE].queue.Wait(&gate, 1) }.unwrap();
+    b.s.go(0, vec![
+        Order::Beside(paths),
+        Order::Run(trace),
+        Order::Write { address: word.as_ptr() as u64, value: 5 },
+    ]);
+    b.s.signal(0, &graphics, 1);
+    let completed = |q: usize| unsafe { b.s.cards[q].done.GetCompletedValue() };
+    b.until("unrelated trace and engine signal", || completed(0) == 1 && word.load(Acquire) == 5);
+    for (q, done, n) in [(0, &graphics, 2), (1, &compute, 1)] {
+        let Order::Run(mut reader) = b.copy(q != 0, 1, 2 + q as u64) else { unreachable!() };
+        reader.reads_vipt_paths = true;
+        b.s.go(q, vec![Order::Run(reader)]);
+        b.s.signal(q, done, n);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    b.s.land();
+    let pending = (completed(0), completed(1), graphics.now(), compute.now());
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("both consumers", || graphics.now() == 2 && compute.now() == 1);
+    assert_eq!(pending, (1, 0, 0, 0));
+    assert_eq!(b.has(6), [7, 7, 7, 7, 9, 9]);
+    b.quiet();
+}
+
 /// Builds beside the graphics queue: they run behind what was sent before them, lists that do not trace go on meanwhile, the first that does waits,
 /// and so does what the engine is told of the batch whose memory they read.
 #[test]

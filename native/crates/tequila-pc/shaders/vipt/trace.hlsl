@@ -10,7 +10,7 @@ cbuffer Settings : register(b0)
 {
     uint bounces, samples;
     float plantsReach; // how far a pixel looks for plants in the picture
-    uint shades;       // the title's own shade: 10 bits each of 1/100; tile mask in the sun passes
+    uint shades;       // the title's own shade: 10 bits each of 1/100; per-pixel scramble in the sun passes
     float strength, split;
     uint mode, second; // 8 bits of what is ours, 8 of the merge, 5 of what is cut
     float farFade, clampMax;
@@ -19,6 +19,12 @@ cbuffer Settings : register(b0)
     uint tune, picks;
 };
 // "second": whether there is a second scene (bit 0), and from bit 8 on what is put right here (FIX_ROUND and on).
+// Runtime switches in the unused low byte of root word 7 (record.rs).
+#define CRISP_CARDS ((second & 2u) != 0u)
+#define SORT_WAYS ((second & 4u) != 0u)
+#define RR_SUN ((second & 8u) != 0u)
+#define SUN_HALF ((second & 32u) != 0u)
+#define SUN_SKIPPED 0x10000u
 #define SECOND ((second & 1u) != 0u)
 #define FIX(bit) (((second >> 8) & (bit)) != 0u)
 // "tune": for how many frames a way and a lamp are kept (2 to this, 0 none),
@@ -131,9 +137,9 @@ uint hilbert(uint2 p)
     }
     return i;
 }
-float2 evenly(uint2 p, uint t, uint2 shift = 0u, uint phase = 0u)
+float2 evenly(uint2 p, uint t, uint2 shift = 0u)
 {
-    uint i = phase + hilbert(p) + 288u * (t & 1023u);
+    uint i = hilbert(p) + 288u * (t & 1023u);
     return float2(i * 3242174889u + shift.x, i * 2447445414u + shift.y) * (1.0 / 4294967296.0);
 }
 float3 cosineSample(float3 n, float2 u)
@@ -192,6 +198,27 @@ uint3 corners(uint handle, uint prim)
     }
     return v;
 }
+// Full TLAS index-buffer decoder matching pt_scene.hlsli::PtReadCorners:
+// supports packed 53-bit cluster IBs (dw6 bit 31 set), typed Buffer<uint> IBs
+// (used by dynamic/wind-deformed foliage meshes), unindexed sequential meshes,
+// and flipped triangle winding (dw1 bit 6).
+uint3 recordCorners(uint record, uint handle, uint dw1, uint prim)
+{
+    uint dw6 = recordWord(record, 24);
+    bool swap_ = (dw1 & 64u) != 0u;
+    if ((dw6 & 0x80000000u) != 0u)
+    {
+        uint3 v = corners(handle, prim);
+        return swap_ ? v.zyx : v;
+    }
+    uint firstIdx = dw6 & 0x7fffffffu;
+    uint3 at = firstIdx + 3u * prim + (swap_ ? uint3(2u, 1u, 0u) : uint3(0u, 1u, 2u));
+    uint slot = viewOf(handle);
+    if (slot == 0u) return at;
+    if (NO_VIEW(slot)) return 0u;
+    Buffer<uint> typed = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    return uint3(typed.Load(at.x), typed.Load(at.y), typed.Load(at.z));
+}
 void texcoords(uint slot, uint3 v, out float2 a, out float2 b, out float2 c, uint which = 12u)
 {
     if (NO_VIEW(slot)) { a = 0.0; b = 0.0; c = 0.0; return; }
@@ -237,14 +264,35 @@ bool cutOut(uint head, uint record) { return (head & 256u) && ((head & 7u) == 0u
 #define OF_WATER 512u
 bool isWater(uint head) { return (head & SEE_THROUGH) == OF_WATER; }
 static bool gSea = false;
+// A mirror shows other things than those the light bounces off: the title asks for 0xD5 there
+// (0x05 in the place of 0x0A). Hair is only for mirrors: with the probes' things all were bald.
+static bool gMirror = false;
+// Type 3 always carries a leaf atlas. Other cutouts can have a zeroed
+// transform. Reject degenerate scales and non-finite coordinates.
+float2 cardUV(float2 uv, uint record)
+{
+    float4 xform = asfloat(recordWord4(record, 68));
+    float2 at = uv * xform.xy + xform.zw;
+    return all(isfinite(xform)) && all(abs(xform.xy) >= 1e-5) && all(isfinite(at)) ? at : uv;
+}
+bool cardAlpha(uint slot, float2 uv, uint record, bool leaf)
+{
+    if (!all(isfinite(uv))) return !leaf;
+    Texture2D<float4> card = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    if (!leaf) return card.SampleLevel(wrapLinear, uv, 0.0).w >= max(asfloat(recordWord(record, 84)), 0.1);
+    float cutoff = max(asfloat(recordWord(record, 84)), 0.35);
+    return card.SampleLevel(wrapLinear, cardUV(uv, record), 0.0).w >= cutoff;
+}
 bool holeless(uint indices, uint record, uint prim, float2 bary)
 {
     uint slot = viewOf(recordWord(record, 52));
     if (slot == 0u || NO_VIEW(slot)) return true;
+    uint3 v = recordCorners(record, indices, recordWord(record, 4), prim);
     float2 a, b, c;
-    texcoords(viewOf(recordWord(record, 16)), corners(indices, prim), a, b, c);
+    texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    if (CRISP_CARDS) return cardAlpha(slot, uv, record, false);
     return !all(isfinite(uv)) || t.SampleLevel(wrapLinear, uv, 1.0).w >= max(asfloat(recordWord(record, 84)), 0.1);
 }
 // The cut-out test of the title's own resolve: type 3, alpha at least 0.1.
@@ -264,10 +312,12 @@ bool solid(uint record, uint prim, float2 bary)
     // One look for both, leaves and what has holes ("holeless").
     uint view = viewOf(recordWord(record, 52));
     // Trees far off, without a texture of their own: about half of them holes.
-    if (view == 0u) return !leaf || (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
+    if (view == 0u || NO_VIEW(view)) return !leaf || (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
+    uint3 v = recordCorners(record, head.w, head.y, prim);
     float2 a, b, c;
-    texcoords(viewOf(recordWord(record, 16)), corners(head.w, prim), a, b, c);
+    texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
+    if (CRISP_CARDS && gMirror) return cardAlpha(view, uv, record, leaf);
     float least = 0.1;
     if (leaf)
     {
@@ -296,12 +346,13 @@ bool solid(uint record, uint prim, float2 bary)
     // Trees far off, without a texture of their own: about half of them holes.
     uint leaf_ = viewOf(recordWord(record, 52));
     if (leaf_ == 0u || NO_VIEW(leaf_)) return (hash32(prim * 0x9e3779b1u ^ uint(bary.x * 48.0) * 0x85ebca77u ^ uint(bary.y * 48.0) * 0xc2b2ae3du) & 255u) < 140u;
-    uint3 v = corners(head.w, prim);
+    uint3 v = recordCorners(record, head.w, head.y, prim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
-    float4 xform = asfloat(recordWord4(record, 68));
-    uv = uv * xform.xy + xform.zw;
+    if (CRISP_CARDS && gMirror) return cardAlpha(leaf_, uv, record, true);
+    float4 atlas = asfloat(recordWord4(record, 68));
+    uv = uv * atlas.xy + atlas.zw;
     Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(recordWord(record, 52)))];
     return t.SampleLevel(wrapLinear, uv, 1.0).w >= 0.1;
 }
@@ -332,9 +383,6 @@ static float3x3 gTurned; // how the thing hit last stands in the world
 #define FOR_LIGHT 0x9Au
 #define SHAPES 0x40u
 #define SHAPES_FROM 60.0
-// A mirror shows other things than those the light bounces off: the title asks for 0xD5 there
-// (0x05 in the place of 0x0A). Hair is only for mirrors: with the probes' things all were bald.
-static bool gMirror = false;
 // Keep the triangle reference with the hit across the two queries. Only
 // the winner needs vertices, a world-space normal and an area.
 struct HitMesh { uint sceneIndex, geometry, instanceIndex; float3x3 transform; };
@@ -517,7 +565,13 @@ Hit beyond(float3 o, float3 d, float tmin, float tmax)
     }
     // The alpha test only used the record, primitive and barycentrics.
     h = withGeometry(h, mesh, o, d);
+    // Only primary picture mirrors can see rooms in shoot. Secondary varnish
+    // rays can inherit gRooms even with gMirror off, so keep their orientation.
+#ifdef SHOOT
+    if (h.kind && gMirror) h.mirrored = backwards(h);
+#else
     if (h.kind) h.mirrored = backwards(h);
+#endif
     return h;
 }
 // How near a lamp things are its own housing, and how near a pixel its own
@@ -694,11 +748,12 @@ float3 albedo(Hit h, float footprint, out uint what)
         return 0.32;
     }
     uint slot = viewOf(recordWord(h.record, 16));
-    uint3 v = corners(head.w, h.prim);
+    uint3 v = recordCorners(h.record, head.w, head.y, h.prim);
     float2 a, b, c;
     texcoords(slot, v, a, b, c);
     float2 uv = a + (b - a) * h.bary.x + (c - a) * h.bary.y;
-    if ((head.x & 7u) == 3u)
+    if (CRISP_CARDS && ((head.x & 7u) == 3u || cutOut(head.x, h.record))) uv = cardUV(uv, h.record);
+    else if ((head.x & 7u) == 3u)
     {
         float4 xform = asfloat(recordWord4(h.record, 68));
         uv = uv * xform.xy + xform.zw;
@@ -790,10 +845,10 @@ float lampGap1(float span, float own) { return FIX(FIX_NEAR) ? max(span - own, 0
 // lighting has nothing left of it there ("light_mask" of tiled_lighting.hlsli).
 static bool gIndoor = false;
 bool lampBarred(uint i) { return gIndoor && (lampClip(i) & LAMP_OUTDOORS) != 0u; }
-uint lampFar(uint j) { return world.Load(OFF_READY + 16400u + j * 4u); }
+uint lampFar(uint j) { return world.Load(OFF_READY + 32784u + j * 4u); }
 void loadLamps()
 {
-    uint4 v = world.Load4(OFF_READY + 16384u);
+    uint4 v = world.Load4(OFF_READY + 32768u);
     gCount = v.x; gFarN = v.y; gKept = v.z; gFigures = v.w;
     gLampMove = asfloat(world.Load3(80)) - gCam.position;
 }
@@ -860,7 +915,7 @@ bool onFigure(float3 lamp, float3 way, float far)
 }
 bool inFigure(uint i) { return world.Load(readyAt(i) + 56u) != 0u; }
 #define FIGURES 32u
-uint figureAt(uint k) { return OFF_READY + 17424u + k * 4u; }
+uint figureAt(uint k) { return OFF_READY + 34832u + k * 4u; }
 bool besideFigure(float3 p)
 {
     [loop] for (uint k = 0; k < gFigures; k++)
@@ -877,10 +932,12 @@ void ready(uint lane : SV_GroupIndex)
 {
     header();
     float3 moved = asfloat(world.Load3(80)) - gCam.position; // (over glass the lamps are still the last frame's)
+    // Publish only after farAdd finished resetting the previous pens.
+    if (lane == 0u) world.Store(OFF_LOT, gTick);
     if (lane == 0u) { gsFarSoFar = 0u; gsKeeps = 0u; gsFigures = 0u; }
     GroupMemoryBarrierWithGroupSync();
-    uint known = min(world.Load(76), 256u);
-    [loop] for (uint k = 0; k < 4; k++)
+    uint known = min(world.Load(76), MAX_LAMPS);
+    [loop] for (uint k = 0; k < 8u; k++)
     {
         uint i = lane + 64u * k, a = OFF_LAMP + i * LAMP_SIZE, to = readyAt(i);
         if (i >= known) break;
@@ -911,10 +968,10 @@ void ready(uint lane : SV_GroupIndex)
         if (gleam < 0.0 && (own.x >> 16)) gsKeeps = 1u;
         uint at;
         InterlockedAdd(gsFarSoFar, 1u, at);
-        world.Store(OFF_READY + 16400u + at * 4u, i);
+        world.Store(OFF_READY + 32784u + at * 4u, i);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0u) world.Store4(OFF_READY + 16384u, uint4(known, gsFarSoFar, gsKeeps, min(gsFigures, FIGURES)));
+    if (lane == 0u) world.Store4(OFF_READY + 32768u, uint4(known, gsFarSoFar, gsKeeps, min(gsFigures, FIGURES)));
 }
 static float gNear = 0.0;     // how near a lamp counts as not nearer (squared)
 // And at least so near: 10 cm, for paths that may end anywhere. What the eye
@@ -1147,10 +1204,10 @@ float promise(uint i, float3 c)
     float d = max(length(v) - 0.8661 * GRID_M, 0.0);
     return lampB(i).w * max(share(lampClip(i)), 0.25) * window(d * d, lampA(i).w) / (d * d + 0.25);
 }
-void hold(inout uint held[8], uint at, uint i)
+void hold(inout uint held[16], uint at, uint i)
 {
-    uint k = at + 1u, bit = (k & 3u) * 8u;
-    held[k >> 2] = (held[k >> 2] & ~(255u << bit)) | (i << bit);
+    uint k = at + 1u, bit = (k & 1u) * 16u;
+    held[k >> 1] = (held[k >> 1] & ~(0xffffu << bit)) | (i << bit);
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
@@ -1162,7 +1219,7 @@ void grid(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     uint3 c = uint3(id.x, id.y % uint(GRID_N.y), id.y / uint(GRID_N.y));
     float3 middle = (float3(int3(c) - GRID_N / 2) + 0.5) * GRID_M;
     uint index = id.y * uint(GRID_N.x) + id.x, seed = hash32(index ^ hash32(gTick)), n = 0u;
-    uint held[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint held[16] = (uint[16])0;
     [loop] for (uint i = 0; i < gCount; i++)
     {
         if ((!(lampClip(i) >> 16) && (lampClip(i) & 1024u)) || !reaches(i, middle)) continue;
@@ -1197,9 +1254,9 @@ void grid(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
         }
         [loop] for (j = 0u; j < GRID_SURE; j++) hold(held, j, who[j]);
     }
-    held[0] |= min(n, 255u);
-    world.Store4(OFF_GRID + index * 32u, uint4(held[0], held[1], held[2], held[3]));
-    world.Store4(OFF_GRID + index * 32u + 16u, uint4(held[4], held[5], held[6], held[7]));
+    held[0] |= n;
+    [unroll] for (uint word = 0u; word < 16u; word += 4u)
+        world.Store4(OFF_GRID + index * 64u + word * 4u, uint4(held[word], held[word + 1u], held[word + 2u], held[word + 3u]));
 }
 // What the light asked for counts for in the picture, for lamps too weak to be
 // seen: a ray is sent to them now and then, for all the times it was not. 0:
@@ -1210,13 +1267,13 @@ static float gWorth = 0.0;
 template<uint MOST> float3 direct(float3 p, float3 n, float3 geometric, uint turns, float near, bool kept)
 {
     gNear = near;
-    uint count = min(gFarN, 256u), four = 0u; // "four": of a block's lamps those that lie in one word
+    uint count = min(gFarN, MAX_LAMPS), pair = 0u; // "pair": of a block's lamps those that lie in one word
     float many = 1.0;
     uint cell = USE_GRID ? gridAt(p) : 0u;
     if (cell)
     {
-        four = world.Load(cell);
-        uint n = four & 255u;
+        pair = world.Load(cell);
+        uint n = pair & 0xffffu;
         count = min(n, GRID_HELD);
         if (n > GRID_HELD) many = float(n - GRID_SURE) / float(GRID_HELD - GRID_SURE);
     }
@@ -1236,10 +1293,10 @@ template<uint MOST> float3 direct(float3 p, float3 n, float3 geometric, uint tur
     [unroll] for (t = 0u; t < MOST; t++) { pick[t] = 0xffffffffu; chosen[t] = 0.0; stands[t] = 1.0; u[t] = t < turns ? min((float(t) + rnd()) / float(turns), 0.99999994) : 1.0; }
     for (uint j = 0u; j < count; j++)
     {
-        // (A word is read once for its four, and "lampClip" once, of those alone that reach this place:
+        // (A word is read once for its pair, and "lampClip" once, of those alone that reach this place:
         // here each read is waited for, lamp by lamp.)
-        if (cell && !((j + 1u) & 3u)) four = world.Load(cell + j + 1u);
-        uint i = cell ? (four >> (((j + 1u) & 3u) * 8u)) & 255u : lampFar(j);
+        if (cell && !((j + 1u) & 1u)) pair = world.Load(cell + (j + 1u) * 2u);
+        uint i = cell ? (pair >> (((j + 1u) & 1u) * 16u)) & 0xffffu : lampFar(j);
         if (kept && lampR(i).y >= 0.0) continue; // only those the title keeps
         float for_ = j >= GRID_SURE ? many : 1.0, w = guess(i, p, n); // how many it stands for
         if (w <= 0.0) continue;
@@ -1383,7 +1440,7 @@ void forget(uint i : SV_DispatchThreadID)
     forgetRange(i, OFF_LOT, lotAt(0u, 0u)); // counts and both sets of pens
     if (i != 0u) return;
     // Tick one reads side zero. Zero itself would be a valid previous tick.
-    world.Store4(OFF_SLOT + 1024u, 0xffffffffu);
+    world.Store4(OFF_SLOT + 4096u, 0xffffffffu);
     world.Store2(OFF_FOG, 0xffffffffu);
     world.Store(OFF_CAM + 12u, 0u);
     world.Store(76, world.Load(OFF_FAR + 4u));
@@ -1394,9 +1451,14 @@ void forget(uint i : SV_DispatchThreadID)
 }
 
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void settings()
+[numthreads(64, 1, 1)]
+void settings(uint lane : SV_GroupIndex)
 {
+    [unroll] for (uint page = 0u; page < 16u; page++) world.Store(OFF_SLOT + (lane + 64u * page) * 4u, 0xffffffffu);
+    DeviceMemoryBarrierWithGroupSync();
+    uint ours = min(world.Load(76), MAX_LAMPS);
+    [loop] for (uint o = lane; o < ours; o += 64u) world.Store(OFF_SLOT + (world.Load(OFF_LAMP + o * LAMP_SIZE + 72u) & 1023u) * 4u, o);
+    if (lane != 0u) return;
     header();
     world.Store2(104, uint2(asuint(strength), asuint(split)));
     world.Store(380, asuint(cloudAt(0.0)));
@@ -1437,9 +1499,6 @@ void settings()
     world.Store(992, asuint(change));
     world.Store2(984, 0);
     world.Store(996, asuint(clamp(0.5 / max(change, 1e-3), 4.0, 512.0)));
-    [loop] for (uint n = 0; n < 256u; n++) world.Store(OFF_SLOT + n * 4u, 0xffffffffu);
-    uint ours = min(world.Load(76), 256u);
-    [loop] for (uint o = 0; o < ours; o++) world.Store(OFF_SLOT + (world.Load(OFF_LAMP + o * LAMP_SIZE + 72u) & 255u) * 4u, o);
     world.Store4(OFF_CACHE, uint4(0u, 0u, world.Load2(OFF_CACHE)));
     world.Store2(OFF_RAYS, uint2(0u, world.Load(OFF_RAYS)));
     Camera c = camera(gTick), k = camera(gTick ^ 1u);
@@ -1562,31 +1621,48 @@ float2 blown(uint record, uint prim, float2 bary, float3 p)
     return all(isfinite(by)) ? bary - by : bary;
 }
 // The title's own test of shadow casters: only cut-outs let light through.
-bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p)
+// Matches pt_sun_shadow.hlsl::SunCandidate: supports packed + typed/unindexed
+// TLAS index buffers (dynamic wind-deformed foliage), corner winding swap,
+// layered/no-shadow/single-sided cutout flags, and distance-aware crisp mip.
+bool solidShadow(uint record, uint prim, float2 bary, uint instance, float3 p, bool front = true, float rayT = 1.0)
 {
     uint4 head = recordWord4(record, 0);
-    if (head.y & 32u) { float s = silhouette(instance, p); return s >= 0.0 && s >= asfloat(recordWord(record, 84)); }
+    if (head.y & 32u)
+    {
+        float s = silhouette(instance, p), cutoff = asfloat(recordWord(record, 84));
+        return s >= 0.0 && s >= cutoff;
+    }
     if (head.x & SEE_THROUGH) return false;
-    if ((head.x & 7u) != 3u) return !cutOut(head.x, record) || holeless(head.w, record, prim, bary);
+    bool leaf = (head.x & 7u) == 3u;
+    if (!leaf)
+    {
+        if (!cutOut(head.x, record)) return true;
+        if ((head.x & 0x200u) != 0u || (!front && (head.x & 0x100u) == 0u)) return false;
+        return holeless(head.w, record, prim, bary);
+    }
     // Trees far off as the eye sees them: the ones above cast their shade.
     uint leaf_ = viewOf(recordWord(record, 52));
     if (leaf_ == 0u || NO_VIEW(leaf_)) return false;
+    float cutoff = asfloat(recordWord(record, 84));
+    if (!(cutoff > 0.0)) return true;
     if (gWind) bary = blown(record, prim, bary, p);
-    uint3 v = corners(head.w, prim);
+    uint3 v = recordCorners(record, head.w, head.y, prim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(record, 16)), v, a, b, c);
     float2 uv = a + (b - a) * bary.x + (c - a) * bary.y;
-    float4 xform = asfloat(recordWord4(record, 68));
-    uv = uv * xform.xy + xform.zw;
-    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(viewOf(recordWord(record, 52)))];
-    // The picture draws thin leaves wider than their texture has them: a pixel some metres
-    // away holds several texels, and a tenth of a leaf fills it. Looked up as finely as the
-    // picture does from there, the shade is as dense as the tree one sees; at full detail a
-    // tree with thin leaves lets a third more light through than it shows sky. Smaller
-    // textures, those of palms, cover as much as the picture as they are.
+    if (!all(isfinite(uv))) return false;
+    Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(leaf_)];
     uint wide, high;
     t.GetDimensions(wide, high);
-    return t.SampleLevel(wrapLinear, uv, max(wide, high) > 512u ? log2(float(max(wide, high))) - 7.75 : 0.0).w >= max(asfloat(recordWord(record, 84)), 0.05);
+    if (CRISP_CARDS)
+    {
+        float coarsest = max(log2(float(min(wide, high))) - 6.0, 0.0);
+        float mip = min(max(log2(max(rayT, 0.1) * 0.00925) + 7.0, 0.0), coarsest);
+        return t.SampleLevel(wrapLinear, frac(cardUV(uv, record)), mip).w >= cutoff;
+    }
+    float4 atlas = asfloat(recordWord4(record, 68));
+    uv = uv * atlas.xy + atlas.zw;
+    return t.SampleLevel(wrapLinear, uv, max(wide, high) > 512u ? log2(float(max(wide, high))) - 7.75 : 0.0).w >= max(cutoff, 0.05);
 }
 // Distance to the first thing on the way, or a negative number.
 static uint gBlocker; // its material record
@@ -1616,7 +1692,8 @@ float block(uint which, uint mask, float3 o, float3 d, float tmin, float tmax, u
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
             if (gSolid && ofTree(q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu, q.CandidateGeometryIndex())) continue;
             if (gWind) { gInstance = q.CandidateInstanceIndex(); gPart = q.CandidateGeometryIndex(); gPlace = q.CandidateObjectToWorld3x4(); gWay = d; }
-            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            float candT = q.CandidateTriangleRayT();
+            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * candT, q.CandidateTriangleFrontFace(), candT)) q.CommitNonOpaqueTriangleHit();
         }
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1634,7 +1711,7 @@ bool ofWood()
     if ((head.x & 7u) != 3u) return true;
     uint view = viewOf(recordWord(gBlocker, 52));
     if (view == 0u || NO_VIEW(view)) return false;
-    uint3 v = corners(head.w, gPrim);
+    uint3 v = recordCorners(gBlocker, head.w, head.y, gPrim);
     float2 a, b, c;
     texcoords(viewOf(recordWord(gBlocker, 16)), v, a, b, c);
     float2 uv = a + (b - a) * gBary.x + (c - a) * gBary.y;
@@ -1891,7 +1968,8 @@ float building(float3 o, float3 d, float tmin, float tmax)
         if (A_TRIANGLE(q))
         {
             uint record = ((q.CandidateInstanceContributionToHitGroupIndex() & 0xffffffu) + q.CandidateGeometryIndex()) * 116u;
-            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * q.CandidateTriangleRayT())) q.CommitNonOpaqueTriangleHit();
+            float candT = q.CandidateTriangleRayT();
+            if (solidShadow(record, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), q.CandidateInstanceID(), o + d * candT, q.CandidateTriangleFrontFace(), candT)) q.CommitNonOpaqueTriangleHit();
         }
     }
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return -1.0;
@@ -1920,15 +1998,16 @@ float treeAt(uint v) { uint k = (v >> 4) & 15u; return k ? 0.7 * exp2(0.5 * floa
 float2 unpackSun(uint v) { return float2(v & 1u, float((v >> 1) & 7u) / 7.0); }
 
 #define SUN_DISC 0.0047
-// hilbert repeats every 64 pixels. Along a long penumbra that gives RR the
-// same error, in the same columns, frame after frame. Shift the sequence per
-// tile, keeping neighbouring samples stratified and the temporal step intact.
-// Both sun passes must use the same shift. A zero mask gives hash32(0) == 0.
+// Two rotated interleaved gradients, advanced by the R2 vector each frame.
+// Use full pixel coordinates and wrap the temporal phase in integer space.
 float2 sunSample(uint2 p, uint2 shift)
 {
-    uint2 tile = p & shades;
-    uint phase = hash32(tile.x | (tile.y << 16));
-    return evenly(p, gTick, shift, phase);
+    if (shades == 0u) return evenly(p, gTick, shift);
+    float2 q = float2(p);
+    float2 phase = frac(52.9829189 * frac(float2(dot(q, float2(0.06711056, 0.00583715)),
+                                                 dot(q, float2(-0.00583715, 0.06711056)))));
+    uint2 step_ = gTick * uint2(3242174889u, 2447445414u) + shift;
+    return frac(phase + float2(step_ >> 8u) * (1.0 / 16777216.0));
 }
 // Whose shade it is, in the sun's two passes. The rays' alone ("fine" at 0), or no light
 // where the title's own mask has less than one part of that. The title's is drawn from
@@ -2210,7 +2289,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     // title's shadows stay, and the paths ask for the sun themselves.
     bool part = any(uint2(picks & 65535u, picks >> 16) * 8u < gSize);
     bool ours = strength > 0.0;
-    if (all(id.xy == 0u)) world.Store(OFF_SLOT + 1040u, part || !ours ? 0u : gTick);
+    if (all(id.xy == 0u)) world.Store(OFF_SLOT + 4112u, part || !ours ? 0u : gTick);
     if (part || any(id.xy >= gSize) || gSize.x * gSize.y > PIXELS) return;
     uint index = id.y * gSize.x + id.x;
     float z = sunDepth(id.xy);
@@ -2221,6 +2300,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     // Reconstruction is told of. (What lies around a pixel, the upper half, the paths find themselves.)
     if (!ours) { world.Store(OFF_SUN + index * 4u, packSun(had, 1.0) | aside); return; }
     if (!(z > 0.0) || z > sunReach) { world.Store(OFF_SUN + index * 4u, packSun(1.0, 1.0) | aside); return; }
+    if (SUN_HALF && (((id.x ^ id.y ^ gTick) & 1u) != 0u)) { world.Store(OFF_SUN + index * 4u, packSun(1.0, 1.0) | aside | SUN_SKIPPED); return; }
     uint2 fresh = world.Load2(776);
     gRecordView = fresh.x; gRecordShift = fresh.y;
     float3 n = sunNormal(id.xy), p = sunRay(id.xy) * z, back = -normalize(p);
@@ -2266,7 +2346,7 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
             if (t >= 0.0 && gTree && !place.person) { tree = t; wood = ofWood(); }
             if (t >= 0.0 && gInside && !place.person) t = block(1u, 0xE5u, o, d, skip, sunReach, RAY_FLAG_CULL_BACK_FACING_TRIANGLES);
             // The tree itself is looked for as it stands in the wind ("sunCompose"); what else is in the way?
-            if (tree > 0.0)
+            if (tree > 0.0 && !CRISP_CARDS)
             {
                 uint leaf = gBlocker;
                 gSolid = true;
@@ -2329,6 +2409,44 @@ float smooth(uint2 id, float z, float theirs)
         if (!(far > 0.0) || abs(dot(sunRay(uint2(q)) * far - p, n)) > room) continue;
         float w = (3.0 - abs(float(x))) * (3.0 - abs(float(y))) / 9.0;
         sum += maskAt(uint2(q)) * w; total += w;
+    }
+    return sum / total;
+}
+// Filter only the binary ray result. Never read the shade UAV being composed.
+// Leave silhouettes, hair and simplified trees to their original fallbacks.
+float sunVisibility(uint2 id, float z, uint own)
+{
+    float center = float(own & 1u);
+    if (shades == 0u || z > sunReach) return center;
+    float3 n = sunNormal(id), p = sunRay(id) * z;
+    static const int2 taps[16] = {
+        int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+        int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1),
+        int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2),
+        int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2)
+    };
+    float sum = center * 2.0, total = 2.0, room = 0.004 + 0.0015 * z;
+    bool edge = false;
+    [loop] for (uint k = 0u; k < 16u; ++k)
+    {
+        // Test before loading the first diagonal, even if the last cardinal was invalid.
+        [branch] if (k == 4u && !edge) return center;
+        int2 q = int2(id) + taps[k];
+        if (any(q < 0) || any(q >= int2(gSize))) continue;
+        uint2 at = uint2(q);
+        uint v = world.Load(OFF_SUN + (at.y * gSize.x + at.x) * 4u);
+        if ((v & SUN_SKIPPED) != 0u || ((v ^ own) >> 29) != 0u || ((v >> 1) & 7u) == 4u) continue;
+        float depth = sunDepth(at);
+        if (!(depth > 0.0 && depth <= sunReach)) continue;
+        float plane = abs(dot(sunRay(at) * depth - p, n));
+        float w = saturate(1.0 - plane / room);
+        if (w <= 0.0) continue;
+        w *= smoothstep(0.88, 0.98, dot(n, sunNormal(at)));
+        float visibility = float(v & 1u);
+        edge = edge || (w > 0.0 && visibility != center);
+        w *= k < 4u ? 1.5 : (k < 8u ? 1.0 : 0.75);
+        sum += w * visibility;
+        total += w;
     }
     return sum / total;
 }
@@ -2471,6 +2589,38 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
     if (!(z > 0.0)) return;
     RWTexture2D<float4> shade = ResourceDescriptorHeap[gSlots.z];
     uint own = world.Load(OFF_SUN + (id.y * gSize.x + id.x) * 4u);
+    bool skippedSun = (own & SUN_SKIPPED) != 0u;
+    float reconVis = 1.0;
+    if (skippedSun)
+    {
+        static const int2 cross4[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+        float3 n0 = sunNormal(id.xy), p0 = sunRay(id.xy) * z;
+        float room0 = 0.004 + 0.0015 * z;
+        float sum = 0.0, total = 0.0, bestW = -1.0, fallbackDiff = 1e9;
+        uint bestOwn = own & ~SUN_SKIPPED, fallbackOwn = bestOwn;
+        [unroll] for (uint c4 = 0u; c4 < 4u; c4++)
+        {
+            int2 q = int2(id.xy) + cross4[c4];
+            if (any(q < 0) || any(q >= int2(gSize))) continue;
+            uint2 at = uint2(q);
+            uint v = world.Load(OFF_SUN + (at.y * gSize.x + at.x) * 4u);
+            if ((v & SUN_SKIPPED) != 0u) continue;
+            float d = sunDepth(at);
+            if (!(d > 0.0)) continue;
+            float diff = abs(d - z);
+            if (diff < fallbackDiff) { fallbackDiff = diff; fallbackOwn = v; }
+            float plane = abs(dot(sunRay(at) * d - p0, n0));
+            float w = saturate(1.0 - plane / room0) * smoothstep(0.80, 0.98, dot(n0, sunNormal(at)));
+            if (w > 0.0)
+            {
+                sum += w * float(v & 1u);
+                total += w;
+                if (w > bestW) { bestW = w; bestOwn = v; }
+            }
+        }
+        own = (bestW > 0.0) ? bestOwn : fallbackOwn;
+        reconVis = (total > 0.0) ? (sum / total) : float(own & 1u);
+    }
     float2 kept = unpackSun(own);
     float cloud = cloudAt(sunRay(id.xy) * z), was = shade[id.xy].x;
     if (LEANING && TREES < 2u) learn(id.xy, z, cloud, own);
@@ -2485,8 +2635,11 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
     // Of trees the title's has every leaf as drawn, near the eye: a lump
     // in the rays' scene (or, asked so, any leaf) leaves the shade to it.
     bool lump = kept.y > 0.5 && kept.y < 0.7, leaves = kept.y > 0.7 && kept.y < 0.9;
-    float ours = ALONE ? (lump && TREES >= 1u ? theirs : min(kept.x, strands || (person && PEOPLE_THEIRS) || (absent(own) && ABSENT_THEIRS) ? theirs : 1.0))
-        : kept.y < 0.5 ? min(kept.x, theirs) : (lump && TREES >= 1u) || (leaves && TREES >= 2u) ? theirs : min(kept.x, saturate(theirs * asfloat(bounces)));
+    float visibility = skippedSun ? reconVis : kept.x;
+    [branch] if (!skippedSun && !RR_SUN && !person && !strands && !lump && !absent(own))
+        visibility = sunVisibility(id.xy, z, own);
+    float ours = ALONE ? (lump && TREES >= 1u ? theirs : min(visibility, strands || (person && PEOPLE_THEIRS) || (absent(own) && ABSENT_THEIRS) ? theirs : 1.0))
+        : kept.y < 0.5 ? min(visibility, theirs) : (lump && TREES >= 1u) || (leaves && TREES >= 2u) ? theirs : min(visibility, saturate(theirs * asfloat(bounces)));
     // Trees stand still in the rays' scene, and some way off hedges, posts and plants are drawn but
     // no longer in it: whole streets stood there without a shade. Where a tree has its shade, or near
     // by, and some way off, the way to the sun is looked along in the title's picture of what casts
@@ -2510,31 +2663,41 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
         // is asked, not how wide its squares are: they are twice that where the sun's shadows are set low.)
         coarse = k.part == 3u;
         told = !coarse;
-        [loop] for (uint a = 0; a < 8u && !(tree > 0.0); a++) tree = treeNear(int2(id.xy) + beside[a], z);
-        float metre = min(1.2 / max(z * length(sunRay(id.xy + uint2(1, 0)) - sunRay(id.xy)), 1e-5), 200.0);
-        [loop] for (uint b = 0; b < 12u && !(tree > 0.0); b++)
-        {
-            float2 to; sincos(2.3999632 * float(b) + 0.7, to.x, to.y);
-            tree = treeNear(int2(id.xy) + int2(round(to * metre * sqrt((float(b) + 1.0) / 12.0))), z);
-        }
         float far_ = NO_FAR ? 0.0 : smoothstep(0.5 * FAR_FROM, 0.75 * FAR_FROM, z);
+        // On sunlit pixels with nothing nearby in CSM, skip the 20-tap treeNear
+        // neighborhood search when CRISP_CARDS would ignore CSM under trees anyway.
+        bool clearCast = !(tree > 0.0) && !(far_ > 0.0) && castClear(k, least, turn, grid);
+        if (!clearCast || !CRISP_CARDS)
+        {
+            [loop] for (uint a = 0; a < 8u && !(tree > 0.0); a++) tree = treeNear(int2(id.xy) + beside[a], z);
+            float metre = min(1.2 / max(z * length(sunRay(id.xy + uint2(1, 0)) - sunRay(id.xy)), 1e-5), 200.0);
+            [loop] for (uint b = 0; b < 12u && !(tree > 0.0); b++)
+            {
+                float2 to; sincos(2.3999632 * float(b) + 0.7, to.x, to.y);
+                tree = treeNear(int2(id.xy) + int2(round(to * metre * sqrt((float(b) + 1.0) / 12.0))), z);
+            }
+        }
         // (Most of what lies in the sun near by is done with here. Not beside the shade of a tree nor some
         // way off: with a low sun what casts it is a hundred metres away, its edge wider than what this
         // looks through.)
-        if (tree > 0.0 || far_ > 0.0 || !castClear(k, least, turn, grid))
+        if (tree > 0.0 || far_ > 0.0 || !clearCast)
         {
             bool near = tree > 0.0;
-            float light = castPast(k, near ? tree : 12.0, least, turn, grid, near && !woodNear(id.xy, z));
-            // The picture has no such plant: the ray's word stands, however much of the sun it shows.
-            if (k.grain > 0.03 && kept.x < 0.5 && met > 0.0 && light > PLANT_LIGHT && !castKnown(k, met, least, sunSample(id.xy, uint2(0x3c6ef372u, 0xa54ff53au)).x)) light = 0.0;
-            // (Sooner than "gone": ledges and awnings are not in the rays' scene from twenty metres on.)
-            float mapped = NO_FAR ? 0.0 : max(far_, smoothstep(CAST_OWN, 2.0 * CAST_OWN, gCastAt));
-            // (Near by too, what the rays do not have at all.)
-            if (!near && mapped < 1.0 && light < ours && !castMet(sunRay(id.xy) * z, n, s, gCastAt, turn.x)) mapped = 1.0;
-            // Under leaves close by, the rays' own word stands where a square of that picture is wider than the edge that the
-            // sun's disc gives.
-            float fine = near && FIX(FIX_CRISP) ? smoothstep(0.5, 1.0, 2.0 * SUN_DISC * tree / max(k.grain, 1e-4)) : 1.0;
-            ours = near ? (fine < 1.0 ? lerp(ours, light, fine) : light) : lerp(ours, min(ours, light), mapped);
+            // Under leaves close by, keep our crisp Mip-0 ray-traced leaf shadow
+            // directly and skip the expensive 16-tap CSM castPast lookup.
+            if (!(near && CRISP_CARDS))
+            {
+                float light = castPast(k, near ? tree : 12.0, least, turn, grid, near && !woodNear(id.xy, z));
+                // The picture has no such plant: the ray's word stands, however much of the sun it shows.
+                if (k.grain > 0.03 && kept.x < 0.5 && met > 0.0 && light > PLANT_LIGHT && !castKnown(k, met, least, sunSample(id.xy, uint2(0x3c6ef372u, 0xa54ff53au)).x)) light = 0.0;
+                // (Sooner than "gone": ledges and awnings are not in the rays' scene from twenty metres on.)
+                float mapped = NO_FAR ? 0.0 : max(far_, smoothstep(CAST_OWN, 2.0 * CAST_OWN, gCastAt));
+                // CAST_OWN measures caster distance. Camera depth controls foliage coverage separately.
+                if (!near && CRISP_CARDS && (z < 20.0 || (z < 24.0 && far_ == 0.0))) mapped = far_;
+                else if (!near && mapped < 1.0 && light < ours && !castMet(sunRay(id.xy) * z, n, s, gCastAt, turn.x)) mapped = 1.0;
+                float fine = near && FIX(FIX_CRISP) ? smoothstep(0.65, 0.85, 2.0 * SUN_DISC * tree / max(k.grain, 1e-4)) : 1.0;
+                ours = near ? (fine < 1.0 ? lerp(ours, light, fine) : light) : lerp(ours, min(ours, light), mapped);
+            }
         }
         // A wire's shade is the title's own, as wide and as dark as it draws it.
         float drawn = saturate(was * was / max(cloud, 0.02));
@@ -2575,7 +2738,7 @@ void sunCompose(uint3 id : SV_DispatchThreadID)
                 under = leavesAt(q) && abs(sunDepth(uint2(q)) - z) < 1.5 + 0.1 * z;
             }
         }
-        if (under) ours = kept.x;
+        if (under) ours = visibility;
     }
     ours = sqrt(ours * cloud);
     ours = lerp(ours, was, saturate((z - 0.8 * sunReach) / (0.2 * sunReach)));

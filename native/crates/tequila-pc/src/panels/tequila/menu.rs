@@ -140,7 +140,10 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
 
         // 4. Ray Tracing
         "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "path_tracing"
-        | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
+        | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split"
+        | "vipt_vanilla_sun" | "vipt_bounces" | "vipt_half_paths" | "vipt_cells"
+        | "vipt_fused_guides" | "rt_high_detail" | "vipt_local_shadows" | "vipt_local_shadow_cap"
+        | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
         | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
         | "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows"
@@ -227,7 +230,10 @@ const UPSCALING_ORDER: &[&str] = &[
 const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutscene_gate", "reflex", "amd_anti_lag2", "frame_warp", "frame_warp_reach"];
 const RAY_TRACING_ORDER: &[&str] = &[
     "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness",
-    "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
+    "vipt", "vipt_profile", "vipt_split",
+    "vipt_vanilla_sun", "vipt_bounces", "vipt_half_paths", "vipt_cells",
+    "vipt_fused_guides", "rt_high_detail", "vipt_local_shadows", "vipt_local_shadow_cap",
+    "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
     "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
@@ -435,6 +441,22 @@ pub(super) fn text(o: &Shown, pick: Pick) -> String {
     }
     if matches!(target, Target::StandaloneRtao | Target::Vipt | Target::ViptSplit) {
         return if pick == Some(1) { "On" } else { "Off" }.into();
+    }
+    if matches!(target, Target::Ours(
+        Ours::ViptVanillaSun | Ours::ViptBounces | Ours::ViptHalfPaths | Ours::ViptCells |
+        Ours::ViptFusedGuides | Ours::RtHighDetail | Ours::ViptLocalShadows | Ours::ViptLocalShadowCap
+    )) {
+        let value = match pick.map_or(o.usual.as_str(), |i| o.def.choices[i].text) {
+            "on" => larp_core::i18n::text("menu.choice.on"),
+            "off" => larp_core::i18n::text("menu.choice.off"),
+            "auto" => larp_core::i18n::text("menu.choice.auto"),
+            "stock" => larp_core::i18n::text("menu.choice.vipt_stock"),
+            other => other,
+        };
+        return match pick {
+            Some(_) => value.to_owned(),
+            None => format!("{} ({value})", larp_core::i18n::text("menu.value.default")),
+        };
     }
     if o.def.key == "pad_first_person" {
         return match pick {
@@ -1259,7 +1281,7 @@ impl Menu {
                 };
                 (detail.to_owned(), if reason.is_some() { Tone::Later } else { Tone::Now }, status(o))
             }
-            Some(o) if matches!(o.def.target, Target::Vipt | Target::ViptProfile | Target::ViptSplit) => {
+            Some(o) if o.fixed.is_none() && (o.def.key == "vipt" || o.def.key.starts_with("vipt_")) => {
                 // (What it still needs is said and never turned on here: those options are the player's.)
                 let tone = match (render::vipt::on(), render::vipt::runs()) {
                     (false, _) => Tone::Dim,

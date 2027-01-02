@@ -629,7 +629,7 @@ pub(super) unsafe fn picture(context: &mut Context, r: &mut Recorder, renderer: 
             let mut together = None;
             if let Some(found) = &found {
                 let of = (e.color, &masks, e.said.planes, e.said.inverted);
-                guides = Some(dlss::rays_guides(renderer, &batch, found, of, render, e.said.jitter, joint.then_some((e.vectors, &mut together))));
+                guides = Some(dlss::rays_guides(renderer, &batch, found, of, render, e.said.jitter, joint.then_some((e.vectors, &mut together)), false));
             }
             clean = together.unwrap_or_else(standalone);
             if does == Does::Rays {

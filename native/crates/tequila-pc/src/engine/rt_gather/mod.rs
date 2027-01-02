@@ -36,7 +36,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, reason = "the engine's branches, for numbers that are none too")]
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::image;
 
@@ -82,6 +82,12 @@ const SWITCH: &str = "LARP_RT_GATHER";
 const POSES: &str = "LARP_RT_POSES";
 /// Set as the walk goes in; off where it is compared with the engine's.
 static OWN_POSES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const HIGH_DETAIL_LOD0: &str = "LARP_RT_HIGH_DETAIL_LOD0";
+const HIGH_DETAIL: &str = "LARP_RT_HIGH_DETAIL";
+/// Radius in f32 bits. Only install sets it, so engine comparisons keep stock geometry.
+static HIGH_DETAIL_SET: AtomicBool = AtomicBool::new(false);
+static HIGH_DETAIL_M: AtomicU32 = AtomicU32::new(0);
+static HIGH_DETAIL_LOD0_M: AtomicU32 = AtomicU32::new(0);
 const SIMD_SWITCH: &str = "LARP_RT_GATHER_SIMD";
 
 /// The walk, `(scene)`, and its first instructions: `push r15; push r14; push r13`.
@@ -283,6 +289,7 @@ impl Places {
     /// What the walk reads outside the scene, read now.
     fn world<M: Memory>(&self, m: &M) -> World {
         let at = |a: usize| a as u64;
+        let pt = crate::render::vipt::on() || crate::render::vipt::runs() || crate::render::pt::is_active();
         World {
             frame: m.u32(at(self.frame)),
             camera: m.v4(at(self.camera)),
@@ -296,6 +303,8 @@ impl Places {
             cell_back: m.f32(at(self.cell_back)),
             height_step: m.f32(at(self.height_step)),
             piece_switch: m.u8(at(self.piece_switch)),
+            high_detail_lod0_m: if pt { f32::from_bits(HIGH_DETAIL_LOD0_M.load(Ordering::Relaxed)) } else { 0.0 },
+            high_detail_m: if pt { f32::from_bits(HIGH_DETAIL_M.load(Ordering::Relaxed)) } else { 0.0 },
             own_poses: OWN_POSES.load(std::sync::atomic::Ordering::Relaxed),
             heights: at(self.heights),
             heights_count: at(self.heights_count),
@@ -380,6 +389,29 @@ enum Choice {
     Helped,
 }
 
+pub(crate) fn ask_high_detail(meters: f32) {
+    let radius = if meters > 0.0 { meters.clamp(8.0, 160.0) } else { 0.0 };
+    HIGH_DETAIL_M.store(radius.to_bits(), Ordering::Relaxed);
+    HIGH_DETAIL_SET.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn high_detail_radius(raw: &str) -> Option<f32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(24.0),
+        "0" | "off" | "false" | "no" | "stock" => Some(0.0),
+        value => value.strip_suffix('m').unwrap_or(value).parse::<f32>().ok().filter(|m| (8.0..=160.0).contains(m)),
+    }
+}
+
+fn parse_high_detail(key: &str, raw: Option<&str>) -> f32 {
+    let default = if key == HIGH_DETAIL { 24.0 } else { 0.0 };
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return default };
+    high_detail_radius(value).unwrap_or_else(|| {
+        tracing::warn!("invalid {key}={value:?}, expected 8 to 160 meters or a switch, using {default} m");
+        default
+    })
+}
+
 fn choice(raw: Option<&str>) -> Choice {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("alone") => Choice::Alone,
@@ -437,15 +469,27 @@ pub(super) fn install(base: usize) {
     helpers::take(choice == Choice::Helped);
     let own = !matches!(std::env::var(POSES).as_deref().map(str::trim), Ok("0" | "off" | "false" | "no"));
     OWN_POSES.store(own, std::sync::atomic::Ordering::Relaxed);
+    // The settings file is loaded before the gather hooks are installed.
+    let detail_env = std::env::var(HIGH_DETAIL).ok();
+    if !HIGH_DETAIL_SET.load(Ordering::Relaxed) || detail_env.is_some() {
+        let meters = parse_high_detail(HIGH_DETAIL, detail_env.as_deref());
+        HIGH_DETAIL_M.store(meters.to_bits(), Ordering::Relaxed);
+    }
+    let high_detail_m = f32::from_bits(HIGH_DETAIL_M.load(Ordering::Relaxed));
+    let high_detail_lod0_m = parse_high_detail(HIGH_DETAIL_LOD0, std::env::var(HIGH_DETAIL_LOD0).ok().as_deref());
+    HIGH_DETAIL_LOD0_M.store(high_detail_lod0_m.to_bits(), Ordering::Relaxed);
     lanes::limit(allowed);
     // SAFETY: the program of this build at `base`, of which nothing runs yet.
     match unsafe { put(base) } {
-        Ok(()) => tracing::info!(
-            "ray tracing: the scene's instances are gathered here, {} ({}; {SWITCH}=0 or {SIMD_SWITCH}=0: by the engine), gates and doors posed {}",
-            if choice == Choice::Helped { "with a second thread" } else { "on one thread" },
-            lanes::form().0,
-            if own { "each for itself" } else { "as their entity says" }
-        ),
+        Ok(()) => {
+            tracing::info!(strands_m = high_detail_m, lod0_m = high_detail_lod0_m, "ray tracing: detail radii (0 disables)");
+            tracing::info!(
+                "ray tracing: the scene's instances are gathered here, {} ({}; {SWITCH}=0 or {SIMD_SWITCH}=0: by the engine), gates and doors posed {}",
+                if choice == Choice::Helped { "with a second thread" } else { "on one thread" },
+                lanes::form().0,
+                if own { "each for itself" } else { "as their entity says" }
+            );
+        }
         Err(why) => tracing::warn!("ray tracing: the engine gathers the scene's instances itself: {why}"),
     }
 }
@@ -610,6 +654,25 @@ impl Title for Asked<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_detail_radius_accepts_switches_and_bounded_meters() {
+        for (key, default) in [(HIGH_DETAIL, 24.0), (HIGH_DETAIL_LOD0, 0.0)] {
+            assert_eq!(parse_high_detail(key, None), default);
+            for raw in ["", "7.9", "161", "NaN", "inf", "invalid"] {
+                assert_eq!(parse_high_detail(key, Some(raw)), default, "{key}={raw}");
+            }
+            for raw in ["1", "ON", "true", "Yes"] {
+                assert_eq!(parse_high_detail(key, Some(raw)), 24.0);
+            }
+            for raw in ["0", "off", "False", "NO", "stock"] {
+                assert_eq!(parse_high_detail(key, Some(raw)), 0.0);
+            }
+            for (raw, meters) in [("8", 8.0), ("32", 32.0), ("48.5", 48.5), ("160", 160.0)] {
+                assert_eq!(parse_high_detail(key, Some(raw)), meters);
+            }
+        }
+    }
 
     #[test]
     fn the_walk_is_here_unless_told() {

@@ -121,6 +121,7 @@ mod repairguard;
 mod requests;
 mod reset_pass;
 mod rt_gather;
+pub(crate) use rt_gather::{ask_high_detail, high_detail_radius};
 mod script_end;
 mod script_fixes;
 mod script_rate;

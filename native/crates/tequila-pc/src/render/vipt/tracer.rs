@@ -60,7 +60,7 @@ own! {
     hints: "hints",
     cells_find: "cellsFind", cells_aim: "cellsAim", cells_settle: "cellsSettle",
     tally: "tally", tally_more: "tallyMore", tally_none: "tallyNone",
-    aim: "aim", shoot: "shoot", shade: "shade", shade_heavy: "shadeHeavy", leaf_sun: "leafSun", go_on: "goOn", settle: "settle",
+    aim: "aim", shoot: "shoot", shoot_pic: "shootPic", shade: "shade", shade_heavy: "shadeHeavy", leaf_sun: "leafSun", go_on: "goOn", settle: "settle",
     choose: "choose", look: "look", mix: "mix", even_find: "evenFind", even: "even", skin: "skin", fog: "fog",
     sun_trace: "sunTrace", sun_compose: "sunCompose",
     glass_find: "glassFind", glass_tally: "glassTally", glass_trace: "glassTrace", glass_mix: "glassMix",
@@ -309,10 +309,30 @@ fn global(list: &ID3D12GraphicsCommandList7, from: (D3D12_BARRIER_SYNC, D3D12_BA
 const WRITTEN: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 const COUNTED: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
 const ANYTHING: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+const COMPUTE_ALL: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (
+    D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COPY.0),
+    D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+    ),
+);
 
 /// What the engine's work before ours wrote is seen by ours, and the other way round.
 pub(in crate::render) fn all_is_seen(list: &ID3D12GraphicsCommandList7) {
     global(list, ANYTHING, ANYTHING);
+}
+
+/// Scoped compute-only barrier (no graphics/rasterizer/ROP pipeline flush) for VIPT hooks
+/// that bridge engine compute dispatches, indirect args, and copies.
+pub(in crate::render) fn compute_is_seen(list: &ID3D12GraphicsCommandList7) {
+    if settings::scoped_barriers() {
+        global(list, COMPUTE_ALL, COMPUTE_ALL);
+    } else {
+        all_is_seen(list);
+    }
 }
 
 /// What the next pass of [`Steps`] has to wait for.
@@ -444,7 +464,7 @@ impl<'a> Steps<'a> {
     }
 
     /// What lies in the row of rays goes its way: what each meets, its colour, the sun behind leaves, and on from where nothing is known yet.
-    unsafe fn rays(&mut self, names: [&'static str; 4]) {
+    unsafe fn rays(&mut self, shoot: &ID3D12PipelineState, names: [&'static str; 4]) {
         let own = &self.tracer.own;
         // SAFETY: the caller's.
         unsafe {
@@ -453,7 +473,7 @@ impl<'a> Steps<'a> {
             }
             (self.mark)(names[0]);
             self.count(&own.tally);
-            self.counted(Orders::Paths, &own.shoot, 0);
+            self.counted(Orders::Paths, shoot, 0);
             (self.mark)(names[1]);
             self.counted(Orders::Paths, &own.shade, 48);
             self.count(&own.tally_more);
@@ -509,7 +529,14 @@ impl<'a> Steps<'a> {
         unsafe {
             self.go(&own.far_keep, [512, 1, 1]);
             self.along(&own.cells_find, FOUND);
-            self.go(&own.far_age, [8, 1, 1]);
+            // farKeep updates OFF_LOT (pens and lots), farAge only OFF_FAR_HEAD.
+            // farAdd resets the old pens after both and reads the aged heads.
+            // Hints and cellsFind have separate history and work lists.
+            if settings::overlap() {
+                self.along(&own.far_age, [8, 1, 1]);
+            } else {
+                self.go(&own.far_age, [8, 1, 1]);
+            }
             self.along(&own.hints, HINTED);
             self.go(&own.far_add, [8, 1, 1]);
             self.go(&own.ready, [1, 1, 1]);
@@ -537,7 +564,7 @@ impl<'a> Steps<'a> {
             }
             self.go(&own.settings, [1, 1, 1]);
             if self.fast { self.cells_beside() } else { self.cells_in_turn() }
-            self.rays(["VIPT cells shoot", "VIPT cells shade", "VIPT cells leaf sun", "VIPT cells go on"]);
+            self.rays(&own.shoot, ["VIPT cells shoot", "VIPT cells shade", "VIPT cells leaf sun", "VIPT cells go on"]);
             (self.mark)("VIPT cells settle");
             self.go(&own.cells_settle, LIT);
             // (It empties the count of the row, which "cellsSettle" does not ask: it knows the rays of each cell by their place.)
@@ -549,7 +576,7 @@ impl<'a> Steps<'a> {
                 if part != 0 || !self.fast {
                     self.word(at::WHOLE, whole | part << 24);
                 }
-                self.rays(["VIPT shoot", "VIPT shade", "VIPT leaf sun", "VIPT go on"]);
+                self.rays(&own.shoot_pic, ["VIPT shoot", "VIPT shade", "VIPT leaf sun", "VIPT go on"]);
             }
             self.word(at::WHOLE, whole);
             (self.mark)("VIPT settle");
@@ -572,7 +599,11 @@ impl<'a> Steps<'a> {
             self.along(&own.mix, every);
             (self.mark)("VIPT even");
             self.go(&own.even_find, every);
-            self.go(&own.even, every);
+            // Under DLSS Ray Reconstruction Preset F, skip VIPT's 8x8-tile temporal blur (`even`)
+            // while keeping `evenFind` so `freshWays` disocclusion ray boosting remains active.
+            if !((words[7] & 8) != 0 && settings::skip_even()) {
+                self.go(&own.even, every);
+            }
             (self.mark)("VIPT skin");
             self.go(&own.skin, every);
         }
@@ -616,16 +647,20 @@ impl<'a> Steps<'a> {
     }
 
     /// The sun's shade: a ray for each pixel the engine found lit, and ours over its own.
+    /// When `compose` is false (`vanilla_sun` fast path: `strength == 0.0`), `sunTrace` fires zero rays
+    /// and copies vanilla sun shadow into `OFF_SUN` for GI/guides while leaving the engine's sun shadow untouched.
     ///
     /// # Safety
     /// As the type says; what the engine's passes for it read is in the memory ("sunInputs").
-    pub(in crate::render) unsafe fn sun(&mut self, [w, h]: [u32; 2]) {
+    pub(in crate::render) unsafe fn sun(&mut self, [w, h]: [u32; 2], compose: bool) {
         let own = &self.tracer.own;
         // SAFETY: the caller's.
         unsafe {
             (self.mark)("VIPT sun");
             self.go(&own.sun_trace, [w, h, 1]);
-            self.go(&own.sun_compose, [w, h, 1]);
+            if compose {
+                self.go(&own.sun_compose, [w, h, 1]);
+            }
         }
     }
 }

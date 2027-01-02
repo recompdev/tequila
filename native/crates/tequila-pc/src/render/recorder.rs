@@ -153,10 +153,32 @@ pub(crate) struct Open {
     pub(crate) leads: Option<Box<super::layouts::Split>>,
     /// It reads or changes structures for rays: builds beside the graphics queue have to be through.
     pub(crate) traces: bool,
+    /// A BESIDE producer, or a consumer on a graphics or engine compute queue.
+    pub(crate) vipt_paths: bool,
+    pub(crate) reads_vipt_paths: bool,
     /// What it reads and writes, while somebody asks ([`super::overlap`]).
     pub(crate) touch: Option<Box<Touch>>,
     /// What the card needs until it is through with the list, and nobody after that.
     pub(crate) holds: Vec<super::shelf::Room>,
+}
+
+impl Open {
+    pub(crate) fn new(list: ID3D12GraphicsCommandList7, number: usize) -> Self {
+        Self {
+            list,
+            number,
+            name: 0,
+            marks: Vec::new(),
+            crumbs: Vec::new(),
+            behind: 0,
+            leads: None,
+            traces: false,
+            vipt_paths: false,
+            reads_vipt_paths: false,
+            touch: None,
+            holds: Vec::new(),
+        }
+    }
 }
 
 /// Borrow the open list at the actual command, after any &mut Recorder work.
@@ -1603,9 +1625,15 @@ impl Recorder {
         // SAFETY: this thread owns the context and its engine command-list block.
         unsafe { self.refresh_split_token() };
         if self.open.is_some() && token == self.token {
+            // drain_pending_notes emits these strictly after Run(L). They cannot
+            // overwrite indirect counts between two dispatches inside L.
             self.pending_notes.push((address, value));
-        } else if let Some(list) = unsafe { super::objects::List::at(token) } {
-            list.put(super::submit::Order::Note { address, value });
+        } else {
+            self.vipt.cleared = None;
+            // SAFETY: same live engine token as above.
+            if let Some(list) = unsafe { super::objects::List::at(token) } {
+                list.put(super::submit::Order::Note { address, value });
+            }
         }
     }
 
@@ -1762,6 +1790,7 @@ impl Recorder {
     }
 
     fn close(&mut self, split: bool) {
+        self.vipt.cleared = None;
         // Refresh a skipped `+0x50403a0` engine token before emitting `Order::Run(L)` or draining notes
         // so job-tail splits with zero following draws never push onto the closed predecessor token.
         // SAFETY: this thread owns the context and its engine command-list block.
@@ -1868,7 +1897,7 @@ impl Recorder {
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // (Which of them it writes nobody says.)
         // SAFETY: the caller's.
-        unsafe { self.aside_with(textures, None, &[], f) }
+        unsafe { self.aside_with(textures, None, &[], false, f) }
     }
 
     /// The same for work that reads some and writes others, and nothing else that anybody but the recording of a frame's own lists is at: the end of the
@@ -1886,15 +1915,25 @@ impl Recorder {
     #[track_caller]
     pub(super) unsafe fn aside_reading(&mut self, reads: &[Arc<Tex>], writes: &[Arc<Tex>], buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         // SAFETY: the caller's.
-        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, f) }
+        unsafe { self.aside_with(&[reads, writes].concat(), Some((reads, writes)), buffers, false, f) }
+    }
+
+    /// As aside, with an explicit dependency for DLSS guide generation.
+    #[track_caller]
+    pub(super) unsafe fn aside_guides(&mut self, textures: &[Arc<Tex>], paths: bool, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's, as for aside.
+        unsafe { self.aside_with(textures, None, &[], paths, f) }
     }
 
     #[track_caller]
-    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], says: Option<(&[Arc<Tex>], &[Arc<Tex>])>, buffers: &[(u64, u64)], reads_vipt_paths: bool, f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return false;
+        }
+        if let Some(open) = &mut self.open {
+            open.reads_vipt_paths = reads_vipt_paths;
         }
         if super::pt::owns_indirect() {
             // The isolated lighting and DLSS lists can read the TLAS. Join queued builds
@@ -2286,6 +2325,7 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn draw(&mut self, work: Work) {
+        self.vipt.cleared = None;
         // SAFETY: the caller's, all the way down.
         unsafe {
             if !self.begin() {
@@ -2305,13 +2345,19 @@ impl Recorder {
             self.tracker.restore_uavs();
             self.tracker.others();
             let r = self.shared();
-            let held = if self.opt2 { None } else { self.list() };
-            let list = held.as_ref();
             let Some(made) = self.graphics_program(bits) else {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(Pipe::Graphics, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            // A lamp capture can reopen the list. Bind all draw state on the surviving list.
+            let lamp = if vipt::open() { self.vipt_lamps() } else { None };
+            if self.open.is_none() {
+                return;
+            }
+            self.active = Some(Pipe::Graphics);
+            let held = if self.opt2 { None } else { self.list() };
+            let list = held.as_ref();
             if let Err(why) = self.bind_targets(list) {
                 r.why(&why);
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -2342,8 +2388,8 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (state)", None, None, None);
                 return;
             };
-            if vipt::open() {
-                self.vipt_lamps(work);
+            if let Some(kind_of) = lamp {
+                self.vipt_lamps_drawn(work, kind_of);
             }
             if !self.arguments(list, Pipe::Graphics, made, quad) {
                 r.counts.left_out.fetch_add(1, Relaxed);
@@ -2535,6 +2581,8 @@ impl Recorder {
             }
             let pipe = if self.compute_queue { Pipe::Async } else { Pipe::Compute };
             let (bits, before) = self.raised(pipe);
+            // Consume even if this dispatch later fails pipeline or argument setup.
+            let cleared = self.vipt.cleared.take();
             if pipe == Pipe::Compute && before & engine::SHARED != 0 {
                 self.put(at::DRAW_BITS, ctx!(self, at::DRAW_BITS, u64) | engine::SHARED);
             }
@@ -2576,8 +2624,6 @@ impl Recorder {
                     None => self.first_word = None,
                 }
             }
-            let held = if self.opt2 { None } else { self.list() };
-            let list = held.as_ref();
             if trail::on()
                 && let (Some(open), Some(hash)) = (&self.open, self.hashes()[0])
             {
@@ -2587,7 +2633,16 @@ impl Recorder {
                 self.mark_dispatch(object);
             }
             let ours = if vipt::open() { self.vipt_before(pipe) } else { None };
+            // VIPT may have submitted the original list and reopened graphics for this dispatch.
+            // Capture even the non-OPT2 explicit handle only after that handoff.
+            if self.open.is_none() {
+                return;
+            }
+            let held = if self.opt2 { None } else { self.list() };
+            let list = held.as_ref();
             let hash = self.hashes()[0];
+            // Keep binding, transitions and all post-dispatch hooks (including RR camera capture).
+            let prune = if vipt::open() { self.vipt_skip(pipe, made, cleared.as_ref(), groups, indirect) } else { None };
             if indirect.is_some() && hash.is_some_and(raw_shadows::lamp_trace) && lamp_fence_enabled() {
                 // Both stages are legal on a compute queue. Queue this before either
                 // emit_said below, including when no cutting is needed.
@@ -2595,7 +2650,7 @@ impl Recorder {
             }
             let mut parts = parts::of(&made.plan, hash, indirect.is_none().then_some(groups[0]));
             let (mut cut, mut pairs) = (None, 0);
-            if (parts > 1 || made.paired)
+            if prune.is_none() && (parts > 1 || made.paired)
                 && let Some(address) = indirect
             {
                 // (What wrote the numbers is over before they are read here: a wait for the numbers is one for shaders too, [`Wait::of`].)
@@ -2651,7 +2706,16 @@ impl Recorder {
             }
             self.gives();
             let began = slow::begins();
-            match indirect {
+            match (prune, indirect) {
+                (Some(category), _) => {
+                    let counts = &vipt::HERE.counts;
+                    counts.count(&counts.pruned[category]);
+                    // A skipped dispatch cannot overwrite the proof. Keep it for
+                    // consecutive empty calls only; other writes invalidate it.
+                    if category == 1 || (category == 0 && indirect.is_some()) {
+                        self.vipt.cleared = cleared;
+                    }
+                }
                 _ if parts > 1 || cut.is_some() => {
                     for part in 0..parts {
                         self.first_group = part * PART | pairs;
@@ -2669,11 +2733,11 @@ impl Recorder {
                     self.tally.indirect += u64::from(cut.is_some());
                 }
                 // (More than that Direct3D does not run at all.)
-                None => {
+                (None, None) => {
                     let Some(cmd) = commands(&self.open, list) else { return };
                     cmd.Dispatch(groups[0].min(PART), groups[1].min(PART), groups[2].min(PART));
                 }
-                Some(address) => {
+                (None, Some(address)) => {
                     if !self.indirect(list, 2, address) {
                         return;
                     }
@@ -2882,6 +2946,7 @@ impl Recorder {
 
     /// The card writes there what was asked of it: what its clock says, answers to queries, how large structures are.
     pub(super) fn answers_at(&mut self, address: u64, len: u64) {
+        self.vipt.cleared = None;
         // Both ResolveQueryData and compacted-size copies write Space directly.
         self.r.buffers.invalidate(address, len);
         let va = self.r.space.va(address);
@@ -3623,6 +3688,7 @@ impl Recorder {
     /// A write outside the engine's draw or dispatch can alias either set.
     #[inline]
     fn release_for_write(&mut self, list: Commands<'_>) {
+        self.vipt.cleared = None;
         if !self.compute_queue {
             self.release_cbvs(list, 0);
         }
