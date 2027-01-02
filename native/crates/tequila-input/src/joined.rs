@@ -172,10 +172,16 @@ pub(crate) struct AutoHid {
     pub(crate) twins: larp_triggers::twin::Twins<PADS>,
     /// Haptics stream to a DualSense now.
     pub(crate) streams: bool,
+    /// The PlayStation pad whose report is used: its connection id, and its state as the pad sent it, before `route`
+    /// holds any of its presses back in Auto mode. More than one may be open: a remapping program's virtual pad
+    /// beside the real one, or a virtual pad left behind by an earlier connection. The oldest is not always the one
+    /// in use.
+    chosen: Option<(u64, PadState)>,
 }
 
 impl AutoHid {
     /// What the PlayStation pads read (`reports`, by pad) beside the Windows pads `pads` at `now` (microseconds).
+    /// The report of the pad to use is put first ([`Self::pick`]).
     pub(crate) fn sample(
         &mut self,
         mode: playstation::Mode,
@@ -188,10 +194,41 @@ impl AutoHid {
         if mode != playstation::Mode::Off {
             read(reports);
         }
+        self.pick(reports);
         if mode == playstation::Mode::Auto {
             self.route(pads, reports.first_mut(), now);
         } else {
-            *self = Self::default();
+            let chosen = self.chosen;
+            *self = Self { chosen, ..Self::default() };
+        }
+    }
+
+    /// What the chosen pad reported, before Auto-mode routing held presses back: what the player did on the pad itself.
+    pub(crate) fn physical(&self) -> PadState {
+        self.chosen.map_or(PadState::REST, |(_, state)| state)
+    }
+
+    /// Picks the PlayStation pad to use and puts its report first; the others follow in their order.
+    ///
+    /// The pad in use stays the one in use, resting or moving, so a gentle push below [`PadState::pressed`] still
+    /// counts and a virtual pad beside it never doubles it. A pad at rest gives way to one that is in use: the first
+    /// listed of them, the real pad before the virtual one a remapping program makes of it. So a DualSense hot-plugged
+    /// while a stale virtual pad is still listed is taken on its first press. Until a pad is in use, the newest
+    /// connection is taken; an idle newcomer never takes over from a pad in use.
+    fn pick(&mut self, reports: &mut Vec<(u64, PadState)>) {
+        if reports.is_empty() {
+            self.chosen = None;
+            return;
+        }
+        let chosen = self.chosen.and_then(|(id, _)| reports.iter().position(|&(at, _)| at == id));
+        let used = reports.iter().position(|&(_, state)| state.pressed());
+        let index = match chosen {
+            Some(at) if reports[at].1.pressed() => at,
+            chosen => used.or(chosen).unwrap_or(reports.len() - 1),
+        };
+        self.chosen = Some(reports[index]);
+        if index > 0 {
+            reports[..=index].rotate_right(1);
         }
     }
 
@@ -890,5 +927,88 @@ mod tests {
         assert_eq!(read(Mode::Native, pressed), (A, Some(LastInput::PlayStationPad)));
         assert_eq!(read(Mode::Both, idle), (B, Some(LastInput::Pad)));
         assert_eq!(read(Mode::Both, pressed), (A | B, Some(LastInput::PlayStationPad)));
+    }
+
+    #[test]
+    fn a_stale_virtual_pad_does_not_hide_the_pad_taken_into_use() {
+        let mut auto = Clocked::default();
+        let idle = pad(0);
+        let mut read = |reports: &[(u64, PadState)]| {
+            auto.sample(Mode::Auto, &[None; PADS], |out| out.extend_from_slice(reports))
+        };
+        // Only a virtual pad left behind by an earlier connection: it is all there is.
+        assert_eq!(read(&[(7, idle)]), [(7, idle)]);
+        // The player's pad connects later and is used. Both the stale pad and the remapping program's own virtual
+        // pad are listed, the real one in between.
+        assert_eq!(read(&[(7, idle), (8, pad(A))]), [(8, pad(A)), (7, idle)]);
+        assert_eq!(read(&[(7, idle), (8, pad(A)), (9, pad(A))])[0], (8, pad(A)));
+        // At rest the pad stays the one in use, and a gentle push below `pressed` reaches the game from it.
+        let gentle = PadState { right_x: 0.1, ..pad(0) };
+        let reports = read(&[(7, idle), (8, gentle), (9, gentle)]);
+        assert_eq!(reports, [(8, gentle), (7, idle), (9, gentle)]);
+        assert_eq!(auto.id, Some(8));
+        let mut targets = Vec::new();
+        auto.motor_targets(Mode::Auto, &[None; PADS], &reports, &mut targets);
+        assert_eq!(targets, [MotorTarget::Hid(8)]);
+    }
+
+    #[test]
+    fn another_pad_takes_over_only_once_it_is_used() {
+        let mut auto = Clocked::default();
+        let idle = pad(0);
+        let mut read = |reports: &[(u64, PadState)]| {
+            auto.sample(Mode::Auto, &[None; PADS], |out| out.extend_from_slice(reports))
+        };
+        // Nothing in use yet: the newest connection.
+        assert_eq!(read(&[(1, idle), (2, idle)])[0], (2, idle));
+        // The older pad is used.
+        assert_eq!(read(&[(1, pad(B)), (2, idle)])[0], (1, pad(B)));
+        // An idle newcomer does not take over from it, awake or asleep.
+        assert_eq!(read(&[(1, pad(B)), (2, idle), (3, idle)])[0], (1, pad(B)));
+        assert_eq!(read(&[(1, idle), (2, idle), (3, idle)])[0], (1, idle));
+        // A pad also pressed beside the one in use does not take over from it.
+        assert_eq!(read(&[(1, pad(B)), (2, idle), (3, pad(X))])[0], (1, pad(B)));
+        // The pad in use lets go, and the other one is pressed: it takes over, and stays the one in use at rest.
+        assert_eq!(read(&[(1, idle), (2, idle), (3, pad(X))])[0], (3, pad(X)));
+        assert_eq!(read(&[(1, idle), (2, idle), (3, pad(X | A))])[0], (3, pad(X | A)));
+        assert_eq!(read(&[(1, idle), (2, idle), (3, idle)])[0], (3, idle));
+        // And the first pad pressed again takes over in its turn.
+        assert_eq!(read(&[(1, pad(B)), (2, idle), (3, idle)])[0], (1, pad(B)));
+    }
+
+    #[test]
+    fn the_chosen_pad_is_the_one_every_mode_reads() {
+        let mut auto = Clocked::default();
+        let pads = [None; PADS];
+        // The stale pad is listed first; the pad in use is taken and put first for the routing.
+        let reports = auto.sample(Mode::Auto, &pads, |out| out.extend([(4, pad(0)), (5, pad(A))]));
+        assert_eq!(reports, [(5, pad(A)), (4, pad(0))]);
+        assert_eq!(auto.id, Some(5));
+        let mut targets = Vec::new();
+        auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+        assert_eq!(targets, [MotorTarget::Hid(5)]);
+        // Modes that do not route still read the chosen pad first.
+        let reports = auto.sample(Mode::Native, &pads, |out| out.extend([(4, pad(0)), (5, pad(0))]));
+        assert_eq!(reports, [(5, pad(0)), (4, pad(0))]);
+        // A pad pressed while the chosen one rests is taken in a mode that does not route either.
+        let reports = auto.sample(Mode::Both, &pads, |out| out.extend([(4, pad(0)), (5, pad(X))]));
+        assert_eq!(reports, [(5, pad(X)), (4, pad(0))]);
+        // Nothing is chosen while there are no reports.
+        assert!(auto.sample(Mode::Off, &pads, |out| out.extend([(5, pad(A))])).is_empty());
+        assert_eq!(auto.chosen, None);
+        assert_eq!(auto.physical(), PadState::REST);
+    }
+
+    #[test]
+    fn the_prompts_hear_the_chosen_pad_before_routing_holds_its_presses_back() {
+        let mut auto = Clocked::default();
+        let idle = pad(0);
+        let mut pads = [None; PADS];
+        pads[0] = Some(idle);
+        let reports = auto.sample(Mode::Auto, &pads, |out| out.extend([(7, idle), (8, pad(A))]));
+        // The press waits beside the Windows pad's own translation, as the physical origin of the prompts it does not.
+        assert_eq!(reports[0], (8, pad(0)));
+        assert_eq!(auto.physical(), pad(A));
+        assert_eq!(auto.id, Some(8));
     }
 }
