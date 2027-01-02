@@ -159,7 +159,7 @@ pub(in crate::render) const WATER: u32 = {
 };
 
 /// All that this renderer puts right on top of VIPT 0.4.2, a bit each: `FIX_ROUND` and on of `shared.hlsli`, which says what each of them is.
-pub(in crate::render) const FIXES: u32 = 0x3_ffff;
+pub(in crate::render) const FIXES: u32 = 0x7_ffff;
 
 /// What `LARP_VIPT_QUALITY` leaves of [`FIXES`]: `0` nothing, so that the light is VIPT's own, a number that begins with `0x` those bits alone, to find
 /// out which of them does what, and all else the whole.
