@@ -306,7 +306,7 @@ html[data-theme=paper] #app-frame .setup-tag-info{color:#075b91}
 #app-frame .trophy{min-height:154px}
 #app-frame .trophy .trophy-art{width:60px;height:60px}
 #app-frame .trophy h3{font:640 16px var(--font-sans);text-transform:none;letter-spacing:normal}
-#app-frame .preview-page .console-surface{height:auto;min-height:320px;display:flex;flex-direction:column}
+#app-frame .preview-page .console-surface{height:320px;display:flex;flex-direction:column}
 #app-frame .preview-page .console-actions,.toolRow{flex-wrap:wrap}
 #app-frame .console-toolbar .exp-badge{display:none}
 #app-frame .console-output{flex:1;overflow:auto;min-height:0}
