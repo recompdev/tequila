@@ -679,6 +679,44 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
+/** A controller's buttons in Native, with the names of its F1 menu (`bind_<key>` in settings.ini). */
+export const padBindButtons: { key: string; label: string; description?: string }[] = [
+  { key: 'a', label: 'A / Cross' },
+  { key: 'b', label: 'B / Circle' },
+  { key: 'x', label: 'X / Square' },
+  { key: 'y', label: 'Y / Triangle' },
+  { key: 'lb', label: 'LB / L1' },
+  { key: 'rb', label: 'RB / R1' },
+  { key: 'lt', label: 'LT / L2' },
+  { key: 'rt', label: 'RT / R2' },
+  { key: 'ls', label: 'Left stick click (L3)' },
+  { key: 'rs', label: 'Right stick click (R3)' },
+  { key: 'view', label: 'View / Back (PlayStation: touchpad click)' },
+  { key: 'menu', label: 'Menu / Start / Options' },
+  { key: 'up', label: 'D-pad up' },
+  { key: 'down', label: 'D-pad down' },
+  { key: 'left', label: 'D-pad left' },
+  { key: 'right', label: 'D-pad right' },
+  { key: 'create', label: 'Create / Share (PlayStation)' },
+  { key: 'touchpad', label: 'Touchpad click (PlayStation)' },
+  { key: 'guide', label: 'Guide / PS button', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+  { key: 'misc', label: 'Share (Xbox Series) / Mute (DualSense)', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+  { key: 'paddle_r1', label: 'Paddle R1 (Elite P1, Edge right back)', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+  { key: 'paddle_l1', label: 'Paddle L1 (Elite P3, Edge left back)', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+  { key: 'paddle_r2', label: 'Paddle R2 (Elite P2, Edge right Fn)', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+  { key: 'paddle_l2', label: 'Paddle L2 (Elite P4, Edge left Fn)', description: 'Seen when Tequila reads the controller through SDL3, or a PlayStation controller through its own connection. Not through XInput.' },
+]
+
+/** What a button can do besides a macro and another button of the game. */
+export const padBindActions: { key: string; label: string }[] = [
+  { key: 'default', label: 'Default' },
+  { key: 'none', label: 'Nothing' },
+  { key: 'menu', label: 'Tequila menu' },
+  { key: 'stats_panel', label: 'F3 panel' },
+  { key: 'first_person', label: 'First / third person' },
+  { key: 'screenshot', label: 'Screenshot' },
+]
+
 export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Native PC Actions',

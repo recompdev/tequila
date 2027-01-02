@@ -417,6 +417,14 @@ export interface Bindings {
   warnings?: string[]
 }
 
+/** What a controller's buttons do in Native, from settings.ini. */
+export interface PadBindings {
+  /** The buttons that do something else, and what. */
+  buttons: Record<string, string>
+  /** The macros that are written there. */
+  macros: number[]
+}
+
 export interface BindingsPayload {
   path: string
   exists: boolean

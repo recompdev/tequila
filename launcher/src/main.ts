@@ -59,6 +59,8 @@ import {
   choiceOrder,
   keybindGroups,
   launchFields,
+  padBindActions,
+  padBindButtons,
   pathFields,
   promptStyleOptions,
   autoResolution,
@@ -75,6 +77,7 @@ import {
 } from './controls'
 import { HOTKEYS, boundKeys, hotkeyProblem } from './hotkeys'
 import { PAD_BUTTONS, chordProblem, createChordCapture, heldButtons, parseChord, toggleChordButton } from './pad-chord'
+import { lostButtons, moreActions } from './pad-bindings'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -106,6 +109,7 @@ import type {
   LogFilter,
   LogLine,
   MfgStatus,
+  PadBindings,
   NativeProgress,
   ClearedShaders,
   FastStreamCache,
@@ -336,6 +340,10 @@ let bindingsError: string | undefined
 let bindingsSaveTimer: number | undefined
 let capturingBind: { action: string; index: number | null } | null = null
 let lookKeysOpen = false
+/** What the controller's buttons do in Native. None until settings.ini was read. */
+let padBindings: PadBindings | undefined
+let padBindingsRequest = 0
+let padBindsOpen = false
 
 let telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
 let shaderStats: ShaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -3518,6 +3526,36 @@ async function refreshBindings(notify = false): Promise<void> {
   }
 }
 
+/** The game's menu changes them too. */
+async function refreshPadBindings(): Promise<void> {
+  const dataDir = config.paths.dataDir
+  const request = ++padBindingsRequest
+  const found = dataDir ? await invoke<PadBindings>('load_pad_bindings', { dataDir }).catch(() => undefined) : undefined
+  if (request !== padBindingsRequest || JSON.stringify(found) === JSON.stringify(padBindings)) return
+  padBindings = found
+  if (tab === 'Settings' && settingsTab === 'keybinds') refreshSettingsViewPreservingFocus()
+}
+
+/** One button's action, or without one every button back to Default. In the queue of settings.ini, which it writes. */
+function savePadBindings(button?: string, action = 'default'): void {
+  const dataDir = config.paths.dataDir
+  if (!dataDir || !padBindings) return
+  if (!button) padBindings.buttons = {}
+  else if (action === 'default') delete padBindings.buttons[button]
+  else padBindings.buttons[button] = action
+  const request = ++padBindingsRequest
+  void queueSettingsWrite(async () => {
+    const saved = button
+      ? await invoke<PadBindings>('save_pad_binding', { dataDir, button, action })
+      : await invoke<PadBindings>('reset_pad_bindings', { dataDir })
+    if (request === padBindingsRequest) padBindings = saved
+    flashSaved('Controller buttons saved')
+  }).then(saved => {
+    if (!saved) void refreshPadBindings()
+  })
+  refreshSettingsViewPreservingFocus()
+}
+
 async function persistBindings(label = 'Saved'): Promise<void> {
   if (!bindingsState) return
   savingCount++
@@ -3974,6 +4012,73 @@ function controllerStatusHtml(): string {
     ${status.steam_running && !slots.length ? '<p class="setting-desc">If your controller does not respond or buttons feel swapped, turn off Steam Input for TEQUILA (when added to Steam) and check any remap app.</p>' : ''}`
 }
 
+function padActionLabel(action: string): string {
+  const button = action.startsWith('pad:') && padBindButtons.find(b => b.key === action.slice(4))
+  if (button) return t('Acts as {0}', t(button.label))
+  if (action.startsWith('macro_')) return t('Macro {0}', action.slice(6))
+  if (action.startsWith('trainer:')) return t('Trainer: {0}', action.slice(8))
+  return t(padBindActions.find(a => a.key === action)?.label ?? action)
+}
+
+function renderPadBindings(): string {
+  const dim = getFieldDimState('padMenu')
+  const bound = padBindings?.buttons ?? {}
+  const off = dim.disabled || !padBindings ? ' disabled' : ''
+  const dimmed = dim.disabled ? ' is-dimmed' : ''
+  const lost = lostButtons(bound).map(key => t(padBindButtons.find(b => b.key === key)!.label))
+  const about = dim.offHint
+    ?? (config.paths.dataDir
+      ? 'Changes count from the next start. The game keeps its own button prompts. Combinations and macros in settings.ini stay as they are.'
+      : 'Configure Data Directory in Settings → Game & Paths to save settings.ini.')
+  const rows = padBindButtons.map(({ key, label, description }) => {
+    const now = bound[key] ?? 'default'
+    const actions = [...padBindActions.map(a => a.key), ...moreActions(key, bound[key], padBindings?.macros ?? [])]
+    return `
+      <div class="setting-row${dimmed}${now === 'default' ? '' : ' is-modified'}" data-row-key="padBind-${key}">
+        <div class="setting-info">
+          <div class="setting-label-row">
+            <label class="setting-label" for="pad-bind-${key}">${esc(label)}</label>
+            <span class="mod-dot" title="Modified from default"></span>
+          </div>
+          ${description ? `<p class="setting-desc">${esc(description)}</p>` : ''}
+        </div>
+        <div class="setting-control-cell wide">
+          <div class="select-wrap">
+            <select id="pad-bind-${key}" class="select-native" data-pad-bind="${key}"${off}>
+              ${actions.map(a => `<option value="${esc(a)}" data-no-i18n${a === now ? ' selected' : ''}>${esc(padActionLabel(a))}</option>`).join('')}
+            </select>
+            <span class="select-chevron">${icons.chevron}</span>
+          </div>
+        </div>
+      </div>`
+  }).join('')
+  return `
+    <details class="card adv-disclosure" id="pad-binds-disclosure"${padBindsOpen ? ' open' : ''}>
+      <summary>
+        <span class="card-head-left">
+          <span class="card-title">Controller Buttons</span>
+          <span class="card-subtitle">What each button of the controller does in the game</span>
+        </span>
+        <span class="chevron">${icons.chevron}</span>
+      </summary>
+      <div class="flat-rows inset">
+        <div class="setting-row${dimmed}" data-row-key="padBindings">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">Rebind controller buttons</span>
+            </div>
+            <p class="setting-desc">${esc(about)}</p>
+            ${lost.length && !dim.disabled ? `<p class="pad-chord-warning" role="alert" data-no-i18n>${esc(t('No button of the controller does this in the game any more: {0}', lost.join(', ')))}</p>` : ''}
+          </div>
+          <div class="setting-control-cell">
+            <button type="button" class="btn sm" id="pad-binds-reset" data-pad-binds-reset="1"${off || (Object.keys(bound).length ? '' : ' disabled')}>Reset buttons</button>
+          </div>
+        </div>
+        ${rows}
+      </div>
+    </details>`
+}
+
 function renderKeybindsTab(): string {
   // These launch options are independent of bindings.ini, even if reading the file fails.
   const launchControls = `
@@ -3991,7 +4096,9 @@ function renderKeybindsTab(): string {
             <button type="button" class="btn sm" data-action="refresh-controller-status">${icons.refresh}<span>Refresh</span></button>
           </div>
         </div>${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>`
+    </div>
+
+    ${renderPadBindings()}`
 
   if (bindingsLoading && !bindingsState) {
     return `${launchControls}<div class="empty-state">Loading bindings.ini…</div>`
@@ -6201,6 +6308,7 @@ async function refreshMfgStatus(): Promise<void> {
 
 async function refreshSettings(report = false): Promise<void> {
   if (savingCount > 0 || Object.keys(pendingSettingWrites).length > 0 || !config.paths.dataDir) return
+  void refreshPadBindings()
   const request = ++settingsRequest
   const dataDir = config.paths.dataDir
   const [snapshot, backup, inFile] = await Promise.allSettled([
@@ -6900,6 +7008,7 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_ps5_pro_
   presetBusy = false
   if (done) settleFrameCounts()
   updateChrome()
+  void refreshPadBindings()
   refreshSettingsViewPreservingFocus()
   if (focusId && document.activeElement === document.body) {
     el(focusId)?.focus({ preventScroll: true })
@@ -8734,6 +8843,9 @@ function wireEvents(): void {
         padCaptureFailed = false
         setPadChord(toggleChordButton(config.launch.padMenuChord, button.dataset.padButton))
         return
+      } else if (button.dataset.padBindsReset) {
+        savePadBindings()
+        return
       } else if (button.dataset.padClear) {
         padCaptureFailed = false
         setPadChord('')
@@ -8906,6 +9018,8 @@ function wireEvents(): void {
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.padBind) {
+      savePadBindings(target.dataset.padBind, target.value)
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions | 'aspectRatio')
     } else if (target.dataset.configBool === 'showPlaytime') {
@@ -9087,6 +9201,8 @@ function wireEvents(): void {
         else openFolds.delete(target.dataset.fold)
       } else if (target.id === 'kb-look-disclosure') {
         lookKeysOpen = (target as HTMLDetailsElement).open
+      } else if (target.id === 'pad-binds-disclosure') {
+        padBindsOpen = (target as HTMLDetailsElement).open
       }
     },
     true,

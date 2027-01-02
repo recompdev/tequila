@@ -21,6 +21,7 @@ mod mods;
 mod native;
 mod notes_cache;
 mod optiscaler_xefg;
+mod pad_bindings;
 mod pcinfo;
 mod pcsetup;
 #[cfg(windows)]
@@ -359,6 +360,24 @@ fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf, launch_too: boo
 fn restore_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir)))
+}
+
+#[tauri::command(async)]
+fn load_pad_bindings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<pad_bindings::PadBindings> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| pad_bindings::load(&dir)))
+}
+
+#[tauri::command(async)]
+fn save_pad_binding(state: State<'_, Launcher>, data_dir: PathBuf, button: String, action: String) -> Reply<pad_bindings::PadBindings> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| pad_bindings::save(&dir, &button, &action)))
+}
+
+#[tauri::command(async)]
+fn reset_pad_bindings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<pad_bindings::PadBindings> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| pad_bindings::reset(&dir)))
 }
 
 #[tauri::command(async)]
@@ -1629,6 +1648,9 @@ fn main() {
             load_bindings,
             save_bindings,
             reset_bindings,
+            load_pad_bindings,
+            save_pad_binding,
+            reset_pad_bindings,
             start_process,
             stop_process,
             preview_launch_command,

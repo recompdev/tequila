@@ -1546,7 +1546,7 @@ pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
     load(data_dir)
 }
 
-fn comment_only(line: &str) -> Option<String> {
+pub(crate) fn comment_only(line: &str) -> Option<String> {
     let (_, value) = line.split_once('=')?;
     let i = value.find([';', '#'])?;
     let leading = &line[..line.len() - line.trim_start().len()];
