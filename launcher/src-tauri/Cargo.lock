@@ -4019,6 +4019,7 @@ dependencies = [
  "flate2",
  "hex",
  "larp-modman",
+ "libc",
  "or-io",
  "regex",
  "reqwest 0.12.28",

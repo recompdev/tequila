@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{Reply, process, reply};
+use crate::{Reply, reply};
 
 const FOLDER: &str = "benchmark";
 const PLUGIN: &str = "VIrage.asi";
@@ -193,14 +193,7 @@ pub fn open_benchmark_results() -> Reply<()> {
             dir.join(FOLDER).join(PLUGIN).display()
         );
         let results = shown_results_dir(&dir)?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(results)
-            .spawn()
-            .context("Opening the benchmark results folder")?;
+        crate::platform::open_folder(&results).context("Opening the benchmark results folder")?;
         Ok(())
     })())
 }

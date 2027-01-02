@@ -307,16 +307,21 @@ fn read_cores() -> Option<Vec<Core>> {
 }
 
 #[cfg(not(windows))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn cores() -> Vec<Core> {
     Vec::new()
 }
 
 pub fn detect() -> CpuInfo {
     let name = cpu_name();
+    #[cfg(target_os = "linux")]
+    let is_hybrid = crate::platform::linux::cpu_hybrid();
+    #[cfg(not(target_os = "linux"))]
+    let is_hybrid = hybrid(&cores());
     CpuInfo {
         x3d: name.as_deref().is_some_and(is_x3d),
         name,
-        hybrid: hybrid(&cores()),
+        hybrid: is_hybrid,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
     }
 }

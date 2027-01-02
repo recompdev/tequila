@@ -586,6 +586,8 @@ fn status(root: &Path, package: &Package) -> Status {
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
+        // Windows Agility SDK (D3D12/D3D12Core.dll) breaks vkd3d-proton D3D12 init on Linux (0x80070057).
+        .filter(|package| !(cfg!(target_os = "linux") && package.id == "agility"))
         .map(|package| {
             if let Some(root) = root {
                 status(root, package)
@@ -838,9 +840,11 @@ fn install_one(
 }
 
 fn bulk_packages_for(optiscaler_xefg_active: bool) -> impl Iterator<Item = &'static Package> {
-    PACKAGES
-        .iter()
-        .filter(move |p| !p.is_optional() && !(optiscaler_xefg_active && p.id == "mfg"))
+    PACKAGES.iter().filter(move |p| {
+        !p.is_optional()
+            && !(optiscaler_xefg_active && p.id == "mfg")
+            && !(cfg!(target_os = "linux") && p.id == "agility")
+    })
 }
 
 #[cfg(test)]
@@ -1212,5 +1216,13 @@ mod tests {
         )];
         let bad_pkg = Package { members: &BAD, ..package };
         assert!(extract(File::open(&archive_path).unwrap(), temp.path(), &bad_pkg).is_err());
+    }
+
+    #[test]
+    fn agility_sdk_is_excluded_from_linux_runtime_lists() {
+        let listed = list(None).iter().any(|pkg| pkg.id == "agility");
+        let bulk = bulk_packages().any(|pkg| pkg.id == "agility");
+        assert_eq!(listed, !cfg!(target_os = "linux"));
+        assert_eq!(bulk, !cfg!(target_os = "linux"));
     }
 }

@@ -311,7 +311,12 @@ pub(crate) fn host_ram() -> u64 {
     unsafe { GlobalMemoryStatusEx(&mut memory) }.map_or(0, |_| memory.ullTotalPhys)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn host_ram() -> u64 {
+    crate::platform::linux::host_ram()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn host_ram() -> u64 {
     0
 }
@@ -452,6 +457,27 @@ impl Default for DiscordRpc {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct LinuxRunnerConfig {
+    /// `"auto"` (Proton via umu-run, falling back to Wine), `"proton"`, or `"wine"`.
+    pub runner: String,
+    /// Optional Proton installation folder (overrides Steam auto-detection; `PROTONPATH` env wins).
+    pub proton_path: PathBuf,
+    /// Optional Wine/Proton prefix folder (`WINEPREFIX` env wins).
+    pub wine_prefix: PathBuf,
+}
+
+impl Default for LinuxRunnerConfig {
+    fn default() -> Self {
+        Self {
+            runner: "auto".into(),
+            proton_path: PathBuf::new(),
+            wine_prefix: PathBuf::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
@@ -461,6 +487,7 @@ pub struct Config {
     pub discord: DiscordRpc,
     /// Whether to display cumulative playtime in the launcher UI. Tracking continues in the background either way.
     pub show_playtime: bool,
+    pub linux: LinuxRunnerConfig,
 }
 
 impl Default for Config {
@@ -472,6 +499,7 @@ impl Default for Config {
             language: String::new(),
             discord: DiscordRpc::default(),
             show_playtime: true,
+            linux: LinuxRunnerConfig::default(),
         }
     }
 }
@@ -1105,6 +1133,9 @@ pub fn is_launcher_exe(path: &Path) -> bool {
             n.eq_ignore_ascii_case("tequila-launcher.exe")
                 || n.eq_ignore_ascii_case("vodka-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
+                || n.eq_ignore_ascii_case("tequila-launcher")
+                || n.eq_ignore_ascii_case("vodka-launcher")
+                || n.eq_ignore_ascii_case("larp-launcher")
         });
     if by_name {
         return true;

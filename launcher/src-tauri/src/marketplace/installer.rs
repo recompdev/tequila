@@ -360,9 +360,31 @@ pub fn install(
         let waiting = listed(&item.rel).map(|name| format!("mods/{DISABLED_DIR}/{name}"));
         for place in std::iter::once(item.rel.clone()).chain(waiting) {
             let path = installed_target(root, &place)?;
-            if path.symlink_metadata().is_err() {
+            let existing = if path.symlink_metadata().is_ok() {
+                Some(path)
+            } else {
+                #[cfg(not(windows))]
+                {
+                    path.parent()
+                        .zip(path.file_name().and_then(|n| n.to_str()))
+                        .and_then(|(parent, wanted)| {
+                            fs::read_dir(parent).ok()?.flatten().find_map(|entry| {
+                                entry
+                                    .file_name()
+                                    .to_str()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+                                    .then(|| entry.path())
+                            })
+                        })
+                }
+                #[cfg(windows)]
+                {
+                    None
+                }
+            };
+            let Some(path) = existing else {
                 continue;
-            }
+            };
             ensure!(path.is_file(), "{place} is a folder already");
             let owner = manifest.mods.iter().find(|other| {
                 other.root == *root && other.files.iter().any(|file| same(&file.path, &item.rel))

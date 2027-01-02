@@ -22,7 +22,7 @@ use crate::{
     hardware::Hardware,
     native,
     pcinfo::{self, Module, Pc},
-    pcsetup, process, saves,
+    pcsetup, saves,
     sessions::{self, Session},
     settings::{self, Values},
     support::{self, Anonymizer},
@@ -557,6 +557,7 @@ pub fn make(request: &Request) -> Result<Report> {
 
 /// Encodes a single absolute file path as a Windows `DROPFILES` (`CF_HDROP`) payload:
 /// 20-byte header (`pFiles = 20`, `pt = (0, 0)`, `fNC = 0`, `fWide = 1`) followed by UTF-16LE path and double NUL.
+#[cfg(windows)]
 fn dropfiles_bytes(path: &Path) -> Result<Vec<u8>> {
     let abs = std::path::absolute(path).context("Resolving the report path")?;
     let text = abs.to_str().context("The report path is not valid Unicode")?;
@@ -649,9 +650,14 @@ fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     result
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    crate::platform::linux::copy_file_to_clipboard(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
-    anyhow::bail!("Copying a report file to the clipboard is only supported on Windows")
+    anyhow::bail!("Copying a report file to the clipboard is only supported on Windows and Linux")
 }
 
 /// Copies the report zip `name` to the Windows clipboard as a file (`CF_HDROP`).
@@ -663,7 +669,7 @@ pub fn copy(base: &Path, name: &str) -> Result<()> {
 /// Shows the report in its folder, ready to be dragged into a chat.
 pub fn show(base: &Path, name: &str) -> Result<()> {
     let path = path_of(base, name)?;
-    process::show_in_folder(&path).context("Opening the folder of the report")
+    crate::process::show_in_folder(&path).context("Opening the folder of the report")
 }
 
 #[cfg(test)]
@@ -884,6 +890,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn dropfiles_bytes_encodes_header_and_double_nul_utf16() {
         #[cfg(windows)]
         assert_eq!(std::mem::size_of::<windows::Win32::UI::Shell::DROPFILES>(), 20);

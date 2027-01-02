@@ -191,12 +191,23 @@ pub(crate) fn dword(data: &str) -> Option<u32> {
 }
 
 /// Lower-case image names of the running processes.
+#[cfg(windows)]
 fn processes() -> Vec<String> {
     run("tasklist.exe", &["/FO", "CSV", "/NH"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<String> {
+    crate::platform::linux::procs::running_process_names()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn processes() -> Vec<String> {
+    Vec::new()
 }
 
 fn elevated_powershell_command(script: &str) -> String {
@@ -233,6 +244,7 @@ pub(crate) struct Facts {
     /// Windows' own number for the driver, of any maker.
     pub(crate) driver_raw: Option<String>,
     /// Hardware (non-software) adapters.
+    #[cfg_attr(not(windows), allow(dead_code))]
     adapters: usize,
     ram_gb: f64,
 }
@@ -292,13 +304,32 @@ pub(crate) fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn facts() -> Facts {
+    let summary = crate::platform::linux::gpu::detect_gpus();
+    let mut facts = Facts {
+        adapters: summary.adapters,
+        ram_gb: crate::platform::linux::host_ram() as f64 / (1u64 << 30) as f64,
+        ..Facts::default()
+    };
+    if let Some(gpu) = summary.primary {
+        facts.gpu = gpu.name;
+        facts.vendor = gpu.vendor_id;
+        facts.vram_gb = gpu.vram_bytes as f64 / (1u64 << 30) as f64;
+        facts.driver_raw = gpu.driver_raw;
+        facts.nvidia_driver = gpu.nvidia_driver;
+    }
+    facts
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn facts() -> Facts {
     Facts::default()
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
+#[cfg(any(windows, test))]
 fn nvidia_version(umd: u64) -> (u32, u32) {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
@@ -313,11 +344,14 @@ const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 // Checks
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+#[cfg(windows)]
 const GRAPHICS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 const GPU_PREFS_KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
 
 /// How the pagefile is set, from the `PagingFiles` value.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq)]
 enum Pagefile {
     None,
@@ -327,6 +361,7 @@ enum Pagefile {
     Custom(u64),
 }
 
+#[cfg(any(windows, test))]
 fn parse_pagefile(data: &str) -> Pagefile {
     let entries: Vec<&str> = data.split("\\0").map(str::trim).filter(|e| !e.is_empty()).collect();
     if entries.is_empty() {
@@ -344,6 +379,7 @@ fn parse_pagefile(data: &str) -> Pagefile {
     Pagefile::Custom(largest)
 }
 
+#[cfg(any(windows, test))]
 fn extract_drive(entry: &str) -> Option<String> {
     let trimmed = entry.trim().trim_start_matches(r"\??\");
     let bytes = trimmed.as_bytes();
@@ -357,6 +393,7 @@ fn extract_drive(entry: &str) -> Option<String> {
 /// Drives that have a system-managed pagefile according to `PagingFiles` (and
 /// `ExistingPageFiles` when `PagingFiles` uses `?:\pagefile.sys`), falling back
 /// to `sys_drive` when no explicit drive letter is present (#236).
+#[cfg(any(windows, test))]
 fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive: &str) -> Vec<String> {
     let mut drives = Vec::new();
     let mut saw_auto = false;
@@ -392,6 +429,7 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
     drives
 }
 
+#[cfg(windows)]
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
     let raw = reg_value(MEMORY_KEY, "PagingFiles");
@@ -524,6 +562,7 @@ fn check_preset(
     })
 }
 
+#[cfg(windows)]
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     if facts.vendor != 0x10de || !exe.is_file() {
         return None;
@@ -538,6 +577,7 @@ fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
     })
 }
 
+#[cfg(windows)]
 fn gpu_pref_value(exe: &Path) -> Option<String> {
     reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
@@ -583,7 +623,11 @@ fn is_rebar(bar1_mib: u64) -> bool {
 /// Whether the processor sees an expanded BAR1 window on an NVIDIA card, as its driver says. `None`: another maker's, or not known.
 fn nvidia_rebar(vendor: u32) -> Option<bool> {
     // (Asked for memory alone: the full list has the card's serial number.)
-    let said = (vendor == 0x10de).then(|| run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])).flatten()?;
+    #[cfg(windows)]
+    const SMI: &str = "nvidia-smi.exe";
+    #[cfg(not(windows))]
+    const SMI: &str = "nvidia-smi";
+    let said = (vendor == 0x10de).then(|| run(SMI, &["-q", "-d", "MEMORY"])).flatten()?;
     Some(is_rebar(bar1(&said)?))
 }
 
@@ -607,6 +651,7 @@ fn told_rebar(on: bool) -> Check {
     )
 }
 
+#[cfg(windows)]
 fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
     if facts.adapters < 2 || !exes.first()?.is_file() {
         return None;
@@ -625,6 +670,7 @@ fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
     })
 }
 
+#[cfg(windows)]
 fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
@@ -634,10 +680,12 @@ fn check_hags(facts: &Facts) -> Option<Check> {
 }
 
 /// The first build of Windows 11.
+#[cfg(any(windows, test))]
 const WINDOWS_11_BUILD: u32 = 22000;
 
 /// `HwSchMode` is 2 for on and 1 for off. Windows writes it only once somebody chose: without it Windows 11 has
 /// the scheduling on, and Windows 10 off.
+#[cfg(any(windows, test))]
 fn hags_check(mode: Option<u32>, build: u32) -> Check {
     let title = "Hardware-accelerated GPU scheduling";
     match mode {
@@ -660,6 +708,7 @@ fn windows_build() -> u32 {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn windows_build() -> u32 {
     0
 }
@@ -1563,6 +1612,59 @@ fn validate_system_drive(raw: &str) -> Result<String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn check_linux_runner(config: &Config, root: &Path) -> Check {
+    let title = "Linux runner (Proton / Wine)";
+    if crate::platform::linux::has_avx2() == Some(false) {
+        return Check::new(
+            "linux-runner",
+            title,
+            Status::Bad,
+            "CPU does not report AVX2 support, which TEQUILA's x86-64-v3 builds require.",
+        );
+    }
+    match crate::platform::linux::runner::resolve_runner(root, &config.linux) {
+        Ok(resolved) => Check::new(
+            "linux-runner",
+            title,
+            Status::Ok,
+            format!("{} · Prefix: {}", resolved.label, resolved.wine_prefix.display()),
+        ),
+        Err(err) => Check::new("linux-runner", title, Status::Bad, format!("{err:#}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_compiler(config: &Config, root: &Path) -> Check {
+    use crate::platform::linux::runner::{CompilerStatus, check_compiler, resolve_runner};
+    let title = "Shader compiler (d3dcompiler_47.dll)";
+    let prefix = resolve_runner(root, &config.linux).ok().map(|r| r.wine_prefix);
+    match check_compiler(root, prefix.as_deref()) {
+        CompilerStatus::Verified(path) => Check::new(
+            "linux-compiler",
+            title,
+            Status::Ok,
+            format!("Verified Microsoft Windows SDK copy ({}).", path.display()),
+        ),
+        CompilerStatus::Missing => Check::new(
+            "linux-compiler",
+            title,
+            Status::Bad,
+            "Missing Microsoft Windows SDK x64 d3dcompiler_47.dll. Wine's built-in compiler cannot compile TEQUILA's shaders.",
+        )
+        .fix("Install d3dcompiler_47.dll", false, false),
+        CompilerStatus::Unexpected(path) => Check::new(
+            "linux-compiler",
+            title,
+            Status::Warn,
+            format!(
+                "Unexpected d3dcompiler_47.dll at {} (SHA-256 mismatch). Remove it and install the verified Microsoft SDK copy.",
+                path.display()
+            ),
+        ),
+    }
+}
+
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     let title = "Memory and disk";
     let mut notes = Vec::new();
@@ -1745,11 +1847,15 @@ pub fn run_checks(
     upscaler: &str,
     upscaler_mode: &str,
 ) -> Vec<Check> {
+    #[allow(unused_mut)]
     let mut checks = quiet_checks(config, root, console, texture, upscaler, upscaler_mode);
-    // (After the pagefile.)
-    let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
-    if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
-        checks.insert(at, check);
+    #[cfg(windows)]
+    {
+        // (After the pagefile.)
+        let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
+        if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
+            checks.insert(at, check);
+        }
     }
     checks
 }
@@ -1768,9 +1874,17 @@ pub fn quiet_checks(
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture, &config.launch.resolution, upscaler, upscaler_mode));
-    checks.push(check_pagefile(&facts));
-    checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
-    checks.extend(check_hags(&facts));
+    #[cfg(windows)]
+    {
+        checks.push(check_pagefile(&facts));
+        checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
+        checks.extend(check_hags(&facts));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        checks.push(check_linux_runner(config, root));
+        checks.push(check_linux_compiler(config, root));
+    }
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -1839,6 +1953,11 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                     "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
                 ))
             }
+        }
+        #[cfg(target_os = "linux")]
+        "linux-compiler" => {
+            let path = crate::platform::linux::runner::install_compiler(root)?;
+            Ok(format!("Installed verified d3dcompiler_47.dll at {}.", path.display()))
         }
         other => bail!("Nothing to apply for {other}"),
     }

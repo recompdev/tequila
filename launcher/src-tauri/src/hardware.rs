@@ -60,7 +60,12 @@ pub(crate) fn primary_display() -> Option<(u32, u32)> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn primary_display() -> Option<(u32, u32)> {
+    crate::platform::linux::primary_display()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn primary_display() -> Option<(u32, u32)> {
     None
 }
@@ -407,7 +412,23 @@ pub fn detect() -> Hardware {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn detect() -> Hardware {
+    let summary = crate::platform::linux::gpu::detect_gpus();
+    let os = crate::platform::linux::os_pretty();
+    match summary.primary {
+        Some(gpu) => finish(
+            Some(gpu.vendor_id),
+            Some(gpu.name),
+            (gpu.vram_bytes > 0).then_some(gpu.vram_bytes as usize),
+            None,
+            os,
+        ),
+        None => finish(None, None, None, None, os),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn detect() -> Hardware {
     finish(None, None, None, None, std::env::consts::OS.to_owned())
 }

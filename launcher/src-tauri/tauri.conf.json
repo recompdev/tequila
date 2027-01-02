@@ -26,5 +26,5 @@
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' market-img: http://market-img.localhost; connect-src ipc: http://ipc.localhost"
     }
   },
-  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+  "bundle": { "active": false, "icon": ["icons/icon.ico", "icons/icon.png"] }
 }

@@ -573,22 +573,10 @@ async fn off_thread<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
-fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(argument)
-        .spawn()
-        .context("Opening Windows Explorer")?;
-    Ok(())
-}
-
 /// Opens an address in the browser. It is written anew from its parts: Explorer
 /// would run anything else it is given.
 fn open_in_browser(url: &str) -> Result<()> {
-    open_in_explorer(source_url(url)?.as_str())
+    crate::platform::open_url(source_url(url)?.as_str())
 }
 
 /// The regional source is for a launcher in Chinese.
