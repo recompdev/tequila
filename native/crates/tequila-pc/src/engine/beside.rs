@@ -23,7 +23,9 @@
 //! **Which work.** The engine tells sixteen kinds apart, and asks wherever it has some of one whether that may go beside the drawing. `LARP_PC_BESIDE` says
 //! which may ([`asked`]). All that ask about one frame have to get the same answer, or somebody waits for a mark nobody leaves; so what may changes between
 //! two frames only, where the engine takes it over itself ([`handed_over`]). Not all of them are worth it: a job that needs one of the few contexts may have
-//! to wait, and with it a thread; so unless told otherwise only those go that made frames shorter wherever that was measured.
+//! to wait, and with it a thread. The lighting is such a job, and four of the kinds put it on a lent context. So unless told otherwise all the title's kinds
+//! go only where seven threads have six contexts to lend ([`FOR_ALL`]), the others keep those that leave the lighting alone, and so does everybody while
+//! the end of a frame runs beside the next one ([`crate::render::overlap_live`]): never none.
 //!
 //! Work without a kind of its own is recorded by functions the engine has in tables, so that nobody can say which jobs come there. In a job without a second
 //! context it stays with the drawing ([`general_beside`]).
@@ -91,6 +93,8 @@ pub(super) struct Beside {
     free: Mutex<Vec<usize>>,
     /// The kinds of work that may; with several of these each has its stretch of frames ([`Self::stretch_ends`]).
     may: Vec<u32>,
+    /// Somebody asked for them by name (`LARP_PC_BESIDE`): then they hold whatever else is so ([`Self::may_with`]).
+    explicit: bool,
     turn: AtomicUsize,
 }
 
@@ -130,9 +134,13 @@ pub(super) fn asked(said: &str, all: u32) -> Option<Vec<u32>> {
 /// The engine's queue for these lists has a lane for each second context, six of them.
 const LANES: usize = 6;
 
+/// With so many contexts to lend every kind of work the title has may go beside the drawing unasked: the lighting's four parts each borrow one then, and
+/// with fewer a thread waits for its.
+pub(super) const FOR_ALL: u32 = LANES as u32;
+
 /// How many second contexts there can be beside the render thread's and one for each of `threads` recording threads. `more`: they have track slots of
 /// their own ([`super::slots`]), so only the lanes count.
-fn left(contexts: usize, threads: usize, more: bool) -> u32 {
+pub(super) fn left(contexts: usize, threads: usize, more: bool) -> u32 {
     let places = if more { LANES } else { contexts.saturating_sub(1 + threads) };
     places.min(threads) as u32
 }
@@ -170,7 +178,21 @@ impl Beside {
 
     /// The kinds of work that may go beside the drawing now.
     pub(super) fn may(&self) -> u32 {
-        self.may[self.turn.load(Relaxed) % self.may.len()]
+        self.may_with(crate::render::overlap_live())
+    }
+
+    /// The same, `overlap`: the last frame's end runs beside this one. What somebody asked for by name holds. Else, meanwhile and with fewer contexts than
+    /// were counted on (one got no track slot, [`make`]), only the kinds that leave the lighting alone: what every card had before all of them went there.
+    /// (Nothing at all meanwhile took away, with Ray Reconstruction, the lists that always went beside the drawing.)
+    fn may_with(&self, overlap: bool) -> u32 {
+        let may = self.may[self.turn.load(Relaxed) % self.may.len()];
+        if self.explicit {
+            may
+        } else if overlap || self.contexts() < FOR_ALL {
+            may & self.table.good_kinds
+        } else {
+            may
+        }
     }
 
     /// The next of several choices has its turn, from the next frame on that is handed over.
@@ -439,11 +461,20 @@ extern "system" fn frame_begins(_sender: usize) {
     free_all(&PLACES);
 }
 
+/// What the next frame's kinds are: the one place that decides, once a frame. `overlap`: see [`Beside::may_with`].
+///
+/// # Safety
+/// The engine's word for the frame that is prepared, which others only read, where the engine hands a frame over.
+unsafe fn hand_over(b: &Beside, overlap: bool) {
+    // SAFETY: the caller's.
+    unsafe { put_at(b.kinds_at, b.may_with(overlap)) };
+}
+
 /// Behind the engine's call that takes over for the threads that record a frame what those that prepared it were told: what the next one's are.
 fn handed_over(_: usize, _: usize) {
     if let Some(b) = BESIDE.get() {
         // SAFETY: the engine's word, which others only read.
-        unsafe { put_at(b.kinds_at, b.may()) };
+        unsafe { hand_over(b, crate::render::overlap_live()) };
     }
 }
 
@@ -535,7 +566,7 @@ pub(super) fn verify(base: usize, s: &subrender::Subrender, take: &CallSite) -> 
 /// # Safety
 /// The engine's program is mapped at `base` and does not run yet.
 pub(super) unsafe fn install(
-    table: &'static subrender::Beside, base: usize, threads: usize, may: Vec<u32>, saved: &mut Vec<super::patch_pair::SavedPatch>,
+    table: &'static subrender::Beside, base: usize, threads: usize, may: Vec<u32>, explicit: bool, saved: &mut Vec<super::patch_pair::SavedPatch>,
 ) -> Result<Beside, String> {
     let contexts = left(table.contexts, threads, super::slots::placed());
     if contexts == 0 {
@@ -596,6 +627,7 @@ pub(super) unsafe fn install(
         asked: AtomicU32::new(0),
         free: Mutex::default(),
         may,
+        explicit,
         turn: AtomicUsize::new(0),
     })
 }
@@ -635,6 +667,11 @@ pub(super) mod tests {
 
     /// `contexts` to lend, for a program that is mapped at `base`.
     pub(in super::super) fn fake(base: usize, contexts: Vec<usize>) -> &'static Beside {
+        fake_with(base, contexts, None, true)
+    }
+
+    /// The same with the kinds `may` (else all, then one), which somebody asked for by name or not.
+    fn fake_with(base: usize, contexts: Vec<usize>, may: Option<Vec<u32>>, explicit: bool) -> &'static Beside {
         let table = &larp_game::hooks::hooks(crate::title::BUILD).unwrap().subrender.unwrap().beside;
         fn stays<T>(what: T) -> usize {
             std::ptr::from_ref(Box::leak(Box::new(what))) as usize
@@ -652,7 +689,8 @@ pub(super) mod tests {
             built: contexts.len() as u32,
             asked: AtomicU32::new(0),
             free: Mutex::new(contexts),
-            may: vec![table.all_kinds, 0x40],
+            may: may.unwrap_or_else(|| vec![table.all_kinds, 0x40]),
+            explicit,
             turn: AtomicUsize::new(0),
         }))
     }
@@ -666,6 +704,56 @@ pub(super) mod tests {
         let b = fake(0, vec![]);
         let stretch = || (b.may(), b.stretch_ends()).0;
         assert_eq!([stretch(), stretch(), stretch(), stretch()], [ALL, 0x40, ALL, 0x40]);
+    }
+
+    #[test]
+    fn unasked_kinds_give_way_to_a_frame_end_beside_the_next_and_come_back() {
+        const ALL: u32 = 0xDE4F;
+        const GOOD: u32 = 0x5C43;
+        let auto = fake_with(0, vec![0; 6], Some(vec![ALL]), false);
+        assert_eq!((auto.may_with(false), auto.may_with(true)), (ALL, GOOD));
+        // SAFETY (all of these): the test's own two words.
+        let words = |b: &Beside| unsafe { get_at::<[u32; 2]>(b.kinds_at) };
+        // The title's own hand-over (what was prepared is recorded now), then ours behind it.
+        let step = |b: &Beside, overlap: bool| unsafe {
+            put_at(b.kinds_at + 4, get_at::<u32>(b.kinds_at));
+            hand_over(b, overlap);
+        };
+        // The frame that was prepared with all of them is recorded so; the next is prepared with those that leave the lighting alone, never with none.
+        step(auto, true);
+        assert_eq!((words(auto), auto.in_use()), ([GOOD, ALL], ALL));
+        step(auto, true);
+        assert_eq!((words(auto), auto.in_use()), ([GOOD, GOOD], GOOD));
+        // The end runs alone again: the next frame that is prepared has them all.
+        step(auto, false);
+        assert_eq!((words(auto), auto.in_use()), ([ALL, GOOD], ALL));
+
+        // What somebody asked for by name holds.
+        let asked = fake_with(0, vec![0; 6], Some(vec![GOOD]), true);
+        assert_eq!((asked.may_with(false), asked.may_with(true)), (GOOD, GOOD));
+        step(asked, true);
+        step(asked, true);
+        assert_eq!(asked.in_use(), GOOD);
+    }
+
+    #[test]
+    fn unasked_kinds_leave_the_lighting_alone_with_fewer_contexts_than_counted_on() {
+        const ALL: u32 = 0xDE4F;
+        // The lighting uses a lent context for exactly the kinds that are not among the good ones.
+        let table = fake(0, vec![]).table;
+        let lighting = table.uses[table.uses.binary_search_by_key(&0x15B_4AA0, |u| u.0).unwrap()].1;
+        assert_eq!((table.all_kinds, table.good_kinds, lighting), (ALL, 0x5C43, ALL & !0x5C43));
+        assert_eq!(FOR_ALL, 6);
+        for (contexts, unasked) in [(6, ALL), (5, 0x5C43), (4, 0x5C43)] {
+            assert_eq!(fake_with(0, vec![0; contexts], Some(vec![ALL]), false).may_with(false), unasked, "{contexts} contexts");
+            assert_eq!(fake_with(0, vec![0; contexts], Some(vec![ALL]), true).may_with(false), ALL, "asked for, {contexts} contexts");
+        }
+        // One of six got no track slot ([`make`] leaves what there is): from the next hand-over on the lighting needs none.
+        let b = fake_with(0, vec![0; 6], Some(vec![ALL]), false);
+        b.contexts.store(4, Relaxed);
+        // SAFETY: the test's own words.
+        unsafe { hand_over(b, false) };
+        assert_eq!(unsafe { get_at::<u32>(b.kinds_at) }, 0x5C43);
     }
 
     #[test]

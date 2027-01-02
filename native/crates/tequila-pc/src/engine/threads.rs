@@ -447,11 +447,25 @@ mod tests {
         assert_eq!(workers(None, true, true, 6, 24), Some(6));
         assert_eq!(workers(Some("6"), true, true, 8, 12), Some(6), "an asked count holds on few processors");
         let t = &super::super::places().unwrap().subrender.unwrap().beside;
-        assert_eq!(kinds(t, None, true), Some(vec![0x5c43]));
-        assert_eq!(kinds(t, None, false), None);
-        assert_eq!(kinds(t, Some("on"), false), Some(vec![t.all_kinds]));
-        for off in ["0", " OFF ", "bad mask"] {
-            assert_eq!(kinds(t, Some(off), true), None);
+        // Unasked: all the title's kinds with seven threads and six contexts to lend (track slots of ours), else those that leave the lighting alone.
+        assert_eq!((t.all_kinds, t.good_kinds, beside::FOR_ALL), (0xde4f, 0x5c43, 6));
+        assert_eq!([5, 6, 7, 8].map(|w| (beside::left(t.contexts, w, false), beside::left(t.contexts, w, true))), [(5, 5), (5, 6), (4, 6), (3, 6)]);
+        for auto in [None, Some("auto"), Some(" AUTO ")] {
+            assert_eq!(kinds(t, auto, true, Some(7), 6), Some((vec![0xde4f], false)), "seven threads, six contexts");
+            for fewer in [0, 3, 4, 5] {
+                assert_eq!(kinds(t, auto, true, Some(7), fewer), Some((vec![0x5c43], false)), "seven threads, {fewer} contexts");
+            }
+            for other in [None, Some(6), Some(8)] {
+                assert_eq!(kinds(t, auto, true, other, 6), Some((vec![0x5c43], false)), "{other:?} threads, six contexts");
+            }
+            assert_eq!(kinds(t, auto, false, Some(7), 6), None, "no discrete card");
+        }
+        // Asked for by name: as said, whatever the card, the threads and the contexts.
+        assert_eq!(kinds(t, Some("on"), false, Some(8), 3), Some((vec![t.all_kinds], true)));
+        assert_eq!(kinds(t, Some("0x5c43"), true, Some(7), 6), Some((vec![0x5c43], true)));
+        assert_eq!(kinds(t, Some("0xde4f+0x5c43"), true, Some(6), 5), Some((vec![0xde4f, 0x5c43], true)));
+        for off in ["0", " OFF ", "", "bad mask"] {
+            assert_eq!(kinds(t, Some(off), true, Some(7), 6), None);
         }
     }
 
@@ -1023,15 +1037,21 @@ fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, log
     count
 }
 
-fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bool) -> Option<Vec<u32>> {
-    match asked {
-        None => discrete.then(|| vec![table.good_kinds]),
+/// The kinds of work that may go beside the drawing, and whether somebody asked for them by name (`LARP_PC_BESIDE`; `auto` is as good as nothing). Unasked,
+/// a discrete card gets all the title has where `workers` are seven and have at least [`beside::FOR_ALL`] `contexts` to lend, and else those that leave the
+/// lighting alone: it needs a lent context for each of its four parts with any of the others.
+fn kinds(table: &larp_game::subrender::Beside, asked: Option<&str>, discrete: bool, workers: Option<usize>, contexts: u32) -> Option<(Vec<u32>, bool)> {
+    match asked.filter(|text| !text.trim().eq_ignore_ascii_case("auto")) {
+        None => discrete.then(|| {
+            let all = workers == Some(7) && contexts >= beside::FOR_ALL;
+            (vec![if all { table.all_kinds } else { table.good_kinds }], false)
+        }),
         Some(text) => {
             let masks = beside::asked(text, table.all_kinds);
             if masks.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "0" | "off") {
                 tracing::warn!("recording threads: invalid LARP_PC_BESIDE={text}, keeping private contexts");
             }
-            masks
+            masks.map(|masks| (masks, true))
         }
     }
 }
@@ -1063,7 +1083,7 @@ pub fn recording_threads(base: usize) {
     let asked = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let asynchronous = crate::settings::begins_async();
     let option = std::env::var("LARP_PC_BESIDE").ok();
-    let lend = asynchronous && kinds(&s.beside, option.as_deref(), true).is_some();
+    let lend = asynchronous && kinds(&s.beside, option.as_deref(), true, None, 0).is_some();
     let Some(threads) = workers(asked.as_deref(), asynchronous, lend, most, super::placement::frame_threads()) else { return };
     let added = &s.added[..threads - BUILT];
     if larp_loader::title_tls_index().is_none() {
@@ -1162,10 +1182,11 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
     let (s, added) = (live.table, live.added);
     let threads = BUILT + added.len();
     let tls = larp_loader::title_tls_index().ok_or("recording threads: lost the title's TLS index")?;
+    let option = std::env::var("LARP_PC_BESIDE").ok();
+    // (How many contexts there are to lend is known once the track slots are placed, below: until then, whether anything is lent at all.)
     let may = if crate::settings::begins_async() {
-        let option = std::env::var("LARP_PC_BESIDE").ok();
         live.discrete = crate::render::figures::memory().is_some_and(|[_, [_, non_local]]| non_local != 0);
-        kinds(&s.beside, option.as_deref(), live.discrete)
+        kinds(&s.beside, option.as_deref(), live.discrete, Some(threads), 0)
     } else {
         None
     };
@@ -1200,10 +1221,11 @@ unsafe fn activate_prepared(base: usize) -> Result<(), String> {
             Err(why) => tracing::warn!("track slots: {why}; the title keeps its twelve"),
         }
     }
+    let may = may.and_then(|_| kinds(&s.beside, option.as_deref(), live.discrete, Some(threads), beside::left(s.beside.contexts, threads, slots::placed())));
     let mut saved = Vec::new();
     let commit = || -> Result<_, String> {
         // SAFETY: verified idle image. Save each successful change before attempting the next.
-        let sender = may.map(|masks| unsafe { beside::install(&s.beside, base, threads, masks, &mut saved) }).transpose()?;
+        let sender = may.map(|(masks, explicit)| unsafe { beside::install(&s.beside, base, threads, masks, explicit, &mut saved) }).transpose()?;
         let mut patch = |site: &Site, last: &[u8]| -> Result<(), String> {
             let mut bytes = site.old.to_vec();
             let at = bytes.len() - last.len();

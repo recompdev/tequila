@@ -10,6 +10,10 @@
 //! that nobody has asked for yet. So it only wakes the thread. (It did it itself before that, or stood behind the thread's calls. 7 of 100 long
 //! frames on players' PCs had more than 5 ms in handing lists over, which was that and the driver's own call.)
 //!
+//! Most calls find nothing new since the last one the card is through with. They take no lock at all to see that: whoever asks for something says how far
+//! that goes ([`Mapper::requested`]) before the lock is free again, so that nobody who sees the batch can miss it. `LARP_PC_MAP_FAST=0`: every call looks
+//! under the lock.
+//!
 //! On a shared-only adapter, copy CPU writes to local buffers after the mappings and before the same signal.
 //! A batch with copies alone must wake the worker and order subsequent lists just like a mapping.
 use std::cmp::Reverse;
@@ -189,8 +193,14 @@ pub(crate) struct Mapper {
     stream: bool,
     /// A successful queue Wait orders all later submissions to that same queue. Keep the COM reference
     /// with its high-water mark so a new queue at a recycled address cannot inherit it.
-    ordered: [OnceLock<(ID3D12CommandQueue, AtomicU64)>; 4],
+    /// (One for each queue lists are sent to: with fewer, the last ones would wait again for what they waited for already.)
+    ordered: [OnceLock<(ID3D12CommandQueue, AtomicU64)>; super::submit::CARDS],
+    fast: bool,
+    /// The value behind the last batch anybody put something into, on its way or not. The card has come that far only if [`Self::completed`] says so.
+    requested: AtomicU64,
     completed: AtomicU64,
+    /// Calls that found all of it done without the lock.
+    hot: AtomicU64,
     repeated: AtomicU64,
     /// Somebody is in [`Mapper::work`].
     works: AtomicBool,
@@ -320,7 +330,10 @@ impl Mapper {
             sources: Mutex::default(),
             stream: super::files::stream_opt(),
             ordered: Default::default(),
+            fast: enabled("LARP_PC_MAP_FAST") && super::files::stream_opt(),
+            requested: AtomicU64::new(0),
             completed: AtomicU64::new(0),
+            hot: AtomicU64::new(0),
             repeated: AtomicU64::new(0),
             told: AtomicU64::new(0),
             copied: AtomicU64::new(0),
@@ -343,6 +356,21 @@ impl Mapper {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Something was put into the batch, whatever it was: single mappings, groups of them and copies can each be all there is of it. How far it goes is
+    /// said under the lock. Said behind it, a queue could be given lists in between that use the memory and be told that nothing is under way.
+    fn publish(&self, mut p: MutexGuard<'_, Pending>, rows: usize) {
+        debug_assert!(!p.batch.is_empty());
+        self.requested.store(p.value, Release);
+        let asleep = std::mem::take(&mut p.asleep);
+        drop(p);
+        if rows != 0 {
+            self.asked.fetch_add(rows as u64, Relaxed);
+        }
+        if asleep {
+            self.some.notify_one();
+        }
+    }
+
     /// Shows tiles of a heap in a reserved buffer, for lists that are submitted from now on. Without a heap nothing is there: it reads as noughts, and what
     /// is written there is lost.
     pub(super) fn map(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
@@ -362,12 +390,7 @@ impl Mapper {
             batch.sources.append(&mut extra);
             batch.rows.extend((first..).zip(rows.iter().copied()));
         }
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        self.asked.fetch_add(rows.len() as u64, Relaxed);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, rows.len());
     }
 
     /// Resolve and retain the entire request before taking pending. No queue can
@@ -396,12 +419,7 @@ impl Mapper {
         let base = p.batch.sources.len();
         p.batch.sources.append(&mut sources);
         p.batch.rows.extend(rows.iter().map(|&(index, row)| (base + index, row)));
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        self.asked.fetch_add(rows.len() as u64, Relaxed);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, rows.len());
         Ok(())
     }
 
@@ -427,11 +445,7 @@ impl Mapper {
             }
             p.batch.copies.push(c);
         }
-        let asleep = std::mem::take(&mut p.asleep);
-        drop(p);
-        if asleep {
-            self.some.notify_one();
-        }
+        self.publish(p, 0);
     }
 
     /// Fence value behind all mappings and copies requested so far.
@@ -659,18 +673,23 @@ impl Mapper {
         Ok(n)
     }
 
-    /// Lists sent to `queue` from now on find all memory that was asked for before.
-    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+    /// Lists sent to `queue` from now on find all memory that was asked for before. Whether the queue has to wait for some of it.
+    pub(crate) fn before(&self, queue: &ID3D12CommandQueue) -> Result<bool, String> {
+        // (What somebody asks for at this moment may be missed, as it was where they came to the lock just behind us.)
+        if self.fast && self.completed.load(Acquire) >= self.requested.load(Acquire) {
+            self.hot.fetch_add(1, Relaxed);
+            return Ok(false);
+        }
         let n = self.hurried()?;
         if self.stream && self.completed.load(Relaxed) >= n {
-            return Ok(());
+            return Ok(false);
         }
         let done = self.done();
         if done >= n {
             if self.stream {
-                self.completed.fetch_max(done, Relaxed);
+                self.completed.fetch_max(done, Release);
             }
-            return Ok(());
+            return Ok(false);
         }
         // Bounded to the regular queues. Any others still wait normally. Racing callers may both wait,
         // but none can observe an order until the driver's Wait has succeeded on this exact queue.
@@ -684,7 +703,7 @@ impl Mapper {
         };
         if ordered.is_some_and(|v| v.load(Acquire) >= n) {
             self.repeated.fetch_add(1, Relaxed);
-            return Ok(());
+            return Ok(false);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
@@ -693,7 +712,7 @@ impl Mapper {
         if let Some(value) = ordered {
             value.fetch_max(n, Release);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn line(&self) -> String {
@@ -703,9 +722,9 @@ impl Mapper {
             line.push_str(&format!("; {} copies to the card with {} MiB", n(&self.copied), n(&self.copied_bytes) >> 20));
         }
         format!(
-            "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={} space_opt={}",
+            "{line}; ranges={} scratch={} release_after_unlock={} range_batches={} avoided_entries={} range_fallbacks={} lock_max_us={} submit_max_us={} repeated_waits_avoided={} space_opt={} without_lock={}",
             self.ranges, self.reuse, self.release_after_unlock, n(&self.row_batches), n(&self.tiles_saved), n(&self.retries),
-            self.lock_us.swap(0, Relaxed), self.submit_us.swap(0, Relaxed), n(&self.repeated), self.space_opt
+            self.lock_us.swap(0, Relaxed), self.submit_us.swap(0, Relaxed), n(&self.repeated), self.space_opt, n(&self.hot)
         )
     }
 }
@@ -881,7 +900,8 @@ pub(super) mod tests {
         gpu.write_buffer(&to, 0, &[42; 64]);
         let bytes = |at, len| Bytes { from: from.clone(), to: to.clone(), at, len };
         m.copy([bytes(0, 0)]);
-        assert_eq!(m.sent(), 0);
+        assert_eq!((m.sent(), m.requested.load(Acquire)), (0, 0));
+        assert!(!m.before(&gpu.queue).unwrap());
         m.copy([bytes(1, 3), bytes(4, 4), bytes(9, 1)]);
         assert_eq!(m.pending().batch.copies.len(), 2);
         assert_eq!(m.sent(), 1);
@@ -897,12 +917,19 @@ pub(super) mod tests {
         let telling = m.telling.lock().unwrap();
         m.copy([bytes(8, 1)]);
         let signal = m.sent();
-        assert_eq!(signal, 2);
-        m.before(&gpu.queue).unwrap();
+        assert_eq!((signal, m.requested.load(Acquire)), (2, 2));
+        assert!(m.before(&gpu.queue).unwrap());
         assert!(m.pending().wanted);
         assert!(m.done() < signal);
         drop(telling);
         assert_eq!(gpu.read_buffer(&to, 8, 1), [7]);
+        assert!(!m.before(&gpu.queue).unwrap());
+        if m.fast {
+            // What is known to be done takes no lock. Whatever is asked for next ends that.
+            let _held = m.pending();
+            assert_eq!(m.completed.load(Acquire), signal);
+            assert!(!m.before(&gpu.queue).unwrap());
+        }
         {
             let _pending = m.pending();
             m.works.store(false, Release);
@@ -1047,6 +1074,16 @@ pub(super) mod tests {
         }
         m.settle();
         assert_eq!([24, 25, 26].map(seen), [5, 2, 4]);
+        // Groups can be all there is of a batch, and so can one mapping. Neither has a settle() or another request beside it here that would say how far
+        // to wait: without it the lists that look would find what was there before.
+        let before = m.sent();
+        let groups = [[row(24, 0, 1)], [row(25, 9, 1)]];
+        m.map_groups(2, groups.into_iter().map(|rows| Ok((&buffer, &heap, rows.into_iter())))).unwrap();
+        assert_eq!(m.requested.load(Acquire), before + 1);
+        assert_eq!([24, 25].map(seen), [1, 5]);
+        m.map(&buffer, Some(&heap), &[row(24, 9, 1)]);
+        assert_eq!(m.requested.load(Acquire), before + 2);
+        assert_eq!([24, 25].map(seen), [5, 5]);
         // A thread that does nothing else takes it there soon.
         let worker = m.clone();
         let worker = std::thread::spawn(move || worker.work());
@@ -1077,6 +1114,40 @@ pub(super) mod tests {
             assert!(m.done() >= n);
             m.map(&buffer, Some(&heap), &[row(11, turn % 4, 1)]);
             assert_eq!(gpu.read_buffer(&buffer, 11 * TILE + 200, 4)[0], turn as u8 + 1);
+        }
+        // Every queue lists are sent to remembers what it has waited for, as many as the renderer has: a second look costs none of them a wait. (With
+        // room for four, the queues for dispatches behind them waited again at every call.) One more than there is room for still waits, as it must.
+        use super::super::submit::CARDS;
+        assert_eq!(m.ordered.len(), CARDS);
+        // SAFETY: more independent queues on the same device.
+        let more: Vec<ID3D12CommandQueue> =
+            (0..CARDS).map(|_| unsafe { gpu.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap()).collect();
+        let queues: Vec<&ID3D12CommandQueue> = [&gpu.queue, &other].into_iter().chain(&more).collect();
+        let remembered = |queue: &ID3D12CommandQueue| m.ordered.iter().any(|entry| entry.get().is_some_and(|(known, _)| known.as_raw() == queue.as_raw()));
+        {
+            let telling = m.telling.lock().unwrap();
+            m.map(&buffer, Some(&heap), &[row(10, 0, 1)]);
+            let n = m.sent();
+            // The first look: every one of them waits. The second: only those there was no room for.
+            let first: Vec<bool> = queues.iter().map(|queue| m.before(queue).expect("a wait")).collect();
+            let second: Vec<bool> = queues.iter().map(|queue| m.before(queue).expect("a wait")).collect();
+            assert!(m.sent() == n && m.done() < n, "nobody could go to the queue");
+            if m.stream {
+                let has: Vec<bool> = queues.iter().map(|queue| remembered(queue)).collect();
+                assert_eq!((first, second.clone()), (vec![true; queues.len()], has.iter().map(|has| !has).collect::<Vec<_>>()));
+                // All the room is used, by these or by queues of the tests' own, and it is room for more than the four there were.
+                assert!(m.ordered.iter().all(|entry| entry.get().is_some()));
+                let ours = has.iter().filter(|&&has| has).count();
+                assert!(ours > 4 && ours < queues.len() && has[..2] == [true; 2], "{has:?}");
+            } else {
+                assert_eq!((first, second), (vec![true; queues.len()], vec![true; queues.len()]));
+            }
+            drop(telling);
+            let since = Instant::now();
+            while m.done() < n {
+                assert!(since.elapsed() < Duration::from_secs(5), "nobody went");
+                std::thread::yield_now();
+            }
         }
         {
             let _pending = m.pending();

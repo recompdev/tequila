@@ -312,6 +312,11 @@ pub(crate) fn will_end_beside() -> bool {
     overlap::would_be()
 }
 
+/// Whether the last frame's end ran beside this one ([`overlap`]): what the engine's side decides by, where a frame is handed over.
+pub(crate) fn overlap_live() -> bool {
+    overlap::live()
+}
+
 /// The names of the PC's graphics cards, in the order the setting `adapter` counts them: `#1` is the first.
 pub fn cards() -> Vec<String> {
     card::names()
