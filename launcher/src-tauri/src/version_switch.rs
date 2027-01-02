@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     bindings,
-    config::{Config, FRAME_CAPS},
+    config::{self, Config, FRAME_CAPS},
     hardware, native,
     optiscaler_xefg::{self, Route},
     process, settings,
@@ -39,6 +39,8 @@ const FOLDER: &str = "version-switch";
 const CONFIG: &str = "launcher-config.json";
 /// There too: the `bindings.ini` that 0.7.0 and 0.7.1 would have refused, and its place.
 const BINDINGS: &str = "bindings.json";
+/// There too: the version that was gone to from it.
+const WENT_TO: &str = "went-to.txt";
 /// The version the player went back to, for which newer ones are not announced at each start.
 const CHOSEN: &str = "chosen.txt";
 /// The program of the watch. It stays there until this version is back: it cannot delete itself.
@@ -107,6 +109,8 @@ fn leave_on(base: &Path, version: &str, vendor: Vendor) -> Result<()> {
     if to >= own {
         return forget_choice(base);
     }
+    // Left already, and still here: another window of this launcher did. What it kept would be lost.
+    arrive_on(base, vendor)?;
     let kept = folder.join(CURRENT_VERSION);
     let saved = base.join(CONFIG);
     if let Ok(config) = Config::load(base) {
@@ -127,10 +131,22 @@ fn leave_on(base: &Path, version: &str, vendor: Vendor) -> Result<()> {
     }
     // (One that does not read is left alone: each launcher keeps such a file before it saves another.)
     if let Some(config) = read_json(&saved) {
+        settings::atomic_write(&kept.join(WENT_TO), version.as_bytes())?;
         write_json(&kept.join(CONFIG), &config).context("Keeping the launcher's settings")?;
         put_in_words_of(&to, &saved, vendor)?;
     }
     settings::atomic_write(&folder.join(CHOSEN), version.as_bytes())
+}
+
+/// Looked at before the download: settings that cannot be written cannot be put in the words of another version.
+pub fn ensure_settings(base: &Path, version: &str) -> Result<()> {
+    if parse_semver(version) >= parse_semver(CURRENT_VERSION) {
+        return Ok(());
+    }
+    let saved = base.join(CONFIG);
+    let protected = fs::metadata(&saved).is_ok_and(|meta| meta.permissions().readonly());
+    ensure!(!protected, "{} is write-protected. Take the protection off and try again", saved.display());
+    Ok(())
 }
 
 /// Takes OptiScaler's files away from the game. Before 1.0.0 nothing would, and it would load them; and 1.0.0 knows a
@@ -155,11 +171,15 @@ fn shorten_bindings(config: &Config, base: &Path, kept: &Path) -> Result<()> {
     Ok(())
 }
 
-fn bring_bindings_back(kept: &Path) -> Result<()> {
+fn bring_bindings_back(kept: &Path, base: &Path) -> Result<()> {
     let Some(was) = read_json(kept) else { return Ok(()) };
-    if let (Some(path), Some(own)) = (was["path"].as_str().map(Path::new), was["text"].as_str())
-        && let Ok(now) = fs::read_to_string(path)
-    {
+    let mut places: Vec<PathBuf> = was["path"].as_str().map(PathBuf::from).into_iter().collect();
+    // The folder may have been moved or renamed since.
+    if let Some(config) = fs::read(base.join(CONFIG)).ok().and_then(|bytes| Config::parse_saved(&bytes).ok()) {
+        places.push(bindings::resolve_path(&config.paths.bindings, &config.paths.game_dir, base));
+    }
+    let there = places.iter().find_map(|path| Some((path, fs::read_to_string(path).ok()?)));
+    if let (Some((path, now)), Some(own)) = (there, was["text"].as_str()) {
         let back = bindings::back_from_0_7_1(&now, own);
         if back != now {
             settings::atomic_write(path, back.as_bytes())?;
@@ -180,7 +200,8 @@ fn put_in_words_of(version: &SemVer, saved: &Path, vendor: Vendor) -> Result<()>
 /// The switch did not happen: the settings are again as they were.
 fn put_back(base: &Path) -> Result<()> {
     let kept = base.join(FOLDER).join(CURRENT_VERSION);
-    let controls = bring_bindings_back(&kept.join(BINDINGS));
+    let controls = bring_bindings_back(&kept.join(BINDINGS), base);
+    let _ = fs::remove_file(kept.join(WENT_TO));
     let kept = kept.join(CONFIG);
     if kept.is_file() {
         settings::atomic_write(&base.join(CONFIG), &fs::read(&kept)?)?;
@@ -224,6 +245,16 @@ fn fill(now: &mut Map<String, Value>, kept: &Map<String, Value>) -> bool {
     filled
 }
 
+/// [`fill`] for the whole file. The player's own colours are a list and not options: one that is missing was taken away.
+fn fill_in(now: &mut Map<String, Value>, kept: &Map<String, Value>) -> bool {
+    let has_colors = now.get("theme").is_some_and(|theme| theme.get("colors").is_some());
+    let mut kept = kept.clone();
+    if has_colors && let Some(theme) = kept.get_mut("theme").and_then(Value::as_object_mut) {
+        theme.remove("colors");
+    }
+    fill(now, &kept)
+}
+
 /// Settings that a launcher switches off once, and the mark that it has. A version in between that did not know the
 /// mark may have turned them on by itself: then the mark is not put back, so that this launcher looks at them again.
 const REVIEWED: [(&str, &str); 2] = [("allowDevUpdates", "devUpdatesReviewed"), ("steadyLight", "steadyLightReviewed")];
@@ -236,6 +267,72 @@ fn forget_reviews(now: &Value, kept: &mut Value) {
             kept.remove(mark);
         }
     }
+}
+
+/// What each release brought to `launcher-config.json`, as it writes it of itself. A release before it drops these, and
+/// one after it without [`arrive`] (1.1.0 was the last) then saves them so, as if the player had chosen them. What comes
+/// later needs no line here: no such release knows it.
+const BROUGHT: [(&str, &str); 7] = [
+    ("0.7.1", r#"{"launch": {"hidePipelineBanner": false, "keyboardMouse": true}}"#),
+    ("0.7.2", r#"{"launch": {"trophies": true, "trophySize": "normal", "trophyPlace": "top", "trophyVolume": "normal"}}"#),
+    ("0.8.0", r#"{"launch": {"amdFoliageFix": false, "rrPreset": "default", "rrForce": false, "fogFilter": "default",
+        "steadyLight": false, "sharpShadows": false}}"#),
+    ("0.8.1", r#"{"launch": {"rtFarObjects": false}}"#),
+    ("0.8.2", r#"{"launch": {"fastStartup": true, "rdna2ShadowFix": true, "dlssInt8FgEngine": "dlss", "xboxTriggers": true,
+        "xemfgStandalone": false, "frameCap": "off", "debugVars": ""}}"#),
+    ("1.0.0", r#"{"launch": {"display": "default", "fsrFgMotion": false, "waterSparkles": false, "padMenu": false,
+        "padMenuChord": "", "optiscalerXefg": false, "optiscalerXefgMultiplier": 2},
+        "language": "", "discord": {"showPlaytime": false}, "showPlaytime": true}"#),
+    ("1.1.0", r#"{"launch": {"fineHair": true, "memoryGovernor": false, "rrWater": false, "smoothTurns": false,
+        "fgFillGaps": false, "consoleDetail": false, "dsPhoneCalls": false, "fgBeforeXemfg": ""}}"#),
+];
+
+/// Where `now` has what a launcher wrote of itself (`written`), what was `kept` is back.
+fn take_back(now: &mut Value, written: &Value, kept: &Value) -> bool {
+    if let Some(written) = written.as_object() {
+        return written.iter().fold(false, |changed, (key, written)| {
+            let (Some(now), Some(kept)) = (now.get_mut(key), kept.get(key)) else { return changed };
+            take_back(now, written, kept) || changed
+        });
+    }
+    let back = now == written && now != kept;
+    if back {
+        *now = kept.clone();
+    }
+    back
+}
+
+/// The player went back to `chosen` and from there to another release without [`arrive`], before this one: what
+/// `chosen` had dropped is there again, but as that release has it for a new player.
+fn undo_defaults(now: &mut Value, kept: &Value, chosen: &SemVer) -> bool {
+    // (Which of them a candidate knew is not written down.)
+    if chosen.is_pre() {
+        return false;
+    }
+    let is_before = |version: &str| parse_semver(version).is_some_and(|version| *chosen < version);
+    let mut changed = false;
+    for (version, written) in BROUGHT {
+        if is_before(version)
+            && let Ok(written) = serde_json::from_str(written)
+        {
+            changed |= take_back(now, &written, kept);
+        }
+    }
+    // These it knew, but not the mark that they were looked at: the later one has switched them off and set it.
+    for (setting, mark, version, off) in [
+        ("allowDevUpdates", "devUpdatesReviewed", "1.1.0", json!(false)),
+        ("steadyLight", "steadyLightReviewed", "0.8.1", json!(false)),
+        ("dsSpeaker", "dsSpeakerReviewed", "0.7.1", json!("off")),
+    ] {
+        if is_before(version) && now["launch"][mark] == json!(true) {
+            changed |= take_back(now, &json!({"launch": {setting: off}}), kept);
+        }
+    }
+    // The switch of 0.7.x ([`in_words_of`]) as a later one reads it. Off is what the player made of it there.
+    if is_before("0.8.0") && kept["launch"]["dsSpeaker"] != json!("off") {
+        changed |= take_back(now, &json!({"launch": {"dsSpeaker": "all"}}), kept);
+    }
+    changed
 }
 
 /// At the start: the choices an older launcher dropped, because it did not know them, are back.
@@ -253,22 +350,35 @@ fn arrive_on(base: &Path, vendor: Vendor) -> Result<()> {
         .filter_map(|entry| Some((parse_semver(entry.file_name().to_str()?)?, entry.path())))
         .filter(|(version, _)| *version <= own)
         .collect();
-    kept.sort_by(|(a, _), (b, _)| b.cmp(a));
+    // The lowest was left last: who comes back to one of them takes up what it and those below it have.
+    kept.sort_by(|(a, _), (b, _)| a.cmp(b));
     for (_, folder) in &kept {
-        if let Err(error) = bring_bindings_back(&folder.join(BINDINGS)) {
+        if let Err(error) = bring_bindings_back(&folder.join(BINDINGS), base) {
             eprintln!("launcher: the controls from before the switch could not be put back: {error:#}");
         }
     }
-    kept.iter_mut().for_each(|(_, path)| path.push(CONFIG));
-    kept.retain(|(_, file)| file.is_file());
-    if kept.is_empty() {
-        return Ok(());
+    kept.retain(|(_, folder)| folder.join(CONFIG).is_file());
+    // What was left last counts, and the ones before it for what that version did not know.
+    let mut old = None;
+    for (_, folder) in &kept {
+        match (&mut old, read_json(&folder.join(CONFIG))) {
+            (Some(Value::Object(last)), Some(Value::Object(before))) => drop(fill_in(last, &before)),
+            (None, before @ Some(_)) => old = before,
+            _ => {}
+        }
     }
+    let went_to = |(_, folder): &(SemVer, PathBuf)| parse_semver(fs::read_to_string(folder.join(WENT_TO)).ok()?.trim());
+    let lowest = kept.iter().filter_map(went_to).min_by(|a, b| a.cmp(b));
     let saved = base.join(CONFIG);
-    if let Some(mut now) = read_json(&saved) {
+    if let (Some(old), Ok(bytes)) = (&old, fs::read(&saved))
+        && (Config::parse_saved(&bytes).is_err() || !read_json(&saved).is_some_and(|now| now.is_object()))
+    {
+        // No launcher reads it: the other one would start without the player's folders, and so would this one.
+        config::backup_unreadable(&saved, &bytes)?;
+        write_json(&saved, old)?;
+    } else if let (Some(mut old), Some(mut now)) = (old, read_json(&saved)) {
         let mut changed = false;
-        for (_, file) in &kept {
-            let Some(mut old) = read_json(file) else { continue };
+        {
             forget_reviews(&now, &mut old);
             // As this program wrote them for the older version, and nobody changed them since.
             let theirs = parse_semver(OLDEST).map(|version| in_words_of(&version, &old, vendor));
@@ -282,6 +392,20 @@ fn arrive_on(base: &Path, vendor: Vendor) -> Result<()> {
                     changed = true;
                 }
             }
+            if let Some(chosen) = &lowest {
+                let steady = now["launch"]["steadyLight"].clone();
+                changed |= undo_defaults(&mut now, &old, chosen);
+                // (After 0.8.0 it was switched off in settings.ini as well, which counts before this file. An older one
+                // did not know it, and then that file still has the player's choice.)
+                if steady != now["launch"]["steadyLight"]
+                    && parse_semver("0.8.0").is_some_and(|knows| *chosen >= knows)
+                    && let Some(data_dir) = now["paths"]["dataDir"].as_str().map(Path::new).filter(|dir| dir.is_absolute())
+                    && settings::steady_light(data_dir).is_ok_and(|on| on == Some(false))
+                    && let Err(error) = settings::keep_steady_light(data_dir, true)
+                {
+                    eprintln!("launcher: steady indirect light could not be switched on again: {error:#}");
+                }
+            }
             // ([`in_words_of`] adds it for 0.7.x. Nothing reads it here.)
             if old.pointer("/launch/dsPoliceRadio").is_none()
                 && let Some(launch) = now.get_mut("launch").and_then(Value::as_object_mut)
@@ -289,15 +413,16 @@ fn arrive_on(base: &Path, vendor: Vendor) -> Result<()> {
                 changed |= launch.remove("dsPoliceRadio").is_some();
             }
             if let (Some(now), Some(old)) = (now.as_object_mut(), old.as_object()) {
-                changed |= fill(now, old);
+                changed |= fill_in(now, old);
             }
         }
         if changed {
             write_json(&saved, &now)?;
         }
     }
-    for (_, file) in kept {
-        fs::remove_file(file)?;
+    for (_, folder) in kept {
+        fs::remove_file(folder.join(CONFIG))?;
+        let _ = fs::remove_file(folder.join(WENT_TO));
     }
     Ok(())
 }
@@ -366,31 +491,42 @@ fn drop_previous(root: &Path) -> Result<()> {
 
 /// The files of the release before are back. The launcher has to be that release's already: cut short from here on,
 /// its next start finishes this.
-fn restore_files(root: &Path) -> Result<()> {
+fn restore_files(root: &Path) -> Result<Option<String>> {
     let (journal, previous) = (root.join(JOURNAL), root.join(PREVIOUS));
     if !journal.try_exists()? {
         fs::rename(&previous, &journal).context("Finding the files of the version before")?;
     }
-    updater::recover(root, None)?;
-    drop_previous(root)
+    let told = updater::recover_or_give_up(root, None)?;
+    drop_previous(root)?;
+    Ok(told)
+}
+
+/// Whether the files that [`settle`] would put back are those of the launcher at `launcher`.
+pub fn has_previous_of(root: &Path, launcher: &Path) -> bool {
+    let owner = fs::read_to_string(root.join(PREVIOUS).join(OWNER));
+    matches!((owner, fs::read(launcher)), (Ok(owner), Ok(bytes)) if owner == sha_hex(&bytes))
 }
 
 /// At the start, after the journal: a watch that was cut short (the PC went off) has left its files. With the launcher
 /// they belong to back in its place they go back as well; else the switch had worked.
-pub fn settle(root: &Path, launcher: &Path) -> Result<()> {
+/// Says what the player has to know if that could not be done.
+pub fn settle(root: &Path, launcher: &Path) -> Result<Option<String>> {
     let previous = root.join(PREVIOUS);
     if !previous.is_dir() || is_watched(root) {
-        return Ok(());
+        return Ok(None);
     }
     let owner = fs::read_to_string(previous.join(OWNER)).unwrap_or_default();
     if owner == sha_hex(&fs::read(launcher)?) {
         return restore_files(root).context("Putting the files of this version back");
     }
-    drop_previous(root)
+    drop_previous(root)?;
+    Ok(None)
 }
 
 const WATCH_ARG: &str = "--watch-switch";
 const FAILED_ARG: &str = "--switch-failed=";
+/// With it: not all files of this version could be put back.
+pub const MIXED_ARG: &str = "--switch-mixed";
 /// Who breaks off later than this had started.
 const STARTED: Duration = Duration::from_secs(20);
 /// A slow disk may keep the other launcher at the journal for longer, up to this.
@@ -485,10 +621,15 @@ fn look_after(root: &Path, launcher: &Path, base: &Path, home: &Path, version: &
     }
     let own = std::env::current_exe()?;
     drop(held);
-    go_back(root, launcher, base, home, &own)?;
+    let told = go_back(root, launcher, base, home, &own).or_else(|error| {
+        // With this launcher in its place again, its own start goes on with the files.
+        ensure!(has_bytes_of(launcher, &own), error);
+        eprintln!("launcher: {error:#}");
+        Ok(None)
+    })?;
     let mut failed = OsString::from(FAILED_ARG);
     failed.push(version);
-    process::command(launcher).arg(failed).spawn().context("Starting the launcher again")?;
+    process::command(launcher).arg(failed).args(told.map(|_| MIXED_ARG)).spawn().context("Starting the launcher again")?;
     Ok(())
 }
 
@@ -523,8 +664,12 @@ fn starts(root: &Path, launcher: &Path, started: Duration, longest: Duration) ->
     }
 }
 
+fn has_bytes_of(one: &Path, other: &Path) -> bool {
+    matches!((fs::read(one), fs::read(other)), (Ok(one), Ok(other)) if one == other)
+}
+
 /// Puts the replaced launcher back, of which `own` is a copy, and then its files and settings.
-fn go_back(root: &Path, launcher: &Path, base: &Path, home: &Path, own: &Path) -> Result<()> {
+fn go_back(root: &Path, launcher: &Path, base: &Path, home: &Path, own: &Path) -> Result<Option<String>> {
     let _lock = updater::install_lock(root)?;
     ensure!(root.join(PREVIOUS).is_dir() || root.join(JOURNAL).is_dir(), "The files of the version before are gone");
     let bytes = fs::read(own)?;
@@ -534,9 +679,9 @@ fn go_back(root: &Path, launcher: &Path, base: &Path, home: &Path, own: &Path) -
             write_atomic_file(place, &bytes)?;
         }
     }
-    restore_files(root)?;
+    let told = restore_files(root);
     undo_leave(base);
-    Ok(())
+    told
 }
 
 #[cfg(test)]
@@ -654,6 +799,168 @@ mod tests {
             let mut after = kept.clone();
             forget_reviews(&now, &mut after);
             assert_eq!(after, kept);
+        }
+    }
+
+    /// A player's settings with everything other than a new player has it.
+    fn all_changed() -> Value {
+        fn turn(value: &mut Value) {
+            match value {
+                Value::Object(map) => map.values_mut().for_each(turn),
+                Value::Bool(on) => *on = !*on,
+                Value::Number(_) => *value = json!(3),
+                Value::String(text) => text.push('x'),
+                _ => {}
+            }
+        }
+        let mut config = serde_json::to_value(Config::default()).unwrap();
+        for (_, written) in BROUGHT {
+            let mut own: Value = serde_json::from_str(written).unwrap();
+            turn(&mut own);
+            for (key, own) in own.as_object().unwrap() {
+                match (config.get_mut(key), own) {
+                    (Some(Value::Object(config)), Value::Object(own)) => config.extend(own.clone()),
+                    (config, _) => *config.unwrap() = own.clone(),
+                }
+            }
+        }
+        config["launch"]["frameCap"] = json!("115");
+        config["launch"]["dsSpeaker"] = json!("police");
+        config["launch"]["allowDevUpdates"] = json!(true);
+        config
+    }
+
+    /// What `version` leaves of a file when it saves it.
+    fn saved_by(version: &str, config: &Value) -> Value {
+        let mut config = config.clone();
+        let version = parse_semver(version).unwrap();
+        for (since, written) in BROUGHT {
+            if version < parse_semver(since).unwrap() {
+                let written: Value = serde_json::from_str(written).unwrap();
+                for (key, value) in written.as_object().unwrap() {
+                    match value.as_object() {
+                        Some(inner) => inner.keys().for_each(|name| {
+                            config[key].as_object_mut().unwrap().remove(name);
+                        }),
+                        None => drop(config.as_object_mut().unwrap().remove(key)),
+                    }
+                }
+            }
+        }
+        let launch = config["launch"].as_object_mut().unwrap();
+        for (since, mark) in [("0.7.1", "dsSpeakerReviewed"), ("0.8.1", "steadyLightReviewed"), ("1.1.0", "devUpdatesReviewed")] {
+            if version < parse_semver(since).unwrap() {
+                launch.remove(mark);
+            }
+        }
+        if version < parse_semver("0.8.2").unwrap() {
+            launch.remove("allowDevUpdates");
+        }
+        config
+    }
+
+    /// As the released 1.1.0 does at its start: like this program, without [`arrive`].
+    fn released_1_1_0_starts(base: &Path) {
+        Config::load(base).unwrap().save(base).unwrap();
+    }
+
+    #[test]
+    fn what_the_releases_brought_is_named_as_it_is_saved() {
+        let new = serde_json::to_value(Config::default()).unwrap();
+        let mut count = 0;
+        for (version, written) in BROUGHT {
+            assert!(parse_semver(version).is_some());
+            let written: Value = serde_json::from_str(written).unwrap();
+            for (key, value) in written.as_object().unwrap() {
+                let names: Vec<String> = match value.as_object() {
+                    Some(inner) => inner.keys().map(|name| format!("/{key}/{name}")).collect(),
+                    None => vec![format!("/{key}")],
+                };
+                for name in names {
+                    assert!(new.pointer(&name).is_some(), "{name}");
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 38);
+    }
+
+    #[test]
+    fn a_release_in_between_that_knows_nothing_of_the_switch_takes_no_choice_away() {
+        for version in ["0.7.0", "0.7.1", "0.7.2", "0.8.0", "0.8.1", "0.8.2", "1.0.0"] {
+            for between in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (base, saved) = (dir.path(), dir.path().join(CONFIG));
+                // (Values that are not checked here are made ones: only those that read are used in between.)
+                let mut own = all_changed();
+                for (name, value) in [("trophySize", "large"), ("trophyPlace", "bottom"), ("trophyVolume", "quiet"), ("rrPreset", "default"),
+                    ("fogFilter", "default"), ("dlssInt8FgEngine", "dlss"), ("display", "2"), ("padMenuChord", ""), ("fgBeforeXemfg", "")]
+                {
+                    own["launch"][name] = json!(value);
+                }
+                own["language"] = json!("de");
+                own["paths"]["dataDir"] = json!(base.join("data"));
+                settings::keep_steady_light(&base.join("data"), true).unwrap();
+                write_json(&saved, &own).unwrap();
+                // What this program makes of it, as a start and a save do.
+                released_1_1_0_starts(base);
+                let own = read_json(&saved).unwrap();
+                assert_eq!(own["launch"]["memoryGovernor"], true);
+
+                leave_on(base, version, || Some(0x10de)).unwrap();
+                write_json(&saved, &saved_by(version, &read_json(&saved).unwrap())).unwrap();
+                if between {
+                    released_1_1_0_starts(base);
+                    assert_ne!(read_json(&saved).unwrap(), own, "{version}: nothing to bring back");
+                }
+                arrive_on(base, || Some(0x10de)).unwrap();
+                assert_eq!(settings::steady_light(&base.join("data")).unwrap(), Some(true), "{version}, {between}");
+                let back = read_json(&saved).unwrap();
+                for (key, value) in own.as_object().unwrap() {
+                    match value.as_object() {
+                        Some(inner) => inner.iter().for_each(|(name, value)| {
+                            assert_eq!(&back[key][name], value, "{version}, {between}: {key}.{name}");
+                        }),
+                        None => assert_eq!(&back[key], value, "{version}, {between}: {key}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_player_chose_on_the_way_stays() {
+        let undone = |chosen: &str, now: Value, kept: Value| {
+            let (mut now, kept) = (json!({"launch": now}), json!({"launch": kept}));
+            undo_defaults(&mut now, &kept, &parse_semver(chosen).unwrap());
+            now["launch"].clone()
+        };
+        // Another value than that of a new player.
+        let now = json!({"frameCap": "60", "trophySize": "small"});
+        assert_eq!(undone("0.7.0", now.clone(), json!({"frameCap": "115", "trophySize": "large"})), now);
+        // A setting that the version gone back to knew, and so did not drop.
+        let now = json!({"trophies": true, "display": "default", "xboxTriggers": true});
+        assert_eq!(undone("1.0.0", now.clone(), json!({"trophies": false, "display": "2", "xboxTriggers": false})), now);
+        // The speaker switched off in 0.7.2, and dev updates off in 1.0.0 with this launcher next.
+        assert_eq!(undone("0.7.2", json!({"dsSpeaker": "off", "dsSpeakerReviewed": true}), json!({"dsSpeaker": "all"}))["dsSpeaker"], "off");
+        assert_eq!(undone("1.0.0", json!({"allowDevUpdates": false}), json!({"allowDevUpdates": true}))["allowDevUpdates"], false);
+        // Dev updates that were off are never turned on.
+        let now = json!({"allowDevUpdates": false, "devUpdatesReviewed": true});
+        assert_eq!(undone("1.0.0", now.clone(), now.clone()), now);
+        // A candidate: not known what it dropped.
+        let now = json!({"fineHair": true});
+        assert_eq!(undone("1.0.1-rc2", now.clone(), json!({"fineHair": false})), now);
+        // Without the version gone back to, or with a file that is not one, nothing is guessed.
+        for chosen in [None, Some("what")] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join(FOLDER);
+            write_json(&dir.path().join(CONFIG), &json!({"launch": {"fineHair": true}})).unwrap();
+            write_json(&folder.join(CURRENT_VERSION).join(CONFIG), &json!({"launch": {"fineHair": false}})).unwrap();
+            if let Some(chosen) = chosen {
+                fs::write(folder.join(CURRENT_VERSION).join(WENT_TO), chosen).unwrap();
+            }
+            arrive_on(dir.path(), || None).unwrap();
+            assert_eq!(read_json(&dir.path().join(CONFIG)).unwrap(), json!({"launch": {"fineHair": true}}));
         }
     }
 
@@ -1005,5 +1312,236 @@ mod tests {
         assert!(!starts(dir.path(), &script("bad.cmd", "exit 101"), Duration::from_secs(20), Duration::from_secs(20)));
         assert!(starts(dir.path(), &script("stays.cmd", "ping -n 3 127.0.0.1 >nul"), short, short));
         assert!(!starts(dir.path(), &dir.path().join("none.exe"), short, short));
+    }
+
+    #[test]
+    fn settings_that_no_longer_read_are_the_kept_ones() {
+        for broken in [&b"{ \"launch\": {"[..], b"", &[0u8; 64], b"[]", b"{\"launch\": 5}"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, saved) = (dir.path(), dir.path().join(CONFIG));
+            let mut own = serde_json::to_value(Config::default()).unwrap();
+            own["launch"]["fineHair"] = json!(false);
+            own["launch"]["frameCap"] = json!("115");
+            write_json(&saved, &own).unwrap();
+            leave_on(base, "0.7.2", || None).unwrap();
+            fs::write(&saved, broken).unwrap();
+            arrive_on(base, || None).unwrap();
+            assert_eq!(read_json(&saved).unwrap(), own);
+            assert_eq!(fs::read(base.join("launcher-config.json.bak")).unwrap(), broken, "the player's file is kept");
+        }
+        // One that the player has deleted stays away: that is how they begin anew.
+        let dir = tempfile::tempdir().unwrap();
+        Config::default().save(dir.path()).unwrap();
+        leave_on(dir.path(), "1.0.0", || None).unwrap();
+        fs::remove_file(dir.path().join(CONFIG)).unwrap();
+        arrive_on(dir.path(), || None).unwrap();
+        assert!(!dir.path().join(CONFIG).exists());
+    }
+
+    #[test]
+    fn a_colour_taken_away_in_the_older_version_stays_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, saved) = (dir.path(), dir.path().join(CONFIG));
+        let mut own = serde_json::to_value(Config::default()).unwrap();
+        own["theme"]["colors"] = json!({"accent": "#123456", "bg": "#000000"});
+        for left in [json!({"bg": "#000000"}), json!({})] {
+            write_json(&saved, &own).unwrap();
+            leave_on(base, "1.0.0", || None).unwrap();
+            let mut now = own.clone();
+            now["theme"]["colors"] = left.clone();
+            now["launch"].as_object_mut().unwrap().remove("fineHair");
+            write_json(&saved, &now).unwrap();
+            arrive_on(base, || None).unwrap();
+            let back = read_json(&saved).unwrap();
+            assert_eq!((&back["theme"]["colors"], &back["launch"]["fineHair"]), (&left, &own["launch"]["fineHair"]));
+        }
+    }
+
+    #[test]
+    fn of_several_versions_the_one_left_last_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let keep = |version: &str, went_to: &str, launch: Value| {
+            write_json(&base.join(FOLDER).join(version).join(CONFIG), &json!({"launch": launch})).unwrap();
+            fs::write(base.join(FOLDER).join(version).join(WENT_TO), went_to).unwrap();
+        };
+        // From this version to 1.0.5, where two options were changed, to 1.0.0 and over the released 1.1.0 back.
+        keep(CURRENT_VERSION, "1.0.5", json!({"fineHair": false, "rrWater": false, "onlyHere": 1}));
+        keep("1.0.5", "1.0.0", json!({"fineHair": true, "rrWater": true}));
+        write_json(&base.join(CONFIG), &json!({"launch": {"fineHair": true, "rrWater": false}})).unwrap();
+        arrive_on(base, || None).unwrap();
+        let launch = json!({"fineHair": true, "rrWater": true, "onlyHere": 1});
+        assert_eq!(read_json(&base.join(CONFIG)).unwrap(), json!({"launch": launch}));
+        for version in [CURRENT_VERSION, "1.0.5"] {
+            assert_eq!(fs::read_dir(base.join(FOLDER).join(version)).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_second_window_does_not_lose_what_the_first_has_kept() {
+        for (first, second) in [("0.7.2", "0.8.2"), ("0.8.2", "0.7.0"), ("0.7.1", "0.7.1"), ("1.0.0", "0.7.1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, saved) = (dir.path(), dir.path().join(CONFIG));
+            let mut own = serde_json::to_value(Config::default()).unwrap();
+            own["launch"]["frameCap"] = json!("115");
+            own["launch"]["dsSpeaker"] = json!("police");
+            write_json(&saved, &own).unwrap();
+            let controls = "MoveUp = W\nToggleOnFoot = F7\n";
+            fs::write(base.join("bindings.ini"), controls).unwrap();
+            leave_on(base, first, || None).unwrap();
+            leave_on(base, second, || None).unwrap();
+            assert_eq!(read_json(&saved).unwrap(), in_words_of(&at(second), &own, || None), "{first}, {second}");
+            arrive_on(base, || None).unwrap();
+            assert_eq!(read_json(&saved).unwrap(), own, "{first}, {second}");
+            assert_eq!(fs::read_to_string(base.join("bindings.ini")).unwrap(), controls);
+        }
+    }
+
+    #[test]
+    fn controls_come_back_in_a_folder_that_was_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (before, after) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir(&before).unwrap();
+        Config::default().save(&before).unwrap();
+        fs::write(before.join("bindings.ini"), "MoveUp = W\nToggleOnFoot = F7\n").unwrap();
+        leave_on(&before, "0.7.1", || None).unwrap();
+        fs::rename(&before, &after).unwrap();
+        arrive_on(&after, || None).unwrap();
+        assert_eq!(fs::read_to_string(after.join("bindings.ini")).unwrap(), "MoveUp = W\nToggleOnFoot = F7\n");
+    }
+
+    #[test]
+    fn write_protected_settings_are_found_out_before_a_switch_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join(CONFIG);
+        ensure_settings(dir.path(), "1.0.0").unwrap();
+        fs::write(&saved, "{}").unwrap();
+        ensure_settings(dir.path(), "1.0.0").unwrap();
+        let free = fs::metadata(&saved).unwrap().permissions();
+        let mut protected = free.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&saved, protected).unwrap();
+        let refused = ensure_settings(dir.path(), "1.0.0");
+        let update = ensure_settings(dir.path(), "999.0.0");
+        fs::set_permissions(&saved, free).unwrap();
+        assert!(refused.unwrap_err().to_string().contains("write-protected"));
+        update.unwrap();
+    }
+
+    /// Every start and save must be harmless for what is in the file, whatever players or programs made of it.
+    #[test]
+    fn any_settings_survive_any_way_through_the_versions() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut dice = move |sides: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % sides
+        };
+        let versions = ["0.7.0", "0.7.1", "0.7.2", "0.8.0", "0.8.1", "0.8.2", "1.0.0"];
+        let dir = tempfile::tempdir().unwrap();
+        let (base, saved) = (dir.path(), dir.path().join(CONFIG));
+        for round in 0..400 {
+            // The player's own settings: each option as it comes, or changed.
+            let mut own = all_changed();
+            let new = serde_json::to_value(Config::default()).unwrap();
+            for (key, value) in own["launch"].as_object_mut().unwrap() {
+                let is_text = value.is_string() && !["frameCap", "dsSpeaker"].contains(&key.as_str());
+                if (is_text || dice(2) == 0) && !key.ends_with("Reviewed") {
+                    *value = new["launch"][key].clone();
+                }
+            }
+            own["launch"]["steadyLight"] = json!(false);
+            own["language"] = json!(["", "de", "zh-CN"][dice(3)]);
+            write_json(&saved, &own).unwrap();
+            released_1_1_0_starts(base);
+            let own = read_json(&saved).unwrap();
+
+            // Down, perhaps up through others by their own updaters, and perhaps over the released 1.1.0.
+            let first = dice(versions.len());
+            leave_on(base, versions[first], || Some(0x10de)).unwrap();
+            let mut way = vec![versions[first]];
+            write_json(&saved, &saved_by(versions[first], &read_json(&saved).unwrap())).unwrap();
+            for next in first + 1..versions.len() {
+                if dice(3) == 0 {
+                    let before = read_json(&saved).unwrap();
+                    released_1_1_0_starts(base);
+                    let mut theirs = saved_by(versions[next], &read_json(&saved).unwrap());
+                    // These two were on by themselves then, and nothing switched them off yet.
+                    for (setting, since) in [("steadyLight", "0.8.0"), ("allowDevUpdates", "0.8.2")] {
+                        if at(versions[next]) >= at(since) && at(versions[next]) < at("1.1.0") {
+                            let is_reviewed = setting == "steadyLight" && at(versions[next]) > at("0.8.0");
+                            let there = before["launch"].get(setting).cloned().unwrap_or(json!(true));
+                            theirs["launch"][setting] = if is_reviewed { json!(false) } else { there };
+                        }
+                    }
+                    write_json(&saved, &theirs).unwrap();
+                    way.push(versions[next]);
+                }
+            }
+            if dice(2) == 0 {
+                released_1_1_0_starts(base);
+                way.push("released 1.1.0");
+            }
+            arrive_on(base, || Some(0x10de)).unwrap();
+            // (And what the start looks at once more.)
+            released_1_1_0_starts(base);
+            let back = read_json(&saved).unwrap();
+            for (key, value) in own["launch"].as_object().unwrap() {
+                assert_eq!(&back["launch"][key], value, "round {round}: {way:?}, {key}");
+            }
+            assert_eq!(back, own, "round {round}: {way:?}");
+            // Another start changes nothing any more.
+            arrive_on(base, || Some(0x10de)).unwrap();
+            assert_eq!(read_json(&saved).unwrap(), back, "round {round}: {way:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_backup_does_not_keep_the_launcher_from_opening() {
+        for what in ["index.json", "0"] {
+            for damage in [None, Some("{")] {
+                let damaged = |folder: &str, root: &Path| {
+                    let file = root.join(folder).join(what);
+                    fs::remove_file(&file).unwrap();
+                    damage.into_iter().for_each(|text| fs::write(&file, text).unwrap());
+                };
+                // The copy that the watch leaves.
+                let (_dir, root, launcher) = switched();
+                updater::recover(&root, Some(&launcher)).unwrap();
+                fs::write(&launcher, "launcher 1.0.0").unwrap();
+                damaged(PREVIOUS, &root);
+                assert!(settle(&root, &launcher).unwrap().unwrap().contains("could not be undone"), "{what}");
+                assert!(!root.join(PREVIOUS).exists() && !root.join(JOURNAL).exists());
+                assert_eq!(settle(&root, &launcher).unwrap(), None);
+
+                // The journal itself: the copy is still there and does it.
+                let (_dir, root, launcher) = switched();
+                fs::write(&launcher, "launcher 1.0.0").unwrap();
+                damaged(JOURNAL, &root);
+                assert!(has_previous_of(&root, &launcher));
+                assert!(updater::recover_or_give_up(&root, Some(&launcher)).unwrap().is_some());
+                assert_eq!(settle(&root, &launcher).unwrap(), None);
+                is_whole(&root, "1.0.0");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_process_of_the_same_program_is_seen() {
+        let own = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("tequila-launcher.exe");
+        fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"), &there).unwrap();
+        assert!(!native::runs_twice(&there));
+        let mut other = process::command(&there).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let seen = native::runs_twice(&there);
+        // The same name in another folder is another TEQUILA.
+        let elsewhere = native::runs_twice(&dir.path().join("x").join("tequila-launcher.exe"));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(seen && !elsewhere);
+        assert!(!native::runs_twice(&dir.path().join("no-such.exe")) && own.is_file());
     }
 }

@@ -1463,6 +1463,51 @@ pub(crate) fn plan_rollback(root: &Path, launcher_sha: &str, paths: &[PathBuf]) 
     Ok(())
 }
 
+/// What is wrong with the journal for good: another try would not find it otherwise. Nothing if it can be used, or if
+/// only reading it failed for now.
+fn journal_damage(root: &Path) -> Result<Option<String>> {
+    let missing = |error: &std::io::Error| matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+    let dir = root.join(JOURNAL);
+    let index = match fs::read(dir.join("index.json")) {
+        Ok(index) => index,
+        Err(error) if missing(&error) => return Ok(Some("its index is missing".into())),
+        Err(error) => return Err(error.into()),
+    };
+    let Ok(info) = serde_json::from_slice::<Journal>(&index) else { return Ok(Some("its index does not read".into())) };
+    for (i, (path, old)) in info.files.iter().enumerate() {
+        let Some(expected) = old else { continue };
+        let kept = match fs::read(dir.join(i.to_string())) {
+            Ok(bytes) => sha_hex(&bytes) == *expected,
+            Err(error) if missing(&error) => false,
+            Err(error) => return Err(error.into()),
+        };
+        // (One that is in its place already needs no copy.)
+        if !kept && !fs::read(root.join(path)).is_ok_and(|there| sha_hex(&there) == *expected) {
+            return Ok(Some(format!("the copy of {} is missing or damaged", path.display())));
+        }
+    }
+    Ok(None)
+}
+
+/// [`recover`] at the start. A journal that cannot be used would keep the launcher from ever opening: it is put away
+/// then, and this says so to the player.
+pub(crate) fn recover_or_give_up(root: &Path, launched: Option<&Path>) -> Result<Option<String>> {
+    let Err(error) = recover(root, launched) else { return Ok(None) };
+    let Ok(Some(damage)) = journal_damage(root) else { return Err(error) };
+    let journal = root.join(JOURNAL);
+    eprintln!("updater: the interrupted update cannot be undone, {damage}");
+    let away = tempfile::Builder::new().prefix(".tequila-done-").tempdir_in(root)?;
+    fs::rename(&journal, away.path().join("damaged")).context("Putting a damaged update backup away")?;
+    Ok(Some(not_undone(&damage)))
+}
+
+fn not_undone(damage: &str) -> String {
+    format!(
+        "An interrupted update could not be undone: {damage}. Files of two versions may be mixed. \
+         Install a version again from the version menu, or unpack the download over this folder."
+    )
+}
+
 pub(crate) fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
     let dir = root.join(JOURNAL);
     if !dir.try_exists()? { return Ok(()); }
@@ -1494,11 +1539,12 @@ pub(crate) fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
             );
             let dest = root.join(path);
             if let Some(expected) = old {
+                if fs::read(&dest).is_ok_and(|there| sha_hex(&there) == *expected) {
+                    continue;
+                }
                 let bytes = fs::read(dir.join(i.to_string()))?;
                 ensure!(&format!("{:x}", Sha256::digest(&bytes)) == expected, "Damaged update backup");
-                if fs::read(&dest).ok().as_ref() != Some(&bytes) {
-                    write_atomic_file(&dest, &bytes)?;
-                }
+                write_atomic_file(&dest, &bytes)?;
             } else if dest.try_exists()? {
                 fs::remove_file(dest)?;
             }
@@ -1513,15 +1559,35 @@ pub(crate) fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// What the player has to know of an update that was cut short.
+static RECOVERY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn recovery_notice() -> Option<String> {
+    let is_mixed = || std::env::args_os().any(|arg| arg == version_switch::MIXED_ARG);
+    RECOVERY.get().cloned().or_else(|| is_mixed().then(|| not_undone("a copy is missing or damaged")))
+}
+
 pub fn recover_installation() -> Result<()> {
     let exe = std::env::current_exe()?;
     let root = exe.parent().context("Missing install directory")?;
+    let has_second = version_switch::has_previous_of(root, &exe);
     if root.join(JOURNAL).try_exists()? {
         let _lock = install_lock(root)?;
-        recover(root, Some(&exe)).context("Restoring an interrupted TEQUILA update")?;
+        let told = recover_or_give_up(root, Some(&exe)).context("Restoring an interrupted TEQUILA update")?;
+        // (With a second copy of these files, what becomes of that counts.)
+        told.filter(|_| !has_second).map(|told| RECOVERY.set(told));
     }
     sweep(root, SystemTime::now());
-    version_switch::settle(root, &exe)
+    let told = version_switch::settle(root, &exe)?;
+    told.map(|told| RECOVERY.set(told));
+    Ok(())
+}
+
+/// Two windows of this launcher would change the same settings in the words of two versions, and the program of the
+/// one that stays open cannot be replaced.
+fn ensure_one_window(current_exe: &Path) -> Result<()> {
+    ensure!(!native::runs_twice(current_exe), "Another TEQUILA launcher is running. Close its window, or end it in the Task Manager, and try again");
+    Ok(())
 }
 fn is_written(path: &Path, bytes: &[u8]) -> bool {
     fs::read(path).is_ok_and(|there| there == bytes)
@@ -1863,7 +1929,9 @@ fn install_verified_info(
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = install_folder(core_exe, &current_exe)?;
 
+    ensure_one_window(&current_exe)?;
     ensure_ready(&install_dir)?;
+    version_switch::ensure_settings(base, &info.latest_version)?;
     // (For one read, not for the whole download.)
     let client = http_client(Duration::from_secs(30))?;
     let tell = |stage: &str, message: String, bytes, total| emit_progress(app, stage, message, bytes, total);
@@ -1879,6 +1947,7 @@ fn install_verified_info(
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     // (Mostly over by now: the download took its time.)
     version_switch::wait_for_watch(&install_dir, version_switch::LONGEST)?;
+    ensure_one_window(&current_exe)?;
     let relaunch_target = install_archive(archive_file, &install_dir, &current_exe, base, &info.latest_version)?;
     drop(temp);
 
@@ -2095,7 +2164,7 @@ fn install_archive(
         (false, None) => Ok(()),
     });
     match undone.and_then(|()| version_switch::settle(install_dir, current_exe)) {
-        Ok(()) => Err(error),
+        Ok(_) => Err(error),
         Err(undone) => Err(anyhow!(
             "Update failed ({error:#}); automatic rollback also failed ({undone:#}) — restart TEQUILA to recover"
         )),

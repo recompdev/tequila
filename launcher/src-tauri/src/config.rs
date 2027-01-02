@@ -1161,7 +1161,7 @@ fn language_supported(value: &str) -> bool {
 
 /// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
 /// on, never over an earlier one. (From VK v0.9.0 4740ce7, GPL-3.0-or-later.)
-fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     for index in 0u64.. {
         let backup = path.with_file_name(match index {

@@ -152,7 +152,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         config_path: state.base.join("launcher-config.json"),
         default_launch: LaunchOptions::default(),
         definitions: settings::definitions(),
-        notice,
+        notice: notice.or_else(updater::recovery_notice),
         playtime: state.playtime.snapshot(),
         auto_play: state.auto_play,
         chosen_version: version_switch::is_chosen(&state.base),

@@ -60,7 +60,7 @@ impl NotesCache {
                 (false, false) => FRESH_SECS,
             };
             // (A time that is still to come: the PC's clock was set back.)
-            let limited = !again && now < last.limited_until.min(last.asked_at + LIMIT_SECS);
+            let limited = !again && now < last.limited_until.min(last.asked_at.saturating_add(LIMIT_SECS));
             again && last.failed || now < last.asked_at || now - last.asked_at >= pause && !limited
         })
     }
@@ -164,5 +164,14 @@ mod tests {
         cache.keep(REPO, 1, Some(some_notes()));
         assert!(cache.save().is_err());
         assert_eq!(cache.releases(REPO).len(), 1);
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_is_no_reason_to_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("release-notes.json");
+        let never = u64::MAX;
+        fs::write(&file, format!(r#"{{"repositories":{{"{REPO}":{{"askedAt":{never},"limitedUntil":{never}}}}}}}"#)).unwrap();
+        assert!(NotesCache::open(file).is_due(REPO, 1_700_000_000, false));
     }
 }

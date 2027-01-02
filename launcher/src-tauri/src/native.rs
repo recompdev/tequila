@@ -421,7 +421,7 @@ fn in_use(path: &Path) -> bool {
     fs::File::open(path).is_err_and(|e: io::Error| cfg!(windows) && e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
-pub use sys::{Game, at_work, free, game, has_left, helpers_of, is_helper_process, is_native_process, leaving, left, running};
+pub use sys::{Game, at_work, free, game, has_left, helpers_of, is_helper_process, is_native_process, leaving, left, running, runs_twice};
 
 #[cfg(windows)]
 mod sys {
@@ -482,6 +482,17 @@ mod sys {
 
     /// The processes called `tequila.exe`: (process, parent).
     fn processes() -> Vec<(u32, u32)> {
+        processes_named(PROGRAM)
+    }
+
+    /// Whether another process runs the program at `own`, which is this one's.
+    pub fn runs_twice(own: &Path) -> bool {
+        let Some(name) = own.file_name().and_then(|name| name.to_str()) else { return false };
+        let others = processes_named(name).into_iter().filter(|(pid, _)| *pid != std::process::id());
+        others.filter_map(|(pid, _)| program(pid)).any(|path| path.file_name() == own.file_name() && same(path.parent(), own.parent().unwrap_or(own)))
+    }
+
+    fn processes_named(program: &str) -> Vec<(u32, u32)> {
         // SAFETY: the snapshot is owned and closed here; the entry has its size written in it, as asked for.
         unsafe {
             let snap = CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0);
@@ -495,7 +506,7 @@ mod sys {
             let mut more = Process32FirstW(snap, &mut entry);
             while more != 0 {
                 let len = entry.name.iter().position(|&c| c == 0).unwrap_or(entry.name.len());
-                if String::from_utf16_lossy(&entry.name[..len]).eq_ignore_ascii_case(PROGRAM) {
+                if String::from_utf16_lossy(&entry.name[..len]).eq_ignore_ascii_case(program) {
                     found.push((entry.pid, entry.parent));
                 }
                 more = Process32NextW(snap, &mut entry);
@@ -802,6 +813,10 @@ mod sys {
     }
 
     pub fn has_left(_pid: u32) -> bool {
+        false
+    }
+
+    pub fn runs_twice(_own: &Path) -> bool {
         false
     }
 
