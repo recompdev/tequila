@@ -2060,6 +2060,7 @@ bits alone. Once VIPT has been on since the start, End turns it off and on again
   another surface. `0x800` to `0x4000`: lamps light what is close to them as balls, leaves let through as much of each as the engine has it, lamps of the outdoors stay there,
   and rays end before a lamp where the engine's do. `0x8000` to `0x20000`: the sun through blinds, curtains and leaves is the engine's, its shade under leaves close by ours.
   `0x40000`: water keeps what the engine mirrors in it where our ray met nothing, from 10 m on and wholly from 40 m.
+  `0x80000`: the sun's rays take the materials' records from the paths where the engine's far sun pass did not run, as leaves have no holes without them.
   The bulb's own tiles are still the engine's (`OFF_FIT`), and the highlights of our lamps are not added on dull surfaces: the pass that could has no place for them here.
 * **When it stands back** the game's own light stays, whole, and F10 says why. What lasts is looked at once a frame (`Here::wanted`): the programs (a build made without `dxc` has
   none), ray tracing, Ray Reconstruction, DLSS, `path_tracing`, raw shadows (`LARP_RAW_SHADOWS`), the size of the picture against the card's memory. The rest is looked at

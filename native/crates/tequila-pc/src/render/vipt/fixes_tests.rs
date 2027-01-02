@@ -253,3 +253,13 @@ fn water_knows_which_of_its_rays_met_nothing() {
     says(of("pane.hlsl"), "#define MET_NOTHING 9000.0");
     says(of("pane.hlsl"), "raw.x == 0xffffffffu ? 0.0 : f16tof32(raw.y & 0x7fffu);");
 }
+
+/// The sun's rays ask whose frame the records are of before they go by them, as the other passes do.
+#[test]
+fn the_sun_goes_by_records_of_now() {
+    says(TRACE, "if (FIX(FIX_HOLES) && (fresh.x == 0u || gTick - world.Load(OFF_SILH + 16u) > 1u)) fresh = world.Load2(32);");
+    // (Who names them says when, at that very place.)
+    let sun = SOURCES.into_iter().find(|s| s.0 == "sun.hlsl").unwrap();
+    assert_eq!(defined("OFF_SILH") + 16, 9808);
+    says(sun, "world.Store(9808, world.Load(0));");
+}

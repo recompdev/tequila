@@ -2221,7 +2221,10 @@ void sunTrace(uint3 id : SV_DispatchThreadID)
     // Reconstruction is told of. (What lies around a pixel, the upper half, the paths find themselves.)
     if (!ours) { world.Store(OFF_SUN + index * 4u, packSun(had, 1.0) | aside); return; }
     if (!(z > 0.0) || z > sunReach) { world.Store(OFF_SUN + index * 4u, packSun(1.0, 1.0) | aside); return; }
+    // Without the records of the materials no leaf has its holes. The title's far sun pass names them ("sunRecords"),
+    // but there are frames without it: what it named last may be long gone, and the paths' own do, as in "header".
     uint2 fresh = world.Load2(776);
+    if (FIX(FIX_HOLES) && (fresh.x == 0u || gTick - world.Load(OFF_SILH + 16u) > 1u)) fresh = world.Load2(32);
     gRecordView = fresh.x; gRecordShift = fresh.y;
     float3 n = sunNormal(id.xy), p = sunRay(id.xy) * z, back = -normalize(p);
     float3 s = -normalize(asfloat(world.Load3(880)));
