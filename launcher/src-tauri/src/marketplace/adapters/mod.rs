@@ -39,9 +39,15 @@ pub struct Found {
 }
 
 /// Reads the list at `url`, which is one of `format`.
-pub fn read(http: &Http, source: &str, format: Format, url: &str) -> Result<Listing, FetchError> {
+pub fn read(
+    http: &Http,
+    source: &str,
+    format: Format,
+    url: &str,
+    known: Option<&StoredMod>,
+) -> Result<Listing, FetchError> {
     let listing = match format {
-        Format::Github => github::read(http, source, url)?,
+        Format::Github => github::read(http, source, url, known)?,
         Format::Catalog => catalog::parse(source, &http.page(url)?)?,
         Format::Wordpress => wordpress::parse(source, &http.page(url)?)?,
         Format::Feed => feed::parse(source, &http.page(url)?)?,
@@ -69,7 +75,7 @@ pub fn probe(
     if may(Format::Github)
         && let Some(endpoint) = github::endpoint(http, url)
     {
-        let listing = github::read(http, source, &endpoint)?;
+        let listing = github::read(http, source, &endpoint, None)?;
         return found(Format::Github, &endpoint, listing);
     }
 

@@ -18,6 +18,8 @@ export interface Source {
   hasMore: boolean
   /** It is time to read it again. */
   stale: boolean
+  /** It is not asked before this, in seconds since 1970. */
+  retryAt: number | null
 }
 
 export interface ProbeResult {

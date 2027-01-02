@@ -1765,6 +1765,7 @@ export default {
   "The shader cache is already empty.": "Cache shader đang trống.",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "Thư mục shader-replace không có tệp shader nào của TEQUILA. Hãy giải nén lại shader-replace từ tequila-win64.zip.",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "Tỷ lệ khung hình ở Độ phân giải 2560x1440 với cùng số dòng: 21:9 là 3440x1440.",
+  "The site asked for fewer requests. Try again after {0}": "Trang web yêu cầu gửi ít truy cập hơn. Hãy thử lại sau {0}",
   "The site asked for fewer requests. Try again in a few minutes": "Trang web yêu cầu gửi ít truy cập hơn. Hãy thử lại sau vài phút",
   "The site asks for a check that only a browser can pass": "Trang web yêu cầu một bước xác minh mà chỉ trình duyệt mới vượt qua được",
   "The site gives this file only to people on its page": "Trang web chỉ cho tải tệp này ngay trên trang của họ",

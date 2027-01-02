@@ -138,6 +138,8 @@ pub struct SourceView {
     pub has_more: bool,
     /// It is time to read it again.
     pub stale: bool,
+    /// It is not asked before this, in seconds since 1970.
+    pub retry_at: Option<u64>,
 }
 
 /// What a source would give, before it is added.

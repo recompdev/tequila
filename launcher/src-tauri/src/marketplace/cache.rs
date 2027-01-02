@@ -30,6 +30,8 @@ pub struct Index {
     pub synced_at: Option<u64>,
     /// When it was last asked, whatever it answered.
     pub tried_at: Option<u64>,
+    /// Asked too often, it takes requests again from then.
+    pub retry_at: Option<u64>,
     pub status: HealthStatus,
     pub message: Option<String>,
 }

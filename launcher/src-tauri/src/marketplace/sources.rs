@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     adapters::{self, Found, Listing},
     cache::{Cache, Index, now, write_json},
-    fetch::{FetchError, Http, source_url},
+    fetch::{FetchError, Http, LONGEST_WAIT, source_url},
     types::{
         DefaultSourcesReport, Format, HealthStatus, ProbeResult, SourceConfig, SourceView,
         StoredMod, is_short_hash, short_hash,
@@ -27,6 +27,8 @@ use super::{
 const VERSION: u32 = 1;
 /// A source is asked again after this.
 pub const FRESH: u64 = 15 * 60;
+/// GitHub takes 60 requests an hour without a sign-in, so what it gave is kept longer.
+pub const GITHUB_FRESH: u64 = 3 * 3600;
 /// The lists that are read at once.
 const PAGES: usize = 3;
 /// A source that was read to its end is read that far again after this; until
@@ -208,16 +210,24 @@ impl Sources {
 
     pub fn view(&self, config: SourceConfig) -> SourceView {
         let index = self.cache.index(&config.id);
-        let tried = index.tried_at.unwrap_or(0);
         let now = now();
+        // (A clock set back must not keep a list for ever.)
+        let within = |at: Option<u64>, age: u64| at.is_some_and(|at| at <= now && now - at < age);
+        let keep = if config.format == Format::Github { GITHUB_FRESH } else { FRESH };
+        let retry_at = index.retry_at.filter(|&at| at > now && at - now <= LONGEST_WAIT);
+        // (A try that failed only puts off the next one: it does not make the list new.)
+        let put_off = match index.retry_at {
+            Some(_) => retry_at.is_some(),
+            None => within(index.tried_at, FRESH),
+        };
         SourceView {
             status: index.status,
             message: index.message.clone(),
             synced_at: index.synced_at,
             count: index.mods.len(),
             has_more: index.next.is_some(),
-            // (A clock set back must not keep a list for ever.)
-            stale: config.enabled && !(tried <= now && now - tried < FRESH),
+            stale: config.enabled && !(within(index.synced_at, keep) || put_off),
+            retry_at,
             config,
         }
     }
@@ -376,6 +386,14 @@ impl Sources {
     /// went wrong is kept with the source, not given back.
     pub fn sync(&self, http: &Http, id: &str, more: bool) -> Result<SourceView> {
         let config = self.get(id)?;
+        // (It said when it takes requests again: until then it is not asked, also after a restart.)
+        if self.view(config.clone()).retry_at.is_some() {
+            return Ok(self.view(config));
+        }
+        let known = match config.format {
+            Format::Github => self.cache.index(id).mods.first().cloned(),
+            _ => None,
+        };
         let start = if more {
             match self.cache.index(id).next.clone() {
                 Some(next) => next,
@@ -393,7 +411,7 @@ impl Sources {
             if lists.len() >= PAGES || read.contains(&url) {
                 break;
             }
-            match adapters::read(http, id, config.format, &url) {
+            match adapters::read(http, id, config.format, &url, known.as_ref()) {
                 Ok(list) => {
                     // The same mods once more: the site has no such page and
                     // shows another one in its place.
@@ -421,6 +439,10 @@ impl Sources {
             // (Half of what was wanted is no failure; the rest can be had later.)
             Some(error) if lists.is_empty() => self.cache.update(id, |index| {
                 index.tried_at = Some(now());
+                index.retry_at = match error {
+                    FetchError::RateLimited(until) => until,
+                    _ => None,
+                };
                 index.status = error.status();
                 index.message = Some(error.to_string());
                 // The end of the pages is not always marked.
@@ -491,6 +513,7 @@ impl Sources {
             }
             index.synced_at = Some(now);
             index.tried_at = index.synced_at;
+            index.retry_at = None;
             index.status = HealthStatus::Ok;
             index.message = None;
         })

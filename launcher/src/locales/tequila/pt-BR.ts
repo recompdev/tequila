@@ -2052,6 +2052,7 @@ export default {
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "A pasta shader-replace não tem arquivos de shader do TEQUILA. Extraia de novo a pasta shader-replace do tequila-win64.zip.",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "O formato da imagem com Resolução de 2560x1440, com o mesmo número de linhas: 21:9 é 3440x1440.",
   "The site answered with an error ({0})": "O site respondeu com um erro ({0})",
+  "The site asked for fewer requests. Try again after {0}": "O site pediu menos requisições. Tente novamente depois de {0}",
   "The site asked for fewer requests. Try again in a few minutes": "O site pediu menos solicitações. Tente de novo em alguns minutos",
   "The site asks for a check that only a browser can pass": "O site pede uma verificação que só um navegador pode passar",
   "The site could not be reached: it is sent in circles": "Não foi possível acessar o site: ele redireciona em círculos",

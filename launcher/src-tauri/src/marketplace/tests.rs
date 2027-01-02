@@ -283,6 +283,7 @@ impl Bench {
             .cache
             .update(&view.config.id, |index| {
                 index.tried_at = Some(1);
+                index.synced_at = index.synced_at.map(|_| 1);
                 for own in &mut index.mods {
                     own.page_read_at = own.page_read_at.map(|_| 1);
                 }
@@ -693,6 +694,103 @@ fn a_repository_is_one_mod_with_its_releases() {
     assert_eq!(files, [("Camp-Lite", true), ("Camp-Lite", false)], "no trial version");
     assert_eq!(own.files[0].sha256, Some(hash));
     assert_eq!(own.history[0].notes_html, "<p>The fire gives light.</p>");
+}
+
+const ABOUT: &str = "/repos/someone/camp";
+const LIST: &str = "/repos/someone/camp/releases?per_page=30";
+
+/// A repository with one release, added from a stand-in for GitHub.
+fn repository() -> (Server, Http, Bench, SourceView) {
+    let releases = r#"[{"tag_name":"v1.0","published_at":"2026-12-01T00:00:00Z","assets":[{"url":"{url}/a/0","name":"Camp.zip","size":4}]}]"#;
+    let server = Server::start(&[
+        (ABOUT, json(r#"{"name":"camp","html_url":"https://github.com/someone/camp","description":"A tent","owner":{"login":"someone"},"topics":["tent"],"license":{"spdx_id":"MIT"}}"#)),
+        (LIST, json(releases)),
+    ]);
+    let http = Http::for_source(&server.url).unwrap().with_github_at(server.url.clone());
+    let bench = Bench::new();
+    let wanted = Wanted {
+        url: "https://github.com/someone/camp".into(),
+        ..Wanted::default()
+    };
+    let view = bench.sources.add(&http, &wanted).unwrap();
+    (server, http, bench, view)
+}
+
+#[test]
+fn a_repository_is_asked_less_often_and_a_failed_try_does_not_make_it_new() {
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let read_before = |seconds: u64| {
+        bench.sources.cache.update(id, |index| {
+            index.synced_at = Some(cache::now() - seconds);
+            index.tried_at = index.synced_at;
+        })
+    };
+    let stale = || bench.sources.views().unwrap()[0].stale;
+    read_before(sources::FRESH + 60).unwrap();
+    assert!(!stale());
+    read_before(sources::GITHUB_FRESH + 60).unwrap();
+    assert!(stale());
+
+    server.put(LIST, status(500, ""));
+    bench.sources.sync(&http, id, false).unwrap();
+    assert!(!stale(), "not asked again at once");
+    bench
+        .sources
+        .cache
+        .update(id, |index| index.tried_at = Some(cache::now() - sources::FRESH - 60))
+        .unwrap();
+    assert!(stale(), "but long before a list that was read");
+}
+
+#[test]
+fn what_a_repository_says_of_itself_is_asked_once_a_day() {
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let before = bench.sources.cache.index(id).mods[0].clone();
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((server.asked(ABOUT), server.asked(LIST)), (1, 2));
+    assert_eq!(bench.sources.cache.index(id).mods[0], before);
+
+    bench.later(&view);
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((server.asked(ABOUT), server.asked(LIST)), (2, 3));
+}
+
+#[test]
+fn a_repository_out_of_requests_waits_for_the_time_github_names() {
+    let (server, http, bench, view) = repository();
+    let reset = cache::now() + 1800;
+    server.put(
+        LIST,
+        status(403, "{}")
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", &reset.to_string()),
+    );
+    let after = bench.sources.sync(&http, &view.config.id, false).unwrap();
+    assert_eq!((after.status, after.count), (HealthStatus::RateLimited, 1));
+    assert!(after.retry_at.is_some_and(|at| at.abs_diff(reset) <= 2), "{:?}", after.retry_at);
+
+    // A launcher started anew knows it from the index alone.
+    let (server, http, bench, view) = repository();
+    let id = &view.config.id;
+    let waits_until = |at: u64| {
+        bench.sources.cache.update(id, |index| {
+            index.synced_at = Some(1);
+            index.tried_at = Some(cache::now());
+            index.status = HealthStatus::RateLimited;
+            index.retry_at = Some(at);
+        })
+    };
+    waits_until(cache::now() + 600).unwrap();
+    assert!(!bench.sources.views().unwrap()[0].stale);
+    bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!(server.asked(LIST), 1);
+
+    waits_until(cache::now() - 1).unwrap();
+    assert!(bench.sources.views().unwrap()[0].stale);
+    let after = bench.sources.sync(&http, id, false).unwrap();
+    assert_eq!((after.status, after.retry_at, server.asked(LIST)), (HealthStatus::Ok, None, 2));
 }
 
 // ------------------------------------------------------ from list to removal --
@@ -1118,7 +1216,7 @@ fn the_page_gets_the_names_it_reads() {
     assert_eq!(keys(&json["mods"][0]), item);
     assert_eq!(
         keys(&json["sources"][0]),
-        "addedAt count enabled endpoint format hasMore id message name stale status syncedAt url"
+        "addedAt count enabled endpoint format hasMore id message name retryAt stale status syncedAt url"
     );
     assert_eq!(json["sources"][0]["status"], "ok");
     let detail = detail_of(bench.detail("Camp"), "Example".into());

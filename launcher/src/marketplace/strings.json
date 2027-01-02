@@ -60,6 +60,7 @@
   "never": "Not read yet",
   "known": "Mods: {0}",
   "readAt": "Last read: {0}",
+  "retryAfter": "The site asked for fewer requests. Try again after {0}",
   "added": "{0} was added.",
   "sourceGone": "{0} was removed. Mods installed from it stay.",
   "robotsHint": "TEQUILA asks sites slowly, under its own name, and follows their robots.txt.",

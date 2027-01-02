@@ -23,7 +23,7 @@ use reqwest::{
 
 use tauri::async_runtime;
 
-use super::{robots::Robots, types::HealthStatus};
+use super::{cache::now as unix_now, robots::Robots, types::HealthStatus};
 
 const USER_AGENT: &str = concat!("TequilaLauncher/", env!("CARGO_PKG_VERSION"));
 const GITHUB_API: &str = "https://api.github.com";
@@ -34,6 +34,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MOST_REDIRECTS: usize = 5;
 /// Between two pages of the same site, unless its robots.txt wants more.
 const PAUSE: Duration = Duration::from_millis(700);
+/// The longest a site is left alone, whatever it asks, in seconds.
+pub const LONGEST_WAIT: u64 = 3600;
 const ROBOTS_AGE: Duration = Duration::from_secs(3600);
 /// Pictures that load at the same time, as a browser does.
 const PICTURES_AT_ONCE: usize = 4;
@@ -43,7 +45,8 @@ const PICTURES_AT_ONCE: usize = 4;
 pub enum FetchError {
     Challenge,
     Robots,
-    RateLimited,
+    /// Until when, in seconds since 1970.
+    RateLimited(Option<u64>),
     /// A page came where a file was asked for.
     Gate,
     Status(u16),
@@ -64,7 +67,7 @@ impl fmt::Display for FetchError {
                 f,
                 "The site's robots.txt asks programs not to read this page"
             ),
-            FetchError::RateLimited => write!(
+            FetchError::RateLimited(_) => write!(
                 f,
                 "The site asked for fewer requests. Try again in a few minutes"
             ),
@@ -85,7 +88,7 @@ impl FetchError {
         match self {
             FetchError::Challenge | FetchError::Gate => HealthStatus::Challenge,
             FetchError::Robots => HealthStatus::Robots,
-            FetchError::RateLimited => HealthStatus::RateLimited,
+            FetchError::RateLimited(_) => HealthStatus::RateLimited,
             _ => HealthStatus::Error,
         }
     }
@@ -424,7 +427,7 @@ impl Http {
             }
             return match self.judge(response) {
                 Err(error) => {
-                    if let (FetchError::Challenge | FetchError::RateLimited, wait) = &error {
+                    if let (FetchError::Challenge | FetchError::RateLimited(_), wait) = &error {
                         leave_alone(&host, *wait);
                     }
                     Err(error.0)
@@ -442,12 +445,13 @@ impl Http {
             return Ok(response);
         }
         let headers = response.headers().clone();
-        let wait = head_of(&headers, "retry-after")
-            .and_then(|text| text.trim().parse().ok())
-            .unwrap_or(300)
-            .clamp(60, 3600);
+        let now = unix_now();
+        let wait = wait_of(&headers, now).clamp(60, LONGEST_WAIT);
         let body = read_all(response, 64 * 1024).unwrap_or_default();
-        let error = kind_of(status, &headers, &String::from_utf8_lossy(&body));
+        let error = match kind_of(status, &headers, &String::from_utf8_lossy(&body)) {
+            FetchError::RateLimited(_) => FetchError::RateLimited(Some(now + wait)),
+            error => error,
+        };
         Err((error, Duration::from_secs(wait)))
     }
 
@@ -537,6 +541,19 @@ fn read_all(response: Response, most: u64) -> Result<Vec<u8>, FetchError> {
     Ok(body)
 }
 
+/// How long the site asks to be left alone, in seconds: what it says, or until
+/// GitHub counts the requests anew.
+fn wait_of(headers: &HeaderMap, now: u64) -> u64 {
+    let number = |name| head_of(headers, name)?.trim().parse::<u64>().ok();
+    if let Some(wait) = number("retry-after") {
+        return wait;
+    }
+    match (number("x-ratelimit-remaining"), number("x-ratelimit-reset")) {
+        (Some(0), Some(reset)) => reset.saturating_sub(now),
+        _ => 300,
+    }
+}
+
 /// What an answer that is not the page is, by its status and its first words.
 fn kind_of(status: StatusCode, headers: &HeaderMap, body: &str) -> FetchError {
     let signs = [
@@ -551,12 +568,12 @@ fn kind_of(status: StatusCode, headers: &HeaderMap, body: &str) -> FetchError {
         return FetchError::Challenge;
     }
     match status {
-        StatusCode::TOO_MANY_REQUESTS => FetchError::RateLimited,
+        StatusCode::TOO_MANY_REQUESTS => FetchError::RateLimited(None),
         // (GitHub's way to say it.)
         StatusCode::FORBIDDEN
             if head_of(headers, "x-ratelimit-remaining").as_deref() == Some("0") =>
         {
-            FetchError::RateLimited
+            FetchError::RateLimited(None)
         }
         status => FetchError::Status(status.as_u16()),
     }
@@ -603,7 +620,8 @@ fn take_turn(host: &str, pause: Duration) -> Result<(), FetchError> {
             .or_insert(now);
         let at = (*next).max(now);
         if at - now > TIMEOUT {
-            return Err(FetchError::RateLimited);
+            let until = unix_now() + (at - now).as_secs();
+            return Err(FetchError::RateLimited(Some(until)));
         }
         *next = at + pause;
         at - now
@@ -748,14 +766,30 @@ mod tests {
         };
         let moment = "<html><head><title>Just a moment...</title>";
         assert_eq!(kind(403, &none, moment), FetchError::Challenge);
-        assert_eq!(kind(429, &none, ""), FetchError::RateLimited);
+        assert_eq!(kind(429, &none, ""), FetchError::RateLimited(None));
         assert_eq!(kind(403, &none, "no"), FetchError::Status(403));
         let mut spent = HeaderMap::new();
         spent.insert("x-ratelimit-remaining", "0".parse().unwrap());
-        assert_eq!(kind(403, &spent, "{}"), FetchError::RateLimited);
+        assert_eq!(kind(403, &spent, "{}"), FetchError::RateLimited(None));
         let mut mitigated = HeaderMap::new();
         mitigated.insert("cf-mitigated", "challenge".parse().unwrap());
         assert_eq!(kind(200, &mitigated, ""), FetchError::Challenge);
+    }
+
+    #[test]
+    fn the_wait_is_the_one_the_site_names() {
+        let wait = |names: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in names {
+                headers.insert(*name, value.parse().unwrap());
+            }
+            wait_of(&headers, 1000)
+        };
+        let spent = ("x-ratelimit-remaining", "0");
+        assert_eq!(wait(&[]), 300);
+        assert_eq!(wait(&[("retry-after", "120"), spent, ("x-ratelimit-reset", "4000")]), 120);
+        assert_eq!(wait(&[spent, ("x-ratelimit-reset", "2800")]), 1800);
+        assert_eq!(wait(&[("x-ratelimit-remaining", "7"), ("x-ratelimit-reset", "2800")]), 300);
     }
 
     #[test]
@@ -763,7 +797,7 @@ mod tests {
         leave_alone("rest.example:443", Duration::from_secs(60));
         let pause = Duration::ZERO;
         let turn = |host: &str| take_turn(host, pause);
-        assert_eq!(turn("rest.example:443"), Err(FetchError::RateLimited));
+        assert!(matches!(turn("rest.example:443"), Err(FetchError::RateLimited(Some(_)))));
         assert_eq!(turn("other.example:443"), Ok(()));
     }
 

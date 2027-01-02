@@ -244,13 +244,15 @@ export function createMarketPage(host: MarketHost): MarketPage {
   const sourcePill = (own: Source) =>
     `<button type="button" class="market-pill" data-market="source" data-value="${esc(own.id)}" aria-pressed="${source === own.id}" title="${esc(own.message ?? own.url)}"><span class="dot ${dotOf(own)}"></span><span data-no-i18n>${esc(own.name)}</span></button>`
 
+  const problemOf = (own: Source) => own.retryAt ? fill(strings.retryAfter, time(own.retryAt)) : own.message
+
   /** Why a source has nothing new. */
   function sourceNotes(): string {
     if (view !== 'browse') return ''
     return sources()
       .filter(own => own.enabled && own.message && (!source || source === own.id))
       .map(own => note(
-        `<strong data-no-i18n>${esc(own.name)}</strong> <span>${esc(own.message)}</span>`,
+        `<strong data-no-i18n>${esc(own.name)}</strong> <span>${esc(problemOf(own)!)}</span>`,
         `<button type="button" class="btn sm ghost" data-market="sync" data-value="${esc(own.id)}">${strings.retry}</button>`,
       ))
       .join('')
@@ -549,7 +551,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
           <label class="switch"><input type="checkbox" data-market-source="${id}" aria-label="${esc(fill(strings.enableNamed, own.name))}" ${own.enabled ? 'checked' : ''}><span class="switch-track"></span></label>
         </div>
         <p class="market-facts">${facts}</p>
-        ${own.message && !reading ? `<p class="mods-problem">${esc(own.message)}</p>` : ''}
+        ${own.message && !reading ? `<p class="mods-problem">${esc(problemOf(own)!)}</p>` : ''}
         <div class="market-buttons">
           <button type="button" class="btn sm" data-market="sync" data-value="${id}" ${reading ? 'disabled' : ''}>${icons.refresh}<span>${strings.sync}</span></button>
           <button type="button" class="btn sm" data-market="edit" data-value="${id}">${strings.edit}</button>

@@ -1762,6 +1762,7 @@ export default {
   "The shader cache is already empty.": "シェーダーキャッシュはすでに空です。",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "shader-replace フォルダーに TEQUILA のシェーダーファイルがありません。tequila-win64.zip から shader-replace を再展開してください。",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "解像度 2560x1440 における同じ走査線数での画面形状です: 21:9 は 3440x1440 になります。",
+  "The site asked for fewer requests. Try again after {0}": "サイトからリクエストを減らすよう求められました。{0} 以降にもう一度お試しください",
   "The site asked for fewer requests. Try again in a few minutes": "サイトがリクエストを減らすよう求めています。数分後にもう一度お試しください",
   "The site asks for a check that only a browser can pass": "サイトがブラウザーでしか通れない確認を求めています",
   "The site gives this file only to people on its page": "サイトはこのファイルをページを訪れた人にだけ提供しています",

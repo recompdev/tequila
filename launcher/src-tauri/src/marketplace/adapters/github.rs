@@ -6,12 +6,15 @@ use serde::Deserialize;
 
 use super::Listing;
 use crate::marketplace::{
+    cache::now,
     fetch::{FetchError, Http},
     text::{describe, file_at, is_mod_file, parse_day, plain, shorten, split_version},
     types::{Change, ModKey, StoredMod},
 };
 
 const RELEASES: &str = "releases?per_page=30";
+/// What a repository says of itself changes seldom: it is asked once a day, its releases each time.
+const ABOUT_AGE: u64 = 24 * 3600;
 
 #[derive(Deserialize)]
 struct Repository {
@@ -82,17 +85,37 @@ pub fn endpoint(http: &Http, url: &str) -> Option<String> {
     (good(owner) && good(name)).then(|| format!("{}/repos/{owner}/{name}", http.github_api()))
 }
 
-pub fn read(http: &Http, source: &str, endpoint: &str) -> Result<Listing, FetchError> {
-    let understood = |error: serde_json::Error| {
-        FetchError::Format(format!("GitHub's answer was not understood: {error}"))
-    };
+fn understood(error: serde_json::Error) -> FetchError {
+    FetchError::Format(format!("GitHub's answer was not understood: {error}"))
+}
+
+/// The mod without its releases: read now, or still as `known` has it.
+fn about(
+    http: &Http,
+    source: &str,
+    endpoint: &str,
+    known: Option<&StoredMod>,
+) -> Result<StoredMod, FetchError> {
+    // (The key is the repository's, whatever it is called later.)
+    let key = ModKey::new(source, "repository");
+    let recent = known.filter(|own| {
+        own.page_read_at
+            .is_some_and(|at| at <= now() && now() - at < ABOUT_AGE)
+    });
+    if let Some(before) = recent {
+        let mut own = StoredMod::new(key, before.item.title.clone());
+        own.item.author.clone_from(&before.item.author);
+        own.item.summary.clone_from(&before.item.summary);
+        own.item.tags.clone_from(&before.item.tags);
+        own.item.page_url.clone_from(&before.item.page_url);
+        own.item.license.clone_from(&before.item.license);
+        own.description_html.clone_from(&before.description_html);
+        own.page_read_at = before.page_read_at;
+        return Ok(own);
+    }
     let about = http.page(endpoint)?;
     let about: Repository = serde_json::from_str(&about.body).map_err(understood)?;
-    let releases = http.page(&format!("{endpoint}/{RELEASES}"))?;
-    let releases: Vec<Release> = serde_json::from_str(&releases.body).map_err(understood)?;
-
-    // (The key is the repository's, whatever it is called later.)
-    let mut own = StoredMod::new(ModKey::new(source, "repository"), about.name.clone());
+    let mut own = StoredMod::new(key, about.name);
     let text = about.description.unwrap_or_default();
     own.item.author = about.owner.login;
     own.item.summary = shorten(&plain(&text), 240);
@@ -103,6 +126,19 @@ pub fn read(http: &Http, source: &str, endpoint: &str) -> Result<Listing, FetchE
         .and_then(|license| license.spdx_id)
         .filter(|id| id != "NOASSERTION");
     own.description_html = describe(&text);
+    own.page_read_at = Some(now());
+    Ok(own)
+}
+
+pub fn read(
+    http: &Http,
+    source: &str,
+    endpoint: &str,
+    known: Option<&StoredMod>,
+) -> Result<Listing, FetchError> {
+    let mut own = about(http, source, endpoint, known)?;
+    let releases = http.page(&format!("{endpoint}/{RELEASES}"))?;
+    let releases: Vec<Release> = serde_json::from_str(&releases.body).map_err(understood)?;
 
     let mut downloads = 0;
     let has_final = releases
@@ -152,11 +188,12 @@ pub fn read(http: &Http, source: &str, endpoint: &str) -> Result<Listing, FetchE
         ));
     }
     own.item.downloads = Some(downloads);
+    let name = own.item.title.clone();
     Ok(Listing {
         mods: vec![own],
         next: None,
         complete: true,
-        name: Some(about.name),
+        name: Some(name),
     })
 }
 

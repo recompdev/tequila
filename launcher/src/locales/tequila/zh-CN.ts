@@ -1764,6 +1764,7 @@ export default {
   "The shader cache is already empty.": "着色器缓存已经是空的。",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "shader-replace 文件夹中没有 TEQUILA 着色器文件。请从 tequila-win64.zip 重新解压 shader-replace。",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "在 2560x1440 分辨率、保持相同纵行数的画面比例：21:9 为 3440x1440。",
+  "The site asked for fewer requests. Try again after {0}": "网站要求减少请求。请在 {0} 之后重试",
   "The site asked for fewer requests. Try again in a few minutes": "该网站要求减少请求。请过几分钟再试",
   "The site asks for a check that only a browser can pass": "该网站要求进行只有浏览器才能通过的验证",
   "The site gives this file only to people on its page": "该网站只向访问其页面的人提供此文件",

@@ -1759,6 +1759,7 @@
   "The shader cache is already empty.": "",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "",
+  "The site asked for fewer requests. Try again after {0}": "",
   "The site asked for fewer requests. Try again in a few minutes": "",
   "The site asks for a check that only a browser can pass": "",
   "The site gives this file only to people on its page": "",

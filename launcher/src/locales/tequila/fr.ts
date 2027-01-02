@@ -1762,6 +1762,7 @@ export default {
   "The shader cache is already empty.": "Le cache de shaders est déjà vide.",
   "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.": "Le dossier shader-replace ne contient aucun fichier de shader TEQUILA. Réextrayez shader-replace depuis tequila-win64.zip.",
   "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.": "Le format de l’image à une résolution de 2560x1440, avec le même nombre de lignes : 21:9 donne 3440x1440.",
+  "The site asked for fewer requests. Try again after {0}": "Le site demande moins de requêtes. Réessayez après {0}",
   "The site asked for fewer requests. Try again in a few minutes": "Le site demande moins de requêtes. Réessayez dans quelques minutes",
   "The site asks for a check that only a browser can pass": "Le site demande une vérification que seul un navigateur peut passer",
   "The site gives this file only to people on its page": "Le site ne donne ce fichier qu'aux personnes sur sa page",
