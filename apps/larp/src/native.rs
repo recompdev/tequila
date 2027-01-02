@@ -37,7 +37,7 @@ mod preflight {
     //! ends nobody else. From Darner's `native/card.rs` (GPL-3.0-or-later).
 
     use super::card::{self, NVIDIA};
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -57,13 +57,24 @@ mod preflight {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut other = Command::new(std::env::current_exe()?);
         other.arg("native-card").env("LARP_CVV", if options.cvv || card::driver_allowed(std::env::var("LARP_CVV").ok().as_deref()) { "1" } else { "0" }).env_remove("LARP_LOG_FILE").env_remove(card::ADAPTER_LUID)
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+            .stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
         if let Some(n) = options.adapter {
             other.env("LARP_ADAPTER", format!("#{n}"));
         } else {
             other.env_remove("LARP_ADAPTER");
         }
-        let mut other = other.spawn().context("asking the graphics card")?;
+        answer(other)
+    }
+
+    fn answer(mut other: Command) -> Result<Selected> {
+        let mut other = other.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("asking the graphics card")?;
+        // Read while it runs: a full pipe would hold up a driver that says much.
+        let errors = other.stderr.take().context("what went wrong")?;
+        let errors = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = std::io::BufReader::new(errors).read_to_end(&mut said);
+            String::from_utf8_lossy(&said).into_owned()
+        });
         let began = Instant::now();
         let ended = loop {
             if let Some(ended) = other.try_wait()? {
@@ -78,7 +89,22 @@ mod preflight {
         };
         let mut said = String::new();
         other.stdout.take().context("what the card said")?.read_to_string(&mut said)?;
-        read(&said).unwrap_or_else(|| bail!("the graphics card could not be asked ({ended})"))
+        read(&said).unwrap_or_else(|| {
+            let errors = errors.join().unwrap_or_default();
+            let Some(report) = errors.find(CRASH).map(|at| &errors[at..]) else { bail!("the graphics card could not be asked ({ended})") };
+            // All of it for the log, and the place for the player, who often has only the message.
+            let _ = writeln!(std::io::stderr(), "{}", report.trim_end());
+            bail!("the graphics card could not be asked ({ended}{})", crashed_at(report).map(|at| format!(" in {at}")).unwrap_or_default())
+        })
+    }
+
+    /// What the report of a crash begins with (`larp-loader`'s `crash.rs`).
+    const CRASH: &str = "larp: unhandled exception ";
+
+    /// The place in such a report: the module, mostly the driver's or that of another program in this process, and the offset in it.
+    fn crashed_at(report: &str) -> Option<&str> {
+        let (_, at) = report.lines().next()?.split_once(" at ")?;
+        Some(at.split_once(" (").map_or(at, |(at, _)| at).trim())
     }
 
     /// What the answer ends with: the kind of card its programs are made for (`larp_pack::Card`, in one word).
@@ -139,6 +165,8 @@ mod preflight {
     }
 
     pub(super) fn look() -> String {
+        // ([`answer`] passes the report on.)
+        larp_loader::report_unhandled_crashes();
         match find() {
             Ok(card) => format!("{CAN}{:016x}\t{}\t{}", card.luid, card.upload, card.description),
             Err(why) => format!("{CANNOT}{why}"),
@@ -178,6 +206,26 @@ mod preflight {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_crash_while_the_card_is_asked_is_named() {
+            const CRASHES: &str = "LARP_TEST_CARD_CRASHES";
+            if std::env::var_os(CRASHES).is_some() {
+                look();
+                // SAFETY: none. It is the crash.
+                unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(0) };
+            }
+            let mut other = Command::new(std::env::current_exe().unwrap());
+            other.args(["--exact", "native::preflight::tests::a_crash_while_the_card_is_asked_is_named", "--nocapture"]).env(CRASHES, "1");
+            let why = answer(other).unwrap_err().to_string();
+            let module = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+            assert!(why.starts_with(&format!("the graphics card could not be asked (exit code: 0xc0000005 in {module}+0x")) && why.ends_with(')'), "{why}");
+
+            let report = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x1a2b (read 0x8: nothing mapped there)\n  rax 0x0 at (x)\n";
+            assert_eq!(crashed_at(report), Some("nvwgf2umx.dll+0x1a2b"));
+            assert_eq!(crashed_at("larp: unhandled exception 0xc0000374 at ntdll.dll+0x10\n"), Some("ntdll.dll+0x10"));
+            assert_eq!(crashed_at("larp: unhandled exception"), None);
+        }
 
         #[test]
         fn the_answer_comes_through_among_other_lines() {
