@@ -2674,4 +2674,180 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
+
+    fn temp_test_dir(label: &str) -> io::Result<std::path::PathBuf> {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-drawn-import-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn has_import_tmp(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".import."))
+    }
+
+    #[test]
+    fn drawn_import_accepts_valid_keys_normalizes_case_and_ignores_comments() -> io::Result<()> {
+        let dir = temp_test_dir("valid")?;
+        let src = dir.join("import.txt");
+        let k1 = hex_key(0xabc1);
+        let k2 = hex_key(0xdef2);
+        let k3 = hex_key(0x3456);
+        let content = format!(
+            "\u{feff}# header comment\n\n   {}   \r\n  # indented comment\n{}\n{}",
+            k1.to_ascii_uppercase(),
+            k2,
+            k3.to_ascii_uppercase(),
+        );
+        std::fs::write(&src, content)?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 3, duplicates: 0, invalid: 0, truncated: false });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([k1, k2, k3]));
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_deduplicates_against_existing_and_internal_duplicates() -> io::Result<()> {
+        let dir = temp_test_dir("dedup")?;
+        let target = dir.join(DRAWN_FILE);
+        let src = dir.join("import.txt");
+        let (k1, k2, k3) = (hex_key(1), hex_key(2), hex_key(3));
+        std::fs::write(&target, format!("{k1}\n{k2}\n"))?;
+        std::fs::write(&src, format!("{}\n{k3}\n{k3}\n{k1}\n", k2.to_ascii_uppercase()))?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 1, duplicates: 3, invalid: 0, truncated: false });
+        assert_eq!(read_keys(&target), HashSet::from([k1.clone(), k2.clone(), k3.clone()]));
+
+        // Second import adds nothing and does not duplicate entries.
+        let report2 = import_drawn_file(&dir, &src)?;
+        assert_eq!(report2, DrawnImportReport { imported: 0, duplicates: 4, invalid: 0, truncated: false });
+        let line_count = std::fs::read_to_string(&target)?.lines().count();
+        assert_eq!(line_count, 3);
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_skips_corrupt_lines_and_invalid_utf8_without_panicking() -> io::Result<()> {
+        let dir = temp_test_dir("corrupt")?;
+        let src = dir.join("import.txt");
+        let (k1, k2) = (hex_key(10), hex_key(20));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"# valid comment with symbols !@#$%\n");
+        bytes.extend_from_slice(format!("{k1}\n").as_bytes());
+        bytes.extend_from_slice(b"too-short\n");
+        bytes.extend_from_slice(b"0123456789abcdef0123456789abcdeg\n");
+        bytes.extend_from_slice(b"\xff\xfe\x80\n");
+        bytes.extend_from_slice(&vec![b'a'; DRAWN_IMPORT_MAX_LINE_BYTES + 64]);
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(format!("{k2}\n").as_bytes());
+        std::fs::write(&src, bytes)?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 2, duplicates: 0, invalid: 4, truncated: false });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([k1, k2]));
+        assert!(!has_import_tmp(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_enforces_byte_and_line_bounds() -> io::Result<()> {
+        let dir = temp_test_dir("bounds")?;
+        let src = dir.join("import.txt");
+        let keys: Vec<String> = (1..=5).map(hex_key).collect();
+        let body = keys.iter().map(|k| format!("{k}\n")).collect::<String>();
+        std::fs::write(&src, &body)?;
+
+        // Line cap: only first 2 lines imported, truncated flagged.
+        let report_lines = import_drawn_file_with_limits(&dir, &src, DRAWN_IMPORT_MAX_BYTES, 2)?;
+        assert_eq!(report_lines, DrawnImportReport { imported: 2, duplicates: 0, invalid: 0, truncated: true });
+        assert_eq!(read_keys(&dir.join(DRAWN_FILE)), HashSet::from([keys[0].clone(), keys[1].clone()]));
+
+        // Byte cap: cuts mid-line 3; only first 2 complete lines fit inside cap.
+        let dir2 = temp_test_dir("bounds-bytes")?;
+        let src2 = dir2.join("import.txt");
+        std::fs::write(&src2, &body)?;
+        let cap = (2 * 33 + 10) as u64;
+        let report_bytes = import_drawn_file_with_limits(&dir2, &src2, cap, DRAWN_IMPORT_MAX_LINES)?;
+        assert_eq!(report_bytes, DrawnImportReport { imported: 2, duplicates: 0, invalid: 0, truncated: true });
+        assert_eq!(read_keys(&dir2.join(DRAWN_FILE)), HashSet::from([keys[0].clone(), keys[1].clone()]));
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_preserves_drawn_runs_and_allows_obsolete_keys() -> io::Result<()> {
+        let dir = temp_test_dir("runs")?;
+        let runs_path = dir.join(DRAWN_RUNS_FILE);
+        let local = hex_key(100);
+        let obsolete = hex_key(999);
+        let runs_before = format!("{local} 12\n");
+        std::fs::write(&dir.join(DRAWN_FILE), format!("{local}\n"))?;
+        std::fs::write(&runs_path, &runs_before)?;
+
+        let src = dir.join("import.txt");
+        std::fs::write(&src, format!("{local}\n{obsolete}\n"))?;
+
+        let report = import_drawn_file(&dir, &src)?;
+        assert_eq!(report, DrawnImportReport { imported: 1, duplicates: 1, invalid: 0, truncated: false });
+        // Session counters in drawn-runs.txt are never reset or modified.
+        assert_eq!(std::fs::read_to_string(&runs_path)?, runs_before);
+        // Both keys are stored, and tight-card eviction still trims the un-drawn obsolete key once run > keep.
+        let stored = read_keys(&dir.join(DRAWN_FILE));
+        assert_eq!(stored, HashSet::from([local.clone(), obsolete]));
+        let (runs, _) = read_runs(&runs_path);
+        let (kept, trimmed) = trim_drawn(stored, &runs, 13, DRAWN_KEEP_RUNS);
+        assert_eq!((kept, trimmed), (HashSet::from([local]), 1));
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn drawn_import_rolls_back_on_write_or_rename_failure() -> io::Result<()> {
+        let dir = temp_test_dir("rollback")?;
+        let target = dir.join(DRAWN_FILE);
+        let local = hex_key(77);
+        std::fs::write(&target, format!("{local}\n"))?;
+
+        // Missing import source leaves existing local file intact.
+        assert!(import_drawn_file(&dir, &dir.join("missing.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(&target)?, format!("{local}\n"));
+        assert!(!has_import_tmp(&dir));
+
+        // Renaming onto an existing directory fails cleanly and cleans up the temp file.
+        let dir_target = dir.join("target-is-dir");
+        std::fs::create_dir(&dir_target)?;
+        assert!(write_keys_atomic(&dir_target, &[], &[Key::of(&hex_key(88))]).is_err());
+        assert!(!has_import_tmp(&dir));
+
+        // On Windows, an exclusively locked local file must fail instead of overwriting history.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let src = dir.join("import.txt");
+            std::fs::write(&src, format!("{}\n", hex_key(89)))?;
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&target)?;
+            assert!(import_drawn_file(&dir, &src).is_err());
+            drop(lock);
+            assert_eq!(std::fs::read_to_string(&target)?, format!("{local}\n"));
+            assert!(!has_import_tmp(&dir));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
 }
