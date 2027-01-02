@@ -82,6 +82,6 @@ test('each look has the button to the other one, with a name and the busy state'
     assert.ok(button.includes(`title="${name}"`) && button.includes(`aria-label="${name}"`), name)
     assert.ok(button.includes("lookLocked() ? ' disabled' : ''"), `${look} waits like the Settings row`)
   }
-  assert.match(main, /updateLookButtons\(\)\n  updateResetButtons\(\)/)
+  assert.match(main, /updateLookButtons\(\)\r?\n  updateResetButtons\(\)/)
   assert.ok(main.includes('data-look="${value}"'), 'the row in Settings stays')
 })
