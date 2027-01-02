@@ -281,6 +281,9 @@ const versionMenu = createVersionMenu({
   listed: list => onReleasesListed(list),
 })
 let autoPlayTriggered = false
+const MANAGED = { offHint: 'RecompLauncher keeps TEQUILA up to date.' }
+/** RecompLauncher chose these. Only the game folder is for the player to change. */
+const managedPaths = ['larpExe', 'dataDir', 'cacheDir', 'bindings']
 let customResOpen = false
 let customResDraftW: string | null = null
 let customResDraftH: string | null = null
@@ -807,6 +810,8 @@ type DimState = { disabled: boolean; offHint?: string }
 
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): DimState {
+  if (boot?.managed && managedPaths.includes(key)) return { disabled: true, offHint: 'RecompLauncher keeps this in its own folder.' }
+  if (boot?.managed && key === 'allowDevUpdates') return { disabled: true, ...MANAGED }
   if (key === 'dsPhoneCalls' && config.launch.dsSpeaker !== 'all') {
     return { disabled: true, offHint: 'Set DualSense Speaker to All on first.' }
   }
@@ -4282,6 +4287,7 @@ const CREDITS: [string, string][] = [
 ]
 
 function renderVersionRollbackSection(): string {
+  if (boot?.managed) return ''
   const busy = isBusyProcess() || runtimeBusy || updateInstalling
   const selected = releasesList?.find(r => r.tag === selectedReleaseTag) ?? releasesList?.[0]
   const canSwitch = Boolean(selected && !selected.isCurrent && !busy && !releasesLoading)
@@ -5995,6 +6001,7 @@ const notesPage = createReleaseNotesPage({
   notice: setNotice,
   showVersions: openVersionRollback,
   switchTo: release => switchRelease(release, false),
+  switches: () => !boot?.managed,
 })
 
 function markNotesSeen(): void {
@@ -8565,6 +8572,10 @@ function drawUpdateUi(): void {
     }
   }
 
+  if (boot?.managed) {
+    el('ver-menu')?.remove()
+    if (railBtn) railBtn.title = t('TEQUILA v{0}. RecompLauncher keeps it up to date.', version)
+  }
   versionMenu.draw()
 
   const banner = el('update-banner')
@@ -8632,6 +8643,10 @@ async function completeRelease(): Promise<void> {
 
 async function checkForUpdates(manual: boolean): Promise<void> {
   if (updateChecking || updateInstalling) return
+  if (boot?.managed) {
+    if (manual) setNotice(MANAGED.offHint)
+    return
+  }
   if (manual && updateInfo?.updateAvailable && updateDismissed) {
     updateDismissed = false
     drawUpdateUi()
@@ -9632,6 +9647,10 @@ async function main(): Promise<void> {
     setNotice(boot.notice + '\n' + boot.configPath, true)
   } else if (boot.failedVersion) {
     setNotice(t('TEQUILA v{0} did not start, so v{1} is back with its settings.', boot.failedVersion, boot.appVersion), true)
+  } else if (boot.savesLeftBehind) {
+    setNotice('TEQUILA has saves from before RecompLauncher. They are still there: copy them here in PC Setup.', false, [
+      { label: 'Open PC Setup', action: 'notice-open-setup', primary: true },
+    ])
   }
 
   if (!notice && boot.leftClassic) {

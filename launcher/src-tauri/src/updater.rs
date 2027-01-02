@@ -68,6 +68,17 @@ impl Source {
     }
 }
 
+/// Another launcher installs the releases: this one neither looks for them nor replaces its files.
+fn updated_by_another() -> bool {
+    crate::recomp::host().is_some()
+}
+
+/// Asked by every way to an installation, so that no button left in the page can start one.
+fn ensure_own_updates(by_another: bool) -> Result<()> {
+    ensure!(!by_another, "RecompLauncher keeps this TEQUILA up to date. Update it, or choose another version, there");
+    Ok(())
+}
+
 pub const ASSET_NAME: &str = "tequila-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -405,7 +416,7 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// The release to offer: the official one if it is newer than this build, else, only where the player allowed it, a
 /// newer one from [`DEV_REPO`].
 pub fn check(allow_dev_updates: bool) -> Result<UpdateInfo> {
-    if REPO.is_empty() {
+    if REPO.is_empty() || updated_by_another() {
         return Ok(UpdateInfo {
             current_version: CURRENT_VERSION.to_owned(),
             latest_version: CURRENT_VERSION.to_owned(),
@@ -846,7 +857,7 @@ pub(crate) fn list_releases(
     look: Look,
     known: impl FnOnce() -> Vec<KnownRelease>,
 ) -> ReleaseList {
-    if REPO.is_empty() {
+    if REPO.is_empty() || updated_by_another() {
         return ReleaseList { complete: true, ..ReleaseList::default() };
     }
     let sources = sources(allow_dev_updates || for_menu);
@@ -1293,7 +1304,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     match (first, second) {
         (
             "tequila.exe" | "tequila-launcher.exe" | "LICENSE" | "ATTRIBUTION.md" | "README.md"
-            | "CHANGELOG.md",
+            | "CHANGELOG.md" | "recomplauncher.json",
             None,
         ) => Some(clean),
         ("shader-replace", Some(file)) => {
@@ -1808,6 +1819,7 @@ pub fn install_and_restart(
     core_exe: &Path,
     allow_dev_updates: bool,
 ) -> Result<UpdateInfo> {
+    ensure_own_updates(updated_by_another())?;
     let info = check(allow_dev_updates)?;
     if !info.update_available {
         bail!("TEQUILA v{} is already up to date", info.current_version);
@@ -1860,6 +1872,7 @@ fn install_verified_info(
     core_exe: &Path,
     info: UpdateInfo,
 ) -> Result<UpdateInfo> {
+    ensure_own_updates(updated_by_another())?;
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let install_dir = install_folder(core_exe, &current_exe)?;
 
@@ -1958,6 +1971,10 @@ fn download_own_release(dir: &Path) -> Result<NamedTempFile> {
 /// Adds the files of this release that the launcher before left out. Nothing that is there is changed. Returns whether
 /// files were added.
 pub fn complete_release(core_exe: &Path) -> Result<bool> {
+    // (Who installs the releases brings them whole.)
+    if updated_by_another() {
+        return Ok(false);
+    }
     let root = install_folder(core_exe, &std::env::current_exe().context("Locating current launcher executable")?)?;
     if !lacks_files(&root) {
         return Ok(false);
@@ -2109,6 +2126,16 @@ mod tests {
     use tauri::http;
     use zip::write::SimpleFileOptions;
 
+
+    #[test]
+    fn recomplauncher_updates_its_copies_and_an_update_brings_its_file() {
+        assert!(ensure_own_updates(false).is_ok());
+        assert!(ensure_own_updates(true).unwrap_err().to_string().contains("RecompLauncher"));
+        assert_eq!(allowed_release_entry("recomplauncher.json"), Some("recomplauncher.json".into()));
+        for other in ["recompdata/launcher-config.json", "native/recomplauncher.json"] {
+            assert!(allowed_release_entry(other).is_none(), "{other}");
+        }
+    }
 
     #[test]
     fn shader_variant_folders_are_allowed() {

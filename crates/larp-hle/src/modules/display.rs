@@ -156,7 +156,15 @@ impl Screenshot {
     }
 }
 
+/// Where Photo Mode's pictures go: `pictures` in the folder a host launcher named (`larp_core::user_dir`), else `Pictures\Grand Theft Auto VI`.
 fn screenshots_folder() -> std::path::PathBuf {
+    screenshots_folder_in(larp_core::user_dir::folder("pictures"))
+}
+
+fn screenshots_folder_in(named: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    if let Some(named) = named {
+        return named;
+    }
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) }
@@ -224,6 +232,12 @@ static CAPTURE_VTABLE: Methods<14> = Methods([
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_go_to_the_folder_a_host_launcher_named() {
+        assert_eq!(screenshots_folder_in(Some("own".into())), std::path::PathBuf::from("own"));
+        assert!(screenshots_folder_in(None).ends_with("Grand Theft Auto VI"));
+    }
 
     #[test]
     fn screenshot_result_stores_nul_terminated_id_and_sdr_flag() {

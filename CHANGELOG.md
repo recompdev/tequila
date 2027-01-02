@@ -1,5 +1,16 @@
 # Changelog — Tequila
 
+## Unreleased
+
+- **Shader compatibility:** no change. No shader is rebuilt.
+
+### Launcher
+- **RecompLauncher support (#573, #47, #45, #12):** releases have a `recomplauncher.json`, so that RecompLauncher can install, set up, update and start Tequila. Under it, saves, settings, caches and logs stay in its `recompdata` folder, the game folder is not written to, no administrator rights are asked for at a start, and Tequila does not look for updates itself. Saves from an earlier installation are not copied by themselves: **import them under PC Setup**. See [docs/recomplauncher.md](docs/recomplauncher.md).
+- **New launcher arguments:** `--game=<folder>` chooses the game folder for a start, `--window` shows the window also with `--play`, and `--prepare` is RecompLauncher's setup step.
+
+### Classic & Native
+- **`TEQUILA_USER_DIR`:** a folder for pictures, exported saves and small working files, in place of the folders of Windows and of the game. The launcher sets it under RecompLauncher. Unset, nothing changes.
+
 ## v2.0.0 (2027-01-02)
 
 **This release runs Native only.** For the Classic renderer, use **2.0.0-legacy**. Both launcher layouts are still available. The launcher keeps existing saves, settings and bindings.

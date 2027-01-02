@@ -225,6 +225,10 @@ export interface Bootstrap {
   chosenVersion: boolean
   /** Was switched to and did not start. */
   failedVersion: string | null
+  /** RecompLauncher installs and updates this copy, and chose its folders. */
+  managed?: boolean
+  /** The saves from before RecompLauncher are where they were, and its folder has none. */
+  savesLeftBehind?: boolean
 }
 
 export interface ReleaseEntry {

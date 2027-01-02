@@ -15,7 +15,7 @@ OUT = os.path.join(ROOT, 'launcher', 'src', 'debug-variables.json')
 NAME = r'(?:LARP|TEQUILA)_[A-Z0-9_]*[A-Z0-9]'
 # Between the launcher, the game and the build: nobody sets these by hand.
 INSIDE = {'TEQUILA_BUILD_ID', 'TEQUILA_HOME', 'TEQUILA_NATIVE_DIR', 'TEQUILA_NATIVE_EMBED_DIR',
-          'TEQUILA_PAST_FIXES'}
+          'TEQUILA_PAST_FIXES', 'TEQUILA_USER_DIR'}
 SKIP = {'target', 'tests', 'examples', 'benches', 'node_modules', 'third-party'}
 # What is built for 2.0. (The rest of `apps` and `crates` is the classic version's, which 2.0.0-legacy was the last to have.)
 # The same as in `apps/larp/src/past_fixes.rs`.

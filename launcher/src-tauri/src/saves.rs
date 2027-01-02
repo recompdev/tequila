@@ -225,6 +225,17 @@ fn children(root: &Path) -> impl Iterator<Item = PathBuf> {
         })
 }
 
+/// Whether this launcher has saves where it kept them before RecompLauncher gave it a folder (`base`), while that
+/// folder has none. They are the player's to import: nothing is copied by itself.
+pub fn left_behind(base: &Path) -> bool {
+    std::env::var_os("APPDATA").is_some_and(|roaming| left_in(base, &Path::new(&roaming).join("app.tequila.launcher")))
+}
+
+fn left_in(base: &Path, before: &Path) -> bool {
+    let has_saves = |base: &Path| walk(&live(&base.join("data")), None).is_ok_and(|stats| stats.total_files != 0);
+    !has_saves(base) && has_saves(before)
+}
+
 pub fn scan_save_sources(current: &Path, exe: &Path, extra: &[PathBuf]) -> Result<Scan> {
     let roots = ["APPDATA", "LOCALAPPDATA"]
         .into_iter()
@@ -535,6 +546,22 @@ pub(crate) fn open_in_explorer(folder: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_from_before_count_only_while_there_are_no_new_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (now, before) = (tmp.path().join("recompdata"), tmp.path().join("app.tequila.launcher"));
+        assert!(!left_in(&now, &before));
+        let save = |base: &Path| {
+            let dir = live(&base.join("data")).join("1");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("0"), b"save").unwrap();
+        };
+        save(&before);
+        assert!(left_in(&now, &before));
+        save(&now);
+        assert!(!left_in(&now, &before));
+    }
 
     fn fixture(data: &Path, bytes: &[u8]) -> PathBuf {
         let root = live(data);

@@ -625,23 +625,26 @@ pub struct Status {
 }
 
 #[derive(Clone, Serialize)]
-struct Progress<'a> {
+pub struct Progress<'a> {
     id: &'static str,
+    #[serde(skip)]
+    pub title: &'static str,
     message: &'a str,
-    bytes: u64,
-    total: Option<u64>,
+    pub bytes: u64,
+    pub total: Option<u64>,
 }
 
-fn progress(app: &AppHandle, package: &Package, message: &str, bytes: u64, total: Option<u64>) {
-    let _ = app.emit(
-        "runtime-progress",
-        Progress {
-            id: package.id,
-            message,
-            bytes,
-            total,
-        },
-    );
+/// Who hears of the progress: the page, or RecompLauncher ([`crate::prepare`]).
+type Tell<'a> = &'a dyn Fn(Progress);
+
+fn page(app: &AppHandle) -> impl Fn(Progress) {
+    move |progress| {
+        let _ = app.emit("runtime-progress", progress);
+    }
+}
+
+fn progress(tell: Tell, package: &Package, message: &str, bytes: u64, total: Option<u64>) {
+    tell(Progress { id: package.id, title: package.title, message, bytes, total });
 }
 
 fn hash(source: impl Read, limit: u64) -> Result<String> {
@@ -784,18 +787,18 @@ pub(crate) fn describe_access_denied(path: &Path, err: &std::io::Error) -> Strin
 }
 
 fn download(
-    app: &AppHandle,
+    tell: Tell,
     client: &Client,
     package: &Package,
     dir: &Path,
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
-    with_retry(std::thread::sleep, || fetch(app, client, package, dir, url, name))
+    with_retry(std::thread::sleep, || fetch(tell, client, package, dir, url, name))
 }
 
 fn fetch(
-    app: &AppHandle,
+    tell: Tell,
     client: &Client,
     package: &Package,
     dir: &Path,
@@ -817,7 +820,7 @@ fn fetch(
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
-    progress(app, package, name, 0, total);
+    progress(tell, package, name, 0, total);
     loop {
         let read = response
             .read(&mut buffer)
@@ -829,11 +832,11 @@ fn fetch(
         ensure!(bytes <= limit, "{name} exceeds the download size limit");
         file.write_all(&buffer[..read]).map_err(file_error(dir))?;
         if last.elapsed() >= Duration::from_millis(100) {
-            progress(app, package, name, bytes, total);
+            progress(tell, package, name, bytes, total);
             last = Instant::now();
         }
     }
-    progress(app, package, name, bytes, total);
+    progress(tell, package, name, bytes, total);
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
 }
@@ -989,7 +992,7 @@ fn prepare_dir(root: &Path, package: &Package) -> Result<(PathBuf, Option<File>)
 }
 
 fn install_one(
-    app: &AppHandle,
+    tell: Tell,
     client: &Client,
     root: &Path,
     package: &Package,
@@ -999,7 +1002,7 @@ fn install_one(
     let staged = match package.source {
         Source::Archive { url, .. } => {
             let file = download(
-                app,
+                tell,
                 client,
                 package,
                 &dir,
@@ -1010,7 +1013,7 @@ fn install_one(
                     "Downloading official archive"
                 },
             )?;
-            progress(app, package, "Verifying archive files", 0, None);
+            progress(tell, package, "Verifying archive files", 0, None);
             extract(file, &dir, package)?
         }
         Source::Files { base } => {
@@ -1019,7 +1022,7 @@ fn install_one(
                 [&current.missing, &current.mismatched, &current.extras].into_iter().any(|names| names.contains(&member.name))
             }) {
                 let file = download(
-                    app,
+                    tell,
                     client,
                     package,
                     &dir,
@@ -1032,7 +1035,7 @@ fn install_one(
         }
         Source::ByHand { .. } => return check_download_allowed(package),
     };
-    progress(app, package, "Installing verified files", 0, None);
+    progress(tell, package, "Installing verified files", 0, None);
     commit(&dir, staged)
 }
 
@@ -1065,20 +1068,43 @@ fn check_download_allowed(package: &Package) -> Result<()> {
     Ok(())
 }
 
-pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
-    let client = Client::builder()
+fn client() -> Result<Client> {
+    Ok(Client::builder()
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
         .user_agent("LARP Launcher/0.1")
-        .build()?;
+        .build()?)
+}
+
+/// Those of `ids` that have a file missing. Another version the player put there is none.
+pub fn missing(root: &Path, ids: &[&'static str]) -> Vec<&'static str> {
+    let is_missing = |id: &str| lookup(id).is_ok_and(|package| status(root, package).status == State::Missing);
+    ids.iter().copied().filter(|id| is_missing(id)).collect()
+}
+
+/// Downloads one package without a page.
+pub fn fetch_package(root: &Path, id: &str, tell: Tell) -> Result<()> {
+    let package = lookup(id)?;
+    // (RecompLauncher ends the step at once when the player cancels: what it was writing then is still there.)
+    for left in fs::read_dir(root.join(package.folder)).into_iter().flatten().flatten() {
+        if left.file_name().to_string_lossy().starts_with(".tmp") {
+            let _ = fs::remove_file(left.path());
+        }
+    }
+    install_one(tell, &client()?, root, package, &status(root, package))
+}
+
+pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
+    let tell = page(app);
+    let client = client()?;
     if let Some(id) = id {
         check_mfg_allowed(id, optiscaler_xefg_active)?;
         let package = lookup(id)?;
         check_download_allowed(package)?;
         let current = status(root, package);
         if current.status != State::Verified || !current.extras.is_empty() {
-            install_one(app, &client, root, package, &current)?;
+            install_one(&tell, &client, root, package, &current)?;
         }
         return Ok(());
     }
@@ -1086,7 +1112,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_a
     for package in bulk_packages_for(optiscaler_xefg_active) {
         let current = status(root, package);
         if current.status == State::Missing
-            && let Err(error) = install_one(app, &client, root, package, &current)
+            && let Err(error) = install_one(&tell, &client, root, package, &current)
         {
             errors.push(format!("{}: {error:#}", package.title));
         }
@@ -1105,7 +1131,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             .file_name()
             .context("Missing file name")?
             .to_string_lossy();
-        progress(app, package, &format!("Verifying {display}"), 0, None);
+        progress(&page(app), package, &format!("Verifying {display}"), 0, None);
         let mut source = File::open(file).with_context(|| format!("Opening {}", file.display()))?;
         let actual = hash(&mut source, package.download_limit())?;
         source.seek(SeekFrom::Start(0))?;

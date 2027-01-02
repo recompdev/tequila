@@ -668,6 +668,7 @@
         "look.restart.failed": "Could not restart.",
         "look.restart.label": "Restart game",
         "look.restart.value": "Restart now",
+        "look.save_folder.about": "Zips of saves are in {0}. To share your save, export it and send that zip. To import one, put it there, press Enter here and pick it from the list: the game restarts, your old save is zipped first. The game’s own settings are left out.",
         "look.save_folders_unknown": "Save folders not known in this start.",
         "look.save_now.about": "Saves these settings for the next start. Each change is saved as you make it too: this only makes sure.",
         "look.save_now.done": "Saved. Applies at the next start.",

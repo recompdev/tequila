@@ -733,7 +733,7 @@ fn windows_build() -> u32 {
 }
 
 /// The game's program, and files of the game beside it whose absence it stops on.
-const GAME_FILES: [&str; 3] = [GAME_EXE, "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
+pub(crate) const GAME_FILES: [&str; 3] = [GAME_EXE, "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
 /// So many entries of a folder are looked at for the right one.
 const LOOKED_AT: usize = 2000;
 

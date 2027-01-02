@@ -8,6 +8,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`patience`]: files somebody else has open for a moment.
 //! * [`text`]: text files players write in.
+//! * [`user_dir`]: the one folder a host launcher may want everything in.
 
 pub mod config;
 pub mod i18n;
@@ -20,6 +21,7 @@ pub mod pgo;
 pub mod policy;
 pub mod switch;
 pub mod text;
+pub mod user_dir;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

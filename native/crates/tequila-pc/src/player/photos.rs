@@ -1,7 +1,7 @@
 //! The game's own photos: Photo Mode's, which the console's system took for it, and those of the phone, whose rows its readers have to find.
 //!
 //! **Photo Mode** asks the system for a screenshot, through an object of the console's (`system/services.rs`). Ours answers that one method: the next
-//! picture of the window goes to `Pictures\Grand Theft Auto VI`, also with HDR on. From Tequila's `larp-hle/src/modules/display.rs` (GPL-3.0-or-later).
+//! picture of the window goes to `Pictures\Grand Theft Auto VI` ([`folder`]), also with HDR on. From Tequila's `larp-hle/src/modules/display.rs` (GPL-3.0-or-later).
 //!
 //! **The phone**: a finished photo comes back from the card with its rows at the distance a copy of the card's can write (a multiple of 256 bytes). The
 //! three readers of such a picture (the export, the whole JPEG and the cut one) work with rows that have nothing between them. Where the two differ they
@@ -210,8 +210,15 @@ pub(crate) fn next() -> (String, PathBuf) {
     (name, path)
 }
 
-/// `Pictures\Grand Theft Auto VI`, wherever Windows has the pictures.
+/// `pictures` in the folder a host launcher named (`larp_core::user_dir`), else `Pictures\Grand Theft Auto VI`, wherever Windows has the pictures.
 fn folder() -> PathBuf {
+    folder_in(larp_core::user_dir::folder("pictures"))
+}
+
+fn folder_in(named: Option<PathBuf>) -> PathBuf {
+    if let Some(named) = named {
+        return named;
+    }
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     // SAFETY: a question; the answer is copied and given back.
@@ -245,7 +252,8 @@ mod tests {
         assert_eq!((&taken.name[..24], taken.kinds), (&b"2026-12-22_12-34-56-789\0"[..], 1));
         let long = Taken::new(&"x".repeat(300));
         assert_eq!((long.name[248], long.name[249]), (b'x', 0));
-        assert!(folder().ends_with("Grand Theft Auto VI"));
+        assert!(folder_in(None).ends_with("Grand Theft Auto VI"));
+        assert_eq!(folder_in(Some("own".into())), PathBuf::from("own"));
         // What is not theirs gets no answer.
         assert_eq!(take(&OBJECT, std::ptr::null(), std::ptr::null_mut()), BAD_ARGUMENT);
         assert_eq!((OBJECT.methods[3])(&OBJECT, std::ptr::null(), std::ptr::null_mut()), NOT_THERE);

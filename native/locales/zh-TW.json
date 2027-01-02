@@ -670,6 +670,7 @@
         "look.restart.failed": "無法重新啟動。",
         "look.restart.label": "重新啟動遊戲",
         "look.restart.value": "立即重新啟動",
+        "look.save_folder.about": "存檔 ZIP 位於 {0}。要分享存檔，請匯出並傳送產生的 ZIP。要匯入存檔，請將 ZIP 放到該資料夾，在此按 Enter 並從清單中選擇；遊戲會重新啟動，原存檔會先壓縮備份。不含遊戲本身的設定。",
         "look.save_folders_unknown": "本次啟動無法得知存檔資料夾。",
         "look.save_now.about": "儲存這些設定供下次啟動使用。每次變更也會立即儲存，這裡只是再確認一次。",
         "look.save_now.done": "已儲存，下次啟動時生效。",

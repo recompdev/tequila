@@ -553,6 +553,12 @@ impl Default for Config {
 
 impl Config {
     pub fn initial(base: &Path) -> Self {
+        let mut config = Self::found(base);
+        crate::recomp::impose(&mut config);
+        config
+    }
+
+    fn found(base: &Path) -> Self {
         let from_env = |key| {
             env::var_os(key)
                 .filter(|v| !v.is_empty())
@@ -622,6 +628,7 @@ impl Config {
             Ok(bytes) => {
                 let mut config = Self::parse_saved(&bytes)
                     .with_context(|| format!("Reading {}", path.display()))?;
+                crate::recomp::impose(&mut config);
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));

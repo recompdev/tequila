@@ -667,6 +667,7 @@
         "look.restart.failed": "Không khởi động lại được.",
         "look.restart.label": "Khởi động lại game",
         "look.restart.value": "Khởi động lại ngay",
+        "look.save_folder.about": "Các tệp zip chứa tệp lưu nằm ở {0}. Để chia sẻ, hãy xuất tệp lưu rồi gửi tệp zip đó. Để nhập, hãy đặt tệp zip vào đó, nhấn Enter ở đây và chọn từ danh sách: game sẽ khởi động lại, tệp lưu cũ được nén zip trước. Cài đặt riêng của game không được đưa vào.",
         "look.save_folders_unknown": "Không xác định được thư mục lưu trong lần chạy này.",
         "look.save_now.about": "Lưu các cài đặt này cho lần khởi động sau. Mỗi thay đổi vốn đã được lưu ngay khi chỉnh: mục này chỉ để chắc chắn.",
         "look.save_now.done": "Đã lưu. Áp dụng từ lần khởi động sau.",

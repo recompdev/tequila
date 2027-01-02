@@ -668,6 +668,7 @@
         "look.restart.failed": "Yeniden başlatılamadı.",
         "look.restart.label": "Oyunu yeniden başlat",
         "look.restart.value": "Şimdi yeniden başlat",
+        "look.save_folder.about": "Kayıt zip'leri şurada: {0}. Kaydını paylaşmak için dışa aktar ve o zip'i gönder. Bir kaydı içe aktarmak için zip'i oraya koy, burada Enter'a bas ve listeden seç: oyun yeniden başlar, eski kaydın önce zip'lenir. Oyunun kendi ayarları dahil edilmez.",
         "look.save_folders_unknown": "Bu başlatmada kayıt klasörleri bilinmiyor.",
         "look.save_now.about": "Bu ayarları sonraki başlatma için kaydeder. Her değişiklik yapıldığında da kaydedilir: bu yalnızca emin olmak için.",
         "look.save_now.done": "Kaydedildi. Sonraki başlatmada geçerli.",

@@ -213,6 +213,9 @@ pub fn resolve_path(bindings: &Path, game_dir: &Path, base: &Path) -> PathBuf {
     if !bindings.as_os_str().is_empty() {
         return bindings.to_owned();
     }
+    if let Some(data) = crate::recomp::data() {
+        return data.join("data").join("bindings.ini");
+    }
     if !game_dir.as_os_str().is_empty() {
         return game_dir.join("bindings.ini");
     }

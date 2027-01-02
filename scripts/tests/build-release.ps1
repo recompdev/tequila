@@ -42,7 +42,7 @@ function Assert-PackageFailure([string]$Pattern) {
 try {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $packager))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\build-release.ps1') -Destination $packager
-    foreach ($file in @('LICENSE', 'README.md', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
+    foreach ($file in @('LICENSE', 'README.md', 'recomplauncher.json', 'scripts/get-runtimes.ps1', 'crates/larp-ultrawide/CREDITS.txt',
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
@@ -139,6 +139,9 @@ try {
     try {
         $scripts = @($archive.Entries.FullName -like 'linux/*')
         if (Compare-Object $linux $scripts) { throw "Unexpected Linux files: $scripts" }
+        # RecompLauncher reads the file at the root, and makes its own folder.
+        if ('recomplauncher.json' -notin $archive.Entries.FullName) { throw 'No recomplauncher.json in ZIP.' }
+        if ($archive.Entries.FullName -like '*recompdata*') { throw 'Packaged the data of RecompLauncher.' }
         $shaders = @($archive.Entries.FullName -like 'shader-replace/*')
         $expected = @('shader-replace/bbbbbbbbbbbbbbbb.compute.dxil', "shader-replace/$shadow.dxil", $odName)
         if (Compare-Object $expected $shaders) {

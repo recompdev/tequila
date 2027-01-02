@@ -54,6 +54,7 @@ mod timing;
 
 use crate::resource::HostTexture;
 use std::any::Any;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -269,10 +270,9 @@ fn start_session() {
         if !guardrails() || forced() || RUN.get().is_some() {
             return;
         }
-        let Some(root) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else {
+        let Some(dir) = session_dir(std::env::var_os("TEQUILA_USER_DIR"), std::env::var_os("LOCALAPPDATA")) else {
             return give_up("Cannot locate local NR session storage".into());
         };
-        let dir = root.join("LARP");
         if let Err(e) = fs::create_dir_all(&dir).and_then(|_| ordinary(&fs::symlink_metadata(&dir)?)) {
             return session_error("Cannot access the NR session folder", e);
         }
@@ -288,6 +288,13 @@ fn start_session() {
         }
         begin_run(dir.join("nr-session.lock"), env!("CARGO_PKG_VERSION"));
     });
+}
+
+/// The session marker's folder: `cache` in the folder a host launcher named for everything written
+/// (`TEQUILA_USER_DIR`, as `larp_core::user_dir` reads it; this crate has no larp-core), else `%LOCALAPPDATA%\LARP`.
+fn session_dir(user: Option<OsString>, local: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |dir: Option<OsString>| dir.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(user).map(|dir| dir.join("cache")).or_else(|| absolute(local).map(|dir| dir.join("LARP")))
 }
 
 /// Acquire ownership before the first runtime probe.
@@ -2429,6 +2436,18 @@ mod tests {
         assert!(!direct_override(Some(" 0 ")));
         assert!(DIRECT_PAUSE.contains("LARP_NR_DIRECT_LEGACY=1"));
         assert!(DIRECT_PAUSE.chars().count() <= 74, "one F10 row");
+    }
+
+    #[test]
+    fn the_session_folder_is_the_named_one_only_if_that_is_absolute() {
+        let (user, local) = (std::env::temp_dir().join("user"), std::env::temp_dir().join("local"));
+        let of = |user: Option<&str>, local: Option<&PathBuf>| session_dir(user.map(Into::into), local.map(Into::into));
+        assert_eq!(of(user.to_str(), Some(&local)), Some(user.join("cache")));
+        assert_eq!(of(user.to_str(), None), Some(user.join("cache")));
+        for nothing in [None, Some(""), Some("data")] {
+            assert_eq!(of(nothing, Some(&local)), Some(local.join("LARP")), "{nothing:?}");
+            assert_eq!(of(nothing, None), None);
+        }
     }
 
     fn with_marker(test: impl FnOnce(PathBuf)) {

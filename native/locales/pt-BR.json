@@ -667,6 +667,7 @@
         "look.restart.failed": "Não foi possível reiniciar.",
         "look.restart.label": "Reiniciar jogo",
         "look.restart.value": "Reiniciar agora",
+        "look.save_folder.about": "Os zips de saves ficam em {0}. Para compartilhar seu save, exporte-o e envie esse zip. Para importar um, coloque-o lá, pressione Enter aqui e escolha-o na lista: o jogo reinicia e seu save antigo é zipado antes. As configurações próprias do jogo ficam de fora.",
         "look.save_folders_unknown": "Pastas de save desconhecidas nesta inicialização.",
         "look.save_now.about": "Salva estas configurações para a próxima inicialização. Cada mudança também é salva na hora: isto só garante.",
         "look.save_now.done": "Salvo. Vale na próxima inicialização.",

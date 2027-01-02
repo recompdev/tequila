@@ -18,6 +18,8 @@ export interface ReleaseNotesHost {
   notice(text?: unknown, error?: boolean): void
   /** Asks the player, and then changes to that release. Ends without a change if it did not go. */
   switchTo(release: ReleaseFiles & Pick<ReleaseNote, 'version' | 'isCurrent' | 'isNewer' | 'candidate'>): Promise<void>
+  /** False where another launcher installs the versions: then the page only tells of them. */
+  switches(): boolean
   /** To the section in the settings where another version can be installed. */
   showVersions(): void
 }
@@ -65,7 +67,8 @@ export function createReleaseNotesPage(host: ReleaseNotesHost): ReleaseNotesPage
   const others = make('button', 'btn sm ghost notes-others', 'Switch / Rollback version…')
   others.type = 'button'
   others.addEventListener('click', () => host.showVersions())
-  side.append(list, status, others)
+  side.append(list, status)
+  if (host.switches()) side.append(others)
   root.append(side, sheet)
 
   function openLink(address: string): void {
@@ -184,7 +187,7 @@ export function createReleaseNotesPage(host: ReleaseNotesHost): ReleaseNotesPage
       actions.append(open)
     }
     const { files, version, isCurrent, isNewer, candidate } = note
-    if (files) {
+    if (files && host.switches()) {
       const change = make('button', 'btn sm primary', isNewer ? 'Update to this version' : 'Go back to this version')
       change.type = 'button'
       change.addEventListener('click', async () => {

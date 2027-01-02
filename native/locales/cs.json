@@ -667,6 +667,7 @@
         "look.restart.failed": "Hru se nepodařilo restartovat.",
         "look.restart.label": "Restartovat hru",
         "look.restart.value": "Restartovat",
+        "look.save_folder.about": "ZIPy uložených pozic jsou ve složce {0}. Chcete-li pozici sdílet, exportujte ji a pošlete vzniklý ZIP. Chcete-li ji importovat, vložte ZIP do této složky, stiskněte zde Enter a vyberte ho ze seznamu. Hra se restartuje a původní pozice se nejdřív zazálohuje do ZIPu. Nastavení hry se nepřenáší.",
         "look.save_folders_unknown": "Při tomto spuštění se nepodařilo určit složky uložených pozic.",
         "look.save_now.about": "Uloží toto nastavení pro příští spuštění. Změny se běžně ukládají průběžně.",
         "look.save_now.done": "Uloženo. Projeví se při příštím spuštění.",

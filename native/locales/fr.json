@@ -671,6 +671,7 @@
         "look.restart.failed": "Redémarrage impossible.",
         "look.restart.label": "Redémarrer le jeu",
         "look.restart.value": "Redémarrer",
+        "look.save_folder.about": "Les zips de sauvegardes sont dans {0}. Pour partager ta sauvegarde, exporte-la et envoie ce zip. Pour en importer une, mets son zip dans ce dossier, appuie sur Entrée ici et choisis-le dans la liste : le jeu redémarre et ton ancienne sauvegarde est d’abord zippée. Les réglages propres au jeu ne sont pas inclus.",
         "look.save_folders_unknown": "Dossiers de sauvegarde inconnus pour ce démarrage.",
         "look.save_now.about": "Enregistre ces réglages pour le prochain démarrage. Chaque changement est aussi enregistré aussitôt : ceci ne fait que s’en assurer.",
         "look.save_now.done": "Enregistré. S’applique au prochain démarrage.",

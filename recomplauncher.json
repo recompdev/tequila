@@ -1,0 +1,545 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Tequila",
+  "repo": "recompdev/tequila",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your game folder (the one with game_scarlett_master.exe)",
+      "help": "The extracted folder of your own Xbox Series X|S copy. Tequila only reads it: keep it where it is, the game plays from there.",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "game_scarlett_master.exe"
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "tequila-launcher.exe"
+    ],
+    "args": [
+      "--play",
+      "--game={input:game}"
+    ],
+    "opens": "game"
+  },
+  "prepare": {
+    "program": [
+      "tequila-launcher.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Checking your copy and getting Tequila ready",
+    "done": [
+      "{data}/setup/ready.json"
+    ],
+    "options": [
+      {
+        "id": "nvidia_runtimes",
+        "label": "NVIDIA DLSS and Streamline",
+        "note": "Downloaded from NVIDIA's own repositories. Without them Tequila plays with the game's own upscaler.",
+        "gpu": "nvidia",
+        "os": [
+          "windows"
+        ],
+        "args": [
+          "--with=nvidia"
+        ],
+        "license": {
+          "name": "NVIDIA RTX SDKs License",
+          "url": "https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt"
+        }
+      }
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/data/7952987A/settings.ini"
+        }
+      ]
+    },
+    {
+      "id": "launcher",
+      "format": "json",
+      "file": [
+        {
+          "path": "{data}/launcher-config.json"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "opens_with",
+      "label": "Play Opens",
+      "group": "Game",
+      "in": "args",
+      "advanced": true,
+      "help": "Tequila's own window has every option, the runtimes and the mods.",
+      "choices": [
+        {
+          "label": "The game",
+          "args": []
+        },
+        {
+          "label": "Tequila's own window",
+          "args": [
+            "--window"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Picture",
+      "in": "launcher",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "launch/resolution": "\"default\""
+          }
+        },
+        {
+          "label": "1920x1080",
+          "set": {
+            "launch/resolution": "\"1920x1080\""
+          }
+        },
+        {
+          "label": "2560x1440",
+          "set": {
+            "launch/resolution": "\"2560x1440\""
+          }
+        },
+        {
+          "label": "3440x1440",
+          "set": {
+            "launch/resolution": "\"3440x1440\""
+          }
+        },
+        {
+          "label": "3840x2160",
+          "set": {
+            "launch/resolution": "\"3840x2160\""
+          }
+        }
+      ],
+      "defaults": {
+        "launch/resolution": "\"default\""
+      }
+    },
+    {
+      "id": "display_mode",
+      "label": "Window",
+      "group": "Picture",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "display_mode": "default"
+          }
+        },
+        {
+          "label": "Borderless",
+          "set": {
+            "display_mode": "borderless"
+          }
+        },
+        {
+          "label": "Windowed",
+          "set": {
+            "display_mode": "windowed"
+          }
+        }
+      ],
+      "defaults": {
+        "display_mode": "default"
+      }
+    },
+    {
+      "id": "frame_rate",
+      "label": "Frame Rate Cap",
+      "group": "Picture",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "frame_rate": "default"
+          }
+        },
+        {
+          "label": "30 FPS",
+          "set": {
+            "frame_rate": "30"
+          }
+        },
+        {
+          "label": "40 FPS",
+          "set": {
+            "frame_rate": "40"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "frame_rate": "60"
+          }
+        },
+        {
+          "label": "120 FPS",
+          "set": {
+            "frame_rate": "120"
+          }
+        },
+        {
+          "label": "144 FPS",
+          "set": {
+            "frame_rate": "144"
+          }
+        },
+        {
+          "label": "240 FPS",
+          "set": {
+            "frame_rate": "240"
+          }
+        }
+      ],
+      "defaults": {
+        "frame_rate": "default"
+      }
+    },
+    {
+      "id": "hdr",
+      "label": "HDR",
+      "group": "Picture",
+      "help": "Needs HDR turned on in Windows.",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "hdr": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "hdr": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "hdr": "on"
+          }
+        },
+        {
+          "label": "RenoDX",
+          "set": {
+            "hdr": "renodx"
+          }
+        }
+      ],
+      "defaults": {
+        "hdr": "default"
+      }
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaler",
+      "group": "Performance",
+      "help": "DLSS, FSR and XeSS need their runtimes.",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "upscaler": "default"
+          }
+        },
+        {
+          "label": "Game's own",
+          "set": {
+            "upscaler": "off"
+          }
+        },
+        {
+          "label": "DLSS",
+          "set": {
+            "upscaler": "dlss"
+          }
+        },
+        {
+          "label": "FSR",
+          "set": {
+            "upscaler": "fsr"
+          }
+        },
+        {
+          "label": "XeSS",
+          "set": {
+            "upscaler": "xess"
+          }
+        }
+      ],
+      "defaults": {
+        "upscaler": "default"
+      }
+    },
+    {
+      "id": "upscaler_mode",
+      "label": "Upscaler Quality",
+      "group": "Performance",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "upscaler_mode": "default"
+          }
+        },
+        {
+          "label": "Native",
+          "set": {
+            "upscaler_mode": "native"
+          }
+        },
+        {
+          "label": "Quality",
+          "set": {
+            "upscaler_mode": "quality"
+          }
+        },
+        {
+          "label": "Balanced",
+          "set": {
+            "upscaler_mode": "balanced"
+          }
+        },
+        {
+          "label": "Performance",
+          "set": {
+            "upscaler_mode": "performance"
+          }
+        },
+        {
+          "label": "Ultra Performance",
+          "set": {
+            "upscaler_mode": "ultra performance"
+          }
+        }
+      ],
+      "defaults": {
+        "upscaler_mode": "default"
+      }
+    },
+    {
+      "id": "frame_generation",
+      "label": "Frame Generation",
+      "group": "Performance",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "frame_generation": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "frame_generation": "off"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "frame_generation": "2x"
+          }
+        },
+        {
+          "label": "3x",
+          "set": {
+            "frame_generation": "3x"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "frame_generation": "4x"
+          }
+        }
+      ],
+      "defaults": {
+        "frame_generation": "default"
+      }
+    },
+    {
+      "id": "motion_blur",
+      "label": "Motion Blur",
+      "group": "Look",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "motion_blur": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "motion_blur": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "motion_blur": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "motion_blur": "default"
+      }
+    },
+    {
+      "id": "vignette",
+      "label": "Vignette",
+      "group": "Look",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "vignette": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "vignette": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "vignette": "on"
+          }
+        }
+      ],
+      "defaults": {
+        "vignette": "default"
+      }
+    },
+    {
+      "id": "hud_placement",
+      "label": "HUD on Wide Screens",
+      "group": "Look",
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "hud_placement": "default"
+          }
+        },
+        {
+          "label": "Centered",
+          "set": {
+            "hud_placement": "centered"
+          }
+        },
+        {
+          "label": "Screen edges",
+          "set": {
+            "hud_placement": "screen edges"
+          }
+        }
+      ],
+      "defaults": {
+        "hud_placement": "default"
+      }
+    }
+  ],
+  "saves": [
+    "{data}/data/7952987A/saves",
+    "{data}/data/7952987A/profiles",
+    "{data}/data/7952987A/profiles.txt",
+    "{data}/data/7952987A/settings.ini",
+    "{data}/data/7952987A/menu_style.ini",
+    "{data}/data/7952987A/achievements.json",
+    "{data}/data/bindings.ini",
+    "{data}/launcher-config.json"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ],
+    "mods": [
+      {
+        "path": "{install}/mods"
+      }
+    ],
+    "pictures": [
+      {
+        "path": "{data}/pictures"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "open": "mods"
+    },
+    {
+      "id": "pictures",
+      "label": "Open Pictures Folder",
+      "open": "pictures"
+    }
+  ],
+  "exit_codes": {
+    "20": "Tequila couldn't use your game folder. Pick the folder with game_scarlett_master.exe again on the game's page.",
+    "21": "Tequila is already running. Close it, then press Play again.",
+    "22": "Tequila couldn't write to its folder. Check the free space and that the folder isn't read-only.",
+    "23": "A Tequila file is missing or blocked, often by an antivirus. Reinstall Tequila from its page.",
+    "24": "Tequila couldn't start the game. The reason is in launcher.log, in its Logs folder."
+  },
+  "handles_discord_presence": true,
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d12": "12_0"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 64-bit",
+      "cpu": "6 cores, 12 threads, with AVX2",
+      "cpu_features": [
+        "avx2"
+      ],
+      "gpu": "NVIDIA GeForce RTX 20 series or newer with 8 GB",
+      "ram": "16 GB",
+      "storage": "SSD"
+    },
+    "recommended": {
+      "os": "Windows 11 64-bit, with HAGS and VRR",
+      "cpu": "8 cores, 16 threads (Ryzen X3D or Intel hybrid)",
+      "gpu": "NVIDIA GeForce RTX 4070, 4070 SUPER or 5070 with 12 GB",
+      "ram": "32 GB",
+      "storage": "NVMe SSD"
+    },
+    "notes": "Support for AMD Radeon cards is experimental. The first start prepares the shaders and can take a long time."
+  }
+}

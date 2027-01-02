@@ -669,6 +669,7 @@
     "look.restart.failed": "No se pudo reiniciar.",
     "look.restart.label": "Reiniciar juego",
     "look.restart.value": "Reiniciar ahora",
+    "look.save_folder.about": "Los zips de partidas están en {0}. Para compartir tu partida, expórtala y envía ese zip. Para importar una, ponla ahí, pulsa Enter aquí y elígela de la lista: el juego se reinicia y tu partida anterior se comprime antes. Los ajustes propios del juego no se incluyen.",
     "look.save_folders_unknown": "Las carpetas de partidas no se conocen en este inicio.",
     "look.save_now.about": "Guarda estos ajustes para el próximo inicio. Cada cambio también se guarda al hacerlo: esto solo lo asegura.",
     "look.save_now.done": "Guardado. Se aplica en el próximo inicio.",

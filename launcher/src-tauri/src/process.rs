@@ -61,6 +61,8 @@ struct Status {
     done: Option<u64>,
     total: Option<u64>,
     failed: bool,
+    /// What a game that began and then failed ended with.
+    code: Option<i32>,
 }
 
 /// Progress emitted by the native preparation steps (`apps/larp/src/native/window.rs` and
@@ -274,7 +276,11 @@ fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
 
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let dxcache = caller_dxcache(|name| std::env::var_os(name));
+    // (Named: the elevated program gets none of this one's variables, and would choose a folder of Windows.)
+    let dxcache = match crate::recomp::data() {
+        Some(data) => Some(data.join("cache").join("dxcache")),
+        None => caller_dxcache(|name| std::env::var_os(name)),
+    };
     if let Some(dir) = &dxcache {
         // Create it before UAC so a different administrator cannot become its owner.
         if !dir.is_absolute() {
@@ -308,10 +314,19 @@ fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
     if !is_nvidia || !exe.is_file() {
         return;
     }
-    let Ok(status) = command(exe).current_dir(root).arg("nvprofile").status() else {
+    let mut profile = command(exe);
+    profile.current_dir(root).arg("nvprofile");
+    let host = crate::recomp::host();
+    if let Some(data) = crate::recomp::data() {
+        // (With it the driver's own cache stays where Windows has it, and no folder is made for it.)
+        profile.env("LARP_CACHE_DIR", data.join("cache"));
+    }
+    let Ok(status) = profile.status() else {
         return;
     };
-    if status.code() == Some(2) {
+    if status.code() == Some(2) && host.is_some() {
+        output.note("NVIDIA driver shader heap profile not applied: it needs administrator approval, which is not asked for under RecompLauncher. Apply it in TEQUILA's own window, on the PC Setup page.");
+    } else if status.code() == Some(2) {
         output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
         output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
         if run_nvprofile_elevated(exe, root) {
@@ -1166,6 +1181,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let debug = debug_vars(&config.launch.debug_vars).active;
     child.envs(debug.iter().map(|(name, value)| (name, value)));
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    if let Some(data) = crate::recomp::data() {
+        child.env(crate::recomp::USER_DIR_ENV, data);
+    }
     if kind == Kind::Play && !dry_run {crate::mods::library::prepare(&mut child,root)?;}
     if kind == Kind::Profile {
         return Ok(child);
@@ -1247,9 +1265,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         Some(paths.bindings.clone())
     } else {
         let candidate = paths.game_dir.join("bindings.ini");
-        if candidate.is_file() {
+        let in_game = crate::recomp::data().is_none();
+        if in_game && candidate.is_file() {
             Some(candidate)
-        } else if !dry_run
+        } else if in_game
+            && !dry_run
             && crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok()
         {
             Some(candidate)
@@ -2219,6 +2239,7 @@ impl Runner {
                 done: None,
                 total: None,
                 failed: false,
+                code: None,
             },
             game_pid: None,
             track_playtime: kind == Kind::Play && !benchmark && !testing,
@@ -2356,6 +2377,8 @@ impl Runner {
                     }
                     Ok(report) => {
                         output.status.failed = true;
+                        // (With an `Error: ` of its own `tequila.exe` says why no game began.)
+                        output.status.code = report.exit.code().filter(|&code| code != 1 || report.error.is_none());
                         if kind == Kind::Profile && report.exit.code() == Some(2) {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else if benchmark

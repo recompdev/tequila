@@ -1355,7 +1355,7 @@ fn label_of(s: &State, item: Item) -> String {
         Item::PadMap => t("look.padmap.label").to_owned(),
         Item::PadBind(i) => pad_button_name(i),
         Item::Folder(cache) => t(if cache { "look.cache_folder.label" } else { "look.home_folder.label" }).to_owned(),
-        item => action_key(item).map(|key| t(&format!("{key}.label")).to_owned()).unwrap_or_default(),
+        item => action_key(item).map(|key| super::tools::save_text(&format!("{key}.label"))).unwrap_or_default(),
     }
 }
 
@@ -1847,7 +1847,7 @@ fn entry_line(entry: &Option<Entry>) -> dmenu::BarLine {
                 Item::AddPlayer => (format!("{}\u{2026}", label(Item::AddPlayer)), String::new(), dmenu::EntryLook::UnderRadios),
                 Item::Import => (format!("{}\u{2026}", label(Item::Import)), String::new(), dmenu::EntryLook::Plain),
                 Item::ImportSave => (t("look.bar.import_save").to_owned(), t("look.bar.import_save_hint").to_owned(), dmenu::EntryLook::Plain),
-                Item::ExportSave => (t("look.bar.export_save").to_owned(), t("look.bar.export_save_hint").to_owned(), dmenu::EntryLook::Plain),
+                Item::ExportSave => (t("look.bar.export_save").to_owned(), super::tools::save_text("look.bar.export_save_hint"), dmenu::EntryLook::Plain),
                 Item::ResetAll => (label(Item::ResetAll), String::new(), dmenu::EntryLook::Warn),
                 item => (label(item), String::new(), dmenu::EntryLook::Plain),
             }
@@ -2979,7 +2979,7 @@ fn view(s: &State) -> View {
                 item @ (Item::Export | Item::Import | Item::Restart(_) | Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow) => {
                     let key = action_key(item).unwrap_or_default();
                     Line::Row {
-                        label: t(&format!("{key}.label")).to_owned(),
+                        label: super::tools::save_text(&format!("{key}.label")),
                         value: t(&format!("{key}.value")).to_owned(),
                         values: vec![t(&format!("{key}.value")).to_owned()],
                         control: Control::Choice,
@@ -3268,7 +3268,7 @@ fn view(s: &State) -> View {
         }
         Some(&item @ (Item::ResetAll | Item::ExportSave | Item::ImportSave | Item::ExportControls | Item::ImportControls | Item::KeybindPresets | Item::AutoDetect | Item::ZipLogs | Item::AddPlayer | Item::SwitchPlayer | Item::Close | Item::SaveQuit | Item::SaveNow)) => {
             let key = tools_action(item).unwrap_or_default();
-            (t(&format!("{key}.label")).to_owned(), t(&format!("{key}.about")).to_owned(), Vec::new(), Vec::new())
+            (super::tools::save_text(&format!("{key}.label")), super::tools::save_text(&format!("{key}.about")), Vec::new(), Vec::new())
         }
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),

@@ -240,8 +240,14 @@ fn asked_for() -> Option<bool> {
 }
 
 /// Where it is written down that Windows moves such heaps out of the card although there is room: one line, [`Pc::line`].
+/// (In `cache` of the folder a host launcher named, if it did: `larp_core::user_dir`.)
 fn note() -> Option<std::path::PathBuf> {
-    std::env::var_os("LOCALAPPDATA").filter(|dir| !dir.is_empty()).map(|dir| std::path::PathBuf::from(dir).join("larp").join("upload-heaps-astray.txt"))
+    note_in(larp_core::user_dir::folder("cache"), std::env::var_os("LOCALAPPDATA"))
+}
+
+fn note_in(named: Option<std::path::PathBuf>, local: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let windows = || local.filter(|dir| !dir.is_empty()).map(|dir| std::path::PathBuf::from(dir).join("larp"));
+    named.or_else(windows).map(|dir| dir.join("upload-heaps-astray.txt"))
 }
 
 /// What that was found with. With another Windows, driver or card the heaps get their chance again.
@@ -642,6 +648,14 @@ impl Can {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_note_is_where_a_host_launcher_wants_it() {
+        let at = |dir: &str| Some(std::path::Path::new(dir).join("upload-heaps-astray.txt"));
+        assert_eq!(note_in(Some("own".into()), Some("local".into())), at("own"));
+        assert_eq!(note_in(None, Some("local".into())), at("local/larp"));
+        assert_eq!((note_in(None, Some("".into())), note_in(None, None)), (None, None));
+    }
 
     pub(crate) fn adapter(name: &str, vendor: u32, vram: usize, shared: usize, id: u64) -> ((), DXGI_ADAPTER_DESC1) {
         let mut desc = DXGI_ADAPTER_DESC1 {

@@ -145,6 +145,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 - **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
 - **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
+- **With [RecompLauncher](https://recomplauncher.com):** it installs, updates and starts Tequila and keeps your saves in the installation. See [docs/recomplauncher.md](docs/recomplauncher.md).
 - **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.6.0 keeps them.
 - **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 - **Translations & localization:** see [TRANSLATING.md](TRANSLATING.md) for editing Launcher and in-game F9/F10 locale files (including live-testing without rebuilding).

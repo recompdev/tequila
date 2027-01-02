@@ -212,7 +212,7 @@ pub(super) fn list_view(s: &State) -> Option<ListView> {
         List::Import { names, at, .. } => {
             let mut rows: Vec<(String, String)> = names.iter().map(|n| (n.clone(), String::new())).collect();
             if names.is_empty() {
-                rows.push((t("look.import_save.none").to_owned(), String::new()));
+                rows.push((save_text("look.import_save.none"), String::new()));
             }
             let back = rows.len();
             rows.push((t("look.list.back").to_owned(), String::new()));
@@ -456,17 +456,43 @@ fn reset_pick(key: &str, choices: &[&str]) -> Option<Option<usize>> {
     }
 }
 
+/// The text `key` of EXPORT SAVE and IMPORT SAVE. Those that say where the zips are name the game's folder, which is wrong where a host launcher
+/// wants them elsewhere (`save_share::elsewhere`): they say that folder then. Any other key has its own text.
+pub(super) fn save_text(key: &str) -> String {
+    save_text_in(key, crate::panels::f1::base::save_share::elsewhere().as_deref())
+}
+
+fn save_text_in(key: &str, elsewhere: Option<&Path>) -> String {
+    let Some(folder) = elsewhere else { return t(key).to_owned() };
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    match key {
+        "look.bar.export_save_hint" => name.into_owned(),
+        "look.export_save.label" => format!("{} ({name})", t("look.bar.export_save")),
+        "look.import_save.label" => format!("{} ({name})", t("look.import_save.title")),
+        "look.import_save.none" => folder.display().to_string(),
+        "look.export_save.about" | "look.import_save.about" => crate::panels::f1::base::core::i18n::format("look.save_folder.about", &[&folder.display()]),
+        _ => t(key).to_owned(),
+    }
+}
+
 /// EXPORT SAVE: the game's save into a new zip in `Saves`.
 pub(super) fn export_save(s: &mut State) {
     match crate::player::export_save() {
         Ok(to) => {
             let name = to.file_stem().unwrap_or_default().to_string_lossy();
             tracing::info!("settings       menu: save exported to {}", to.display());
-            say(s, crate::panels::f1::base::core::i18n::format("look.export_save.done", &[&name]));
+            say(s, match crate::panels::f1::base::save_share::elsewhere() {
+                Some(_) => format!("{}: {name}.zip", save_text("look.export_save.label")),
+                None => crate::panels::f1::base::core::i18n::format("look.export_save.done", &[&name]),
+            });
         }
         Err(e) => {
             tracing::info!("settings       menu: save not exported ({e})");
-            say(s, t(if e.kind() == std::io::ErrorKind::NotFound { "look.export_save.no_save" } else { "look.export_save.failed" }));
+            say(s, match crate::panels::f1::base::save_share::elsewhere() {
+                _ if e.kind() == std::io::ErrorKind::NotFound => t("look.export_save.no_save").to_owned(),
+                Some(_) => format!("{}: {e}", save_text("look.export_save.label")),
+                None => t("look.export_save.failed").to_owned(),
+            });
         }
     }
 }
@@ -900,6 +926,17 @@ fn write_menu_values(settings: &Path, values: &std::collections::BTreeMap<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_text_names_the_games_folder_where_the_zips_are_elsewhere() {
+        let folder = Path::new("host").join("save-exports");
+        for key in ["look.bar.export_save_hint", "look.export_save.label", "look.export_save.about", "look.import_save.label", "look.import_save.about", "look.import_save.none"] {
+            assert_eq!(save_text_in(key, None), t(key));
+            let said = save_text_in(key, Some(&folder));
+            assert!(said.contains("save-exports") && !said.contains("Saves"), "{key}: {said}");
+        }
+        assert_eq!(save_text_in("look.export_save.value", Some(&folder)), t("look.export_save.value"));
+    }
 
     /// A folder of its own with both files and what tells their contents and those of their copies, in the order of [`Both`].
     struct Folder(PathBuf);

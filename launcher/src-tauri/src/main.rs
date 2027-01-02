@@ -30,6 +30,7 @@ mod platform {
 }
 mod players;
 mod playtime;
+mod prepare;
 
 #[cfg(not(test))]
 mod process;
@@ -40,6 +41,7 @@ mod process {
     mod tests_launch;
 }
 mod release_notes;
+mod recomp;
 mod report;
 mod runtimes;
 mod saves;
@@ -104,6 +106,37 @@ struct Bootstrap {
     failed_version: Option<String>,
     /// The player had the classic version, and this release has none: to be said once.
     left_classic: bool,
+    /// RecompLauncher installs and updates this copy, and chose its folders ([`recomp`]).
+    managed: bool,
+    /// It keeps the saves in its own folder, that has none, and there are some where this launcher had them before.
+    saves_left_behind: bool,
+}
+
+/// Takes over what the game's own menu changed since the last start, and what an older version kept elsewhere.
+fn settle(base: &Path, config: &mut Config) {
+    // The choice made in the game's menu is shown, and saved, so that the next save is no change of it.
+    if config.follow_pad_menu().unwrap_or(false)
+        && let Err(error) = config.save(base)
+    {
+        eprintln!("launcher: the controller combination could not be saved: {error:#}");
+    }
+    if config.follow_steady_light().unwrap_or(false)
+        && let Err(error) = config.save(base)
+    {
+        eprintln!("launcher: Steady Indirect Light could not be saved: {error:#}");
+    }
+    // (Left as it is where the settings cannot be written: the game still gets the variable.)
+    let moved = config::data_dir(&config.paths.data_dir)
+        .and_then(|dir| settings::take_over_rr_force(&dir, &mut config.launch));
+    match moved {
+        Ok(true) => {
+            if let Err(error) = config.save(base) {
+                eprintln!("launcher: Force Ray Reconstruction could not be saved: {error:#}");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("launcher: Force Ray Reconstruction stays a switch of its own: {error:#}"),
+    }
 }
 
 #[tauri::command]
@@ -119,29 +152,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
                     Err(error) => eprintln!("launcher: that the classic version is gone is not said: {error:#}"),
                 }
             }
-            // The choice made in the game's menu is shown, and saved, so that the next save is no change of it.
-            if config.follow_pad_menu().unwrap_or(false)
-                && let Err(error) = config.save(&state.base)
-            {
-                eprintln!("launcher: the controller combination could not be saved: {error:#}");
-            }
-            if config.follow_steady_light().unwrap_or(false)
-                && let Err(error) = config.save(&state.base)
-            {
-                eprintln!("launcher: Steady Indirect Light could not be saved: {error:#}");
-            }
-            // (Left as it is where the settings cannot be written: the game still gets the variable.)
-            let moved = config::data_dir(&config.paths.data_dir)
-                .and_then(|dir| settings::take_over_rr_force(&dir, &mut config.launch));
-            match moved {
-                Ok(true) => {
-                    if let Err(error) = config.save(&state.base) {
-                        eprintln!("launcher: Force Ray Reconstruction could not be saved: {error:#}");
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => eprintln!("launcher: Force Ray Reconstruction stays a switch of its own: {error:#}"),
-            }
+            settle(&state.base, &mut config);
             (config, None)
         }
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
@@ -158,6 +169,8 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         chosen_version: version_switch::is_chosen(&state.base),
         failed_version: version_switch::failed_version(std::env::args_os()),
         left_classic,
+        managed: recomp::host().is_some(),
+        saves_left_behind: recomp::data().is_some_and(saves::left_behind),
     }
 }
 
@@ -176,7 +189,10 @@ fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
     let _lock = state.settings_io.lock().unwrap();
     // Read a snapshot without running config migrations during hardware detection.
     let config = match fs::read(state.base.join("launcher-config.json")) {
-        Ok(bytes) => serde_json::from_slice::<Config>(&bytes).ok(),
+        Ok(bytes) => serde_json::from_slice::<Config>(&bytes).ok().map(|mut config| {
+            recomp::impose(&mut config);
+            config
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Config::initial(&state.base)),
         Err(_) => None,
     };
@@ -200,7 +216,8 @@ fn read_debug_vars(text: String) -> debug_vars::Read {
 }
 
 #[tauri::command(async)]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<Option<String>> {
+fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<Option<String>> {
+    recomp::keep_folders(&mut config);
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
     // Saved either way. The page is told when OptiScaler is off and its files would not go.
@@ -1408,15 +1425,9 @@ fn portable_defaults_use_the_launcher_directory() {
     }
 }
 
-/// `--play` starts the game with the saved settings and without the launcher's window (for a shortcut or Steam).
-fn wants_play(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
-    // (The first one is the program itself.)
-    args.into_iter().skip(1).any(|arg| arg.eq_ignore_ascii_case("--play"))
-}
-
 #[test]
 fn play_flag_is_found_among_the_arguments_only() {
-    let wants = |args: &[&str]| wants_play(args.iter().map(std::ffi::OsString::from));
+    let wants = |args: &[&str]| recomp::arguments(args.iter().map(std::ffi::OsString::from)).play;
     assert!(wants(&["tequila-launcher.exe", "--play"]));
     assert!(wants(&["tequila-launcher.exe", "--other", "--PLAY"]));
     for args in [
@@ -1438,6 +1449,7 @@ struct PlayStatus {
     active: bool,
     failed: bool,
     message: String,
+    code: Option<i32>,
 }
 
 /// How the game ended, from a `process-status`; nothing while it runs.
@@ -1445,7 +1457,7 @@ fn play_ended(payload: &str) -> Option<Result<()>> {
     let status: PlayStatus = serde_json::from_str(payload).ok()?;
     match status {
         PlayStatus { active: true, .. } => None,
-        PlayStatus { failed: true, message, .. } => Some(Err(anyhow::anyhow!(message))),
+        PlayStatus { failed: true, message, code, .. } => Some(Err(recomp::GameFailed { code, why: message }.into())),
         _ => Some(Ok(())),
     }
 }
@@ -1453,11 +1465,13 @@ fn play_ended(payload: &str) -> Option<Result<()>> {
 #[test]
 fn play_waits_for_the_end_of_the_game_and_keeps_its_failure() {
     let status = |active, failed| {
-        format!(r#"{{"kind":"play","active":{active},"message":"why","done":null,"total":null,"failed":{failed}}}"#)
+        format!(r#"{{"kind":"play","active":{active},"message":"why","done":null,"total":null,"failed":{failed},"code":7}}"#)
     };
     assert!(play_ended(&status(true, false)).is_none());
     assert!(play_ended(&status(false, false)).unwrap().is_ok());
-    assert_eq!(play_ended(&status(false, true)).unwrap().unwrap_err().to_string(), "why");
+    let failed = play_ended(&status(false, true)).unwrap();
+    assert_eq!(recomp::exit_code(&failed), 7);
+    assert_eq!(failed.unwrap_err().to_string(), "why");
     assert!(play_ended("null").is_none());
 }
 
@@ -1488,8 +1502,35 @@ fn log_play_error(base: &Path, error: &anyhow::Error) {
     }
 }
 
+/// `--play` for RecompLauncher: what the window does before a start, and no message box, which would keep it waiting
+/// behind its own window. It tells the player why by the exit code.
+fn play_managed(app: &AppHandle, config: Result<Config>) -> Result<()> {
+    let base = app.state::<Launcher>().base.clone();
+    let config = config
+        .and_then(|mut config| {
+            recomp::may_start(&config)?;
+            settle(&base, &mut config);
+            // (The game folder it named, for a window opened by hand.)
+            if let Err(error) = config.save(&base) {
+                eprintln!("launcher: the settings could not be saved: {error:#}");
+            }
+            Ok(config)
+        })
+        .inspect_err(|error| log_play_error(&base, error))?;
+    play_saved(app, Ok(config))
+}
+
 /// `--play` from start to end, off the main thread, which the message box needs.
 fn play_and_exit(app: AppHandle, config: Result<Config>) {
+    if recomp::host().is_some() {
+        let result = play_managed(&app, config);
+        if let Err(error) = &result {
+            eprintln!("{error:#}");
+        }
+        app.state::<Launcher>().discord.shutdown();
+        app.exit(recomp::exit_code(&result));
+        return;
+    }
     let result = play_saved(&app, config);
     if let Err(error) = &result {
         app.dialog()
@@ -1509,18 +1550,26 @@ fn main() {
     if version_switch::watch(std::env::args_os()) {
         return;
     }
-    let play = wants_play(std::env::args_os());
+    let arguments = recomp::arguments(std::env::args_os());
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    recomp::begin(beside.as_deref().and_then(|dir| recomp::detect(|name| std::env::var_os(name), dir)), arguments.game.clone());
+    if arguments.prepare {
+        std::process::exit(prepare::run(&arguments));
+    }
+    let play = arguments.play && !arguments.window;
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            updater::recover_installation()?;
-            updater::cleanup_old_launcher();
+            // (What an update of this launcher left would go over the files of another one's.)
+            if recomp::host().is_none() {
+                updater::recover_installation()?;
+                updater::cleanup_old_launcher();
+            }
             let user_data = Path::new("F:/UserData");
-            let portable = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
+            let portable = beside.filter(|dir| portable_directory(dir));
+            let base = if let Some(dir) = recomp::data() {
+                dir.to_owned()
+            } else if let Some(dir) = portable {
                 dir
             } else if user_data.is_dir() {
                 user_data.join("tequila-launcher")

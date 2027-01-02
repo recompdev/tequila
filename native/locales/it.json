@@ -668,6 +668,7 @@
         "look.restart.failed": "Impossibile riavviare.",
         "look.restart.label": "Riavvia il gioco",
         "look.restart.value": "Riavvia ora",
+        "look.save_folder.about": "Gli zip dei salvataggi sono in {0}. Per condividere il salvataggio, esportalo e invia quello zip. Per importarne uno, mettilo lì, premi Invio qui e sceglilo dalla lista: il gioco si riavvia e il vecchio salvataggio viene prima compresso. Le impostazioni proprie del gioco sono escluse.",
         "look.save_folders_unknown": "Cartelle dei salvataggi non note in questo avvio.",
         "look.save_now.about": "Salva queste impostazioni per il prossimo avvio. Ogni modifica viene salvata anche subito: questo serve solo a esserne sicuri.",
         "look.save_now.done": "Salvato. Vale dal prossimo avvio.",

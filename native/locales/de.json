@@ -671,6 +671,7 @@
         "look.restart.failed": "Neustart nicht möglich.",
         "look.restart.label": "Spiel neu starten",
         "look.restart.value": "Jetzt neu starten",
+        "look.save_folder.about": "Zips von Spielständen liegen in {0}. Zum Teilen exportierst du deinen Spielstand und schickst dieses Zip. Zum Importieren legst du ein Zip dort ab, drückst hier Enter und wählst es aus der Liste: das Spiel startet neu, dein alter Spielstand wird vorher gezippt. Die eigenen Einstellungen des Spiels bleiben außen vor.",
         "look.save_folders_unknown": "Die Spielstand-Ordner sind bei diesem Start nicht bekannt.",
         "look.save_now.about": "Speichert diese Einstellungen für den nächsten Start. Jede Änderung wird auch sofort gespeichert: das hier geht nur auf Nummer sicher.",
         "look.save_now.done": "Gespeichert. Gilt ab dem nächsten Start.",

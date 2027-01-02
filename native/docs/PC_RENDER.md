@@ -123,7 +123,7 @@ six frames after the last one went (frames that count, see below). It is card me
 * **Where Windows does not leave them on the card.** With Windows Insider build 29728 more than 2 GiB lay in ordinary memory while 13 GiB of the
   card were free, and the world ran at 0.5 to 3 frames a second (RTX 5090 Laptop; #381 has the same build). With the staging path above it ran at 26
   to 37. `astray.rs` finds it: at least 512 MiB outside the card, 1 GiB that would stay free if they came back, and only frames of 100 ms and more,
-  for ten seconds. It is written to `%LOCALAPPDATA%\larp\upload-heaps-astray.txt` with the Windows build, the driver and the card, and the next start
+  for ten seconds. It is written to `%LOCALAPPDATA%\larp\upload-heaps-astray.txt` (`cache` in `TEQUILA_USER_DIR`, where the launcher sets that) with the Windows build, the driver and the card, and the next start
   stages without being asked. Another build, driver or card tries the heaps again. `LARP_PC_RENDER_GPU_UPLOAD=1` keeps them in any case, and
   with `LARP_MEMORY_GOVERNOR=0` nothing looks for it. (`=watch`, the launcher's switch turned off, still does.)
 * **Comparing buffer costs.** The ignored `render::space_cost` test measures sequential and scattered GPU reads and a round of 160 CPU writes

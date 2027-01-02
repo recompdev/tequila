@@ -667,6 +667,7 @@
         "look.restart.failed": "Nie udało się uruchomić gry ponownie.",
         "look.restart.label": "Uruchom grę ponownie",
         "look.restart.value": "Uruchom ponownie",
+        "look.save_folder.about": "Zipy z zapisami są w {0}. Aby udostępnić zapis, wyeksportuj go i wyślij ten zip. Aby zaimportować zapis, włóż tam zip, naciśnij tu Enter i wybierz go z listy: gra uruchomi się ponownie, a stary zapis zostanie najpierw spakowany. Własne ustawienia gry nie są dołączane.",
         "look.save_folders_unknown": "Foldery zapisów nie są znane przy tym uruchomieniu.",
         "look.save_now.about": "Zapisuje te ustawienia na następne uruchomienie. Każda zmiana jest też zapisywana od razu: to tylko dla pewności.",
         "look.save_now.done": "Zapisano. Działa od następnego uruchomienia.",

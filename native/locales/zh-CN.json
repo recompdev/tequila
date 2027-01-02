@@ -671,6 +671,7 @@
         "look.restart.failed": "无法重启。",
         "look.restart.label": "重新启动游戏",
         "look.restart.value": "立即重启",
+        "look.save_folder.about": "存档 ZIP 位于 {0}。要分享存档，请导出并发送生成的 ZIP。要导入存档，请将 ZIP 放到该目录，在此按 Enter 并从列表中选择；游戏会重启，原存档会先压缩备份。不含游戏自身的设置。",
         "look.save_folders_unknown": "本次启动无法确定存档目录。",
         "look.save_now.about": "保存设置供下次启动使用。每次修改也会自动保存，这里只是再确认一次。",
         "look.save_now.done": "已保存，下次启动时生效。",

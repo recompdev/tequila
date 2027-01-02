@@ -10,6 +10,9 @@
 //! over an import with its next autosave. The save it replaces is zipped into
 //! `Saves` first ("backup before import ..."), so nothing is lost.
 //!
+//! Where a host launcher named a folder for everything written (`larp_core::user_dir`), its
+//! `save-exports` takes the place of `Saves` here and below.
+//!
 //! A zip zipped again by hand (Windows' "Compress to ZIP file", with the
 //! export's folder around it) imports too, and so does a save folder put in
 //! `Saves` as it is (as the first test build exported them).
@@ -74,7 +77,16 @@ pub fn data() -> Option<PathBuf> {
     FOLDERS.get().map(|f| f.0.clone())
 }
 
-/// `Saves` beside the game's executable (set by [`start`]).
+/// `save-exports` in the folder a host launcher named, if it did: there instead of in `Saves`.
+pub(crate) fn elsewhere() -> Option<PathBuf> {
+    larp_core::user_dir::folder("save-exports")
+}
+
+fn share_folder(elsewhere: Option<PathBuf>, game: &Path) -> PathBuf {
+    elsewhere.unwrap_or_else(|| game.join("Saves"))
+}
+
+/// `Saves` beside the game's executable, or [`elsewhere`] (set by [`start`]).
 pub fn share() -> Option<PathBuf> {
     FOLDERS.get().map(|f| f.1.clone())
 }
@@ -438,10 +450,10 @@ pub fn apply(data: &Path, share: &Path, stamp: &str) -> io::Result<Option<PathBu
 }
 
 /// At start, before the title runs: the folders the menu uses (`data`,
-/// `<data>\<title id>`; `Saves` in `game`, the executable's folder), and a
+/// `<data>\<title id>`; `Saves` in `game`, the executable's folder, or [`elsewhere`]), and a
 /// staged import put in place. A line for the console, if one was.
 pub fn start(data: &Path, game: &Path) -> Option<String> {
-    let share = game.join("Saves");
+    let share = share_folder(elsewhere(), game);
     let _ = FOLDERS.set((data.to_path_buf(), share.clone()));
     match apply(data, &share, &stamp()) {
         Ok(None) => None,
@@ -474,6 +486,12 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_zips_are_elsewhere_only_if_a_host_launcher_wants_that() {
+        assert_eq!(share_folder(Some("own".into()), Path::new("game")), PathBuf::from("own"));
+        assert_eq!(share_folder(None, Path::new("game")), Path::new("game").join("Saves"));
     }
 
     const SLOT: &str = "saves/0009000000000001/00000000-0000-0000-0000-00007952987a/Player~333dc56ddffd8ea0/v34/0";
