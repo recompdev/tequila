@@ -24300,6 +24300,59 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
     }
 }
 
+/// The number of the monitor `LARP_DISPLAY` asks for, from 1. Anything else
+/// (`default`, nothing, 0, a word) asks for none.
+fn display_number(value: &str) -> Option<usize> {
+    value.trim().parse().ok().filter(|&number| number > 0)
+}
+
+/// What a monitor is counted by: the primary one first, then from the left,
+/// then from the top. The launcher's numbers and the native version's are the same.
+fn display_order(primary: bool, place: &RECT) -> (bool, i32, i32) {
+    (!primary, place.left, place.top)
+}
+
+/// Where a window of `size` (its frame too) stands in `work`, what the taskbar
+/// leaves of a monitor: in the middle, and no larger than that. One that reaches
+/// over to a larger neighbour would count as on that one (`MonitorFromWindow`).
+fn place_on(work: &RECT, size: [i32; 2]) -> [i32; 4] {
+    let [w, h] = [size[0].min(work.right - work.left).max(1), size[1].min(work.bottom - work.top).max(1)];
+    [work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2, w, h]
+}
+
+/// What the taskbar leaves of the monitor of that number, in this thread's
+/// coordinates; `None` leaves the place to Windows, as before.
+fn display_work(number: usize) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn list(monitor: HMONITOR, _: HDC, _: *mut RECT, into: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `into` is the vector of the caller below, which waits.
+        unsafe { (*(into.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        true.into()
+    }
+    fn info(monitor: HMONITOR) -> Option<MONITORINFO> {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: a plain query into a structure that says its size.
+        unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then_some(info)
+    }
+    const PRIMARY: u32 = 1; // MONITORINFOF_PRIMARY
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    {
+        // Counted in real pixels, as the launcher does.
+        let _dpi = PerMonitorDpiAwareness::enter();
+        // SAFETY: the vector outlives the call, and only it writes there meanwhile.
+        let _ = unsafe { EnumDisplayMonitors(None, None, Some(list), LPARAM((&raw mut monitors) as isize)) };
+        monitors.sort_by_cached_key(|&monitor| {
+            info(monitor).map_or((true, i32::MAX, i32::MAX), |i| display_order(i.dwFlags & PRIMARY != 0, &i.rcMonitor))
+        });
+    }
+    let work = number.checked_sub(1).and_then(|at| monitors.get(at)).and_then(|&monitor| info(monitor)).map(|info| info.rcWork);
+    match work {
+        Some(_) => tracing::info!("window: on monitor {number} of {}", monitors.len()),
+        None => tracing::warn!("window: monitor {number} was asked for and there are {}: Windows chooses", monitors.len()),
+    }
+    work
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
@@ -24321,15 +24374,20 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let size = [rect.right - rect.left, rect.bottom - rect.top];
+        let asked = std::env::var("LARP_DISPLAY").ok().and_then(|value| display_number(&value));
+        let [x, y, w, h] = asked
+            .and_then(display_work)
+            .map_or([CW_USEDEFAULT, CW_USEDEFAULT, size[0], size[1]], |work| place_on(&work, size));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),
@@ -26605,9 +26663,49 @@ mod prelude_sends_tests {
 #[cfg(test)]
 mod borderless_tests {
     use super::{
-        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
-        startup_borderless,
+        ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, RECT, display_number,
+        display_order, display_work, fit_aspect, place_on, startup_borderless,
     };
+
+    #[test]
+    fn a_numbered_monitor_is_counted_as_in_the_launcher() {
+        for (value, number) in [
+            ("1", Some(1)), (" 2 ", Some(2)), ("16", Some(16)), ("0", None), ("-1", None), ("", None),
+            ("default", None), ("abc", None), ("1.5", None), ("99999999999999999999999", None),
+        ] {
+            assert_eq!(display_number(value), number, "{value:?}");
+        }
+        let at = |left, top| RECT { left, top, right: left + 1920, bottom: top + 1080 };
+        // One left of the primary monitor, one right of it, and one above that.
+        let mut all = [(false, at(1920, 0)), (false, at(-1920, 200)), (true, at(0, 0)), (false, at(1920, -1080))];
+        all.sort_by_key(|(primary, place)| display_order(*primary, place));
+        assert_eq!(all.map(|(_, r)| (r.left, r.top)), [(0, 0), (-1920, 200), (1920, -1080), (1920, 0)]);
+    }
+
+    #[test]
+    fn windows_is_asked_for_the_numbered_monitor() {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow};
+        assert!([0, 99, usize::MAX].iter().all(|&number| display_work(number).is_none()));
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain queries; no window means the primary monitor.
+        let known = unsafe { GetMonitorInfoW(MonitorFromWindow(Default::default(), MONITOR_DEFAULTTOPRIMARY), &mut info) };
+        // (A machine without a screen has none.)
+        if known.as_bool() && info.rcWork.right > 0 {
+            assert_eq!(display_work(1), Some(info.rcWork), "the first is the primary one");
+        }
+    }
+
+    #[test]
+    fn a_window_stays_on_the_monitor_it_is_put_on() {
+        let work = |left, top, w, h| RECT { left, top, right: left + w, bottom: top + h };
+        assert_eq!(place_on(&work(1920, 0, 2560, 1400), [1936, 1119]), [2232, 140, 1936, 1119]);
+        for r in [work(-3840, -300, 1920, 1040), work(0, -1080, 1080, 1920), work(5000, 5000, 1, 1)] {
+            for size in [[1, 1], [1296, 759], [3856, 2199], [7696, 4359]] {
+                let [x, y, w, h] = place_on(&r, size);
+                assert!(x >= r.left && y >= r.top && x + w <= r.right && y + h <= r.bottom && w > 0 && h > 0, "{r:?} {size:?}");
+            }
+        }
+    }
 
     #[cfg(windows)]
     #[test]

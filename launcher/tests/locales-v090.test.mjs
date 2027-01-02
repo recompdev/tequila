@@ -21,7 +21,7 @@ const V090_REQUIRED_KEYS = [
   'Display / Monitor',
   'Default (Primary)',
   'Reset Display / Monitor',
-  'Selects which monitor the game launches on in Native mode (sets',
+  'Selects which monitor the game launches on (sets',
   '). Default uses your primary display.',
   'Monitor {0}',
   'Monitor {0} (disconnected)',

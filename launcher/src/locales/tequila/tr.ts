@@ -1811,7 +1811,7 @@ export default {
   "Selected": "Seçilen",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 görünümünü (DLSSNR.Style) seçer: Standard (0), Natural (1), Cinematic (2) veya Style 3 (3). Anında uygulanır.",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 model ön ayarını (Auto, A, B veya 3; B daha yeni ve hızlı modeldir) seçer. Kullanılamayanlar DLL varsayılanına döner; değiştirmek modeli yeniden yükler.",
-  "Selects which monitor the game launches on in Native mode (sets": "Native modunda oyunun hangi monitörde açılacağını seçer (",
+  "Selects which monitor the game launches on (sets": "Oyunun hangi monitörde açılacağını seçer (",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "Oyunun PS5 tetik efektlerini (silah direnci, araçta gaz kademesi) PS5 titreşim eğrisi ve ışık çubuğuyla birlikte L2/R2'ye gönderir. USB ve Bluetooth; DualSense bağlanınca kendiliğinden açılır.",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Araçların hızlanma ve frenleme geri bildirimini Xbox One ve Series kumandalarının tetik motorlarına gönderir. Kapatırsanız tetik titreşimi durur, kumandanın normal titreşimi devam eder.",
   "Series S": "Series S",

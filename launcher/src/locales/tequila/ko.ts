@@ -1808,7 +1808,7 @@ export default {
   "Selected": "선택됨",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 스타일(DLSSNR.Style)을 선택합니다: 표준(0), 내추럴(1), 시네마틱(2), 스타일 3(3). 즉시 적용됩니다.",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 모델 프리셋(Auto, A, B 또는 3; B는 더 새롭고 빠른 모델)을 선택합니다. 사용할 수 없는 프리셋은 DLL 기본값으로 되돌아가며 변경 시 모델을 다시 불러옵니다.",
-  "Selects which monitor the game launches on in Native mode (sets": "Native 모드에서 게임을 실행할 모니터를 선택합니다(",
+  "Selects which monitor the game launches on (sets": "게임을 실행할 모니터를 선택합니다(",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "게임 자체의 PS5 트리거 효과를 L2/R2에 보냅니다(총기 저항, 차량 가속 페달의 걸림). PS5 진동 곡선과 라이트 바를 함께 적용합니다. USB와 Bluetooth를 지원하며, DualSense가 연결되면 자동으로 켜집니다.",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "차량의 가속 및 제동 피드백을 Xbox One/Series 컨트롤러의 트리거 모터로 전달합니다. 끄면 트리거 진동만 멈추고 컨트롤러의 기본 진동은 유지됩니다.",
   "Series S": "Series S",

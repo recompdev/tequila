@@ -1810,7 +1810,7 @@ export default {
   "Selected": "Đã chọn",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Chọn giao diện DLSS 5 (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) hoặc Style 3 (3). Áp dụng ngay.",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "Chọn preset mô hình DLSS 5 (Auto, A, B hoặc 3; B là mô hình mới hơn, nhanh hơn). Preset không khả dụng sẽ quay về mặc định DLL; đổi sẽ tải lại mô hình.",
-  "Selects which monitor the game launches on in Native mode (sets": "Chọn màn hình khởi chạy trò chơi ở chế độ Native (đặt",
+  "Selects which monitor the game launches on (sets": "Chọn màn hình khởi chạy trò chơi (đặt",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "Gửi hiệu ứng cò PS5 của chính game tới L2/R2 (lực cản của súng, khấc ga trên xe), kèm đường cong rung PS5 và đèn LED. Dùng qua USB và Bluetooth; tự bật khi kết nối DualSense.",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Gửi phản hồi tăng tốc và phanh của xe đến mô-tơ cò trên tay cầm Xbox One và Series. Tắt để bỏ rung cò mà vẫn giữ rung thường của tay cầm.",
   "Series S": "Series S",

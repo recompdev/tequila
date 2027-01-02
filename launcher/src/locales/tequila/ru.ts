@@ -1808,7 +1808,7 @@ export default {
   "Selected": "Выбрано",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "Выбирает стиль DLSS 5 (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) или Style 3 (3). Применяется сразу.",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "Выбирает пресет модели DLSS 5 (Auto, A, B или 3; B — более новая и быстрая модель). Недоступные пресеты сбрасываются на стандартный из DLL; изменение перезагружает модель.",
-  "Selects which monitor the game launches on in Native mode (sets": "Выбирает монитор, на котором игра запускается в режиме Native (задаёт",
+  "Selects which monitor the game launches on (sets": "Выбирает монитор, на котором запускается игра (задаёт",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "Передаёт собственные эффекты триггеров PS5 из игры на L2/R2 (сопротивление оружия, упор педали газа в автомобилях), с кривой вибрации PS5 и световой полосой. USB и Bluetooth; включается самостоятельно при подключении DualSense.",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "Передаёт отдачу при разгоне и торможении транспорта на моторы в курках контроллеров Xbox One и Series. Если выключить, курки перестанут вибрировать, а обычная вибрация контроллера останется.",
   "Series S": "Series S",

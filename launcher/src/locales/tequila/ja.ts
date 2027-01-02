@@ -1811,7 +1811,7 @@ export default {
   "Selected": "選択中",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "DLSS 5 の見た目（DLSSNR.Style）を選択します：標準（0）、ナチュラル（1）、シネマティック（2）、スタイル 3（3）。即時適用されます。",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "DLSS 5 モデルプリセット（Auto、A、B、3；B はより新しく高速なモデル）を選択します。利用不可の場合は DLL の既定値に戻り、変更時はモデルを再読み込みします。",
-  "Selects which monitor the game launches on in Native mode (sets": "Native モードでゲームを起動するモニターを選択します（",
+  "Selects which monitor the game launches on (sets": "ゲームを起動するモニターを選択します（",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "ゲームの PS5 用トリガー効果（銃の抵抗、車のアクセルの段差）を、PS5 の振動カーブとライトバーとともに L2/R2 に送ります。USB と Bluetooth に対応し、DualSense を接続すると自動で有効になります。",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "車の加速とブレーキの感触を、Xbox One／Series コントローラーのトリガーモーターに伝えます。オフにするとトリガーの振動は止まり、コントローラー本体の通常の振動はそのまま残ります。",
   "Series S": "Series S",

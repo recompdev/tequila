@@ -1808,7 +1808,7 @@ export default {
   "Selected": "已选择",
   "Selects DLSS 5 look (DLSSNR.Style): Standard (0), Natural (1), Cinematic (2) or Style 3 (3). Applies live.": "选择 DLSS 5 外观（DLSSNR.Style）：标准（0）、自然（1）、电影（2）或风格 3（3）。实时生效。",
   "Selects DLSS 5 model preset (Auto, A, B or 3; B is the newer, faster model). Unavailable presets fall back to the DLL default; changing reloads the model.": "选择 DLSS 5 模型预设（Auto、A、B 或 3；B 是更新、更快的模型）。不可用的预设会回退到 DLL 默认值；更改会重新加载模型。",
-  "Selects which monitor the game launches on in Native mode (sets": "选择游戏在 Native 模式下启动的显示器（设置",
+  "Selects which monitor the game launches on (sets": "选择游戏启动时使用的显示器（设置",
   "Sends the game's own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.": "将游戏本身的 PS5 扳机效果发送到 L2/R2（枪械阻力、汽车油门限位点），并采用 PS5 震动曲线和灯条。支持 USB 和蓝牙；连接 DualSense 后会自动开启。",
   "Sends vehicle acceleration and braking feedback to the trigger motors of Xbox One and Series controllers. Turn it off to stop the trigger vibration and keep the standard controller vibration.": "将车辆加速和刹车的反馈发送到 Xbox One/Series 手柄的扳机马达。关闭后扳机不再震动，手柄的常规震动保持不变。",
   "Series S": "Series S",
