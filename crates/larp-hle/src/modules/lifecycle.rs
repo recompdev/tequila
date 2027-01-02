@@ -215,6 +215,14 @@ pub(crate) fn window_gone() {
     end_title("window gone", Box::new(|| {}));
 }
 
+// The window-close path ends the process without running stack destructors.
+// Release the optional loose vehicle mount and VISE index before a relaunch.
+static VEHICLE_SESSION: Mutex<Option<Box<dyn Send>>> = Mutex::new(None);
+
+pub fn set_vehicle_session(session: Option<Box<dyn Send>>) {
+    *VEHICLE_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = session;
+}
+
 /// Stop accepting async saves and drain pending commits while the save
 /// workers are still running. Call only when the title is ending.
 pub fn drain_saves() {
@@ -240,6 +248,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
             // Suspend routines can submit saves. Drain before relaunch or
             // termination even when the suspend deadline won the race.
             drain_saves();
+            set_vehicle_session(None);
             then();
         }
         end();

@@ -37,6 +37,7 @@ mod translate;
 mod tree_keys;
 mod tree_quality;
 mod vehfree;
+mod vehicles;
 mod vehlock;
 mod water_step;
 mod weather;
@@ -252,6 +253,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check standalone vehicle packages or prepare a loose generation.
+    Vehicles {
+        /// Package root (defaults to vehicles beside Tequila).
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// Loose 1.0.2.1 vehicle base data.
+        #[arg(long)]
+        stock: Option<PathBuf>,
+        /// Compile the validated fleet without starting the game.
+        #[arg(long)]
+        prepare: bool,
+        /// Generation cache to use with --prepare.
+        #[arg(long, requires = "prepare")]
+        output: Option<PathBuf>,
+    },
     /// Replay a private descriptor table trace on the CPU with the title closed.
     #[cfg(feature = "replay")]
     ReplayTables {
@@ -490,6 +506,7 @@ fn main() -> Result<()> {
         error.exit()
     });
     match cli.command {
+        Command::Vehicles { directory, stock, prepare, output } => vehicles::inspect(directory, stock, prepare, output),
         #[cfg(feature = "replay")]
         Command::ReplayTables { capture, out, iterations, workers } => {
             larp_gpu::tablefill::replay::run(&capture, &out, iterations, workers)
@@ -565,6 +582,7 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            let session = if execute { vehicles::start()? } else { None };
             let deferred_mods = if execute {
                 native::own_runtime();
                 let run = native::Run {
@@ -575,12 +593,16 @@ fn main() -> Result<()> {
                     arguments: &title_args,
                 };
                 if let native::Start::Over(code) = native::start(&run) {
+                    drop(session);
                     larp_core::logging::flush();
                     std::process::exit(code);
                 }
                 // A title that relaunched itself: the old process must be gone first.
                 larp_hle::modules::lifecycle::wait_for_previous();
                 native::alone_with_the_saves(&exe)?;
+                if let Some(mounted) = session {
+                    larp_hle::modules::lifecycle::set_vehicle_session(Some(Box::new(mounted)));
+                }
                 // Also covers unlisted resolutions with the ultrawide toggle off.
                 larp_ultrawide::defer_until_image_ready();
                 mods::start_ultrawide(exe.parent());
@@ -588,7 +610,9 @@ fn main() -> Result<()> {
             } else {
                 mods::DeferredMods::default()
             };
-            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, deferred_mods)
+            let result = run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args, deferred_mods);
+            larp_hle::modules::lifecycle::set_vehicle_session(None);
+            result
         }
         Command::PipelineList { out, from, game, against, carry } => {
             native::pipeline_list(&out, from, game, against.as_deref(), carry)
