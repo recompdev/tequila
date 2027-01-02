@@ -117,7 +117,15 @@ pub(super) fn wanted() -> bool {
 fn configured() -> bool {
     let (each, who) = super::generate::asked();
     let generates = each == 0 || who == super::generate::Generator::Dlss && with_generated() && super::screen::makes_beside();
-    allowed() && super::rr::asked() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
+    let left_out = left_out(each, asked(), super::streamline::spares_window());
+    !left_out && allowed() && super::rr::asked() && generates && (!super::neural::asked() || with_neural() && super::screen::makes_beside())
+}
+
+/// With nothing generated and Streamline there, the window was Streamline's, and nothing ran beside the next frame. The window is Windows' own there now,
+/// but that is no reason to begin with it: on an RTX 3080 Ti the pictures came unevenly with it (recompdev#286). Whoever says anything in
+/// `LARP_PC_RENDER_OVERLAP` or `LARP_SL_ON_DEMAND` gets what they say.
+fn left_out(each: u32, said: &str, window_spared: bool) -> bool {
+    each == 0 && said.is_empty() && window_spared
 }
 
 /// Should the title give up its compute queue? Recording threads are fixed before NGX even probes the driver.
@@ -1307,6 +1315,13 @@ mod tests {
 
     fn touch(reads: &[(u32, By)], writes: &[u32], read: &[Bytes], written: &[Bytes]) -> Touch {
         Touch { reads: reads.to_vec(), writes: writes.to_vec(), bytes_read: read.to_vec(), bytes_written: written.to_vec(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_window_that_is_no_longer_streamlines_does_not_begin_it() {
+        assert!(left_out(0, "", true));
+        // Without Streamline, with generated pictures, or as the player says: as before.
+        assert!(!left_out(0, "", false) && !left_out(1, "", true) && !left_out(0, "1", true) && !left_out(0, "says", true));
     }
 
     #[test]

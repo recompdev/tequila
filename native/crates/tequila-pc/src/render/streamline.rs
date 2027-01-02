@@ -17,7 +17,7 @@
 //! folders it is given, and NGX looks for its models in no others from then on: it gets those of [`super::nvidia_files`] too, behind its own.
 //!
 //! * `LARP_NATIVE_STREAMLINE=0`: there is nothing of this.
-//! * `LARP_SL_ON_DEMAND=1`: the window's buffers are Streamline's only while DLSS's pictures are asked for ([`takes_window`]).
+//! * `LARP_SL_ON_DEMAND=0`: the window's buffers are Streamline's also while no pictures of DLSS's are asked for ([`takes_window`]).
 //! * `LARP_SL_VALID_UNTIL_PRESENT=0`: have Streamline copy the textures when tagged.
 //! * `LARP_SL_BUFFERS`: how many those are, 2 to 8 (without it 2 on an RTX 50 and 3 on all others: [`buffers_for`]).
 //! * `LARP_SL_REFLEX_MARKERS_OPT=1`: the driver goes by the markers too while nothing is generated.
@@ -602,7 +602,7 @@ pub(super) fn init(device: &ID3D12Device) {
         load(device).inspect_err(|_| tries(|t| t.starts = 0))
     });
     match found {
-        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND)"),
+        Ok(_) if on_demand() => tracing::info!("Streamline: ready; DLSS's generated pictures and Reflex go through it, the window only while those are asked for (LARP_SL_ON_DEMAND=0: always)"),
         Ok(_) => tracing::info!("Streamline: ready; DLSS's generated pictures, Reflex and the window go through it"),
         Err(why) => tracing::info!("Streamline: not set up ({why}); DLSS's generated pictures are made through NGX, and Reflex is the driver's own"),
     }
@@ -616,11 +616,30 @@ pub(super) fn leave(why: &str) {
     }
 }
 
-/// `LARP_SL_ON_DEMAND=1`. With nothing generated each picture still goes into a texture of Streamline's first and from there, in a queue of its own that
-/// ours is held in step with, to the screen (DLSS-G's guide, 18, has the window's buffers made anew at each change for that).
+/// `LARP_SL_ON_DEMAND=0`: no. With nothing generated each picture would still go into a texture of Streamline's first and from there, in a queue of its
+/// own that ours is held in step with, to the screen (DLSS-G's guide, 18, has the window's buffers made anew at each change for that). A frame then took
+/// some 100 ms whenever another program's window came over the game's (recompdev#546).
 fn on_demand() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::screen::on("LARP_SL_ON_DEMAND"))
+    demand_said().unwrap_or(true)
+}
+
+/// What the player says of it, if anything.
+fn demand_said() -> Option<bool> {
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    *SAID.get_or_init(|| said_of_demand(std::env::var("LARP_SL_ON_DEMAND").ok().as_deref()))
+}
+
+fn said_of_demand(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// The window is kept out of its hands while nothing is generated, and nobody asked for that: see [`super::overlap::wanted`].
+pub(super) fn spares_window() -> bool {
+    active() && demand_said().is_none()
 }
 
 /// Whether the window's buffers are to be its own. `asked`: DLSS's pictures are asked for. `ours`: AMD's are, which we show ourselves: through its
@@ -1953,8 +1972,15 @@ mod tests {
     }
 
     #[test]
+    fn the_window_is_its_own_on_demand_unless_the_player_says_otherwise() {
+        assert_eq!([None, Some(""), Some("x")].map(said_of_demand), [None; 3]);
+        assert_eq!(["0", " OFF ", "false", "no"].map(|v| said_of_demand(Some(v))), [Some(false); 4]);
+        assert_eq!(["1", "on", " True "].map(|v| said_of_demand(Some(v))), [Some(true); 3]);
+    }
+
+    #[test]
     fn without_it_nothing_is_asked_of_it() {
-        assert!(!active() && !takes_window(true, false) && !has_window());
+        assert!(!spares_window() && !active() && !takes_window(true, false) && !has_window());
         assert_eq!((dlssg(true, 2, false), dlssg_rearm(2), dlssg_state(), dlssg_vsync_supported()), (None, None, None, None));
         assert!(!reflex_sleep(1) && !marker(0, 1) && !reflex_mode_with_limit(1, 0, false) && !set_constants(1, &Constants::default()));
         assert_eq!((most(1), offers(Ok(2)), offers(Err("none".into()))), (1, Ok(2), Err("none".into())));

@@ -1241,7 +1241,7 @@ the higher rank. With `LARP_PC_RENDER_NAMES=1` pipelines carry their programs' n
 **AMD's pictures are shown beside the next frame.** Where the card is the limit, the first picture of a frame is made only shortly before the engine is at its
 next frame. The engine's own picture, shown at once then, came right behind the generated one, and the next one long after. So it keeps its time, and the next
 frame's pictures wait until it was shown (one frame at the most), in a second set of pictures. That needs the window's own queue: with AMD's generator the window's
-buffers are therefore not Streamline's, also without `LARP_SL_ON_DEMAND=1`. `LARP_FRAME_GENERATION_OVERLAP=0`: the engine's own is shown when its next frame is here.
+buffers are therefore not Streamline's, also with `LARP_SL_ON_DEMAND=0`. `LARP_FRAME_GENERATION_OVERLAP=0`: the engine's own is shown when its next frame is here.
 
 **The end of a frame beside the next one** (`overlap.rs`; the queues in `submit.rs`). Ray Reconstruction takes 6 ms of a frame at 4K on an RTX 4080 and only computes, and
 what the engine does behind it (exposure, bloom, the interface) is about 2 ms more. The engine has sent the next frame's lists by then, but on one queue they
@@ -1785,6 +1785,7 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_STATIC_ANISO=0` | the anisotropic samplers in programs (ground and other surfaces) keep the engine's 2 to 8 samples instead of 16. They keep them too where `LARP_ANISO` is not 16 |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
+| `LARP_SL_ON_DEMAND=0` | the window's buffers are Streamline's also while DLSS generates nothing. Without it they are Windows' own then, and nothing runs beside the next frame unless `LARP_PC_RENDER_OVERLAP=1` or `LARP_SL_ON_DEMAND=1` asks for it |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
 | `LARP_PC_RENDER_OVERLAP_GENERATED=0`, `LARP_PC_RENDER_OVERLAP_NEURAL=0` | not with DLSS's generated pictures; not with neural rendering |
 | `LARP_PC_RENDER_SIDES=<name>[+<name>][,<frames>]` | the old and the new way of something take turns within one run, and the log says what a frame gains (`sides.rs`): `overlap`, `depth` |
