@@ -806,6 +806,7 @@ fn tell(o: &Opt) {
             }
         }
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
+        Target::DistanceBlur => engine::distance_blur::set(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => {
             crate::render::samplers::set_bias(value);
@@ -2227,6 +2228,17 @@ mod tests {
         }
         assert_eq!(choice(def, "default"), Some(None));
         assert_eq!(meant(def, "bogus"), None);
+    }
+
+    #[test]
+    fn the_distance_blur_is_a_part_of_the_games_own() {
+        let def = setting("distance_blur");
+        assert_eq!((def.env, when_of(def)), (Some("LARP_DISTANCE_BLUR"), When::Now));
+        for (text, part) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25), ("off", 0.0), ("0", 0.0), ("1", 1.0)] {
+            assert_eq!(meant(def, text), Some(part), "{text}");
+        }
+        assert_eq!((choice(def, "default"), meant(def, "blurry")), (Some(None), None));
+        assert_eq!(opt(&mut opts("[picture]\nvignette = off\n"), "distance_blur").value(), None);
     }
 
     #[test]

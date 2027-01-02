@@ -2001,6 +2001,8 @@
         "setting.directional_shadow_quality.label": "太阳阴影质量",
         "setting.display_mode.about": "borderless 无边框全屏，支持快速切换窗口。 windowed 可拖动窗口。按 Alt+Enter 切换。",
         "setting.display_mode.label": "窗口模式",
+        "setting.distance_blur.about": "空气使远处景物模糊的程度。100% 为游戏原本的画面，关闭则远景保持清晰。雾和景深不变。(1.0.2.1)",
+        "setting.distance_blur.label": "远景模糊",
         "setting.distant_rt_shadows.about": "off 关闭，on 开启。 关闭远处光源的光追阴影可略微提升性能。",
         "setting.distant_rt_shadows.label": "远处光源投影",
         "setting.dlss_preset.about": "k、j、m、l 为 DLSS 模型代号。 default 默认用 M，原生分辨率下改用开销较低的 K。",

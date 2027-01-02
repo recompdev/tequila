@@ -32,6 +32,7 @@ pub(crate) mod csm_tuning;
 pub mod cutscene_bars;
 pub(crate) mod cutscene_question;
 mod depth_copy;
+pub mod distance_blur;
 pub mod draw_distance;
 mod early;
 pub mod effects;
@@ -344,6 +345,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         order::install(base, hooks)?;
         crit_path_opt::install(base, hooks);
         effects::install(base)?;
+        distance_blur::install(base);
         finer::install(base)?;
         texture_distance::install(base)?;
         // (From EngineHook: mistakes in the game's scripts, on unless `LARP_PC_SCRIPT_FIXES=0`.

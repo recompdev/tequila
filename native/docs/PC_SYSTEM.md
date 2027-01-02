@@ -204,6 +204,7 @@ A fully held trigger reserves the two button combinations for gameplay. After Sq
 | overlay | how much there is of the texture the composite lays over the picture (+0x1FB4190) is nought, and its program skips it |
 | lens flare | every frame, where the engine goes through what changes its picture (+0x494DCB), it is handed its own set of numbers without flares |
 | heat haze | the engine asks itself whether a frame has any (+0xAA1290): it has none, and the engine skips that part |
+| blur of what is far away (`distance_blur`) | while the engine fills in the numbers of its programs for the air (called at +0xD3ADFB), the two rates at which the blur grows with the distance (+0x849B328, +0x849B324) are a part of its own; afterwards they are as before |
 | depth of field | the object that has it knows a way to be off; it is that at the beginning of every frame |
 
 ## What is changed in the engine
