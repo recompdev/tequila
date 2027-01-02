@@ -211,9 +211,11 @@ const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 /// Only these verified DXIL binaries have been checked for the unconditional bounds test ahead of *all* stores.
 /// Check the DXBC digest and the thread counts in PSVRuntimeInfo2 (as in parts::group).
 fn shipped_resolve(code: &[u8]) -> bool {
-    const DIGESTS: [[u8; 16]; 2] = [
+    const DIGESTS: [[u8; 16]; 4] = [
         0x989c4f82_dafe26d3_63f92ad7_49a404ab_u128.to_be_bytes(), // shipped render.pack form 83
         0x3a62975e_3f5b4444_ba3872b2_c6dab976_u128.to_be_bytes(), // verified Ada override (b66c1b87)
+        0x61b9c641_3f4c41f7_2c85bdb8_65e96ead_u128.to_be_bytes(), // embedded NVIDIA BUILTIN_NATIVE 34fb51b8a0312e82.compute.dxil
+        0x099166e8_17ef5756_a5dcd9a9_06a60440_u128.to_be_bytes(), // shipped render.pack form 0 (1.1.0 and 1.2.0)
     ];
     if code.get(..4) != Some(b"DXBC") || !DIGESTS.iter().any(|d| code.get(4..20) == Some(d.as_slice())) {
         return false;
@@ -447,6 +449,8 @@ counts! {
     draws,
     dispatches,
     trimmed_34fb,
+    /// Dispatches with a pipeline's second state, the program of ours in the place of the pack's marked one ([`Made::plain_state`]).
+    plain_fd46,
     indirect,
     /// Dispatches that went to the card in parts ([`super::parts`]).
     in_parts,
@@ -761,12 +765,13 @@ impl Renderer {
             n(&self.pieces.most),
             n(&self.pieces.over),
         ) + &format!(
-            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy); trimmed_34fb={}",
+            "; {} barriers with {} changes of layouts ({} at the beginning of a list, {} by a copy); trimmed_34fb={}, plain_fd46={}",
             n(&c.barriers),
             n(&c.changes),
             n(&c.entered),
             n(&c.handed),
-            n(&c.trimmed_34fb)
+            n(&c.trimmed_34fb),
+            n(&c.plain_fd46)
         ) + &spilled + &self.shelf.line() + &vipt::line()
     }
 }
@@ -3441,8 +3446,12 @@ impl Recorder {
     /// Sets a pipeline, its root signature and everything its plan names. `false`: it cannot run.
     unsafe fn arguments<'a>(&mut self, list: impl Into<Commands<'a>>, pipe: Pipe, made: &Made, quad: u32) -> bool {
         let list = list.into();
-        let state = self.checked.take().filter(|&(id, _)| id == std::ptr::from_ref(made) as usize)
-            .map(|(_, state)| state).or_else(|| made.state().map(|s| s.as_raw() as usize));
+        let checked = self.checked.take().filter(|&(id, _)| id == std::ptr::from_ref(made) as usize).map(|(_, state)| state);
+        // (One pipeline has a second state, with the program of ours where the pack's is marked for RenoDX: that one while the picture is not
+        // RenoDX's. Where it could not be made the first does for both.)
+        let second = if made.plain && !super::hdr::is_renodx() { made.plain_state().map(|s| s.as_raw() as usize) } else { None };
+        let plain = second.is_some();
+        let state = second.or(checked).or_else(|| made.state().map(|s| s.as_raw() as usize));
         let (Some(state), Some(signature)) = (state, made.signature.as_ref()) else { return false };
         let n = usize::from(pipe != Pipe::Graphics);
         // SAFETY: the caller's.
@@ -3483,12 +3492,15 @@ impl Recorder {
             // on_list protects the checked PSO. Keep Made's first-use
             // serialization across recording threads.
             let Some(cmd) = commands(&self.open, list) else { return false };
-            let bound = made.set(cmd);
+            let bound = if plain { made.set_plain(cmd) } else { made.set(cmd) };
             debug_assert!(bound, "a checked PSO must stay live on its list");
             #[cfg(test)]
             tests::emitted("SetPipelineState");
             self.state = state;
             self.told.forget();
+        }
+        if plain {
+            self.tally.plain_fd46 += 1;
         }
         // (Before anything goes by whether the arguments are the same: two that share a pipeline differ in this alone.)
         if made.listed && !self.tell_bias(list) {

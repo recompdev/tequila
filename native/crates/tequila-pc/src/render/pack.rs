@@ -151,6 +151,14 @@ enum Source {
     Renewed(&'static [u8]),
 }
 
+impl Code {
+    /// Whether this is a program of ours that stands in the usual form's place (`BUILTIN_NATIVE`, also for a mesh program that is the same as one of
+    /// them, [`Pack::twin`]), and not the pack's translation.
+    pub(super) fn is_builtin_native(&self) -> bool {
+        matches!(&self.0, Source::Embedded(_))
+    }
+}
+
 impl Deref for Code {
     type Target = [u8];
 
@@ -431,6 +439,12 @@ struct BuiltinNative {
 const ROAD: u64 = 0xd4f7_cbbb_f181_e452;
 const MESH_2EE0: u64 = 0x2ee0_26ab_4e20_bbd5;
 const HAIR_SEARCH: u64 = 0x4842_6bae_580a_080c;
+/// The grid of brightness that the exposure is taken from. A pack made for RenoDX has it with that curve's part, and so the pack's own runs
+/// ([`Pack::usual_code`]). While the picture is not RenoDX's that part changes nothing and only costs: 172 us of the card a frame against 88 for the
+/// program of ours (RTX 3070, 1440p). So a pipeline of it has a second state with ours ([`Pack::plain`]).
+pub(super) const BILATERAL_GRID: u64 = 0xfd46_5200_3220_8bed;
+/// How a pack binds it: marked for RenoDX, and as the title has it. Ours reads nothing that either of them does not bind.
+const BILATERAL_BINDS: [&str; 2] = ["9e096fc69a8bfaf9", "287e2c10f3720325"];
 /// What the frames before leave of the light from other surfaces.
 const GI_RESOLVE: u64 = 0x34fb_51b8_a031_2e82;
 /// The digest of the program for [`GI_RESOLVE`] in packs made before 1.0.0. The recorder knows it (`shipped_resolve`) and starts none of its groups that
@@ -778,6 +792,24 @@ impl Pack {
         builtins.builtin_native(s.hash, Stage::Mesh, self.binding_bytes(&self.programs[*i]))
     }
 
+    /// The program of ours for `hash` where the pack's own runs only because it is marked for RenoDX: what a pipeline has a second state with, which
+    /// the recorder sets while the picture is not RenoDX's ([`super::pipelines::Made::plain_state`]). None: there is no such program, somebody wants
+    /// the title's or has files in the pack's place, or the pack binds it in a way ours was not made for (said once).
+    pub(super) fn plain(&self, hash: u64, stage: Stage) -> Option<Code> {
+        if hash != BILATERAL_GRID || stage != Stage::Compute || !self.stable() || !self.builtins.nvidia || theirs::wanted(hash) {
+            return None;
+        }
+        let entry = self.entry((hash, stage, USUAL)).filter(|e| self.read(e).as_ref().is_ok_and(|b| b.reno4))?;
+        // (None of them where somebody turned ours off.)
+        let shader = self.builtins.shaders.iter().find(|s| s.hash == hash && s.stage == stage)?;
+        let digest = blake3::hash(self.binding_bytes(entry)).to_hex();
+        if !BILATERAL_BINDS.iter().any(|known| *known == &digest[..16]) {
+            refused(hash, stage, BILATERAL_BINDS[0], &digest[..16]);
+            return None;
+        }
+        Some(Code(Source::Embedded(shader.dxil)))
+    }
+
     /// Ours for the place of the usual or the packed form, which binds and hands on what that does.
     fn native(&self, hash: u64, stage: Stage, form: u8) -> Option<Code> {
         self.entry((hash, stage, form)).filter(|_| theirs::instead(hash)).map(|e| self.code(e))
@@ -840,11 +872,17 @@ impl Pack {
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
+        self.packed_with_kind(hash, stage).map(|(code, _)| code)
+    }
+
+    /// The same, and whether it is one of ours written for the packed form (form 84, or a folder's `-packed` file) and not the plain translation's
+    /// (form 3): only the first is a match for a program of ours in the usual form ([`Code::is_builtin_native`]).
+    pub(super) fn packed_with_kind(&self, hash: u64, stage: Stage) -> Option<(Code, bool)> {
         if stage == Stage::Compute || self.marked(hash, stage) || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
-        let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
-        self.other(hash, stage, "-packed").or_else(ready)
+        let ours = || self.other(hash, stage, "-packed").or_else(|| self.native(hash, stage, NATIVE_PACKED));
+        ours().map(|code| (code, true)).or_else(|| self.entry((hash, stage, PACKED)).map(|e| (self.code(e), false)))
     }
 
     /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). On refusal use the original behind a renewed program, or a plain

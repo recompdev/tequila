@@ -184,17 +184,33 @@ fn pack_below() -> u32 {
     *BELOW.get_or_init(|| wanted_pack("LARP_MESH_PACK"))
 }
 
-fn pack_tag(below: u32) -> &'static [u8] {
-    match below {
-        0 => b"",
-        ENOUGH => b"mesh pack 1",
-        _ => b"mesh pack all",
+/// `LARP_PC_KEEP_NATIVE_PACK=0`: a pair is packed also where that gives up a program of ours for the plain translation's packed form
+/// ([`super::pipelines`], `keeps_native`). By itself such a pair stays as it is.
+pub(super) fn keeps_ours() -> bool {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    *KEEPS.get_or_init(|| {
+        let keeps = super::dlss_inputs::says("LARP_PC_KEEP_NATIVE_PACK");
+        if pack_below() != 0 {
+            tracing::info!("PC renderer: packed pairs keep a program of ours where the pack has only the plain translation packed: {keeps} (LARP_PC_KEEP_NATIVE_PACK)");
+        }
+        keeps
+    })
+}
+
+/// `keeps`: [`keeps_ours`]. Which pairs are packed is other with it, so it is another preparation.
+fn pack_tag(below: u32, keeps: bool) -> &'static [u8] {
+    match (below, keeps) {
+        (0, _) => b"",
+        (ENOUGH, false) => b"mesh pack 1",
+        (ENOUGH, true) => b"mesh pack 1, ours kept",
+        (_, false) => b"mesh pack all",
+        (_, true) => b"mesh pack all, ours kept",
     }
 }
 
 /// Part of what a preparation goes by: packed pairs have other names ([`super::pipelines`]), and without the switch nothing is added.
 pub(super) fn pack_named() -> &'static [u8] {
-    if says_vertices() { b"" } else { pack_tag(pack_below()) }
+    if says_vertices() { b"" } else { pack_tag(pack_below(), keeps_ours()) }
 }
 
 /// Whether a pair has so little room that its packed form is worth a look. `LARP_MESH_PACK` is off by default (`1`/`on`/`true` enables below [`ENOUGH`], `all` enables every pair).
@@ -2105,7 +2121,9 @@ mod tests {
             ["", "0", "off", "false", "1", " on ", "TRUE", "all"].map(asked_pack),
             [0, 0, 0, 0, ENOUGH, ENOUGH, ENOUGH, u32::MAX]
         );
-        assert_eq!([0, ENOUGH, u32::MAX].map(pack_tag), [b"".as_slice(), b"mesh pack 1", b"mesh pack all"]);
+        assert_eq!([0, ENOUGH, u32::MAX].map(|below| pack_tag(below, false)), [b"".as_slice(), b"mesh pack 1", b"mesh pack all"]);
+        // Other pairs are packed where ours are kept: another preparation, but only where anything is packed at all.
+        assert_eq!([0, ENOUGH, u32::MAX].map(|below| pack_tag(below, true)), [b"".as_slice(), b"mesh pack 1, ours kept", b"mesh pack all, ours kept"]);
     }
 
     #[test]

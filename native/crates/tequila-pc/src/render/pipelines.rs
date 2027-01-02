@@ -119,6 +119,8 @@ pub struct Made {
     pub(super) paired: bool,
     /// It has no depth bias of its own: the list has to be told one whenever it is set ([`list_bias`]).
     pub(super) listed: bool,
+    /// It is to have a second state, with the program of ours in the place of the pack's that is marked for RenoDX ([`Self::plain_state`]).
+    pub(super) plain: bool,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -153,6 +155,8 @@ fn clock() -> u64 {
 struct State {
     state: ID3D12PipelineState,
     used: OnceLock<()>,
+    /// The second state ([`Made::plain_state`]), and whether some list had it set before. It stays and goes with the first.
+    plain: Option<(ID3D12PipelineState, OnceLock<()>)>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
     sets: AtomicU32,
@@ -378,6 +382,25 @@ pub(super) fn compute_stays_asked() -> bool {
     super::dlss_inputs::says("LARP_PC_KEEP_COMPUTE")
 }
 
+/// `LARP_PC_SDR_NATIVE_BILATERAL=0`: no pipeline has a second state with the program of ours ([`Made::plain_state`]): the pack's own runs whatever the
+/// picture is, as before.
+fn plain_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_SDR_NATIVE_BILATERAL"))
+}
+
+/// The program of ours that a second state of a pipeline is made with ([`Pack::plain`]), and the name that state is kept under: `base` is the
+/// pipeline's name before its programs are marked in it. None: it has one state, like nearly all. (Apart from a recipe, because the fast
+/// preparation asks before it has one: [`Scan::check`].)
+fn plain_for(programs: &Programs, pack: &Pack, base: Name, rectangles: Rectangles) -> Option<(Name, Code)> {
+    let of = &programs.first;
+    if !programs.usual || !matches!(programs.pixel, Pixel::None) || !plain_asked() {
+        return None;
+    }
+    let code = pack.plain(of.hash, of.stage)?;
+    Some((Recipe::variant_of(base, rectangles, &code, None, programs.trims(&code, None), None).0, code))
+}
+
 /// One switch for the recorder's program cache and re-requests of known PSOs.
 pub(super) fn cache_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -401,7 +424,27 @@ impl Made {
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        self.set_of(list, false)
+    }
+
+    /// The state with the program of ours where the pack's own is marked for RenoDX ([`super::pack::Pack::plain`]): what the recorder sets while the
+    /// picture is not RenoDX's. It has the same root signature and the same plan. None: this pipeline has none, or it could not be made.
+    pub(super) fn plain_state(&self) -> Option<&ID3D12PipelineState> {
+        self.there()?.plain.as_ref().map(|(state, _)| state)
+    }
+
+    /// [`Self::set`] with [`Self::plain_state`]; with the other where there is none.
+    pub(super) fn set_plain(&self, list: &ID3D12GraphicsCommandList) -> bool {
+        self.set_of(list, true)
+    }
+
+    fn set_of(&self, list: &ID3D12GraphicsCommandList, plain: bool) -> bool {
+        let Some(there) = self.there() else { return false };
+        let (state, used) = match &there.plain {
+            Some((state, used)) if plain => (state, used),
+            _ => (&there.state, &there.used),
+        };
+        let sets = &there.sets;
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
@@ -483,12 +526,17 @@ impl Made {
 
     /// For whoever began to make it.
     fn finish(&self, result: Result<ID3D12PipelineState, String>) {
+        self.finish_with(result, None);
+    }
+
+    /// The same, `plain`: its second state ([`Self::plain_state`]), if it has one.
+    fn finish_with(&self, result: Result<ID3D12PipelineState, String>, plain: Option<ID3D12PipelineState>) {
         let mut done = lock(&self.done);
         self.since.store(0, Ordering::Release);
         match result {
             Ok(state) => {
                 let state = State {
-                    state, used: OnceLock::new(), born: Instant::now(), sets: AtomicU32::new(0),
+                    state, used: OnceLock::new(), plain: plain.map(|state| (state, OnceLock::new())), born: Instant::now(), sets: AtomicU32::new(0),
                     #[cfg(test)]
                     released: None,
                 };
@@ -564,6 +612,7 @@ impl Made {
             rectangles,
             paired: false,
             listed: false,
+            plain: false,
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),
@@ -1055,7 +1104,15 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))
+        let (missing, name) = recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name, _| Ok((recipe.missing(name, compiled, s.finished.get(), s.broken.get()), name)))?;
+        // (Its second state is a part of it: with the first there, that is what may be missing. [`Recipe::keep`] makes it then.)
+        if matches!(missing, Missing::Nothing) && let Some((plain, _)) = recipe.plain_of(&s.pack) {
+            let of = recipe.missing(plain, compiled, s.finished.get(), s.broken.get());
+            if !matches!(of, Missing::Nothing | Missing::Never) {
+                return Ok((of, plain));
+            }
+        }
+        Ok((missing, name))
     }
 
     /// The name a pipeline is kept under.
@@ -1408,8 +1465,9 @@ impl Shared {
         let (plan, recipe) = self.recipe_with(of, quad, self.options.keys.then_some(name))?;
         let paired = super::parts::may_pair(of.compute) && super::parts::told(&plan)
             && recipe.programs.code(&self.pack).is_ok_and(|(code, _)| super::parts::paired(of.compute, &code));
+        let plain = recipe.plain_of(&self.pack).is_some();
         let mut made = Made::new(plan, Some(recipe.signature.clone()), recipe.rectangles, Some(recipe), name);
-        made.paired = paired;
+        (made.paired, made.plain) = (paired, plain);
         if self.listed(of) {
             (made.listed, made.said) = (true, super::ahead::name_of(of, quad));
         }
@@ -1679,9 +1737,16 @@ impl Shared {
         self.micros.fetch_add(micros, Ordering::AcqRel);
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
+        // (Its second state is made beside the first, before the pipeline is said to be there: a dispatch that waits for the first waits for
+        // both, and none ever meets the first alone. Without it the first does for both.)
+        let plain = if there && made.plain {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.plain(self))).ok().flatten()
+        } else {
+            None
+        };
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
         self.making.fetch_sub(1, Ordering::AcqRel);
-        made.finish(result);
+        made.finish_with(result, plain);
         if there {
             lock(&self.there).push(made.clone());
         }
@@ -1832,9 +1897,15 @@ pub(super) struct Prepared {
     pair: Arc<Resolved>,
     signature: ID3D12RootSignature,
     rectangles: Rectangles,
+    /// What the preparation goes by, as [`Pipelines::missing`] has it: the first state's name and what is missing of it, or the second
+    /// state's where the first is there and that one is not.
     pub(super) name: Name,
     alternate: bool,
     pub(super) missing: Missing,
+    /// The first state's own name, and what is missing of it.
+    first: (Name, Missing),
+    /// The second state ([`plain_for`]) where it is missing: its name, its program, what is missing of it.
+    plain: Option<(Name, Code, Missing)>,
 }
 
 impl Scan {
@@ -1874,8 +1945,18 @@ impl Scan {
         let alternate = pair.alternate.as_ref().map(|code| compiled::name(name, mark(code))).filter(|&key| layout.lasting && compiled.has(key));
         let name = alternate.unwrap_or(name);
         let missing = Recipe::missing_for(layout.lasting, name, compiled, s.finished.get(), s.broken.get());
+        // Its second state, where it has one and that is not kept yet. (Without this the first start of the game compiled it: one pipeline
+        // "written" in play instead of ahead of time.)
+        let plain = plain_for(&pair.programs, &s.pack, base, rectangles)
+            .map(|(name, code)| (name, code, Recipe::missing_for(layout.lasting, name, compiled, s.finished.get(), s.broken.get())))
+            .filter(|(.., of)| !matches!(of, Missing::Nothing | Missing::Never));
+        let first = (name, missing);
+        let (name, missing) = match &plain {
+            Some((name, _, of)) if missing == Missing::Nothing => (*name, *of),
+            _ => (name, missing),
+        };
         Ok((missing != Missing::Nothing).then(|| Prepared {
-            pair, signature: layout.signature.clone(), rectangles, name, alternate: alternate.is_some(), missing,
+            pair, signature: layout.signature.clone(), rectangles, name, alternate: alternate.is_some(), missing, first, plain,
         }))
     }
 }
@@ -1902,7 +1983,7 @@ impl Prepared {
         let recipe = Recipe {
             programs: pair.programs.clone(), signature: self.signature.clone(), rectangles: self.rectangles,
             graphics: of.graphics.as_ref().map(|g| s.state_of(g, quad, listed)), listed,
-            name: self.name, lasting: true, reserve_stream: s.options.stream,
+            name: self.first.0, lasting: true, reserve_stream: s.options.stream,
         };
         let mut asked = None;
         let mut make = |codes: Codes<'_>, name, missing| {
@@ -1912,17 +1993,23 @@ impl Prepared {
             begins(*asked.get_or_insert(name), &pair.programs);
             recipe.keep_selected(pipelines, compiled, codes, name, missing)
         };
-        if self.alternate {
+        let (name, missing) = self.first;
+        let first = if self.alternate {
             let code = pair.alternate.as_ref().ok_or_else(|| format!("{}: missing selected alternate", pair.programs))?;
-            return make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, self.name, self.missing)
-                .map_err(|why| format!("{}: alternate: {why}", pair.programs));
-        }
-        let made = make(Codes::Scanned(pair), self.name, self.missing);
-        let other = pair.alternate.as_ref().map(|code| (compiled::name(self.name, mark(code)), code));
-        recipe.retry(&s.device, self.name, other, made, |code, key| {
-            let missing = recipe.missing(key, compiled, s.finished.get(), s.broken.get());
-            make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
-        })
+            make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, name, missing).map_err(|why| format!("{}: alternate: {why}", pair.programs))?
+        } else {
+            let made = make(Codes::Scanned(pair), name, missing);
+            let other = pair.alternate.as_ref().map(|code| (compiled::name(name, mark(code)), code));
+            recipe.retry(&s.device, name, other, made, |code, key| {
+                let missing = recipe.missing(key, compiled, s.finished.get(), s.broken.get());
+                make(Codes::Direct { first: code, pixel: None, trim: Some(false) }, key, missing)
+            })?
+        };
+        // Its second state, where that is missing, as [`Recipe::keep`] makes it: told by its own name, so that a driver that crashes on it has
+        // this one left out and not the first.
+        let Some((name, code, missing)) = &self.plain else { return Ok(first) };
+        begins(*name, &pair.programs);
+        Ok(recipe.keep_selected(pipelines, compiled, Codes::Direct { first: code, pixel: None, trim: Some(false) }, *name, *missing)? || first)
     }
 }
 
@@ -2044,9 +2131,13 @@ impl Programs {
             if !self.usual || self.first.stage != Stage::Mesh || !meshtrim::packs(&first, pixel) {
                 return None;
             }
-            let (mesh, taken) = (pack.packed(self.first.hash, Stage::Mesh)?, pack.packed(of.hash, of.stage)?);
+            let room = meshtrim::room(&first, pixel);
+            let ((mesh, mesh_ours), (taken, pixel_ours)) = (pack.packed_with_kind(self.first.hash, Stage::Mesh)?, pack.packed_with_kind(of.hash, of.stage)?);
+            if meshtrim::keeps_ours() && keeps_native(room, first.is_builtin_native() && !mesh_ours, pixel.is_builtin_native() && !pixel_ours) {
+                return None;
+            }
             let fits = values::misfit(&values::handed_on(&mesh).ok()?, &values::taken(&taken).ok()?, true).is_none();
-            (fits && meshtrim::room(&mesh, &taken) > meshtrim::room(&first, pixel)).then_some((mesh, Some(Taken::Of(taken))))
+            (fits && meshtrim::room(&mesh, &taken) > room).then_some((mesh, Some(Taken::Of(taken))))
         };
         Ok(packed().unwrap_or((first, pixel)))
     }
@@ -2080,6 +2171,29 @@ impl Programs {
             }
         }
         own.map(|(_, code)| (code, Some(Taken::Of(pixel)))).ok_or_else(|| format!("no joined form of the mesh program fits; its usual form: {why}"))
+    }
+}
+
+/// The packed form of a pair takes the place of both programs. Where one of them is a program of ours in the usual form and the pack has only the plain
+/// translation packed (form 3), that gives our program up for a little more room; with room for three groups and more of the mesh program that was
+/// slower (the terrain's pair `df4b2c77`/`d9fcb8a4` and five more). So such a pair stays as it is. `lost_*`: that stage's is ours, and its packed form
+/// is not.
+fn keeps_native(room: Option<u32>, lost_mesh: bool, lost_pixel: bool) -> bool {
+    room.is_some_and(|room| room >= 3) && (lost_mesh || lost_pixel)
+}
+
+#[cfg(test)]
+mod keeps_native_tests {
+    use super::keeps_native;
+
+    #[test]
+    fn a_pair_keeps_our_program_only_where_it_has_room_and_would_lose_it() {
+        // Room for three groups and more, and one stage's is ours with only the plain translation packed.
+        assert!(keeps_native(Some(3), true, true) && keeps_native(Some(3), false, true) && keeps_native(Some(4), true, false));
+        // Both packed forms are ours, or neither stage's usual form is: packed as before.
+        assert!(!keeps_native(Some(3), false, false) && !keeps_native(Some(6), false, false));
+        // Too little room (the vehicles' pairs), or none known: the packed form is worth more than our program.
+        assert!(!keeps_native(Some(2), true, true) && !keeps_native(Some(1), true, false) && !keeps_native(None, true, true));
     }
 }
 
@@ -2211,14 +2325,23 @@ impl Recipe {
         let s = &pipelines.shared;
         // (Its alternate goes by the same name here: whichever of the two is crashed on, both are left out.)
         let mut asked = None;
-        self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
+        let first = self.with_code(&s.device, &s.pack, Some(compiled), |first, pixel, name, _| {
             let missing = self.missing(name, compiled, s.finished.get(), s.broken.get());
             if matches!(missing, Missing::Nothing | Missing::Never) {
                 return Ok(false);
             }
             begins(*asked.get_or_insert(name), &self.programs);
             self.keep_selected(pipelines, compiled, Codes::Direct { first, pixel, trim: None }, name, missing)
-        })
+        })?;
+        // Its second state, where it has one ([`Self::plain_of`]): kept like the first, so that the game compiles neither.
+        let Some((name, code)) = self.plain_of(&s.pack) else { return Ok(first) };
+        let missing = self.missing(name, compiled, s.finished.get(), s.broken.get());
+        if matches!(missing, Missing::Nothing | Missing::Never) {
+            return Ok(first);
+        }
+        // (Told by its own name: a driver that crashes on this one is to have this one left out, and the first state made.)
+        begins(name, &self.programs);
+        Ok(self.keep_selected(pipelines, compiled, Codes::Direct { first: &code, pixel: None, trim: None }, name, missing)? || first)
     }
 
     fn keep_selected(&self, pipelines: &Pipelines, compiled: &Compiled, codes: Codes<'_>, name: Name, missing: Missing) -> Result<bool, String> {
@@ -2255,6 +2378,36 @@ impl Recipe {
             compiled.put(name, blob);
         }
         Ok(state)
+    }
+
+    /// The program of ours that a second state of this pipeline is made with ([`Pack::plain`]), and the name that state is kept under. None: it has
+    /// one state, like nearly all.
+    fn plain_of(&self, pack: &Pack) -> Option<(Name, Code)> {
+        plain_for(&self.programs, pack, self.name, self.rectangles)
+    }
+
+    /// The second state ([`Made::plain_state`]): from what is kept of it, else compiled and kept. None also where it cannot be made: then the first
+    /// state does for both, which is only slower.
+    fn plain(&self, shared: &Shared) -> Option<ID3D12PipelineState> {
+        let (name, code) = self.plain_of(&shared.pack)?;
+        if self.lasting && shared.broken.get().is_some_and(|b| b.has(name)) {
+            return None;
+        }
+        let device = &shared.device;
+        let made = match shared.compiled.as_ref().filter(|_| self.lasting) {
+            Some(compiled) => {
+                let kept = compiled.get(name).and_then(|blob| {
+                    let state = self.make_of(device, &code, None, Some(&blob)).ok();
+                    if state.is_none() {
+                        compiled.refused();
+                    }
+                    state
+                });
+                kept.map_or_else(|| self.compile(device, &code, None, compiled, name), Ok)
+            }
+            None => self.make_of(device, &code, None, None),
+        };
+        made.inspect_err(|why| tracing::warn!("PC renderer: {}: no second state with the program of ours: {why}", self.programs)).ok()
     }
 
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
