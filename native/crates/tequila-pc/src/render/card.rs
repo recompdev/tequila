@@ -347,6 +347,13 @@ pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
 }
 
+/// Whether memory of the card's is wanted back now, and not only scarce: some was refused a short time ago, Windows counts more than it gives
+/// (and puts away what is over), or the governor says so. Scarce it is for most of the time on a card of 8 GB ([`short`]); this it is for
+/// moments. (From what the last frame's end saw: no question to the driver.)
+pub(super) fn demanded() -> bool {
+    refused() || memory_overage() != 0 || governor::urgent()
+}
+
 /// Whether the card's memory has been short (or refused) at any point since the renderer started.
 pub(super) fn was_short() -> bool {
     WAS_SHORT.load(Relaxed)

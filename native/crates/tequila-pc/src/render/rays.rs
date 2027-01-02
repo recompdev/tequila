@@ -1382,7 +1382,7 @@ impl Rays {
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
              build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}; \
              {} file builds with matching metadata, packed indices reused {} on builds and {} on refits; \
-             {} of those made smaller kept their full size, {} had no room for it; {} updates of such copies, full or smaller; {} MiB among all others in place of pieces",
+             {} of those made smaller kept their full size, {} had no room for it; {} updates of such copies, full or smaller; {} MiB among all others in place of pieces; {}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -1419,6 +1419,7 @@ impl Rays {
             n(&c.no_room),
             n(&c.small_updated),
             instead >> 20,
+            super::field::line(),
         )
     }
 }

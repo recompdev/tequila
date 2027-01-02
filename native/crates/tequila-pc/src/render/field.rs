@@ -6,6 +6,7 @@
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -36,8 +37,47 @@ const EARLY: u64 = 4;
 /// again at once.)
 const KEPT: u64 = 300;
 /// Blocks that lose their memory in a frame, and heaps that go, at the most: 16 MiB, or about 1 GiB a second. Leaving a district empties hundreds at
-/// once, and to unmap and release them all in one frame is a hitch. When the card's memory is short ([`card::short`]) there is no limit.
+/// once, and to unmap and release them all in one frame is a hitch.
 const TRIMMED: usize = 8;
+/// The same while the card's memory is short ([`card::short`]): 64 MiB a frame. There empty blocks go without waiting their five seconds, but not
+/// all in one frame either: a card of 8 GB is short for most of a drive through the town, so "no limit when short" was no limit at all just where
+/// districts are left. There is none when memory is wanted back at once ([`card::demanded`]).
+const TRIMMED_SHORT: usize = 32;
+
+/// How many blocks may lose their memory in a frame ([`TRIMMED`], [`TRIMMED_SHORT`]). `limited`: `LARP_PC_RT_CPU_OPT2`.
+fn quota(limited: bool, short: bool, demanded: bool, while_short: usize) -> usize {
+    if !limited || demanded {
+        usize::MAX
+    } else if short {
+        while_short
+    } else {
+        TRIMMED
+    }
+}
+
+/// `LARP_PC_FIELD_SHORT_TRIM`: how many blocks a frame while memory is short (0: no limit, as it was).
+fn while_short(asked: Option<&str>) -> usize {
+    match asked.map(|asked| asked.trim().parse::<usize>()) {
+        Some(Ok(0)) => usize::MAX,
+        Some(Ok(blocks)) => blocks,
+        _ => TRIMMED_SHORT,
+    }
+}
+
+/// For the log, of all fields: blocks that lost their memory, frames in which more were ready than the frame's limit let go, and the most that
+/// went in one frame.
+static UNMAPPED: AtomicU64 = AtomicU64::new(0);
+static HELD_OVER: AtomicU64 = AtomicU64::new(0);
+static MOST_AT_ONCE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn line() -> String {
+    format!(
+        "{} blocks of the fields lost their memory, {} at the most in a frame, {} frames left some for the next",
+        UNMAPPED.load(Relaxed),
+        MOST_AT_ONCE.load(Relaxed),
+        HELD_OVER.load(Relaxed)
+    )
+}
 
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
@@ -354,7 +394,9 @@ impl Field {
 
     /// A frame ended. `pressure`: memory nobody uses goes back at once; it is only asked if there is some.
     pub(super) fn collect(&self, now: u64, pressure: impl FnOnce() -> bool) {
-        let most = if super::rays::cpu_opt2() && !card::short() { TRIMMED } else { usize::MAX };
+        static WHILE_SHORT: OnceLock<usize> = OnceLock::new();
+        let while_short = *WHILE_SHORT.get_or_init(|| while_short(std::env::var("LARP_PC_FIELD_SHORT_TRIM").ok().as_deref()));
+        let most = quota(super::rays::cpu_opt2(), card::short(), card::demanded(), while_short);
         self.sweep(now, most, pressure);
     }
 
@@ -464,6 +506,12 @@ impl Field {
             }
         }
         if !freed.is_empty() {
+            UNMAPPED.fetch_add(freed.len() as u64, Relaxed);
+            MOST_AT_ONCE.fetch_max(freed.len() as u64, Relaxed);
+            // (More were ready than this frame lets go: they are the next frames'. Not asked of the clock again: that question counts.)
+            if freed.len() >= most && b.empty.front().is_some_and(|&(since, ..)| eligible(since) && (trim || since + KEPT <= now)) {
+                HELD_OVER.fetch_add(1, Relaxed);
+            }
             let sent = self.mapper.sent();
             b.gone.extend(freed.drain(..).map(|h| (sent, h)));
         }
@@ -803,12 +851,33 @@ mod tests {
         assert_eq!(f.bytes(), (0, 0));
     }
 
-    /// What a district left behind goes over some frames, all of it, oldest first; and at once when memory is short.
+    /// Eight blocks a frame as a rule; thirty-two while the card's memory is short, which it is for most of the time on a card of 8 GB; all
+    /// there are only when memory is wanted back at once, or without the switch.
+    #[test]
+    fn the_blocks_a_frame_may_unmap_go_by_what_the_card_needs() {
+        for short in [false, true] {
+            for demanded in [false, true] {
+                assert_eq!(quota(false, short, demanded, TRIMMED_SHORT), usize::MAX, "LARP_PC_RT_CPU_OPT2=0");
+                let most = if demanded { usize::MAX } else if short { TRIMMED_SHORT } else { TRIMMED };
+                assert_eq!(quota(true, short, demanded, TRIMMED_SHORT), most, "short {short}, demanded {demanded}");
+            }
+        }
+        // (Short alone is no reason to unmap hundreds in a frame: that was the hitch at a district's end.)
+        assert!(TRIMMED < TRIMMED_SHORT && quota(true, true, false, TRIMMED_SHORT) < 64);
+        // LARP_PC_FIELD_SHORT_TRIM: so many; 0: no limit, as it was; anything else: ours.
+        assert_eq!([None, Some(""), Some("many"), Some("-1")].map(while_short), [TRIMMED_SHORT; 4]);
+        assert_eq!([Some("0"), Some(" 0 "), Some("8"), Some(" 64\n")].map(while_short), [usize::MAX, usize::MAX, 8, 64]);
+        assert_eq!(quota(true, true, false, while_short(Some("0"))), usize::MAX);
+        assert_eq!(quota(true, false, false, while_short(Some("0"))), TRIMMED);
+    }
+
+    /// What a district left behind goes over some frames, all of it, oldest first; faster while memory is short, and at once when it is wanted
+    /// back.
     #[test]
     fn a_burst_of_empty_blocks_is_trimmed_over_several_frames_and_completely() {
         let Some(gpu) = Gpu::get() else { return };
         let blocks = 3 * TRIMMED as u64 + 1;
-        for most in [TRIMMED, usize::MAX] {
+        for most in [TRIMMED, TRIMMED_SHORT / 2, usize::MAX] {
             let mapper = Mapper::new(&gpu.device).unwrap();
             let f = Field::new(&gpu.device, &mapper, (blocks + 1) * BLOCK, false).unwrap();
             let at = f.take(blocks * BLOCK).unwrap();

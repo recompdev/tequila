@@ -435,6 +435,160 @@ struct Shown {
     turn: u32,
 }
 
+/// The same, among the notes of all slots that show one thing ([`Notes::ByWhat`]).
+struct Note {
+    slot: u32,
+    turn: u32,
+    /// Which of its slot's notes this is: an older one of the same slot counts no more.
+    number: u32,
+    says: Says,
+}
+
+/// One part of the notes by what they show.
+#[derive(Default)]
+struct Noted {
+    by_what: Map<u64, Vec<Note>>,
+    /// Notes in it, and how many there may be before those that count no more are thrown out ([`Noted::sweep`]).
+    notes: usize,
+    sweep_at: usize,
+    /// For the log: notes made, and how many were thrown out in how many sweeps.
+    made: u64,
+    swept: u64,
+    sweeps: u64,
+}
+
+/// Fewer notes than this in a part are not worth a sweep.
+const SWEEP_LEAST: usize = 64;
+
+impl Noted {
+    /// Throws out what counts no more. A part is swept when it holds twice what counted after its last sweep: so a sweep costs each note made
+    /// a look at two at the most, and a part never holds more than twice what counts (and [`SWEEP_LEAST`]), however long the game runs.
+    fn sweep(&mut self, counts: impl Fn(&Note) -> bool) {
+        let before = self.notes;
+        self.by_what.retain(|_, its| {
+            its.retain(&counts);
+            !its.is_empty()
+        });
+        self.notes = self.by_what.values().map(Vec::len).sum();
+        self.swept += (before - self.notes) as u64;
+        self.sweeps += 1;
+        self.sweep_at = 2 * self.notes;
+    }
+}
+
+/// The slots that show textures of the files' kind, for whoever makes such a texture ours ([`Views::became_ours`]).
+enum Notes {
+    /// By what they show, in parts by that: whoever asks for a texture's slots takes the lock of one part (two, for its object and its address)
+    /// and looks at that texture's notes alone. A slot has a number for each note made of it (`numbers`), so that of all its notes only the
+    /// last one counts, under whatever it was made.
+    ByWhat { parts: Box<[Pad<Mutex<Noted>>]>, numbers: Box<[AtomicU32]> },
+    /// By the slot, as it was (`LARP_PC_VIEWS_OURS_INDEX=0`): whoever asks takes every lock in turn and looks at every note there is.
+    BySlot(ShardMap<Shown>),
+}
+
+impl Notes {
+    fn new(by_what: bool, slots: u32) -> Notes {
+        if by_what {
+            Notes::ByWhat { parts: (0..SHARDS).map(|_| Pad(Mutex::default())).collect(), numbers: (0..slots).map(|_| AtomicU32::new(0)).collect() }
+        } else {
+            Notes::BySlot(ShardMap::new(views_shard_opt()))
+        }
+    }
+
+    #[inline]
+    fn part(parts: &[Pad<Mutex<Noted>>], what: u64) -> MutexGuard<'_, Noted> {
+        // (Objects and addresses lie on 8 bytes and more: the upper bits of a product tell them apart.)
+        parts[(what.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a note counts still: it is its slot's last, and the slot was not written again since it showed that.
+    #[inline]
+    fn counts(turns: &[AtomicU32], numbers: &[AtomicU32], note: &Note) -> bool {
+        numbers[note.slot as usize].load(Relaxed) == note.number && note.turn.wrapping_sub(turns[note.slot as usize].load(Relaxed)) < 1 << 31
+    }
+
+    /// The slot's turn `turn` shows `what`. (Whoever writes a slot has [`Places::making`] of it: its notes come one after the other.)
+    fn note(&self, turns: &[AtomicU32], slot: u32, turn: u32, what: u64, says: &Says) {
+        match self {
+            Notes::BySlot(shows) => {
+                shows.lock(slot).insert(slot, Shown { what, says: says.clone(), turn });
+            }
+            Notes::ByWhat { parts, numbers } => {
+                let number = numbers[slot as usize].fetch_add(1, Relaxed).wrapping_add(1);
+                // (Nobody asks for nothing; what the slot said before counts no more all the same.)
+                if what == 0 {
+                    return;
+                }
+                let says = says.clone();
+                let mut part = Self::part(parts, what);
+                let part = &mut *part;
+                let its = part.by_what.entry(what).or_default();
+                let before = its.len();
+                // (What this slot said of it before, and slots that show something else by now, go on the way.)
+                its.retain(|note| Self::counts(turns, numbers, note));
+                its.push(Note { slot, turn, number, says });
+                part.notes = part.notes - before + its.len();
+                part.made += 1;
+                if part.notes > part.sweep_at.max(SWEEP_LEAST) {
+                    part.sweep(|note| Self::counts(turns, numbers, note));
+                }
+            }
+        }
+    }
+
+    /// The slots that show one of these (a nought is nobody's): each with its turn and what its record says. And how many notes were looked
+    /// at for them. (Slots that show something else by now are forgotten on the way.)
+    fn of(&self, turns: &[AtomicU32], whats: [u64; 2]) -> (Vec<(u32, u32, Says)>, usize) {
+        let (mut slots, mut looked) = (Vec::new(), 0);
+        match self {
+            Notes::BySlot(shows) => {
+                for s in 0..SHARDS {
+                    let mut shard = shows.lock_shard(s);
+                    shard.retain(|&slot, s| {
+                        looked += 1;
+                        s.turn.wrapping_sub(turns[slot as usize].load(Relaxed)) < 1 << 31
+                    });
+                    slots.extend(shard.iter().filter(|(_, s)| s.what != 0 && whats.contains(&s.what)).map(|(&slot, s)| (slot, s.turn, s.says.clone())));
+                }
+            }
+            Notes::ByWhat { parts, numbers } => {
+                for (i, &what) in whats.iter().enumerate() {
+                    if what == 0 || whats[..i].contains(&what) {
+                        continue;
+                    }
+                    let mut part = Self::part(parts, what);
+                    let part = &mut *part;
+                    let Some(its) = part.by_what.get_mut(&what) else { continue };
+                    let before = its.len();
+                    its.retain(|note| Self::counts(turns, numbers, note));
+                    slots.extend(its.iter().map(|note| (note.slot, note.turn, note.says.clone())));
+                    let left = its.len();
+                    if left == 0 {
+                        part.by_what.remove(&what);
+                    }
+                    part.notes -= before - left;
+                    looked += before;
+                }
+            }
+        }
+        (slots, looked)
+    }
+
+    /// For the log: by what or by the slot, and of the first the notes kept now, the notes made, and those thrown out in how many sweeps.
+    fn line(&self) -> String {
+        match self {
+            Notes::BySlot(_) => "by the slot".into(),
+            Notes::ByWhat { parts, .. } => {
+                let [kept, made, swept, sweeps] = parts.iter().fold([0u64; 4], |[kept, made, swept, sweeps], part| {
+                    let part = part.0.lock().unwrap_or_else(|e| e.into_inner());
+                    [kept + part.notes as u64, made + part.made, swept + part.swept, sweeps + part.sweeps]
+                });
+                format!("by what they show, {made} notes made, {kept} kept, {swept} thrown out in {sweeps} sweeps")
+            }
+        }
+    }
+}
+
 /// Beside a texture's address in [`Views::stands_in`] (an interface lies on 8 bytes at least): the slot was seen to keep that very texture. Whoever writes
 /// the slot's view writes the address without it, and whoever changes what the slot keeps takes it away under the same lock it is set under.
 const SEEN_KEPT: usize = 1;
@@ -530,6 +684,10 @@ pub(crate) struct Counts {
     /// Constants copied to where programs can name them, and their bytes.
     copied: AtomicU64,
     copied_bytes: AtomicU64,
+    /// Textures of the files' kind that became ours ([`Views::became_ours`]), the notes looked at to find their slots, and the slots written anew.
+    became: AtomicU64,
+    became_looked: AtomicU64,
+    became_slots: AtomicU64,
 }
 
 impl Counts {
@@ -772,7 +930,7 @@ pub(crate) struct Views {
     /// The record of each sampler the card was told of, and what was added to them.
     sampled: Mutex<((u32, u32), HashMap<u32, samplers::Record>)>,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: ShardMap<Shown>,
+    shows: Notes,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Views that show a texture that may be given back when idle ([`Tex::rests`]), by the object: what writes them anew.
@@ -932,6 +1090,13 @@ impl<V> ShardGuard<'_, V> {
 fn views_shard_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_VIEWS_SHARD_OPT"))
+}
+
+/// The slots that show a texture of the files' kind are found by the texture ([`Notes::ByWhat`]; `LARP_PC_VIEWS_OURS_INDEX=0`: by a look at
+/// every slot's note).
+fn views_ours_index() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_VIEWS_OURS_INDEX"))
 }
 
 /// The complete identity of a decoded buffer SRV. Format zero denotes raw.
@@ -1171,7 +1336,7 @@ impl Views {
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             sampled: Mutex::new((samplers::goes_by(), HashMap::new())),
-            shows: ShardMap::new(views_shard_opt()),
+            shows: Notes::new(views_ours_index(), TITLE),
             unborn: Mutex::default(),
             large: Mutex::default(),
             beside: Mutex::default(),
@@ -2518,38 +2683,31 @@ impl Views {
     fn note(&self, slot: u32, what: u64, says: &Says) {
         if !Self::of_ring(slot) {
             let turn = self.turns[slot as usize].load(Relaxed) + 1;
-            let shown = Shown { what, says: says.clone(), turn };
-            self.shows.lock(slot).insert(slot, shown);
+            self.shows.note(&self.turns, slot, turn, what, says);
         }
     }
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
         let mut n = 0;
-        for s in 0..SHARDS {
-            let slots: Vec<(u32, u32, Says)> = {
-                let mut shard = self.shows.lock_shard(s);
-                // (Slots that show something else by now are forgotten on the way.)
-                shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard
-                    .iter()
-                    .filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address))
-                    .map(|(&slot, s)| (slot, s.turn, s.says.clone()))
-                    .collect()
-            };
-            for (slot, turn, r) in &slots {
-                {
-                    let _making = self.places.making(*slot);
-                    // (The engine may have written another view into it since: that one stays.)
-                    if !self.there(*slot, *turn) {
-                        continue;
-                    }
-                    self.describe(*slot, r);
-                    n += 1;
+        // (No lock of the notes is held from here on: each slot written anew is noted again.)
+        let (slots, looked) = self.shows.of(&self.turns, [object as u64, address]);
+        for (slot, turn, r) in &slots {
+            {
+                let _making = self.places.making(*slot);
+                // (The engine may have written another view into it since: that one stays.)
+                if !self.there(*slot, *turn) {
+                    continue;
                 }
-                self.tell_borrowers(*slot);
+                self.describe(*slot, r);
+                n += 1;
             }
+            self.tell_borrowers(*slot);
         }
+        let c = &self.counts;
+        c.became.fetch_add(1, Relaxed);
+        c.became_looked.fetch_add(looked as u64, Relaxed);
+        c.became_slots.fetch_add(n as u64, Relaxed);
         n
     }
 
@@ -3320,7 +3478,7 @@ impl Views {
         let (entries, same) = c.entries();
         let [named, tops] = self.scenes.counts();
         format!(
-            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; structures of instances: {} built, named by {} slots, shown {} times; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many, {} buffer SRVs reused; structures of instances: {} built, named by {} slots, shown {} times; showing nothing: {n:?}; textures of the files' kind became ours {} times, {} notes of slots looked at for {} written anew (noted {})",
             c.vacated.load(Relaxed),
             c.stale.load(Relaxed),
             c.ended.load(Relaxed),
@@ -3357,6 +3515,10 @@ impl Views {
             tops,
             named,
             self.scenes.shown.load(Relaxed),
+            c.became.load(Relaxed),
+            c.became_looked.load(Relaxed),
+            c.became_slots.load(Relaxed),
+            self.shows.line(),
         )
     }
 }
@@ -6529,4 +6691,156 @@ fn pt_slot_meta_sets_typed_uint_element_stride_and_raw_bias() {
     assert_eq!(tex.kind(), PT_SLOT_KIND_TEX2D);
     assert_eq!(tex.raw_bias, 0);
     assert_eq!(tex.byte_length, 0);
+}
+
+#[cfg(test)]
+mod shows_tests {
+    use super::*;
+
+    /// Numbers that look like chance, the same in every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    fn turns(slots: u32) -> Vec<AtomicU32> {
+        (0..slots).map(|_| AtomicU32::new(0)).collect()
+    }
+
+    fn kept(shows: &Notes) -> usize {
+        let Notes::ByWhat { parts, .. } = shows else { panic!("by what") };
+        parts.iter().map(|part| part.0.lock().unwrap().notes).sum()
+    }
+
+    fn sorted(shows: &Notes, turns: &[AtomicU32], whats: [u64; 2]) -> Vec<(u32, u32, u64, u32)> {
+        let mut all: Vec<_> = shows.of(turns, whats).0.into_iter().map(|(slot, turn, says)| match says {
+            Says::Constant { address, size } => (slot, turn, address, size),
+            _ => panic!("a constant"),
+        }).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Whatever is noted and written in whatever order, the notes by what they show name the slots the notes by the slot name: a slot's last
+    /// note alone, also where two were made of it for one turn, and none of a slot written again since.
+    #[test]
+    fn shows_by_what_name_the_slots_the_notes_by_the_slot_name() {
+        const SLOTS: u32 = 512;
+        let (turns, mut dice) = (turns(SLOTS), Dice(7));
+        let (by_what, by_slot) = (Notes::new(true, SLOTS), Notes::new(false, SLOTS));
+        let what = |dice: &mut Dice| if dice.below(16) == 0 { 0 } else { 0x1_4000_0000 + dice.below(40) * 0x100 };
+        let (mut asked, mut found) = (0, 0);
+        for n in 0..60_000u32 {
+            let slot = dice.below(u64::from(SLOTS)) as u32;
+            match dice.below(8) {
+                // Noted, and written as a rule.
+                0..=4 => {
+                    let (what, turn) = (what(&mut dice), turns[slot as usize].load(Relaxed) + 1);
+                    let says = Says::Constant { address: what, size: n };
+                    by_what.note(&turns, slot, turn, what, &says);
+                    by_slot.note(&turns, slot, turn, what, &says);
+                    if dice.below(8) != 0 {
+                        turns[slot as usize].fetch_add(1, Relaxed);
+                    }
+                }
+                // Written with something that is not noted.
+                5 => _ = turns[slot as usize].fetch_add(1 + dice.below(2) as u32, Relaxed),
+                _ => {
+                    let whats = [what(&mut dice), if dice.below(4) == 0 { 0 } else { what(&mut dice) }];
+                    let theirs = sorted(&by_slot, &turns, whats);
+                    assert_eq!(sorted(&by_what, &turns, whats), theirs, "{whats:x?} after {n}");
+                    asked += 1;
+                    found += theirs.len();
+                }
+            }
+        }
+        assert!(asked > 10_000 && found > 10_000, "{asked} {found}");
+        // (And with far fewer looks: the notes of one texture, not of all.)
+        let looks = |shows: &Notes| (0..40).map(|i| shows.of(&turns, [0x1_4000_0000 + i * 0x100, 0]).1).sum::<usize>();
+        let (few, many) = (looks(&by_what), looks(&by_slot));
+        assert!(few <= 2 * SLOTS as usize && many >= 10 * few.max(1), "{few} {many}");
+    }
+
+    /// Slots show one texture after another for as long as the game runs: what counts no more goes, and no part holds more than twice what
+    /// counts.
+    #[test]
+    fn shows_by_what_keep_no_more_than_twice_what_counts() {
+        const SLOTS: u32 = 256;
+        let (turns, mut dice) = (turns(SLOTS), Dice(3));
+        let shows = Notes::new(true, SLOTS);
+        let most = 2 * SLOTS as usize + SHARDS * (SWEEP_LEAST + 1);
+        for n in 0..300_000u64 {
+            let slot = dice.below(u64::from(SLOTS)) as u32;
+            let turn = turns[slot as usize].load(Relaxed) + 1;
+            // (Never the same texture twice: every note is one more, and the one before it counts no more.)
+            shows.note(&turns, slot, turn, 0x2_0000_0000 + n * 0x40, &Says::Constant { address: n, size: slot });
+            // (Some are written again at once with what nobody notes.)
+            turns[slot as usize].fetch_add(1 + u32::from(dice.below(5) == 0), Relaxed);
+            assert!(n % 997 != 0 || kept(&shows) <= most, "{} notes after {n}", kept(&shows));
+        }
+        let Notes::ByWhat { parts, .. } = &shows else { panic!("by what") };
+        let (sweeps, swept): (u64, u64) = parts.iter().map(|part| part.0.lock().unwrap()).fold((0, 0), |(a, b), part| (a + part.sweeps, b + part.swept));
+        assert!(sweeps >= SHARDS as u64 && swept > 250_000 && kept(&shows) <= most, "{sweeps} {swept} {}", kept(&shows));
+        // What a sweep leaves is what counts.
+        for part in parts.iter() {
+            let mut part = part.0.lock().unwrap();
+            let Notes::ByWhat { numbers, .. } = &shows else { panic!("by what") };
+            part.sweep(|note| Notes::counts(&turns, numbers, note));
+            assert!(part.notes <= SLOTS as usize && part.by_what.values().all(|its| !its.is_empty()));
+        }
+        assert!(kept(&shows) <= SLOTS as usize);
+    }
+
+    /// Several threads note slots of their own under the same few textures while another asks for those: in the end each texture has the
+    /// slots that showed it last, and nobody waited for a lock two of them held.
+    #[test]
+    fn shows_by_what_are_noted_and_asked_for_by_several_threads_at_once() {
+        const SLOTS: u32 = 4 * 64;
+        let turns = turns(SLOTS);
+        let shows = Notes::new(true, SLOTS);
+        let whats: Vec<u64> = (0..6).map(|i| 0x7_0000_0000 + i * 0x1000).collect();
+        let done = AtomicBool::new(false);
+        let last: Vec<Vec<(u32, u64, u32)>> = std::thread::scope(|s| {
+            let asks = s.spawn(|| {
+                let mut seen = 0;
+                while !done.load(Acquire) {
+                    seen += whats.iter().map(|&what| shows.of(&turns, [what, whats[0]]).0.len()).sum::<usize>();
+                }
+                seen
+            });
+            let writers: Vec<_> = (0..4u32)
+                .map(|thread| {
+                    let (shows, turns, whats) = (&shows, &turns, &whats);
+                    s.spawn(move || {
+                        let mut dice = Dice(u64::from(thread) + 11);
+                        let mut last = vec![(0u32, 0u64, 0u32); 64];
+                        for _ in 0..40_000 {
+                            let own = dice.below(64) as usize;
+                            let slot = thread * 64 + own as u32;
+                            let what = whats[dice.below(whats.len() as u64) as usize];
+                            let turn = turns[slot as usize].load(Relaxed) + 1;
+                            shows.note(turns, slot, turn, what, &Says::Constant { address: what, size: turn });
+                            turns[slot as usize].fetch_add(1, Relaxed);
+                            last[own] = (slot, what, turn);
+                        }
+                        last
+                    })
+                })
+                .collect();
+            let last = writers.into_iter().map(|writer| writer.join().expect("he goes on")).collect();
+            done.store(true, Release);
+            assert!(asks.join().expect("he goes on") > 0);
+            last
+        });
+        for &what in &whats {
+            let mut theirs: Vec<(u32, u32)> = last.iter().flatten().filter(|&&(_, its, turn)| its == what && turn != 0).map(|&(slot, _, turn)| (slot, turn)).collect();
+            theirs.sort_unstable();
+            let found: Vec<(u32, u32)> = sorted(&shows, &turns, [what, 0]).into_iter().map(|(slot, turn, ..)| (slot, turn)).collect();
+            assert_eq!(found, theirs, "{what:x}");
+        }
+    }
 }
