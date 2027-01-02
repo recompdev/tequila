@@ -1593,7 +1593,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
                 false
             });
             engine::budget::fit(base, w, h)?;
-            if let Some(interface) = engine::wide::plane().filter(|_| wide) {
+            if let Some(interface) = engine::wide::layout().filter(|_| wide) {
                 let edges = wanted(Target::HudPlacement) == Some(1.0);
                 engine::wide_interface::install(base, (w, h), interface, edges);
             } else {

@@ -81,6 +81,8 @@ mod tests {
         let wide = |w, h| super::bytes(w, h, true, larp_game::settings::ui_plane(w, h));
         assert_eq!([(2560, 1600), (1920, 1200), (3840, 2400)].map(|(w, h)| wide(w, h)), [Some(0x0680_0000), Some(0x05A0_0000), Some(0x0920_0000)]);
         assert_eq!(super::bytes(2560, 1440, true, super::INTERFACE), bytes(2560, 1440));
+        // Past 3840x2160 in both directions it is laid out smaller, but drawn as large as the picture: four of that size.
+        assert_eq!(super::bytes(6016, 3384, true, (6016, 3384)), Some((4 * 47 * 27 * (64 << 10) as u32).next_multiple_of(2 << 20)));
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }

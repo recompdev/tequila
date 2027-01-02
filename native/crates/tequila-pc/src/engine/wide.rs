@@ -45,11 +45,19 @@ pub fn asked() -> Option<(u32, u32)> {
     from_file()?.res
 }
 
-/// How large the interface is laid out, once [`install`] has been.
+/// How large the plane is that the interface is drawn into ([`drawn`]), once [`install`] has been. The engine is told this size and not
+/// the layout's: it makes the pause map's own pictures by it as well, and the map's icons are drawn into those at the plane's scale.
 static PLANE: OnceLock<(u32, u32)> = OnceLock::new();
 
 pub fn plane() -> Option<(u32, u32)> {
     PLANE.get().copied()
+}
+
+/// The size the interface is laid out in, once [`install`] has been: that of the plane, or less where that is [`drawn`] larger.
+static LAYOUT: OnceLock<(u32, u32)> = OnceLock::new();
+
+pub fn layout() -> Option<(u32, u32)> {
+    LAYOUT.get().copied()
 }
 
 /// What is to be done for a picture of this size, if anything.
@@ -71,14 +79,17 @@ fn wanted(width: u32, height: u32, said: Option<bool>, file: Option<&Options>) -
 pub unsafe fn install(base: usize, width: u32, height: u32) -> Result<bool, String> {
     let Some(o) = wanted(width, height, said(), from_file()) else { return Ok(false) };
     // SAFETY: by contract.
-    let ui = unsafe { put(base, o) }?;
-    let _ = PLANE.set(ui);
+    let (ui, plane) = unsafe { put(base, o) }?;
+    let _ = LAYOUT.set(ui);
+    let _ = PLANE.set(plane);
     Ok(true)
 }
 
+/// Gives the size the interface is laid out in, and that of the plane it is drawn into.
+///
 /// # Safety
 /// As [`install`].
-unsafe fn put(base: usize, mut o: Options) -> Result<(u32, u32), String> {
+unsafe fn put(base: usize, mut o: Options) -> Result<((u32, u32), (u32, u32)), String> {
     // SAFETY: by contract; every place is in the program, or in the memory of ours beside it.
     let read = |rva: usize, n: usize| Some(unsafe { std::slice::from_raw_parts(base.wrapping_add(rva) as *const u8, n) }.to_vec());
     let (width, height) = o.res.ok_or("no size")?;
@@ -87,7 +98,8 @@ unsafe fn put(base: usize, mut o: Options) -> Result<(u32, u32), String> {
         o.hud_scale = None;
     }
     let ui = ui_size(&o).ok_or("no size")?;
-    let mut all = resolution((width, height), ui, &read).ok_or("a picture of another shape: the program cannot be read")?;
+    let plane = drawn((width, height), ui);
+    let mut all = resolution((width, height), plane, &read).ok_or("a picture of another shape: the program cannot be read")?;
     let near = alloc_near(base, &read, HUD_MEM).ok_or("a picture of another shape: no memory near the program")?;
     all.extend(memory_only(&o, Some(near.wrapping_sub(base))));
     if let Some(scale) = o.fov {
@@ -101,8 +113,9 @@ unsafe fn put(base: usize, mut o: Options) -> Result<(u32, u32), String> {
         // SAFETY: by contract; the bytes were compared, and are again.
         unsafe { larp_loader::patch(base.wrapping_add(*at), old, new) }.map_err(|e| format!("a picture of another shape: +{at:#x}: {e}"))?;
     }
-    tracing::info!("the engine: {width}x{height} is made one of its sizes ({} changes); its interface is laid out for {}x{}", all.len(), ui.0, ui.1);
-    Ok(ui)
+    let drawn_at = if plane == ui { String::new() } else { format!(" and drawn at {}x{}", plane.0, plane.1) };
+    tracing::info!("the engine: {width}x{height} is made one of its sizes ({} changes); its interface is laid out for {}x{}{drawn_at}", all.len(), ui.0, ui.1);
+    Ok((ui, plane))
 }
 
 const PRESET_TABLE: usize = 0x615C0C0; // 5 entries of (w, h, fps, 1)
@@ -342,6 +355,7 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), read: Read) -> Option<
     p.push((0x1F77FD7, rel(0xA9438D0, 0x1F77FDB).to_vec(), rel(0xA9438F0, 0x1F77FDB).to_vec()));
     // Series S only (flag +0xa9438f4): the UI plane's target, sized from the 4K slot. The UI draws into it 1:1 at the
     // UI size (output * K), so it gets that size; the output size here drew the HUD K times larger, minimap cut off.
+    // Below K = 1 the UI is drawn at the output size, and so is this (see viewport_above_4k).
     let mov = |op: &str, v: u32| [hex(op), v.to_le_bytes().to_vec(), vec![0x90]].concat();
     p.push((0x5EB2614, [hex("448b0d"), rel(0xA9438F0, 0x5EB261B).to_vec()].concat(), mov("41b9", uh)));
     p.push((0x5EB261B, [hex("448b05"), rel(0xA9438EC, 0x5EB2622).to_vec()].concat(), mov("41b8", uw)));
@@ -458,13 +472,22 @@ const HUD_MEM: usize = 0x2000;
 // Every instruction that loads UI_SIZE (+0 or +4) through a rip-relative operand, with its bytes.
 const HUD_SITES: [(usize, &str); 66] = [(0x323910E, "4c8d350fe80906"), (0x323911C, "4c8d2505e80906"), (0x5B6D756, "488d15cba17603"), (0x5B6D7BF, "488d0d5ea17603"),(0x1204CA, "c5fa2a0552741b09"), (0x1204E1, "c5f22a0d3f741b09"), (0x20B464, "c5f96e05bcc40c09"), (0x20B46C, "c4e3792205aec40c0901"), (0x73C7C0, "c5fa2a055cb1b908"), (0x73C7C8, "c5f22a0d58b1b908"), (0x961776, "8b05ac619708"), (0x96177C, "448b0da1619708"), (0xCAB820, "8b05fec06208"), (0xCAB828, "8b05fac06208"), (0x156B7A7, "c5fa2a0575c1d607"), (0x156B7D7, "c5f22a0d49c1d607"), (0x17C0BFA, "3b05246db107"), (0x17C0C08, "3b051a6db107"), (0x1833FE3, "c5f22a0d3d39aa07"), (0x1833FED, "c5fa2a052f39aa07"), (0x1A4B883, "c5f96e0599c08807"), (0x1A4B88F, "c4e37922058fc0880701"), (0x1EDB02D, "8b0df5c83f07"), (0x1EDB046, "8b05d8c83f07"), (0x1EDC2B4, "448b0d6db63f07"), (0x1EDC2BB, "448b0562b63f07"), (0x1FB4E38, "8b35e62a3207"), (0x1FB4E3E, "8b2de42a3207"), (0x23402DD, "c5f96e053f76f906"), (0x23402F3, "c4e37922352b76f90601"), (0x25D3945, "8b05dd3fd006"), (0x25D394B, "448b0dd23fd006"), (0x25EFAD0, "8b054e7ece06"), (0x25EFAE0, "8b05427ece06"), (0x2627EEF, "8b052ffaca06"), (0x2627EF5, "8b0d2dfaca06"), (0x27F6BC7, "8b35570dae06"), (0x27F6BCD, "8b3d550dae06"), (0x28C0794, "c5f22a058871a106"), (0x28C07B1, "c5f22a0d6f71a106"), (0x28EDCBB, "c5f96e05619c9e06"), (0x28EDD00, "c4e37922051e9c9e0601"), (0x28FDE4A, "8b1dd89a9d06"), (0x28FDE50, "8b2dce9a9d06"), (0x32BCF46, "c5fa2a05d6a90106"), (0x32BCF56, "c5f22a0dcaa90106"), (0x32BE26D, "c5f22a05af960106"), (0x32BE275, "c5f22a0dab960106"), (0x3A00051, "c5f96e05cb788d05"), (0x3A00086, "c4e379220598788d0501"), (0x3C2DD60, "c5fa2a05bc9b6a05"), (0x3C2DD68, "c5f22a0db89b6a05"), (0x4F21F00, "8b05225a3b04"), (0x4F21F10, "8b050e5a3b04"), (0x5B67ADC, "448b0d45fe7603"), (0x5B67AE3, "448b053afe7603"), (0x5B67BBA, "448b0d67fd7603"), (0x5B67BC1, "448b055cfd7603"), (0x5B6D9CA, "c5fa2a35529f7603"), (0x5B6D9D2, "c5fa2a3d4e9f7603"), (0x5BC2A2C, "8b1df24e7103"), (0x5BC2A32, "8b2df04e7103"), (0x5BFA640, "8b05ded26d03"), (0x5BFA648, "448b05d9d26d03"), (0x5EFBD20, "8b05febb3d03"), (0x5EFBD28, "8b05fabb3d03")];
 
+// The loads that size what the UI is drawn into (its targets, the viewports covering them, the composite over the
+// scene). The others are its layout. Below K = 1 the two part: see viewport_above_4k.
+const UI_TARGET_SITES: [usize; 32] = [
+    0x323910E, 0x323911C, 0x5B6D756, 0x5B6D7BF, 0x1204CA, 0x1204E1, 0x961776, 0x96177C, 0x17C0BFA, 0x17C0C08, 0x1EDB02D,
+    0x1EDB046, 0x1EDC2B4, 0x1EDC2BB, 0x1FB4E38, 0x1FB4E3E, 0x25D3945, 0x25D394B, 0x27F6BC7, 0x27F6BCD, 0x28EDCBB, 0x28EDD00,
+    0x3A00051, 0x3A00086, 0x5B67ADC, 0x5B67AE3, 0x5B67BBA, 0x5B67BC1, 0x5B6D9CA, 0x5B6D9D2, 0x5BC2A2C, 0x5BC2A32,
+];
+
 /// The menus and HUD are designed for 3840x2160: the factor that lays them out for a screen at least that big in both
-/// directions. Below 16:9 the width decides (by height alone, 4:3 got 2880 wide and menu columns overlapped).
+/// directions, and no bigger than it has to be. Below 16:9 the width decides (by height alone, 4:3 got 2880 wide and menu
+/// columns overlapped). Under 1 on a screen past 3840x2160 in both directions (6016x3384: 0.638).
 fn ui_scale(w: u32, h: u32) -> f64 {
-    (2160.0 / h as f64).max(3840.0 / w as f64).max(1.0)
+    (2160.0 / h as f64).max(3840.0 / w as f64)
 }
 
-/// K = UI size multiplier (UI drawn 1/K the size); None = leave the UI alone.
+/// K = UI layout size / screen size (UI drawn 1/K the size); None = leave the UI alone.
 fn hud_k(o: &Options) -> Option<f64> {
     let (rx, ry) = o.res?;
     // 4K proportions (ui_scale), then hud_scale on top: 0.8 = 20% smaller. The UI target
@@ -510,11 +533,25 @@ impl Asm {
     }
 }
 
+/// Two floats as one register holds them.
+fn pair(x: u32, y: u32) -> u64 {
+    (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32
+}
+
+/// The jump from `site`, whose whole instructions `bytes` it takes the place of, to the code that comes next in the stub page.
+fn hook(a: &Asm, p: &mut Vec<Patch>, (site, bytes): (usize, &str)) {
+    let mut j = vec![0xe9];
+    j.extend(rel(a.at + a.c.len(), site + 5));
+    j.resize(bytes.len() / 2, 0x90);
+    p.push((site, hex(bytes), j));
+}
+
 /// The HUD stub page at RVA `at`: (its bytes, the jumps into it). Page layout: 8 thread ids (threads inside a
 /// hud/minimap update), the scaled UI size (+0x20), the switch byte (+0x28, 0 unless changed live with
 /// notes/tools/vp.py), then code. Switch 0: every read of the UI size returns the scaled size; the game then sizes
 /// every movie's render target and viewport for it and draws it back over the screen. 1: everything native.
 /// 2: like 0, but only threads inside a hud/minimap update.
+/// Below K = 1 UI_TARGET_SITES are left as they are: native whatever the switch says (see viewport_above_4k).
 fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     let (tids, gs, off) = (at, at + 0x20, at + 0x28);
     let r = |v: f64| v.round() as u32;
@@ -530,7 +567,6 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     // scaled one) before their movie existed: while the movie viewport (movie +0xa8, ints) is still the scaled size,
     // flag the viewport for re-apply (+0xcc |= 0x40).
     let (sw, sh) = (r(w as f64 * k), r(h as f64 * k));
-    let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
     a.l("upd").b("4c8b91a0000000").b("49bb").c.extend(pair(w, h).to_le_bytes());
     a.cmp0(SERIES_S_UI).j("0f85", "upd_hash")
         .b("4d39da").j("0f85", "upd_hash") // mov r10, [rcx+0xa0]; cmp r10, r11; jne
@@ -546,8 +582,10 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         .l("upd_s3").j("e8", "upd_orig").b("4885db").j("0f84", "upd_s4").b("c70300000000") // free the slot
         .l("upd_s4").b("4883c4205bc3");
     let mut p: Vec<Patch> = vec![];
+    let above_4k = above_4k((w, h), (sw, sh));
     // Each load: (flags kept) the scaled copy while the switch is 0 (or 2 on a hud/minimap update thread), else the real one.
     for (site, bytes) in HUD_SITES {
+        if above_4k && UI_TARGET_SITES.contains(&site) { continue }
         let ins = hex(bytes);
         let n = ins.len();
         let d = if n == 10 { 5 } else { n - 4 }; // vpinsrd carries an imm8 after the displacement
@@ -580,8 +618,13 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
         j.resize(n, 0x90);
         p.push((site, ins, j));
     }
-    pause_map(&mut a, &mut p, (w, h), (r(w as f64 * k), r(h as f64 * k)));
-    p.extend(HUD_DEPTH.map(|(at, old)| (at, hex(old), vec![0x90; 6])));
+    pause_map(&mut a, &mut p, (w, h), (sw, sh));
+    if above_4k {
+        map_projector_above_4k(&mut a, &mut p, (w, h), (sw, sh));
+        viewport_above_4k(&mut a, &mut p, (w, h), (sw, sh), k);
+    } else {
+        p.extend(HUD_DEPTH.map(|(at, old)| (at, hex(old), vec![0x90; 6])));
+    }
     a.resolve();
     assert!(a.c.len() <= HUD_MEM);
     let mut j = vec![0xe9];
@@ -591,6 +634,36 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
     (a.c.clone(), p)
 }
 
+// ---- UI on a screen past 3840x2160 in both directions (K < 1) ----
+/// Panels, masks and the submenus' frames are made for a 3840x2160 stage: laid out for a bigger one they kept that size and
+/// covered only part of it. So the layout stays at 4K proportions there as well. What it is drawn into keeps the screen's
+/// size, the plane of its own included ([`drawn`]), or the UI would be drawn at 4K and stretched: UI_TARGET_SITES read the
+/// real UI size, and SetViewport (its arguments: see menu_cave), which gets rectangles in layout px, hands the movie the
+/// same ones in screen px with Viewport.Scale K. The movie sees the same stage, its text and shapes are drawn at full
+/// resolution. Viewports into other buffers (the minimap's) are left alone.
+fn viewport_above_4k(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32), k: f64) {
+    const ENTRY: &str = "56574883ec68"; // push rsi; push rdi; sub rsp, 0x68
+    let ints = |x: u32, y: u32| (u64::from(x) | u64::from(y) << 32).to_le_bytes();
+    hook(a, p, (SETVP, ENTRY));
+    // On a copy: the viewport is the caller's.
+    a.b("48b8").c.extend(ints(sw, sh)); // mov rax, (sw, sh)
+    a.b("483902").j("0f85", "vp_orig") // cmp [rdx], rax (BufferWidth, BufferHeight); jne
+        .b("4883ec68") // sub rsp, 0x68
+        .b("c5fe6f02c5fe6f4a14") // vmovdqu ymm0, [rdx]; vmovdqu ymm1, [rdx+0x14]
+        .b("c5fe7f442420c5fe7f4c2434") // vmovdqu [rsp+0x20], ymm0; vmovdqu [rsp+0x34], ymm1
+        .b("48b8").c.extend(ints(w, h)); // mov rax, (w, h)
+    a.b("4889442420") // mov [rsp+0x20], rax
+        .b("c5fc5b442428").j("c5fc5905", "vp_px").b("c5fd5bc0c5fe7f442428") // Left..ScissorHeight (8 ints) * vp_px, rounded
+        .b("c5fa1044244c").j("c5fa5905", "vp_k").b("c5fa1144244c") // Scale *= K
+        .b("488d542420").j("e8", "vp_orig") // lea rdx, [rsp+0x20]; call
+        .b("4883c468c3") // add rsp, 0x68; ret
+        .l("vp_orig").b(ENTRY).b("e9").to(SETVP + ENTRY.len() / 2);
+    let (sx, sy) = (w as f64 / sw as f64, h as f64 / sh as f64);
+    a.l("vp_px");
+    for v in [sx, sy, sx, sy, sx, sy, sx, sy] { a.c.extend(f32b(v)); }
+    a.l("vp_k").c.extend(f32b(k));
+}
+
 // ---- pause map under the scaled UI ----
 // The map is a 3D view plus two overlay movies (blips, player, route), all sized from the UI size, while its cursor
 // ring lives in a 16:9 stage centred in the UI. With the scaled UI the camera drew a UI-sized window into the screen
@@ -598,7 +671,8 @@ fn hud_stubs(w: u32, h: u32, k: f64, at: usize) -> (Vec<u8>, Vec<Patch>) {
 // native size when they were handed the scaled UI size, and the cursor keeps its UI position in 16:9-stage px (+0x140
 // of the cursor, which the ring's UI binding reads) while every game reader of it gets camera (native) px.
 /// Set on Series S, where the UI (pause map included) is drawn into its own plane: UI-sized, scaled to the screen.
-/// It is always set here (settings::interface), so the map keeps the scaled UI size. VI-Ultrawide took a hook on the engine's function for its
+/// It is always set here (settings::interface), so the map keeps the scaled UI size; but below K = 1 that plane has the
+/// screen's size, and with it the map (nothing asks for this flag then). VI-Ultrawide took a hook on the engine's function for its
 /// settings (+0x1d70c40) for a fork whose interface is 3840x2160 and sized the map for that; that function is hooked here as well, and the
 /// icons, the player and the ring came out 1.34 times too wide at 21:9.
 const SERIES_S_UI: usize = 0xA9438F4;
@@ -637,60 +711,63 @@ const MAP_CAM_SIZE: [(usize, &str, &str); 5] = [
 ];
 
 fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32)) {
-    let pair = |x: u32, y: u32| (x as f32).to_bits() as u64 | ((y as f32).to_bits() as u64) << 32;
-    let mut hook = |a: &mut Asm, (site, bytes): (usize, &str)| {
-        let mut j = vec![0xe9];
-        j.extend(rel(a.at + a.c.len(), site + 5));
-        j.resize(bytes.len() / 2, 0x90);
-        p.push((site, hex(bytes), j));
-    };
+    let above_4k = above_4k((w, h), (sw, sh));
+    // On Series S on to `done`. Above 4K its plane is as large as the screen: there is no difference.
+    let unless_series_s = |a: &mut Asm, done: &'static str| if !above_4k { a.cmp0(SERIES_S_UI).j("0f85", done); };
     // The original vinsertps, then xmm0 / xmm6 low pair (sw, sh) -> (w, h) on Series X; on Series S keep (sw, sh).
+    // Above 4K the overlays keep the layout size, as every other movie does (see viewport_above_4k, map_projector_above_4k).
     for (site, x, done) in [(MAP_CAM, 0, "cam_done"), (MAP_OVERLAYS, 6, "ovl_done")] {
-        hook(a, site);
+        if above_4k && site == MAP_OVERLAYS { continue }
+        hook(a, p, site);
         a.b(site.1).b("9c5051").b(if x == 0 { "c4e1f97ec0" } else { "c4e1f97ef0" }) // pushfq; push rax; push rcx; vmovq rax, xmm
             .b("48b9").c.extend(pair(sw, sh).to_le_bytes());
-        a.b("4839c8").j("0f85", done) // cmp rax, rcx; jne done
-            .cmp0(SERIES_S_UI).j("0f85", done)
-            .b("48b8").c.extend(pair(w, h).to_le_bytes());
+        a.b("4839c8").j("0f85", done); // cmp rax, rcx; jne done
+        unless_series_s(a, done);
+        a.b("48b8").c.extend(pair(w, h).to_le_bytes());
         a.b(if x == 0 { "c4e3f922c000" } else { "c4e3c922f000" }).l(done).b("59589d").b("e9").to(site.0 + site.1.len() / 2);
     }
     // Store: UI px -> 16:9-stage px (3840x2160, shown at scale s and offset o). Map renderer and readers: stage px -> camera px.
-    hook(a, CURSOR_X);
+    hook(a, p, CURSOR_X);
     a.b("c5fa100b").j("c5f25c0d", "map_ox").j("c5f2590d", "map_is").b("488db740010000").b("e9").to(CURSOR_X.0 + 11);
-    hook(a, CURSOR_Y);
+    hook(a, p, CURSOR_Y);
     a.b("c5fa104b04").j("c5f25c0d", "map_oy").j("c5f2590d", "map_is").b("e9").to(CURSOR_Y.0 + 5);
-    hook(a, CURSOR_DRAW);
-    // Camera px = stage px + offset, times (w/sw, h/sh) on Series X; on Series S keep UI px.
-    a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c").cmp0(SERIES_S_UI).j("0f85", "draw_done")
-        .j("c5f85905", "map_f")
+    hook(a, p, CURSOR_DRAW);
+    // Camera px = stage px + offset, times (w/sw, h/sh) on Series X and above 4K; on Series S keep UI px.
+    a.b("c5fb1006").j("c5f85905", "map_s").j("c5f85805", "map_o").b("9c");
+    unless_series_s(a, "draw_done");
+    a.j("c5f85905", "map_f")
         .l("draw_done").b("9d").b("488d542440c5f82902").b("e9").to(CURSOR_DRAW.0 + 13);
     const READ_DONE: [&str; 5] = ["rd_d0", "rd_d1", "rd_d2", "rd_d3", "rd_d4"];
     for (i, (site, bytes, x, cam)) in CURSOR_READS.into_iter().enumerate() {
-        hook(a, (site, bytes));
+        hook(a, p, (site, bytes));
         a.b(bytes).j(if x == 0 { "c5f85905" } else { "c5c85935" }, "map_s").j(if x == 0 { "c5f85805" } else { "c5c85835" }, "map_o");
         if cam {
             let mul = if x == 0 { "c5f85905" } else { "c5c85935" };
-            a.b("9c").cmp0(SERIES_S_UI).j("0f85", READ_DONE[i]).j(mul, "map_f").l(READ_DONE[i]).b("9d");
+            a.b("9c");
+            unless_series_s(a, READ_DONE[i]);
+            a.j(mul, "map_f").l(READ_DONE[i]).b("9d");
         }
         a.b("e9").to(site + 8);
     }
     // The overlay movies are created UI-sized before the map gets its window and the size setter above runs only on a
     // later resize: when MAP_WINDOW (rcx = map) leaves the map with the scaled UI size, its two overlay wrappers
     // (map+0x198f0 +0x38 / +0x90) still at that size get the target map size and their viewport re-applied (+0xcc |= 0x40).
-    hook(a, MAP_WINDOW);
-    a.b("53").b("4889cb").b("4883ec20").j("e8", "mw_orig") // push rbx; mov rbx, rcx; sub rsp, 0x20; call original
-        .b("4c8b93349a0100").b("49bb").c.extend(pair(sw, sh).to_le_bytes()); // mov r10, [rbx+0x19a34]; mov r11, (sw, sh)
-    a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
-        .cmp0(SERIES_S_UI).j("0f85", "mw_done")
-        .b("48ba").c.extend(pair(w, h).to_le_bytes());
-    for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
-        a.b("488b8b").b(off).b("4885c9").j("0f84", next) // mov rcx, [rbx+0x198f0+0x38 / 0x90]; test rcx, rcx; jz
-            .b("4c3999a0000000").j("0f85", next) // cmp [rcx+0xa0], r11; jne
-            .b("488991a0000000").b("488991a8000000").b("8089cc00000040"); // mov [rcx+0xa0], rdx; mov [rcx+0xa8], rdx; or byte [rcx+0xcc], 0x40
-        if next == "mw_n1" { a.l("mw_n1"); }
+    if !above_4k {
+        hook(a, p, MAP_WINDOW);
+        a.b("53").b("4889cb").b("4883ec20").j("e8", "mw_orig") // push rbx; mov rbx, rcx; sub rsp, 0x20; call original
+            .b("4c8b93349a0100").b("49bb").c.extend(pair(sw, sh).to_le_bytes()); // mov r10, [rbx+0x19a34]; mov r11, (sw, sh)
+        a.b("4d39da").j("0f85", "mw_done") // cmp r10, r11; jne done
+            .cmp0(SERIES_S_UI).j("0f85", "mw_done")
+            .b("48ba").c.extend(pair(w, h).to_le_bytes());
+        for (off, next) in [("28990100", "mw_n1"), ("80990100", "mw_done")] {
+            a.b("488b8b").b(off).b("4885c9").j("0f84", next) // mov rcx, [rbx+0x198f0+0x38 / 0x90]; test rcx, rcx; jz
+                .b("4c3999a0000000").j("0f85", next) // cmp [rcx+0xa0], r11; jne
+                .b("488991a0000000").b("488991a8000000").b("8089cc00000040"); // mov [rcx+0xa0], rdx; mov [rcx+0xa8], rdx; or byte [rcx+0xcc], 0x40
+            if next == "mw_n1" { a.l("mw_n1"); }
+        }
+        a.l("mw_done").b("4883c4205bc3") // add rsp, 0x20; pop rbx; ret
+            .l("mw_orig").b(MAP_WINDOW.1).b("e9").to(MAP_WINDOW.0 + MAP_WINDOW.1.len() / 2);
     }
-    a.l("mw_done").b("4883c4205bc3") // add rsp, 0x20; pop rbx; ret
-        .l("mw_orig").b(MAP_WINDOW.1).b("e9").to(MAP_WINDOW.0 + MAP_WINDOW.1.len() / 2);
     p.extend(MAP_CAM_SIZE.iter().map(|&(at, old, new)| (at, hex(old), hex(new))));
     let (ox, oy) = (((sw as f64 - sh as f64 * 16.0 / 9.0) / 2.0).max(0.0), ((sh as f64 - sw as f64 * 9.0 / 16.0) / 2.0).max(0.0));
     a.c.resize((a.c.len() + 15) & !15, 0xcc);
@@ -704,6 +781,28 @@ fn pause_map(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32
     a.l("map_s");
     for v in [s, s, 1.0, 1.0] { a.c.extend(f32b(v)); }
     a.l("map_is").c.extend(f32b(1.0 / s));
+}
+
+const MAP_PROJ_HALF: (usize, &str) = (0x9E8640, "c5fb108220070000"); // vmovsd xmm0, [rdx+0x720]: the camera's size
+const MAP_PROJ_ROWS: (usize, &str) = (0x9E87C2, "c5fc1003c5fc104b20"); // vmovups ymm0, [rbx]; vmovups ymm1, [rbx+0x20]
+
+/// The pause map's projector (camera +0x810, built by 0x9e8620 from the camera) places the overlay movies' blips in camera
+/// px. Above 4K those movies keep the layout size, as every other movie does, so it has to give layout px: half the
+/// view's size (+0x20), and the x and y each row of its matrix (+0x60) adds. The minimap's camera has another size.
+fn map_projector_above_4k(a: &mut Asm, p: &mut Vec<Patch>, (w, h): (u32, u32), (sw, sh): (u32, u32)) {
+    hook(a, p, MAP_PROJ_HALF);
+    a.b(MAP_PROJ_HALF.1).b("c4e1f97ec0").b("49bb").c.extend(pair(w, h).to_le_bytes()); // vmovq rax, xmm0; mov r11, (w, h)
+    a.b("4c39d8").j("0f85", "ph_done").b("49bb").c.extend(pair(sw, sh).to_le_bytes()); // cmp rax, r11; jne; mov r11, (sw, sh)
+    a.b("c4c1f96ec3") // vmovq xmm0, r11
+        .l("ph_done").b("e9").to(MAP_PROJ_HALF.0 + MAP_PROJ_HALF.1.len() / 2);
+    hook(a, p, MAP_PROJ_ROWS);
+    a.b(MAP_PROJ_ROWS.1).b("49bb").c.extend(pair(w, h).to_le_bytes()); // mov r11, (w, h)
+    a.b("4c399f20070000").j("0f85", "pr_done") // cmp [rdi+0x720], r11; jne
+        .j("c5fc5905", "pr_px").j("c5f4590d", "pr_px") // vmulps ymm0 / ymm1, [pr_px]
+        .l("pr_done").b("e9").to(MAP_PROJ_ROWS.0 + MAP_PROJ_ROWS.1.len() / 2);
+    let (x, y) = (sw as f64 / w as f64, sh as f64 / h as f64);
+    a.l("pr_px");
+    for v in [x, y, 1.0, 1.0, x, y, 1.0, 1.0] { a.c.extend(f32b(v)); }
 }
 
 /// The addresses [`alloc_near`] tries, nearest first on each side and all within rel32 reach of the whole image: above
@@ -743,6 +842,17 @@ fn ui_size(o: &Options) -> Option<(u32, u32)> {
     Some(hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32)))
 }
 
+/// Whether an interface of the size `ui` is laid out smaller than the picture (K < 1), as it is past 3840x2160 in both directions: see
+/// [`viewport_above_4k`].
+fn above_4k(picture: (u32, u32), ui: (u32, u32)) -> bool {
+    ui.0 < picture.0
+}
+
+/// How large the plane is that an interface of the size `ui` is drawn into: as its layout, but never smaller than the picture.
+fn drawn(picture: (u32, u32), ui: (u32, u32)) -> (u32, u32) {
+    if above_4k(picture, ui) { picture } else { ui }
+}
+
 /// Offsets of the patches whose expected bytes are not there.
 fn differing(p: &[Patch], read: Read) -> Vec<usize> {
     p.iter().filter(|(at, old, _)| read(*at, old.len()).as_ref() != Some(old)).map(|x| x.0).collect()
@@ -759,10 +869,10 @@ fn offsets(v: &[usize]) -> String {
 mod tests {
     use super::*;
 
-    const SIZES: [(u32, u32); 21] = [
+    const SIZES: [(u32, u32); 26] = [
         (1280, 800), (1280, 960), (1440, 900), (1440, 1080), (1600, 900), (1600, 1200), (1680, 1050), (1920, 800), (1920, 1200), (2160, 1440),
         (2560, 1080), (2560, 1600), (2880, 1800), (2880, 1920), (3440, 1440), (3840, 1080), (3840, 1200), (3840, 1600), (3840, 2400), (5120, 1440),
-        (5120, 2160),
+        (5120, 2160), (4500, 3000), (5120, 2880), (6016, 3384), (7680, 4320), (7680, 3200),
     ];
 
     fn of(w: u32, h: u32) -> Options {
@@ -800,6 +910,206 @@ mod tests {
         }
     }
 
+    #[test]
+    fn past_4k_both_ways_the_ui_keeps_its_4k_layout() {
+        let of = |(w, h): (u32, u32), hud_scale| Options { hud_scale, ..of(w, h) };
+        for (res, k, ui) in [
+            ((6016, 3384), 2160.0 / 3384.0, (3840, 2160)), ((5120, 2880), 0.75, (3840, 2160)), ((7680, 4320), 0.5, (3840, 2160)),
+            ((4500, 3000), 3840.0 / 4500.0, (3840, 2560)), ((7680, 3000), 0.72, (5530, 2160)),
+            ((7680, 3200), 0.675, (5184, 2160)),
+        ] {
+            assert_eq!(hud_k(&of(res, None)), Some(k), "{res:?}");
+            assert_eq!(ui_size(&of(res, None)), Some(ui), "{res:?}");
+            assert_eq!(drawn(res, ui), res, "drawn as sharp as the picture");
+        }
+        // Past it one way only: as before.
+        assert_eq!(hud_k(&of((7680, 2160), None)), Some(1.01));
+        assert_eq!(hud_k(&of((3840, 2400), None)), Some(1.01));
+        assert_eq!(ui_size(&of((3840, 2400), None)), Some((3878, 2424)));
+        for (w, h) in SIZES.into_iter().filter(|(w, h)| *w <= 3840 || *h <= 2160) {
+            let ui = ui_size(&of((w, h), None)).unwrap();
+            assert_eq!(drawn((w, h), ui), ui, "{w}x{h}");
+        }
+        // hud_scale is relative to that layout at any size.
+        assert_eq!(hud_k(&of((7680, 4320), Some(0.8))), Some(0.625));
+        assert_eq!(hud_k(&of((3840, 2160), Some(1.25))), Some(0.8));
+        // The menu cave is for layouts bigger than the screen; both hook SetViewport.
+        let p = memory_only(&of((6016, 3384), None), Some(0xB10_0000));
+        assert_eq!(p.iter().filter(|x| x.0 == SETVP).count(), 1);
+        let not = |at: usize| at == MENU_CAVE || at == MAP_OVERLAYS.0 || at == MAP_WINDOW.0 || UI_TARGET_SITES.contains(&at) || HUD_DEPTH.iter().any(|d| d.0 == at);
+        assert!(!p.iter().any(|x| not(x.0)));
+        assert!(UI_TARGET_SITES.iter().all(|t| HUD_SITES.iter().any(|s| s.0 == *t)));
+        // The plane the interface is drawn into is made as large as the picture.
+        let program = |rva: usize, n: usize| Some(match (rva, n) {
+            (PRESET_TABLE.., 16) if rva < PRESET_TABLE + 80 => [1920u32, 1080, 60, 1].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            _ => vec![0; n],
+        });
+        let made = resolution((6016, 3384), drawn((6016, 3384), (3840, 2160)), &program).unwrap();
+        let of = |at: usize| u32::from_le_bytes(made.iter().find(|p| p.0 == at).unwrap().2[2..6].try_into().unwrap());
+        assert_eq!((of(0x5EB261B), of(0x5EB2614)), (6016, 3384));
+    }
+
+    /// The patches in memory laid out as the game is, for running the stubs: only the pages used are committed.
+    struct Image(usize);
+    impl Image {
+        const HUD: usize = 0xB080000;
+        /// For what a test calls a stub through.
+        const DRIVER: usize = 0xB090000;
+        const PICTURE: (u32, u32) = (6016, 3384);
+        const K: f64 = 2160.0 / 3384.0;
+        /// Runs a test in an image past 4K, with the interface in a plane of its own and without: it is the same there.
+        fn past_4k(test: impl Fn(&Self)) {
+            if !std::is_x86_feature_detected!("avx2") { return }
+            for own_plane in [true, false] { test(&Self::new(Self::PICTURE, Self::K, own_plane)); }
+        }
+        fn new((w, h): (u32, u32), k: f64, own_plane: bool) -> Self {
+            // SAFETY: a fresh reservation.
+            let base = unsafe { VirtualAlloc(std::ptr::null_mut(), 0xB0A0000, 0x2000, 0x40) } as usize;
+            assert_ne!(base, 0);
+            let image = Self(base);
+            let (code, sites) = hud_stubs(w, h, k, Self::HUD);
+            image.put(Self::HUD, &code);
+            for (at, bytes) in HUD_SITES { image.put(at, &hex(bytes)); }
+            for (at, _, new) in sites { image.put(at, &new); }
+            image.put(UI_SIZE, &[w.to_le_bytes(), h.to_le_bytes()].concat());
+            image.put(SERIES_S_UI, &[u8::from(own_plane)]);
+            image
+        }
+        fn put(&self, rva: usize, bytes: &[u8]) {
+            // SAFETY: inside the reservation, whose pages this commits (again: no change).
+            unsafe {
+                assert!(!VirtualAlloc((self.0 + rva) as *mut c_void, bytes.len(), 0x1000, 0x40).is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.0 + rva) as *mut u8, bytes.len());
+            }
+        }
+        /// Call the code at `rva` with up to three pointers.
+        unsafe fn call(&self, rva: usize, a: *const u8, b: *const u8, c: *mut u8) -> u64 {
+            // SAFETY: the caller put a function there.
+            unsafe { std::mem::transmute::<usize, extern "system" fn(*const u8, *const u8, *mut u8) -> u64>(self.0 + rva)(a, b, c) }
+        }
+    }
+
+    /// Two floats out of the register they are returned in.
+    fn floats(v: u64) -> (f32, f32) {
+        (f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32))
+    }
+
+    #[test]
+    fn past_4k_viewports_are_the_pictures_and_layouts_are_not() {
+        Image::past_4k(viewports_and_loads);
+    }
+
+    fn viewports_and_loads(image: &Image) {
+        let (w, h) = Image::PICTURE;
+        // SetViewport, past its entry: copy the 0x34 bytes at rdx to rcx, then undo the entry.
+        image.put(SETVP + 6, &hex("c5fe6f02c5fe6f4a14c5fe7f01c5fe7f4914c5f8774883c4685f5ec3"));
+        let view = |buffer: (u32, u32), rect: [u32; 4]| {
+            let mut v = vec![buffer.0, buffer.1];
+            v.extend(rect);
+            v.extend([10, 20, 30, 40, 0, 1f32.to_bits(), 1f32.to_bits()]);
+            v
+        };
+        let set = |v: &[u32]| {
+            let (before, mut got) = (v.to_vec(), vec![0u32; 13]);
+            // SAFETY: the fake SetViewport above reads and writes 13 ints.
+            unsafe { image.call(SETVP, got.as_mut_ptr().cast(), v.as_ptr().cast(), std::ptr::null_mut()) };
+            assert_eq!(v, before, "the caller's viewport is not written to");
+            got
+        };
+        // The whole screen, and the pause sidebar: the same part of the stage, in screen px.
+        let k = Image::K as f32;
+        assert_eq!(set(&view((3840, 2160), [0, 0, 3840, 2160])), [w, h, 0, 0, w, h, 16, 31, 47, 63, 0, k.to_bits(), 1f32.to_bits()]);
+        assert_eq!(set(&view((3840, 2160), [2752, 0, 1088, 2160]))[..6], [w, h, 4311, 0, 1705, h]);
+        // The minimap's buffer, and one already at the output size: as they are.
+        for v in [view((994, 624), [0, 0, 994, 624]), view((w, h), [0, 0, w, h])] { assert_eq!(set(&v), v); }
+
+        // Loads of the UI size: `mov eax` ones, with a `ret` behind.
+        let load = |site: usize| {
+            image.put(site + 6, &[0xc3]);
+            // SAFETY: a load and a `ret`.
+            unsafe { image.call(site, std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) as u32 }
+        };
+        let (target, layout) = (0x961776, 0xCAB820); // the height, the width
+        assert_eq!((load(target), load(layout)), (h, 3840));
+    }
+
+    #[test]
+    fn past_4k_the_pause_maps_projector_gives_layout_px() {
+        Image::past_4k(projector);
+    }
+
+    fn projector(image: &Image) {
+        let (w, h) = Image::PICTURE;
+        // rdx = camera, then rbx = matrix and rdi = camera.
+        let half = |size: (f32, f32)| {
+            let mut cam = vec![0f32; 0x730 / 4];
+            (cam[0x720 / 4], cam[0x724 / 4]) = size;
+            image.put(MAP_PROJ_HALF.0 + 8, &hex("c4e1f97ec0c3")); // vmovq rax, xmm0; ret
+            // SAFETY: reads the camera's size.
+            floats(unsafe { image.call(MAP_PROJ_HALF.0, std::ptr::null(), cam.as_ptr().cast(), std::ptr::null_mut()) })
+        };
+        assert_eq!(half((w as f32, h as f32)), (3840.0, 2160.0));
+        assert_eq!(half((994.0, 624.0)), (994.0, 624.0), "the minimap");
+        let rows = |size: (f32, f32)| {
+            let mut cam = vec![0f32; 0x730 / 4];
+            (cam[0x720 / 4], cam[0x724 / 4]) = size;
+            let matrix: Vec<f32> = (1..=16).map(|i| i as f32).collect();
+            let mut out = vec![0f32; 16];
+            image.put(MAP_PROJ_ROWS.0 + 9, &[0xc3]);
+            // push rdi; push rbx; mov rdi, rcx; mov rbx, rdx; call; vmovups [r8], ymm0; [r8+0x20], ymm1; vzeroupper; pop; pop; ret
+            let mut d = hex("57534889cf4889d3e8");
+            d.extend(rel(MAP_PROJ_ROWS.0, Image::DRIVER + d.len() + 4));
+            d.extend(hex("c4c17c1100c4c17c114820c5f8775b5fc3"));
+            image.put(Image::DRIVER, &d);
+            // SAFETY: reads the camera's size and 16 floats, writes 16 floats.
+            unsafe { image.call(Image::DRIVER, cam.as_ptr().cast(), matrix.as_ptr().cast(), out.as_mut_ptr().cast()) };
+            (matrix, out)
+        };
+        let (m, got) = rows((w as f32, h as f32));
+        for (i, (m, got)) in m.iter().zip(got).enumerate() {
+            let want = if i % 4 < 2 { m * Image::K as f32 } else { *m };
+            assert!((got - want).abs() < 1e-5, "{i}: {got} for {want}");
+        }
+        let (m, got) = rows((994.0, 624.0));
+        assert_eq!(m, got, "the minimap");
+    }
+
+    #[test]
+    fn past_4k_the_pause_maps_camera_and_cursor_are_in_the_pictures_px() {
+        Image::past_4k(camera_and_cursor);
+    }
+
+    fn camera_and_cursor(image: &Image) {
+        let (w, h) = Image::PICTURE;
+        // As vinsertps leaves its size in xmm0: (sw, sh) becomes the picture's; the minimap's stays.
+        let camera = |size: (f32, f32)| {
+            image.put(MAP_CAM.0 + 6, &hex("c4e1f97ec0c3")); // vmovq rax, xmm0; ret
+            // vmovss xmm2, [rcx]; vmovss xmm3, [rdx]; jmp
+            let mut d = hex("c5fa1011c5fa101ae9");
+            d.extend(rel(MAP_CAM.0, Image::DRIVER + d.len() + 4));
+            image.put(Image::DRIVER, &d);
+            // SAFETY: reads two floats.
+            floats(unsafe { image.call(Image::DRIVER, (&raw const size.0).cast(), (&raw const size.1).cast(), std::ptr::null_mut()) })
+        };
+        assert_eq!(camera((3840.0, 2160.0)), (w as f32, h as f32));
+        assert_eq!(camera((994.0, 624.0)), (994.0, 624.0), "the minimap");
+
+        // A reader of the pause map's cursor: stage px in, the picture's px out.
+        let cursor = |(x, y): (f32, f32)| {
+            let mut c = vec![0f32; 0x150 / 4];
+            (c[0x140 / 4], c[0x144 / 4]) = (x, y);
+            let site = CURSOR_READS[0].0; // vmovsd xmm0, [rdi+0x140]
+            image.put(site + 8, &hex("c4e1f97ec05fc3")); // vmovq rax, xmm0; pop rdi; ret
+            let mut d = hex("574889cfe9"); // push rdi; mov rdi, rcx; jmp
+            d.extend(rel(site, Image::DRIVER + d.len() + 4));
+            image.put(Image::DRIVER, &d);
+            // SAFETY: reads the cursor.
+            floats(unsafe { image.call(Image::DRIVER, c.as_ptr().cast(), std::ptr::null(), std::ptr::null_mut()) })
+        };
+        let (x, y) = cursor((1920.0, 1080.0));
+        assert!((x - w as f32 / 2.0).abs() < 0.01 && (y - h as f32 / 2.0).abs() < 0.01, "{x} {y}");
+    }
+
     /// Among the engine's other changes, in the order of a start, for every size: all bytes are those expected. (`TEQUILA_TEST_LAID`: the game's program,
     /// or the one made from it, which has the same code at the same places. It is read and nothing of it runs.)
     #[test]
@@ -816,9 +1126,10 @@ mod tests {
                     super::super::threads::recording_threads(laid.base);
                     super::super::install(laid.base).unwrap();
                 }
-                let ui = put(laid.base, o).unwrap_or_else(|why| panic!("{w}x{h}: {why}"));
+                let (ui, plane) = put(laid.base, o).unwrap_or_else(|why| panic!("{w}x{h}: {why}"));
                 super::super::finish(laid.base, &laid.info);
-                println!("{w}x{h}: the interface {ui:?}");
+                println!("{w}x{h}: the interface {ui:?} in {plane:?}");
+                assert!(plane.0 >= w && plane.1 >= h, "the pause map's pictures are at least as large as the picture");
                 let wide = larp_wide::wide((w, h));
                 let parts = super::super::wide_interface::put(laid.base, (w, h), ui, i % 2 == 0);
                 assert_eq!(!parts.is_empty(), wide);
