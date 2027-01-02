@@ -1307,6 +1307,8 @@
         "menu.f10.ctrl.touchpad.label": "DualSense 触控板",
         "menu.f10.ctrl.trigger_boost.about": "先将扳机力度设为 Strong。10 对应 PS5 默认阻力，11 至 20 逐级增强，20 为手柄最大阻力。",
         "menu.f10.ctrl.trigger_boost.label": "DualSense 扳机增强",
+        "menu.f10.ctrl.trigger_vibration_gentle.about": "适用于驾驶时扳机震感粗糙或有异响的情况：减弱强烈震动，放慢快速脉冲，并停止最微弱的嗡鸣。",
+        "menu.f10.ctrl.trigger_vibration_gentle.label": "更柔和的 Xbox 扳机",
         "menu.f10.ctrl.trigger_vibration_strength.about": "调整 Xbox 脉冲扳机和 DualSense 扳机的振动强度。0% 为关闭，DualSense 扳机阻力需单独设置。",
         "menu.f10.ctrl.trigger_vibration_strength.label": "扳机振动强度",
         "menu.f10.ctrl.triggers.about": "strong 强，medium 中，weak 弱，off 关闭。 调整 DualSense 自适应扳机阻力和振动。",

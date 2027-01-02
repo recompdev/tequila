@@ -5,7 +5,7 @@
 //! ([`crate::impulse`]). With the first at zero the vehicle's feedback rests too: who turns the vibration off means all of it. The switches: the game's own rumble with a DualSense's haptics, and one for each case of the vehicle's feedback. All on and
 //! at full without a setting. Read from Darner's `controls.ini` at the start; who changes one writes it down.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// The game's own strength.
 pub const FULL: f32 = 100.0;
@@ -15,6 +15,8 @@ pub const MOST: f32 = 200.0;
 /// The `controls.ini` keys of the two strengths.
 pub const STRENGTH_KEY: &str = "vibration_strength";
 pub const TRIGGER_KEY: &str = "trigger_vibration_strength";
+/// The `controls.ini` key of [`gentle`].
+pub const GENTLE_KEY: &str = "trigger_vibration_gentle";
 
 /// A situation that makes the pads vibrate, with its own switch.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +56,7 @@ static STRENGTH: AtomicU32 = AtomicU32::new(0x42C8_0000); // 100.0
 static TRIGGER: AtomicU32 = AtomicU32::new(0x42C8_0000);
 /// The switches now, a bit per [`Source`].
 static ON: AtomicU8 = AtomicU8::new(ALL_ON);
+static GENTLE: AtomicBool = AtomicBool::new(false);
 
 /// The most the strength of `key` goes to. The triggers' ends at full: their shaking has its own gain.
 pub fn most(key: &str) -> f32 {
@@ -106,6 +109,16 @@ pub fn on(source: Source) -> bool {
     ON.load(Ordering::Relaxed) & (1 << source as u8) != 0
 }
 
+/// Whether an Xbox pad's triggers are to shake softly ([`crate::impulse`]). Only for whoever wants it: without it they are as strong as in 0.7.1.
+pub fn gentle() -> bool {
+    GENTLE.load(Ordering::Relaxed)
+}
+
+/// Sets [`gentle`] now.
+pub fn set_gentle(on: bool) {
+    GENTLE.store(on, Ordering::Relaxed);
+}
+
 /// Sets one strength now (`key` is [`STRENGTH_KEY`] or [`TRIGGER_KEY`]).
 pub fn set_strength(key: &str, percent: f32) {
     let at = if key == TRIGGER_KEY { &TRIGGER } else { &STRENGTH };
@@ -125,6 +138,7 @@ pub fn set_on(source: Source, on: bool) {
 /// Takes the values of `controls.ini` (`get` reads a key): an absent or bad
 /// one is the default.
 pub(crate) fn sync(get: impl Fn(&str) -> Option<String>) {
+    set_gentle(get(GENTLE_KEY).as_deref().and_then(parse_switch) == Some(true));
     let (strength, trigger, on) = read(get);
     STRENGTH.store(strength.to_bits(), Ordering::Relaxed);
     TRIGGER.store(trigger.to_bits(), Ordering::Relaxed);
@@ -278,6 +292,18 @@ mod tests {
         assert_eq!((strength, trigger), (40.0, FULL));
         assert_eq!(on, ALL_ON & !(1 << Source::Shifts as u8) & !(1 << Source::Crashes as u8));
         assert_eq!(read(|_| None), (FULL, FULL, ALL_ON));
+    }
+
+    #[test]
+    fn soft_triggers_come_from_the_file_and_only_when_asked_for() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (said, is) in [(Some("1"), true), (Some("on"), true), (Some("0"), false), (Some("what"), false), (None, false)] {
+            set_gentle(!is);
+            sync(|key| said.filter(|_| key == GENTLE_KEY).map(str::to_owned));
+            assert_eq!(gentle(), is, "{said:?}");
+            assert_eq!((strength(), trigger_strength()), (FULL, FULL), "a file without the strengths");
+        }
+        reset_for_test();
     }
 
     #[test]

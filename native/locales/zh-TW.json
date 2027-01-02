@@ -1306,6 +1306,8 @@
         "menu.f10.ctrl.touchpad.label": "DualSense 觸控板",
         "menu.f10.ctrl.trigger_boost.about": "同 VODKA：10 為 PS5 強度，11-20 更硬，20 為手把最大值。需將扳機力度設為 strong。",
         "menu.f10.ctrl.trigger_boost.label": "DualSense 超 PS5 扳機",
+        "menu.f10.ctrl.trigger_vibration_gentle.about": "適用於駕駛時扳機震感粗糙或有異響的情況：減弱強烈震動，放慢快速脈衝，並停止最微弱的嗡鳴。",
+        "menu.f10.ctrl.trigger_vibration_gentle.label": "更柔和的 Xbox 扳機",
         "menu.f10.ctrl.trigger_vibration_strength.about": "Xbox 脈衝扳機和 DualSense 扳機的震動強度。0% 為關閉。DualSense 扳機阻力在單獨一列設定。",
         "menu.f10.ctrl.trigger_vibration_strength.label": "扳機震動強度",
         "menu.f10.ctrl.triggers.about": "調整自適應扳機的阻力與震動，需啟用 DualSense 扳機效果。",

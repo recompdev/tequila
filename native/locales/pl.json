@@ -1303,6 +1303,8 @@
         "menu.f10.ctrl.touchpad.label": "DualSense touchpad",
         "menu.f10.ctrl.trigger_boost.about": "As in VODKA: 10 is the PS5's strength, 11 to 20 stiffer, up to the controller's full at 20. Needs trigger strength on strong.",
         "menu.f10.ctrl.trigger_boost.label": "DualSense triggers above PS5",
+        "menu.f10.ctrl.trigger_vibration_gentle.about": "For triggers that feel harsh or rattle in vehicles: strong shakes are held back, quick pulses are slower and the faintest hum rests.",
+        "menu.f10.ctrl.trigger_vibration_gentle.label": "Softer Xbox triggers",
         "menu.f10.ctrl.trigger_vibration_strength.about": "How strongly Xbox impulse triggers and a DualSense's triggers vibrate. 0% turns it off. DualSense resistance has its own row.",
         "menu.f10.ctrl.trigger_vibration_strength.label": "Trigger vibration strength",
         "menu.f10.ctrl.triggers.about": "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects.",

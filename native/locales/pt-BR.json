@@ -1303,6 +1303,8 @@
         "menu.f10.ctrl.touchpad.label": "Touchpad do DualSense",
         "menu.f10.ctrl.trigger_boost.about": "Como no VODKA: 10 é a força do PS5; de 11 a 20, mais firme, até o máximo do controle em 20. Exige força dos gatilhos em forte.",
         "menu.f10.ctrl.trigger_boost.label": "Gatilhos do DualSense acima do PS5",
+        "menu.f10.ctrl.trigger_vibration_gentle.about": "Para gatilhos que parecem ásperos ou chacoalham nos veículos: os tremores fortes são contidos, os pulsos rápidos ficam mais lentos e o zumbido mais fraco para.",
+        "menu.f10.ctrl.trigger_vibration_gentle.label": "Gatilhos do Xbox mais suaves",
         "menu.f10.ctrl.trigger_vibration_strength.about": "A intensidade da vibração dos gatilhos de impulso do Xbox e dos gatilhos do DualSense. 0% desativa. A resistência do DualSense tem linha própria.",
         "menu.f10.ctrl.trigger_vibration_strength.label": "Intensidade da vibração dos gatilhos",
         "menu.f10.ctrl.triggers.about": "Muda a resistência e a vibração dos gatilhos adaptáveis. Exige os efeitos de gatilho do DualSense.",

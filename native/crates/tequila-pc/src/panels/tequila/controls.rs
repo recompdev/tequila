@@ -31,6 +31,8 @@ pub(super) enum Control {
     PadMenu,
     PadMenuKey,
     Strength(Strength),
+    /// An Xbox pad's triggers shake softly. Live, and kept in `controls.ini`.
+    GentleTriggers,
     Pad(Pad),
     Bind(usize),
     Reset,
@@ -42,6 +44,7 @@ pub(super) fn all() -> Vec<Control> {
     [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts, PadMenu, PadMenuKey]
         .into_iter()
         .chain(self::Strength::ALL.map(Strength))
+        .chain([GentleTriggers])
         .chain(self::Pad::ALL.map(Pad))
         .chain(binds)
         .chain([Reset])
@@ -329,6 +332,7 @@ impl Control {
                 (mnk::PromptMode::ALL.iter().map(|m| m.as_str().into()).collect(), mnk::PromptMode::ALL.iter().position(|&m| m == is).unwrap_or(0))
             }
             Self::PadMenu => switch(pad_menu::now().0),
+            Self::GentleTriggers => switch(vibration::gentle()),
             Self::Strength(of) => {
                 let steps = of.steps();
                 (steps.iter().map(|&n| strength::shown(n)).collect(), nearest(&steps, of.now()))
@@ -368,6 +372,10 @@ impl Control {
                 Some((percent, Ok(path))) => format!("{} -> {} ({})", of.row(), strength::shown(percent), file(&path)),
                 Some((_, Err(e))) => format!("Could not save controls.ini ({e})."),
                 None => String::new(),
+            },
+            Self::GentleTriggers => match mouse::set_vibration_option(vibration::GENTLE_KEY, if on { "1" } else { "0" }) {
+                Ok(path) => format!("{} -> {} ({})", vibration::GENTLE_KEY, on_off(on), file(&path)),
+                Err(e) => format!("Could not save controls.ini ({e})."),
             },
             Self::Pad(pad) => {
                 pad.choose(n);
@@ -436,6 +444,11 @@ impl Control {
                 t("menu.f10.ctrl.trigger_vibration_strength.label", "Trigger vibration strength"),
                 "now",
                 t("menu.f10.ctrl.trigger_vibration_strength.about", "How strongly Xbox impulse triggers and a DualSense's triggers vibrate. 0% turns it off. DualSense resistance has its own row."),
+            ),
+            Self::GentleTriggers => (
+                t("menu.f10.ctrl.trigger_vibration_gentle.label", "Softer Xbox triggers"),
+                "now",
+                t("menu.f10.ctrl.trigger_vibration_gentle.about", "For triggers that feel harsh or rattle in vehicles: strong shakes are held back, quick pulses are slower and the faintest hum rests."),
             ),
             Self::Pad(Pad::OtherLight) => (
                 t("menu.f10.ctrl.other_light.label", "Other controllers LED"),

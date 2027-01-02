@@ -13,6 +13,7 @@
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
 //! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over. `LARP_IMPULSE_COMFORT=1`: strong levels are held back, the
 //! quick pulses are slower and the faintest hum rests ([`felt`], [`Config::gentle`]); without it all go to the triggers as the model has them.
+//! The player has the same in the menu ([`vibration::gentle`]), at once and kept; the variable only says how it is at the start.
 //! Xbox impulse trigger tuning and vibration scheduling adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -77,14 +78,11 @@ fn by_wheels() -> bool {
     *ON
 }
 
-fn comfort() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| comfort_asked(asked("LARP_IMPULSE_COMFORT").as_deref()));
-    *ON
-}
-
-/// Only for whoever wants it: by default the triggers are as strong as in 0.7.1.
-fn comfort_asked(value: Option<&str>) -> bool {
-    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+/// What `LARP_IMPULSE_COMFORT` says goes before what the file has.
+fn comfort_at_start(value: Option<&str>) {
+    if let Some(value) = value {
+        vibration::set_gentle(vibration::parse_switch(value) == Some(true));
+    }
 }
 
 fn gain() -> f32 {
@@ -161,7 +159,7 @@ pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
         // SAFETY: the caller's promise.
         slip: if by_wheels() { unsafe { model.1.read(base, throttle, brake, now_ms) } } else { None },
     });
-    let (lt, rt) = model.0.update(&sample, &Config::with_gain(gain()).gentle(comfort()).only(vibration::on));
+    let (lt, rt) = model.0.update(&sample, &Config::with_gain(gain()).gentle(vibration::gentle()).only(vibration::on));
     VEHICLE_LT.store(lt.to_bits(), Ordering::Relaxed);
     VEHICLE_RT.store(rt.to_bits(), Ordering::Relaxed);
     VEHICLE_AT.store(now_ms, Ordering::Relaxed);
@@ -218,6 +216,7 @@ pub(crate) fn start() {
         tracing::info!("impulse triggers: off (LARP_IMPULSE_TRIGGERS=0)");
         return;
     }
+    comfort_at_start(asked("LARP_IMPULSE_COMFORT").as_deref());
     if let Err(why) = std::thread::Builder::new().name("input: impulse triggers".into()).spawn(output) {
         tracing::warn!(%why, "impulse triggers: off");
     }
@@ -279,7 +278,7 @@ fn output() {
             let turning = last_sent.map_or([false; 2], |(told, _)| [told.LeftTrigger > 0.0, told.RightTrigger > 0.0]);
             let next = levels(now_ms(), frame::is_the_pads(), turning);
             let now = Instant::now();
-            if should_send(last_sent, next, now, if comfort() { TRIGGER_EPS } else { CHANGE_EPS }) {
+            if should_send(last_sent, next, now, if vibration::gentle() { TRIGGER_EPS } else { CHANGE_EPS }) {
                 match current.SetVibration(next) {
                     Ok(()) => last_sent = Some((next, now)),
                     Err(why) => {
@@ -316,7 +315,7 @@ fn levels(now: u64, games: bool, turning: [bool; 2]) -> GamepadVibration {
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
         let heard = games && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
-        let of = |level, turning| if heard { felt(load(level), turning, comfort()) } else { 0.0 };
+        let of = |level, turning| if heard { felt(load(level), turning, vibration::gentle()) } else { 0.0 };
         let (lt, rt) = (of(&VEHICLE_LT, turning[0]), of(&VEHICLE_RT, turning[1]));
         (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)
     };
@@ -974,8 +973,18 @@ mod tests {
 
     #[test]
     fn the_triggers_are_softened_only_for_whoever_asks() {
-        assert!([None, Some(""), Some("0"), Some("off"), Some("2")].iter().all(|v| !comfort_asked(*v)));
-        assert!([Some("1"), Some(" 1 "), Some("on"), Some("TRUE")].iter().all(|v| comfort_asked(*v)));
+        let _lock = vibration::TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        vibration::reset_for_test();
+        assert!(!vibration::gentle(), "without a word from anywhere");
+        for (value, is) in [("0", false), ("off", false), ("2", false), ("1", true), (" 1 ", true), ("on", true), ("TRUE", true)] {
+            vibration::set_gentle(!is);
+            comfort_at_start(Some(value));
+            assert_eq!(vibration::gentle(), is, "{value}");
+            // Without the variable it stays as the player has it.
+            comfort_at_start(None);
+            assert_eq!(vibration::gentle(), is);
+        }
+        vibration::reset_for_test();
         // What a wheelspin's level is on the motor, with nothing set.
         if !crate::alone(concat!(module_path!(), "::the_triggers_are_softened_only_for_whoever_asks"), &[]) {
             return;

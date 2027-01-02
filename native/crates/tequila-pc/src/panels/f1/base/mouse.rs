@@ -1206,6 +1206,11 @@ pub(crate) fn set_vibration_option(key: &str, value: &str) -> Result<PathBuf, St
         vibration::set_on(source, on);
         return keep(key, if on { "1" } else { "0" });
     }
+    if key == vibration::GENTLE_KEY {
+        let on = vibration::parse_switch(value).ok_or_else(|| format!("{key} = {value}"))?;
+        vibration::set_gentle(on);
+        return keep(key, if on { "1" } else { "0" });
+    }
     let percent = vibration::parse(key, value).ok_or_else(|| format!("{key} = {value}"))?;
     vibration::set_strength(key, percent);
     keep(key, &vibration::text(percent))

@@ -1251,6 +1251,18 @@ fn f10_controls_set_vibration_and_key_strength_and_keep_them() {
     assert_eq!((vibration::trigger_strength(), vibration::strength()), (0.0, 55.0), "from 100% on to 0%, and only the triggers");
     assert!(read().contains("trigger_vibration_strength = 0"));
 
+    // Softer Xbox triggers: off until the player wants them, at once, and kept beside the strengths.
+    let softer = Control::GentleTriggers;
+    assert!(list.contains(&softer));
+    vibration::set_gentle(false);
+    assert_eq!(softer.choices(), (vec!["off".to_owned(), "on".to_owned()], 0));
+    for (n, line) in [(1, "trigger_vibration_gentle = 1"), (0, "trigger_vibration_gentle = 0")] {
+        let said = softer.choose(n);
+        assert!(said.contains("controls.ini"), "{said}");
+        assert_eq!((vibration::gentle(), softer.choices().1), (n == 1, n));
+        assert!(read().contains(line) && read().contains("trigger_vibration_strength = 0"));
+    }
+
     // Keys always press a little: at 0% they would be unbound.
     assert_eq!(Control::Strength(Strength::LeftKeys).choices().0.first().unwrap(), "5%");
     for (which, now, line) in [
