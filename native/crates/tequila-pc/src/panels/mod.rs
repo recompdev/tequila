@@ -13,9 +13,9 @@ pub(crate) use f1::set_by_rows;
 mod figures;
 pub(crate) mod leave;
 mod limits;
-mod load;
+pub(crate) mod load;
 mod notice;
-mod overlay;
+pub(crate) mod overlay;
 mod page;
 mod paint;
 mod quick_card;
@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tequila_input::{Asked, mnk, pad};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_SHIFT};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
@@ -40,7 +40,7 @@ use crate::achievements::page::{self as awards_page, Go};
 use figures::Figures;
 use load::Load;
 use notice::Notices;
-pub(crate) use notice::{brief, show as notice};
+pub(crate) use notice::{brief, show as notice, strip};
 use page::Page;
 
 /// A panel as it lies over a picture.
@@ -54,6 +54,9 @@ pub(crate) struct Pane {
 
 /// The menu is open, or what closed it is still held.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// The one that is asked for the menu: `menu_key`. What counts is [`menu_key`].
+static MENU_KEY: AtomicU8 = AtomicU8::new(USUAL_MENU_KEY);
+const USUAL_MENU_KEY: u8 = 0x79;
 /// How much there is of the figures: none, how fast the game runs, all.
 static FIGURES: AtomicU8 = AtomicU8::new(0);
 /// The key that goes through the sizes of the figures, by Windows' number for it (0: none), and whether F7 may change the camera: `overlay_key` and
@@ -176,9 +179,34 @@ pub(crate) fn is_first_person_key(wparam: usize, lparam: isize) -> bool {
     (wparam != 0x76 || FIRST_PERSON_KEY.load(Relaxed)) && mnk::is_own_key(mnk::Own::FirstPerson, which(wparam, lparam))
 }
 
+/// The key that opens the menu, by Windows' number for it. F10 while the one that was chosen is somebody else's, so that there is always one that
+/// does; and with the imported menu, which has its own.
+pub(crate) fn menu_key() -> u8 {
+    let key = MENU_KEY.load(Relaxed);
+    if key == 0 || (key != USUAL_MENU_KEY && (tequila::others() || not_for_menu(key))) { USUAL_MENU_KEY } else { key }
+}
+
+/// Whether somebody has this key before the menu does: the overlay, the camera, the screenshots, a mod or a control of the game's. (Tequila's other
+/// keys, `mnk::Own`, and the quick card's come after the menu's.)
+pub(crate) fn not_for_menu(key: u8) -> bool {
+    let vk = usize::from(key);
+    is_overlay_key(vk) || is_first_person_key(vk, 0) || screenshot::is_key(vk) || mods_key(vk) || mnk::control_on(key)
+}
+
+/// Whether this key is the menu's.
+pub(crate) fn is_menu_key(vk: usize) -> bool {
+    // (Most keys are neither of the two it can be, and need no more questions.)
+    (vk == usize::from(USUAL_MENU_KEY) || vk == usize::from(MENU_KEY.load(Relaxed))) && vk == usize::from(menu_key())
+}
+
 /// Whether the overlay's key is for the overlay now: the imported menu keeps F1 to F4, and an open menu every key but those with an F.
 fn for_overlay(vk: usize, menu_open: bool, imported: bool) -> bool {
     is_overlay_key(vk) && !(imported && (0x70..=0x73).contains(&vk)) && (!menu_open || (0x70..=0x7B).contains(&vk))
+}
+
+/// Whether a mod that is loaded has this key.
+pub(crate) fn mods_key(vk: usize) -> bool {
+    (matches!(vk, 0x77 | 0x78) && tequila_input::fastermp_keys()) || tequila_input::mod_key(vk) || (vk == 0x73 && crate::mods::kerosene_menu())
 }
 
 fn more_figures() {
@@ -191,6 +219,13 @@ fn more_figures() {
 
 /// Does what the player asked with a pad.
 pub(crate) fn asked(what: Asked) {
+    // (The free camera has the pads: nothing opens over it, the view stays, and a picture asked for there is one without our panels.)
+    if crate::scene::photo::active() {
+        if matches!(what, Asked::Screenshot) {
+            screenshot::take_bare();
+        }
+        return;
+    }
     match what {
         // (Without the thread nobody would close it again.)
         Asked::Menu if THREAD.get().is_some() => tell(Event::Menu),
@@ -232,6 +267,63 @@ pub fn load(settings: std::path::PathBuf) {
     f1::load(settings);
 }
 
+const END: u8 = 0x23;
+
+/// Whether that press is for VIPT: End (not the number pad's), for who has had VIPT on since the start, and not while the key does something else.
+fn for_vipt(key: usize, lparam: isize, seen: bool, taken: impl FnOnce(u8) -> bool) -> bool {
+    const EXTENDED: isize = 1 << 24;
+    seen && key == usize::from(END) && lparam & EXTENDED != 0 && !taken(END)
+}
+
+/// Whether the player has that key for the game, a mod, or something else of Tequila's.
+fn has_other_use(key: u8) -> bool {
+    let own = [mnk::Own::NeuralRendering, mnk::Own::OnFoot, mnk::Own::CursorLock, mnk::Own::FirstPerson, mnk::Own::AutoCenter];
+    mnk::control_on(key)
+        || tequila_input::mod_key(key.into())
+        || is_overlay_key(key.into())
+        || screenshot::is_key(key.into())
+        || own.into_iter().any(|own| mnk::is_own_key(own, key))
+}
+
+/// Alt+F4, which closes the game whatever is open.
+fn closes(message: u32, wparam: usize, lparam: isize) -> bool {
+    const F4: usize = 0x73;
+    const ALT: isize = 1 << 29;
+    message == WM_SYSKEYDOWN && wparam == F4 && lparam & ALT != 0
+}
+
+/// Whether a key that went down is for the free camera (`scene/photo.rs`), to open it. `vipts`: with Shift it is VIPT's, if that is there.
+fn for_photo(its: bool, taken: bool, shift: bool, vipts: bool) -> bool {
+    its && !taken && !(shift && vipts)
+}
+
+/// Keys while the free camera is out are its own, and its key opens it. `None`: the message is for somebody else.
+fn photo_message(message: u32, wparam: usize, lparam: isize, again: bool) -> Option<bool> {
+    use crate::scene::photo;
+    const EXTENDED: isize = 1 << 24;
+    let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down && !matches!(message, WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR) || closes(message, wparam, lparam) {
+        return None;
+    }
+    if photo::active() {
+        if down && !again {
+            photo::key_down(which(wparam, lparam));
+        }
+        return Some(true);
+    }
+    let its = !matches!(message, WM_CHAR | WM_SYSCHAR) && photo::is_key(wparam, lparam & EXTENDED != 0);
+    let taken = || is_menu_key(wparam) || is_overlay_key(wparam) || mods_key(wparam);
+    // SAFETY: a plain question about a key.
+    let shift = || unsafe { GetKeyState(VK_SHIFT.into()) } < 0;
+    if !its || !for_photo(its, taken(), shift(), render::vipt::seen()) {
+        return None;
+    }
+    if down && !again {
+        photo::asked();
+    }
+    Some(true)
+}
+
 /// A message for the game's window. True: it was for a panel, and Windows has nothing more to do with it.
 pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     const F1: usize = 0x70;
@@ -253,12 +345,13 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
     let key = |down| tell(Event::Key { vk: which(wparam, lparam), down });
     // (While the menu waits for a key, any may be it.)
     let ours = !mnk::capturing_rebind();
+    if ours && !open() && let Some(taken) = photo_message(message, wparam, lparam, again) {
+        return taken;
+    }
     // Let both key edges reach the mod, including system key messages.
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP)
         && ours && !open()
-        && ((matches!(wparam, 0x77 | F9) && tequila_input::fastermp_keys())
-            || tequila_input::mod_key(wparam)
-            || (wparam == F4 && crate::mods::kerosene_menu()))
+        && mods_key(wparam)
     {
         return false;
     }
@@ -308,6 +401,23 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
+        WM_KEYDOWN if ours && !open() && for_vipt(wparam, lparam, render::vipt::seen(), has_other_use) => {
+            // SAFETY: a plain question about a key.
+            let shift = unsafe { GetKeyState(VK_SHIFT.into()) } < 0;
+            match shift {
+                _ if again => {}
+                false => settings::turn_vipt(),
+                true => settings::turn_vipt_split(),
+            }
+            true
+        }
+        // (Behind the others: a key that somebody has stays his.)
+        WM_KEYDOWN | WM_SYSKEYDOWN if ours && crate::journal::is_mark_key(wparam) => {
+            if !again {
+                crate::journal::marked();
+            }
+            true
+        }
         // (With nothing to dismiss the key is the game's.)
         WM_KEYDOWN if ours && wparam == F11 && !again && tequila::dismiss() => true,
         // (Also with the menu open, whose keys are those without an F.)
@@ -317,17 +427,20 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             }
             true
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN if open() || wparam == F10 || (wparam == F1 && tequila::others()) => {
+        // (F10 comes as one of the system's keys; with Alt the others are not the menu's.)
+        WM_KEYDOWN | WM_SYSKEYDOWN if open() || opens_menu(message, wparam) || (wparam == F1 && tequila::others()) => {
             if !again {
                 key(true);
             }
             true
         }
+        // (Windows would look for a menu bar and hold the game.)
+        WM_SYSKEYDOWN if wparam == F10 => true,
         WM_KEYUP if wparam == F4 && tequila::others() => {
             key(false);
             true
         }
-        WM_KEYUP | WM_SYSKEYUP if open() || overlays || wparam == F10 || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
+        WM_KEYUP | WM_SYSKEYUP if open() || overlays || wparam == F10 || is_menu_key(wparam) || (matches!(wparam, F1 | F2 | F3) && tequila::others()) => {
             key(false);
             true
         }
@@ -339,11 +452,16 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
             true
         }
         WM_KILLFOCUS => {
+            crate::scene::photo::lost_focus();
             tell(Event::Away);
             false
         }
         _ => false,
     }
+}
+
+fn opens_menu(message: u32, vk: usize) -> bool {
+    is_menu_key(vk) && (message == WM_KEYDOWN || vk == usize::from(USUAL_MENU_KEY))
 }
 
 /// The mouse over the game's window: its clicks and its wheel are the menu's while that is open.
@@ -404,8 +522,10 @@ fn which(wparam: usize, lparam: isize) -> u8 {
 
 /// What the menu is asked by the keys that are held, as Darner has them.
 fn wanted(keys: &[u8]) -> u32 {
+    // (F10 closes it whatever its key is.)
     let of = |&vk: &u8| match vk {
         0x70 | 0x79 => f1::TOGGLE,
+        _ if is_menu_key(vk.into()) => f1::TOGGLE,
         0x26 => f1::UP,
         0x28 => f1::DOWN,
         0x25 => f1::LEFT,
@@ -634,7 +754,7 @@ impl Panels {
             if let Some(line) = &mut self.rate {
                 self.painted[5] = line.pane(numbers.frame, numbers.shown, picture);
             }
-            let [place, other] = if settings::panel_left() { [Place::Left, Place::Right] } else { [Place::Right, Place::Left] };
+            let [place, other] = if settings::panel_corner()[0] { [Place::Right, Place::Left] } else { [Place::Left, Place::Right] };
             if figures > 0 {
                 // (The plain panel stands in where Darner's cannot be painted.)
                 let own = self.overlay.pane(&numbers, all, picture, now);
@@ -751,6 +871,7 @@ mod tests {
 
     #[test]
     fn keys_and_pads_ask_the_menu() {
+        let _one = settings::alone();
         assert_eq!((wanted(&[0x70]), wanted(&[0x26, 0x0d]), wanted(b"W")), (f1::TOGGLE, f1::UP | f1::CONFIRM, 0));
         const RIGHT: isize = 1 << 24;
         assert_eq!([which(0x11, 0), which(0x11, RIGHT), which(0x12, RIGHT), which(b'Q'.into(), RIGHT)], [0xa2, 0xa3, 0xa5, b'Q']);
@@ -796,6 +917,51 @@ mod tests {
         assert!(!should_hide_panes(true, true, true));
         assert!(!should_hide_panes(false, false, true));
         assert!(!should_hide_panes(true, false, false));
+    }
+
+    #[test]
+    fn the_free_cameras_key_is_its_own_only_where_it_is_on_and_nobody_else_has_it() {
+        assert!(for_photo(true, false, false, false) && for_photo(true, false, false, true) && for_photo(true, false, true, false));
+        assert!(!for_photo(true, false, true, true), "Shift+End splits VIPT's picture");
+        assert!(!for_photo(true, true, false, false) && !for_photo(false, false, false, false));
+        // It is off in a test, as in a game where nobody turned it on: End is not taken.
+        for message in [WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_SYSKEYDOWN, WM_KILLFOCUS] {
+            assert_eq!(photo_message(message, END.into(), 1 << 24, false), None);
+        }
+        assert!(closes(WM_SYSKEYDOWN, 0x73, 1 << 29) && !closes(WM_KEYDOWN, 0x73, 0) && !closes(WM_SYSKEYDOWN, 0x79, 0));
+    }
+
+    #[test]
+    fn the_menus_key_is_the_one_chosen_unless_somebody_has_it() {
+        use larp_game::settings::Target;
+        const F1: usize = 0x70;
+        const F9: usize = 0x78;
+        const F10: usize = 0x79;
+        const HOME: usize = 0x24;
+        let _one = settings::alone();
+        let key = |vk: Option<usize>| tequila::settings_are(Target::MenuKey, vk.map(|vk| vk as f64));
+        assert!(is_menu_key(F10) && !is_menu_key(F1));
+        for vk in [F1, HOME] {
+            key(Some(vk));
+            assert!(is_menu_key(vk) && !is_menu_key(F10));
+            assert!(opens_menu(WM_KEYDOWN, vk) && !opens_menu(WM_SYSKEYDOWN, vk), "Alt+F4 stays Windows'");
+            assert_eq!(wanted(&[vk as u8]), f1::TOGGLE);
+        }
+        // F10 always closes it, and opens it while something else has the key.
+        assert_eq!(wanted(&[0x79]), f1::TOGGLE);
+        key(Some(F9));
+        assert!(is_menu_key(F10) && !is_menu_key(F9) && opens_menu(WM_SYSKEYDOWN, F10), "the overlay's");
+        tequila::settings_are(Target::OverlayKey, Some(f64::from(0x75)));
+        assert!(is_menu_key(F9) && !is_menu_key(F10));
+        tequila::settings_are(Target::OverlayKey, None);
+        key(Some(0x76));
+        assert!(is_menu_key(F10), "the camera's");
+        key(Some(usize::from(b'W')));
+        assert_eq!(menu_key(), if mnk::control_on(b'W') { 0x79 } else { b'W' });
+        key(Some(0));
+        assert!(is_menu_key(F10) && !is_menu_key(0), "never none");
+        key(None);
+        assert!(is_menu_key(F10));
     }
 
     #[test]

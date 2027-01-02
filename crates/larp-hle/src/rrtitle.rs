@@ -64,9 +64,12 @@ pub(crate) fn boot_mode(
     }
 }
 
-/// Whether DLSS Ray Reconstruction carries this boot and the raw chain can own its own memory.
+/// Whether DLSS Ray Reconstruction (or ready AMD FSR Ray Regeneration) carries
+/// this boot and the raw chain can own its own memory.
 pub(crate) fn startup_backend(rr_at_start: bool) -> Result<(), &'static str> {
-    backend_for(rr_at_start, larp_gpu::dlss::answers)?;
+    if !larp_gpu::rayregen::ready() {
+        backend_for(rr_at_start, larp_gpu::dlss::answers)?;
+    }
     if larp_gpu::cardmem::share_pool_active() { Err("alias_pool_shared") } else { Ok(()) }
 }
 
@@ -367,8 +370,21 @@ fn hand_to_host(report: larp_gpu::rrraw::ArmReport) {
 /// Settles the raw reflection title mode for this boot, before title threads start. An error
 /// means a failed placement could not be undone and the title must not be started.
 pub fn arm_at_boot(base: usize, rr_at_start: bool) -> Result<(), String> {
+    let rayregen_ready = larp_gpu::rayregen::ready();
+    let raw_explicit_off = std::env::var("LARP_RR_RAW")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+    if rayregen_ready && raw_explicit_off {
+        let why = "raw reflections are turned off (LARP_RR_RAW=0)".to_owned();
+        println!("FSR Ray Regeneration: disabled because {why}");
+        larp_gpu::rayregen::refuse(why);
+    }
     let boot = || Boot { backend: startup_backend(rr_at_start), settings_hooked: crate::settings::is_hooked() };
-    arm_asked(base, asked_at_boot(), boot, |sites| unsafe { arm_live(base, sites) }, hand_to_host)
+    arm_asked(base, asked_at_boot(), boot, |sites| unsafe { arm_live(base, sites) }, hand_to_host)?;
+    if rayregen_ready && !raw_explicit_off && larp_gpu::rrraw::armed() {
+        larp_gpu::rayregen::arm();
+        println!("raw reflections on: traced at the render size, cleaned by FSR Ray Regeneration");
+    }
+    Ok(())
 }
 
 /// # Safety

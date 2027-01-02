@@ -211,6 +211,31 @@ unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
     VEHICLE_AT.store(now_ms, Ordering::Relaxed);
 }
 
+/// Tells the DualSense's Enhanced trigger style how the wheels slip under the brakes, after the game's script update.
+///
+/// # Safety
+/// As [`vehicle`]'s.
+unsafe fn for_trigger_style(base: usize) {
+    static WHEELS: Mutex<wheels::Detector> = Mutex::new(wheels::Detector::NEW);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let now = now_ms();
+    // SAFETY: the caller's promise.
+    if now < AT.load(Ordering::Relaxed) + APART_MS {
+        return;
+    }
+    AT.store(now, Ordering::Relaxed);
+    larp_triggers::felt(super::playstation::dualsense_transport().is_some() || super::haptics::streams());
+    // SAFETY: the caller's promise.
+    if !larp_triggers::wants_wheels() || unsafe { crate::mouselook::paused(base) } {
+        return;
+    }
+    let (throttle, brake) = (load(&THROTTLE), load(&BRAKE));
+    // SAFETY: the caller's promise.
+    let slip = unsafe { WHEELS.lock().unwrap_or_else(PoisonError::into_inner).read(base, throttle, brake, now) };
+    larp_triggers::wheels(slip.map_or(0.0, |slip| slip.brake), brake);
+    larp_triggers::road::rolls(slip.map_or([None; 2], |slip| slip.rolls));
+}
+
 /// Nothing of the vehicle in the triggers from `now` on.
 fn rest(now: u64) {
     VEHICLE_LT.store(0, Ordering::Relaxed);
@@ -256,12 +281,24 @@ const GET_VEHICLE_ENGINE_HEALTH: Native = Native { rva: 0x4a8_65d0, hash: 0xbc4d
 const NATIVES: [Native; 6] =
     [PLAYER_PED_ID, GET_VEHICLE_PED_IS_IN, GET_ENTITY_SPEED, GET_ENTITY_SPEED_VECTOR, IS_ENTITY_IN_AIR, GET_VEHICLE_ENGINE_HEALTH];
 
+/// The script functions that tell of hits and doors ([`larp_triggers::knocks`]).
+const KNOCKS: [Native; larp_triggers::knocks::NATIVES.len()] = {
+    let mut all = [Native { rva: 0, hash: 0 }; larp_triggers::knocks::NATIVES.len()];
+    let mut n = 0;
+    while n < all.len() {
+        (all[n].rva, all[n].hash) = larp_triggers::knocks::NATIVES[n];
+        n += 1;
+    }
+    all
+};
+
 /// Has the vehicle read after each of the game's script updates, in build 1.0.2.1.
 ///
 /// # Safety
 /// `base` is the mapped title image, and no title thread runs yet.
 pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
-    if !enabled() || mod_loaded() {
+    let style = larp_triggers::asked();
+    if !style && (!enabled() || mod_loaded()) {
         return;
     }
     // SAFETY: the caller's promise.
@@ -270,10 +307,15 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("impulse triggers: the script update is not hooked or a script function is not where it should be; no feedback of the vehicle");
         return;
     }
+    larp_triggers::knocks::known(larp_triggers::knocks::on() && scripthook::check(&KNOCKS));
     tracing::info!("impulse triggers: the vehicle is read after each script update");
 }
 
 fn turn() {
+    // SAFETY: on the script thread, after its update.
+    unsafe { for_trigger_style(scripthook::base()) };
+    // SAFETY: on the script thread, after its update; it asks only if the functions were found.
+    larp_triggers::knocks::turn(|what, asked| unsafe { scripthook::call(KNOCKS[what], asked) });
     if wants_vehicle() {
         // SAFETY: on the script thread, after its update; the functions were checked in `install`.
         unsafe { vehicle(scripthook::base(), read_vehicle()) };

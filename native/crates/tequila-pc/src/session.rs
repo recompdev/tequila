@@ -57,6 +57,7 @@ fn sum(bytes: &[u8]) -> Option<[u8; 32]> {
 /// What the player has set, of so many options: what counts, and what this program has nothing for (yet), which the launcher does not look at.
 pub(crate) fn settings(file: &Path, set: &[(&str, String)], later: &[(&str, String)], of: usize) {
     head("settings", &options(file, set, later, of));
+    crate::journal::settings(set);
 }
 
 fn options(file: &Path, set: &[(&str, String)], later: &[(&str, String)], of: usize) -> String {

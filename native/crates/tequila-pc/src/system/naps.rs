@@ -181,6 +181,13 @@ fn until_the_other(events: &[OwnedHandle; 2], side: usize, us: u32) -> bool {
     wait_for(events[side].as_raw_handle(), us).is_some_and(|answer| answer != WAIT_FAILED)
 }
 
+/// The render thread's sleep between two looks where it does not come to the title's own ([`RENDER_LOOKS`]), because `engine/loads.rs` answers in the place
+/// of the function that has it: the main thread's sleep ends with it here too. False if nobody has slept.
+pub(crate) fn between_pictures(us: u32) -> bool {
+    let all = settings();
+    all.short && all.hand_over.as_ref().map_or_else(|| nap(us), |events| until_the_other(events, 1, us))
+}
+
 // ---- In the place of Windows' --------------------------------------------------------------------------------------------------------------
 
 /// `Sleep`. Where it was called from stands on the stack, and only here.
@@ -317,6 +324,23 @@ mod tests {
             });
             assert!(begun.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    /// (By the events the game's threads use: no other test has them.)
+    #[test]
+    fn the_loading_screens_own_look_ends_the_main_threads_sleep() {
+        let Some(events) = settings().hand_over.as_ref() else { return };
+        if !between_pictures(100) {
+            return; // (A Windows without such timers, or the variables say no.)
+        }
+        // It has said so: the main thread's next sleep ends at once.
+        let begun = Instant::now();
+        assert!(until_the_other(events, 0, 5_000_000));
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+        // And that one ends the next look.
+        let begun = Instant::now();
+        assert!(between_pictures(5_000_000));
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
     }
 
     #[test]

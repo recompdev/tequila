@@ -46,13 +46,17 @@ STAGES = {"Compute": "compute", "Pixel": "pixel", "Quad": "quad-mask-pixel", "Me
 PROFILES = {"compute": "cs_6_6", "pixel": "ps_6_6", "quad-mask-pixel": "ps_6_6", "mesh": "ms_6_6"}
 
 # Programs changed since BASE outside native_overrides and pt (all of those are new).
-CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_place", "fog_even", "guides", "neural", "plain",
+CHANGED = {"clean_pair", "estimate_gather", "estimate_gather_more", "estimate_keep", "estimate_place", "fog_even", "guides", "neural", "plain",
            "programs/0e90505eff274aa4", "programs/117143a278e9a631",
-           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy",
-           "rays_corners_vector", "rays_instances_vector", "rays_positions_vector", "rays_triangles_vector",
+           "programs/34fb51b8a0312e82", "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short", "programs/34fb51b8a0312e82_straight", "programs/7c649c422f6208e4.pixel", "programs/rays_corners4", "raw_distance", "raw_energy", "raw_layers",
+           "rays_corners_vector", "rays_instances_vector", "rays_normals", "rays_positions_vector", "rays_triangles_vector",
            "rr_objects_take", "rr_objects_ask", "rr_objects_pair", "rr_objects_reset", "rr_objects_keep",
-           "screen_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
+           "screen_corner", "screen_laid_corner", "screen_pane", "screen_texel", "screen_ui_alpha", "screen_ui_pane",
            "programs/34fb51b8a0312e82_leaves", "programs/34fb51b8a0312e82_short"}
+# Made by programs/build_normals.py, which changes their sources first.
+NORMALS = {"08e50a381bf0a55d": "normals", "0fa0a1fcb90a8d21": "normals", "381ef16494cc782d": "normals", "41d9434155880e8a": "normals",
+           "6d7fe7745ab9c6d8": "normals_147", "8e5d070d8d4793ea": "normals"}
+CHANGED |= {f"programs/{key}_{to}" for key, to in NORMALS.items()} | {"programs/6d7fe7745ab9c6d8_normals"}
 
 # Edits of the `dxc -dumpbin` listing before native/tools/meshes/asm.cpp assembles and signs it.
 MAD = (restore_mad,)
@@ -96,6 +100,7 @@ class Program:
     flags: list                     # dxc's arguments without -Fo and the source.
     post: tuple = ()
     pre: tuple = ()                 # (original, replacement) lines of the source, put in before dxc.
+    edit: str = ""                  # Or the program that build_normals.py is to change the source of.
     problems: list = field(default_factory=list)
 
     @property
@@ -184,6 +189,7 @@ def others():
                           ("t4", "-D FIRST=float4"), ("t4_t4", "-D FIRST=float4 -D SECOND=float4")):
         add(f"rectangles_{name}", f"-T gs_6_0 -E main {defines}", "rectangles")
     add("screen_corner", "-T vs_6_6 -E corner -Qstrip_reflect", "screen")  # As for wake.
+    add("screen_laid_corner", "-T vs_6_6 -E laid_corner -Qstrip_reflect", "screen")
     add("screen_texel", "-T ps_6_6 -E texel", "screen")
     add("screen_pane", "-T ps_6_6 -E pane -Qstrip_reflect", "screen")
     add("screen_ui_alpha", "-T ps_6_6 -E ui_alpha -O3 -WX", "screen_ui")
@@ -200,6 +206,15 @@ def others():
         "programs/34fb51b8a0312e82.compute")
     add("programs/34fb51b8a0312e82_leaves", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D STEADY_LEAVES=1",
         "programs/34fb51b8a0312e82.compute")
+    add("programs/34fb51b8a0312e82_straight", "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -Gis -D GLOSS_STRAIGHT=1",
+        "programs/34fb51b8a0312e82.compute")
+    add("rays_normals", "-T cs_6_6 -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -E normals")
+    # As programs/build_normals.py makes them, from the sources of the classic version.
+    for key, to in [*NORMALS.items(), ("6d7fe7745ab9c6d8", "normals")]:
+        folder = "native-replace" if (ROOT / f"shaders/native-replace/{key}.compute.hlsl").is_file() else "replace"
+        programs.append(Program(f"{SHADERS}/programs/{key}_{to}.dxil", f"shaders/{folder}/{key}.compute.hlsl",
+                                f"-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -D LARP_SUN_BLOCK=1 "
+                                f"-I {SHADERS}/programs -I shaders/native-replace -I shaders/replace".split(), edit=key))
     # As programs/build_bent_cones.py makes it, from the source of the classic version.
     programs.append(Program(f"{SHADERS}/programs/117143a278e9a631.dxil", "shaders/replace/117143a278e9a631.compute.hlsl",
                             "-T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug".split(),
@@ -328,6 +343,25 @@ came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives the same instructions and othe
 applied to dark colors before the optional power curve. `programs/build_night_shadows.py` makes it; `--verify-compile`
 applies the same edits in a temporary copy before running Windows SDK 10.0.26100.0 `dxc`.
 
+`programs/*_normals.dxil` and `programs/6d7fe7745ab9c6d8_normals_147.dxil` are programs of `shaders/replace` and `shaders/native-replace` that read the direction
+of a triangle in the place of its corners. `programs/build_normals.py` changes the sources; `--verify-compile` does so too.
+They and `rays_normals.dxil` came from `dxcompiler.dll` 1.9.2602.17: 1.8 gives other bytes, and in two of them (`41d9434155880e8a`,
+`6d7fe7745ab9c6d8`) the same `phi`s in another order.
+
+## Single-value lamp shadows
+
+Gamerviciado's correction in SavageCore/EngineHook `5d3fec2` (GPL-3.0-or-later) applies to five v0.7.1 compute
+programs. The sources here are the traces from `shaders/replace` at `2dc215890` with only the single-value
+light changed. Eighth (`96ccb14ef981fd85`) and Quarter (`0e64f14fae060d04`) sum with 23 fractional bits.
+Half (`002e93a6cc2aa355`), Full (`07c93bfb77fecebb`) and FullAdaptive (`dbdbf36298727135`) sum floats.
+All five pass the variance test's first moment to `lamp_tile_mean.hlsli`. Their table uses eight bits for
+light. Allocation, atlas samples and the separate history word are unchanged.
+
+Selection requires the original DXIL digest and bindings. The newer `shaders/native-replace` traces already
+store the on-screen mean and use separate history textures. Raw form 81 stays in the pack.
+Set `LARP_PC_LAMP_TILE_MEAN=0` to disable these overrides. Run `python shaders/native/test_lamp_shadows.py`
+to check the tile values and synchronization.
+
 ## Concrete road normals
 
 Both `d4f7cbbbf181e452` entries use `road_normals.hlsli` to compute fine gradients before the layer branches
@@ -350,6 +384,8 @@ alone. Set `LARP_PC_LAYERED_GBUFFER=0` before launch to use the pack's shaders f
   (LF line ends). The version in commit `934d72a5` is another one and gives other programs.
 - `64ea0f3428db6a24.quad-mask-pixel`: made with `-D QUAD_MASK=1`, but the source tests `QUAD_MASK`. The tracked program is
   therefore byte for byte the pixel program and has no coverage mask. `-D QUAD_MASK=1` compiles the masked path.
+- `programs/6d7fe7745ab9c6d8_normals`: made before that shader had the better leaves in reflections, and only used with a
+  source from then. The command gives `6d7fe7745ab9c6d8_normals_147`, which is the one in use now.
 - `3e6992c064c72c10.mesh`: after `restore_mad`, the unreferenced `t255, space1` view and an empty primitive signature were
   added to the listing by hand. No script here does that, so the bytes are not reproduced.
 
@@ -437,6 +473,11 @@ def compile_one(program, dxc, assembler):
                 text = text.replace(original, replacement)
             source = Path(work) / Path(source).name
             source.write_text(text, encoding="utf-8")
+        if program.edit:
+            sys.path.insert(0, str(ROOT / SHADERS / "programs"))
+            import build_normals
+            source = Path(work) / Path(source).name
+            source.write_text(build_normals.changed(program.edit), encoding="utf-8")
         done = run([dxc, "-nologo", *program.flags, "-Fo", made, source])
         if done.returncode or not made.is_file():
             return False, f"rc = {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"

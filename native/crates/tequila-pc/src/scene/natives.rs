@@ -1,7 +1,8 @@
 //! The title's script natives, called from a tick that runs on the title's
 //! own script thread, once a frame.
 //!
-//! Ported from PengVIn, GPL-3, crates/pengvin-loader/src/script_hook.rs.
+//! Ported from PengVIn, GPL-3, crates/pengvin-loader/src/script_hook.rs. The natives outside the table ([`Extra`]) are from
+//! Xiaohu 4.3.0 (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later), `native/crates/xiaohu-native-pc/src/scene/natives.rs`.
 //!
 //! 12-20. For build 1.0.2.1 only (the PE timestamp 0x6AF783D4, which
 //! `larp-ultrawide` keys its offsets on too; every address below is an offset
@@ -217,7 +218,24 @@ fn functions(base: usize, pdata: &larp_pe::SectionInfo) -> Vec<(u32, u32)> {
 
 struct Hook {
     base: usize,
+    size: usize,
     handlers: [usize; NATIVES.len()],
+}
+
+/// A native outside the table, for what a feature can do without (`photo.rs`): a title that does not have it where it is expected
+/// loses that one ask, and nothing else. The handler's code carries the id.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Extra {
+    pub(super) id: u64,
+    pub(super) at: usize,
+}
+
+/// The longest of these handlers has its id 136 bytes in.
+const EXTRA_HANDLER: usize = 0x140;
+
+/// Whether `code`, a handler's beginning, carries `id`.
+fn carries(code: &[u8], id: u64) -> bool {
+    memchr::memmem::find(code, &id.to_le_bytes()).is_some()
 }
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
@@ -252,11 +270,32 @@ impl Natives<'_> {
     /// Calls the title's handler of `native` with `argc` argument cells and
     /// `retc` result cells, and gives the results.
     pub(super) fn call(&self, native: Native, args: &mut Cells, argc: usize, retc: usize) -> Cells {
-        let mut ret = Cells([0; 16]);
-        assert!(argc <= args.0.len() && retc <= ret.0.len());
         // A slot is bound at install, with its handler found and compared, or not at all.
         let handler = self.0.handlers[native as usize];
         assert_ne!(handler, 0, "unbound native {native:?}");
+        self.run(handler, args, argc, retc)
+    }
+
+    /// Where the title's image is: its numbers are read as its natives read them, on this thread.
+    pub(super) fn base(&self) -> usize {
+        self.0.base
+    }
+
+    /// Whether the title has `extra` where it is expected. To be asked before [`Natives::call_extra`], once.
+    pub(super) fn has(&self, extra: &Extra) -> bool {
+        let Some(end) = extra.at.checked_add(EXTRA_HANDLER).filter(|&end| end <= self.0.size) else { return false };
+        // SAFETY: inside the mapped image, by its size.
+        carries(unsafe { std::slice::from_raw_parts((self.0.base + extra.at) as *const u8, end - extra.at) }, extra.id)
+    }
+
+    /// Calls a native outside the table that [`Natives::has`] found.
+    pub(super) fn call_extra(&self, extra: &Extra, args: &mut Cells, argc: usize, retc: usize) -> Cells {
+        self.run(self.0.base + extra.at, args, argc, retc)
+    }
+
+    fn run(&self, handler: usize, args: &mut Cells, argc: usize, retc: usize) -> Cells {
+        let mut ret = Cells([0; 16]);
+        assert!(argc <= args.0.len() && retc <= ret.0.len());
         let mut context = Context {
             args: args.0.as_mut_ptr(),
             ret: if retc == 0 { std::ptr::null_mut() } else { ret.0.as_mut_ptr() },
@@ -326,8 +365,14 @@ fn tick(hook: &Hook, thread: usize, frame: u32) {
         current.write(thread);
         id.write(thread_id);
         LAST_FRAME.store(frame, Ordering::Relaxed);
+        super::camera::clear_away();
         super::tick(frame, ped != 0, &Natives(hook));
     }
+}
+
+/// Whether the script hook is there already: a scene's, in this start.
+pub(super) fn is_hooked() -> bool {
+    HOOK.get().is_some()
 }
 
 /// Called with every call of `script_call` (`script_call_hook`), `thread` its
@@ -439,7 +484,7 @@ pub(super) fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) 
         return Err(format!("natives not found as expected: {}", refused.join("; ")));
     }
     tracing::info!("scene: {} natives found by their ids in {} ms", NATIVES.len(), start.elapsed().as_millis());
-    if HOOK.set(Hook { base, handlers }).is_err() {
+    if HOOK.set(Hook { base, size, handlers }).is_err() {
         return Err("the script hook is already placed".into());
     }
     // SAFETY: the table is for this exact image (its hash and timestamp, and
@@ -471,6 +516,14 @@ mod tests {
         assert_eq!(ids.len(), NATIVES.len(), "two natives share an id");
         assert_eq!(at.len(), NATIVES.len(), "two natives share a handler");
         assert!(NATIVES.iter().all(|n| n.3 % 16 == 0), "a handler starts on 16 bytes");
+    }
+
+    #[test]
+    fn a_native_outside_the_table_is_known_by_the_id_in_its_code() {
+        let mut code = vec![0x90u8; EXTRA_HANDLER];
+        assert!(!carries(&code, 0x18AF_B445_82A4_E077));
+        code[136..144].copy_from_slice(&0x18AF_B445_82A4_E077u64.to_le_bytes());
+        assert!(carries(&code, 0x18AF_B445_82A4_E077) && !carries(&code, 0x158C_3F08_7DC9_7878));
     }
 
     #[test]

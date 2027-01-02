@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::dlss::{Map, NGX, ONE, Params, held, slot, well};
-use super::generate::{Inputs, MOST, View, single};
+use super::generate::{Inputs, MOST_BY_DLSS, View, single};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const FEATURE: i32 = 11;
@@ -25,7 +25,7 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
         let why = number(c"FrameGeneration.FeatureInitResult");
         return Err(format!("this card, driver or Windows has none, or nvngx_dlssg.dll is missing ({why:x?})"));
     }
-    Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST))
+    Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_BY_DLSS))
 }
 
 /// What a feature is made for.

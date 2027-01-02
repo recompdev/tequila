@@ -1043,6 +1043,7 @@ impl Recorder {
     fn on_card(&mut self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
+        crate::render::lives::gives(crate::render::lives::For::Rays, address, len);
         let backed = address != 0 && space.backed(address, len);
         if address != 0 && (!backed || space.any_copied(address, len)) && !space.any_shown(address, len) && pieces::around(address as usize).is_none() {
             // Streamed memory whose buffer is gone: copy it instead of opening the page in place for good.
@@ -1164,14 +1165,18 @@ impl Recorder {
         }
         let descriptors = if reuse { self.spare.descriptions(geometries.len()) } else { Vec::with_capacity(geometries.len()) };
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: descriptors, notes: 0, size: None };
-        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
+        let form = crate::render::renewed::normals::form();
+        let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + form.bytes() * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
         if is.small {
             all.counts.small_updated.fetch_add(1, Relaxed);
         }
         let same = before == Some(is);
         let place = if (reuse && again && !top) || (opt && same) { all.updated(job.to, is, kept, top) } else { all.built(job.to, is, kept, top) };
-        all.set_update_scratch(job.to, update_scratch);
+        // (One that came from there is there already.)
+        if cached_scratch == 0 {
+            all.set_update_scratch(job.to, update_scratch);
+        }
         // A structure that may be brought up to date keeps its unpacked indices: they do not change between refits.
         let use_ib_cache = !top && (is.flags & ALLOW_UPDATE) != 0;
         if !top && (!again || !use_ib_cache) {
@@ -1239,7 +1244,7 @@ impl Recorder {
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
                 let mut words = [0; 24];
                 words[..12].copy_from_slice(&rows.map(f32::to_bits));
-                words[12..16].copy_from_slice(&[here, first, i as u32, geometries.len() as u32]);
+                words[12..16].copy_from_slice(&[here, first, i as u32, form.of(geometries.len())]);
                 words[16..20].copy_from_slice(&[g.corners_format(), if g.small() { 12 } else { g.stride() as u32 }, at, g.counts().1]);
                 words[20..].copy_from_slice(&[g.number_bytes(), numbers_from, place, triangles]);
                 let words = RunWords::new(words, reuse);

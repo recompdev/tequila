@@ -2029,7 +2029,7 @@ export default {
   "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.": "Series S dùng ít VRAM hơn và dễ đạt 60 FPS hơn; Series X dùng các preset console cao hơn.",
   "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).": "Hiện thời gian khung hình, FPS và mức dùng VRAM trên màn hình (bật/tắt bất cứ lúc nào bằng F9).",
   "Subrender Workers": "Số luồng Subrender",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "Giới hạn tốc độ khung hình. Để Tự động hoặc chọn 60 để có nhịp khung hình mượt.",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "Tốc độ khung hình cao nhất mà game chạy. Tự động giữ mức 30 FPS của máy console.",
   "Ultra Quality (Experimental)": "Chất lượng cực cao (Thử nghiệm)",
   "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).": "Mở khóa Streamline DLSS Frame Generation gốc (2×–4×) trên GeForce RTX 20/30/40 (dashdogy/MFG-Unlocker).",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "Xuất hình qua DXGI cho phép xé hình để có độ trễ thấp nhất và dùng G-SYNC/FreeSync. Tắt nếu thấy vệt xé ngang trên màn hình không có VRR hoặc laptop hai card đồ họa.",

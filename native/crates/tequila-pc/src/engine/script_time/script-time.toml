@@ -1,0 +1,126 @@
+# Site table of the seam policy/script-time.
+
+format = 1
+
+[image]
+blake3 = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+sha256 = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+size = 120181760
+
+[[site]]
+seam = "policy/script-time"
+name = "script_update"
+rva = 0x29ed097
+bytes = "e874f03f01"
+blake3 = "f7396d416984f75405bbe2a6bdb287febc725aa597ba057ad0ef69ade369f08e"
+kind = "patch"
+point = "patch"
+injection = "bytes"
+flags = ["whole-instructions", "writes-code", "reviewed"]
+
+[site.fields]
+form = "call"
+target_rva = 0x3dec110
+
+[[site]]
+seam = "policy/script-time"
+name = "code_table"
+rva = 0x3de25d7
+bytes = "4c8d2522137702"
+blake3 = "f20e65b2a7ccb08a3ee141f81ade2c576ab9be68f0e92fd0ea24602c1b014dc7"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "reaches"
+target_rva = 0x6553900
+
+[[site]]
+seam = "policy/script-time"
+name = "frame_step"
+rva = 0x1412f0
+bytes = "8b2d7e24800a"
+blake3 = "6c2dbfd757dd7b68de88a9b5985d7dc1b9da2356cb5138145055498492ebcd24"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "reaches"
+target_rva = 0xa943774
+
+[[site]]
+seam = "policy/script-time"
+name = "next_of_3"
+rva = 0x3de263c
+bytes = "c5fb1046034989f7"
+blake3 = "451ffd5a210c973363f0b167cc1fef2cf34ab4ee8ed08c91f6ec5cc336f649be"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+
+[[site]]
+seam = "policy/script-time"
+name = "next_of_6"
+rva = 0x3de6fb7
+bytes = "4983450008e9de220000"
+blake3 = "b4db67b8368bae87c00492a87d9ce9d7e3023d5a1041770733b28a97968905e9"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+
+[[site]]
+seam = "policy/script-time"
+name = "spare_of_3"
+rva = 0x3de365d
+bytes = "488b45484989f7"
+blake3 = "eac42ebbc25435f5d11d03343efacb92908119c3d57acd7714332081bcf4b985"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+code = 264
+
+[[site]]
+seam = "policy/script-time"
+name = "spare_of_6"
+rva = 0x3de3ec1
+bytes = "0fb7442430498b4d00"
+blake3 = "ec5ef93fb1350ae31deb945fc9c0baba060212a6bcf5c90f8a01c5404df2f5bb"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+code = 411
+
+[[site]]
+seam = "policy/script-time"
+name = "spare_for_field"
+rva = 0x3de52e2
+bytes = "498b45000fb748f8"
+blake3 = "6517eb44e35cbc662300f512f211533de81820636160604254a776d6101235c3"
+kind = "patch"
+point = "probe"
+injection = "bytes"
+flags = ["whole-instructions", "reviewed"]
+
+[site.fields]
+form = "code"
+code = 108

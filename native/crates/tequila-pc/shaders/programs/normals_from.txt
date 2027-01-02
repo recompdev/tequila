@@ -1,0 +1,10 @@
+ae45d8737443f92b shaders/rays_normals.hlsl
+d55578957576b945 shaders/rays.hlsl
+232c6d9ad05914cc shaders/programs/kept_normals.hlsli
+925b318307feabd8 ../../../shaders/native-replace/08e50a381bf0a55d.compute.hlsl
+e1d4db0a30e32d7b ../../../shaders/native-replace/0fa0a1fcb90a8d21.compute.hlsl
+e4c7373d67e14f8a ../../../shaders/replace/381ef16494cc782d.compute.hlsl
+46e871a343148160 ../../../shaders/replace/41d9434155880e8a.compute.hlsl
+09b797906e0ae65f ../../../shaders/replace/6d7fe7745ab9c6d8.compute.hlsl
+c4c8a9cb89739380 ../../../shaders/replace/8e5d070d8d4793ea.compute.hlsl
+ece6b577b65fb7dd ../../../shaders/replace/facing_walk.hlsli

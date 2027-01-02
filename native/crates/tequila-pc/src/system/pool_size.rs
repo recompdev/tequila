@@ -105,6 +105,11 @@ pub(super) fn refused() {
     REFUSED.fetch_add(1, Relaxed);
 }
 
+/// How often that was, since the start.
+pub(crate) fn refusals() -> u64 {
+    REFUSED.load(Relaxed)
+}
+
 /// So many bytes have to be on the card, and so many may be.
 pub(crate) fn card(has: u64, may: u64) {
     CARD[0].store(has, Relaxed);

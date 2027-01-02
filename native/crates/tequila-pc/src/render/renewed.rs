@@ -14,6 +14,7 @@
 //!   the source says what was changed. `steady_indirect_light` in F10 and the launcher, or `LARP_STEADY_INDIRECT_LIGHT=1` (off by default), enables it instead of the pack's own.
 //!   It keeps one round of the probes' rays (32 frames), and a thin edge keeps its light though the upscaler shifts the picture.
 //!   With Steady Indirect Light on, `LARP_STEADY_LEAVES=1` (off by default) runs the build in which leaves and whatever else sways keep a few frames too.
+//!   Which of two builds is the faster one is a matter of the card ([`straight`]).
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
@@ -25,6 +26,7 @@ use std::sync::OnceLock;
 use super::desc::Stage;
 
 pub(super) mod leaves;
+pub(super) mod normals;
 
 /// What the frames before leave of the light from other surfaces.
 const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
@@ -47,6 +49,9 @@ static LIGHT_SHORT: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312
 /// [`LIGHT_STEADY`] built with `STEADY_LEAVES`: what sways keeps at least the floor's frames, is looked for around and averaged, and is still not held.
 static LIGHT_LEAVES: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_leaves.dxil");
 
+/// [`LIGHT_STEADY`] built with `GLOSS_STRAIGHT`: the same light from the same pixels, the near ones read four at a time and not one by one.
+static LIGHT_STRAIGHT: &[u8] = include_bytes!("../../shaders/programs/34fb51b8a0312e82_straight.dxil");
+
 /// Compute programs by hash, each in the forms a pack may have it in.
 static RENEWED: [(u64, &[&[u8]]); 2] = [
     (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
@@ -55,6 +60,7 @@ static RENEWED: [(u64, &[&[u8]]); 2] = [
 
 const STEADY: &str = "LARP_STEADY_INDIRECT_LIGHT";
 const LEAVES: &str = "LARP_STEADY_LEAVES";
+const STRAIGHT: &str = "LARP_STEADY_STRAIGHT";
 
 fn on(said: &str) -> bool {
     matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
@@ -69,6 +75,23 @@ fn leaves_asked(said: Option<&str>) -> bool {
 fn steady_leaves() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| leaves_asked(std::env::var(LEAVES).ok().as_deref()))
+}
+
+/// What `LARP_STEADY_STRAIGHT` says; without it only an RTX 50 has [`LIGHT_STRAIGHT`]: an RTX 5070 Ti was 5 % faster with it, an RTX 2080 slower with
+/// one much like it (measured by napfkuchen1), and nobody has timed the others.
+fn straight_asked(said: Option<&str>, blackwell: bool) -> bool {
+    match said.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => blackwell,
+    }
+}
+
+/// Whether [`LIGHT_STRAIGHT`] stands for [`LIGHT_STEADY`]: on an RTX 50, or as `LARP_STEADY_STRAIGHT` says (to compare on another card).
+fn straight() -> bool {
+    // (The card is asked every time: whoever comes before it is chosen must not settle it.)
+    static SAID: OnceLock<Option<String>> = OnceLock::new();
+    straight_asked(SAID.get_or_init(|| std::env::var(STRAIGHT).ok()).as_deref(), super::card::is_blackwell())
 }
 
 /// Whether the pack's own [`LIGHT`] runs: unless `steady_indirect_light` is on in settings.ini, or, where that says nothing,
@@ -90,11 +113,17 @@ fn light_stays() -> bool {
     })
 }
 
-/// Which built-in [`LIGHT`] build runs: steady when requested (with `leaves`, the one that steadies what sways too), short-history with
-/// `probe_weights` when Max Ray Tracing keeps the material mask IGN dither, otherwise `None` (the pack's own).
-fn light_choice(stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
+/// Which built-in [`LIGHT`] build runs: steady when requested (with `leaves`, the one that steadies what sways too; else with `straight`, the one that
+/// is faster on some cards), short-history with `probe_weights` when Max Ray Tracing keeps the material mask IGN dither, otherwise `None` (the pack's own).
+fn light_choice(stays: bool, leaves: bool, raw: bool, straight: bool) -> Option<&'static [u8]> {
     if !stays {
-        Some(if leaves { LIGHT_LEAVES } else { LIGHT_STEADY })
+        Some(if leaves {
+            LIGHT_LEAVES
+        } else if straight {
+            LIGHT_STRAIGHT
+        } else {
+            LIGHT_STEADY
+        })
     } else if raw {
         Some(LIGHT_SHORT)
     } else {
@@ -111,9 +140,9 @@ pub(super) fn told() -> (&'static str, &'static str) {
 /// play and not in it.
 pub(super) fn named() -> super::compiled::Name {
     let stays = light_stays();
-    let choice = light_choice(stays, steady_leaves(), super::raw::wanted());
+    let choice = light_choice(stays, steady_leaves(), super::raw::wanted(), straight());
     let base = named_for(choice);
-    leaves::named(with_cones(base, use_signed_cones()))
+    normals::named(leaves::named(with_cones(base, use_signed_cones())))
 }
 
 fn named_for(light: Option<&'static [u8]>) -> super::compiled::Name {
@@ -188,16 +217,21 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
         return signed_cones(stage, code, use_signed_cones());
     }
     if hash == LIGHT {
-        return light_of(stage, code, light_stays(), steady_leaves(), super::raw::wanted());
+        let runs = light_of(stage, code, light_stays(), steady_leaves(), super::raw::wanted(), straight());
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        if runs.is_some_and(|code| std::ptr::eq(code, LIGHT_STRAIGHT)) {
+            TOLD.call_once(|| tracing::info!("PC renderer: steady indirect light runs the build that is faster on an RTX 50 ({STRAIGHT})"));
+        }
+        return runs;
     }
-    of_with(hash, stage, code, true)
+    of_with(hash, stage, code, true).or_else(|| normals::of(hash, stage, code))
 }
 
-fn light_of(stage: Stage, code: &[u8], stays: bool, leaves: bool, raw: bool) -> Option<&'static [u8]> {
+fn light_of(stage: Stage, code: &[u8], stays: bool, leaves: bool, raw: bool, straight: bool) -> Option<&'static [u8]> {
     if stage != Stage::Compute {
         return None;
     }
-    let chosen = light_choice(stays, leaves, raw)?;
+    let chosen = light_choice(stays, leaves, raw, straight)?;
     let there = declared(code)?;
     (declared(chosen).as_ref() == Some(&there) && (traces(code) || !traces(chosen))).then_some(chosen)
 }
@@ -289,15 +323,15 @@ mod tests {
         let names = [None, Some(LIGHT), Some(RENEWED[0].0)].map(named_without);
         assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
         assert_eq!(names[0], named_without(Some(0)), "one that is not here changes nothing");
-        let steady = named_for(light_choice(false, false, false));
-        let leaves = named_for(light_choice(false, true, false));
-        let short = named_for(light_choice(true, false, true));
-        let pack = named_for(light_choice(true, false, false));
+        let steady = named_for(light_choice(false, false, false, false));
+        let leaves = named_for(light_choice(false, true, false, false));
+        let short = named_for(light_choice(true, false, true, false));
+        let pack = named_for(light_choice(true, false, false, false));
         assert!(steady != short && steady != pack && short != pack);
         assert!(leaves != steady && leaves != short && leaves != pack);
-        assert_eq!(steady, named_for(light_choice(false, false, true)));
+        assert_eq!(steady, named_for(light_choice(false, false, true, false)));
         // Without the steady light there are no steadier leaves.
-        assert_eq!([short, pack], [named_for(light_choice(true, true, true)), named_for(light_choice(true, true, false))]);
+        assert_eq!([short, pack], [named_for(light_choice(true, true, true, false)), named_for(light_choice(true, true, false, false))]);
     }
 
     #[test]
@@ -314,22 +348,46 @@ mod tests {
         assert_eq!(declared(LIGHT_LEAVES), declared(LIGHT_STEADY));
         assert_eq!(traces(LIGHT_LEAVES), traces(LIGHT_STEADY));
         for raw in [false, true] {
-            assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, true, raw).unwrap().as_ptr(), LIGHT_LEAVES.as_ptr());
+            assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, true, raw, false).unwrap().as_ptr(), LIGHT_LEAVES.as_ptr());
         }
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, false), None);
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
-        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, false, true, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, false, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, true, true, false).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, false, true, false, false), None);
+    }
+
+    #[test]
+    fn the_straight_build_is_for_an_rtx_50_and_whoever_asks() {
+        let said = [(None, true, true), (None, false, false), (Some("0"), true, false), (Some(" 1 "), false, true), (Some(""), false, false)];
+        for (said, blackwell, runs) in said {
+            assert_eq!(straight_asked(said, blackwell), runs, "{said:?} {blackwell}");
+        }
+        let others = ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2080", "AMD Radeon RX 9070 XT"];
+        for (name, runs) in others.map(|name| (name, false)).into_iter().chain([("NVIDIA GeForce RTX 5070 Ti", true)]) {
+            let of = light_of(Stage::Compute, LIGHT_STEADY, false, false, false, straight_asked(None, crate::render::card::is_blackwell_name(name))).unwrap();
+            assert_eq!(of.as_ptr(), if runs { LIGHT_STRAIGHT } else { LIGHT_STEADY }.as_ptr(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_straight_build_binds_the_same_and_has_another_name() {
+        assert!(LIGHT_STRAIGHT.starts_with(b"DXBC") && u32::from_le_bytes(LIGHT_STRAIGHT[24..28].try_into().unwrap()) as usize == LIGHT_STRAIGHT.len());
+        assert_eq!((declared(LIGHT_STRAIGHT), traces(LIGHT_STRAIGHT)), (declared(LIGHT_STEADY), traces(LIGHT_STEADY)));
+        assert_ne!(named_for(light_choice(false, false, false, true)), named_for(light_choice(false, false, false, false)));
+        // It stands for the steady light alone: with steadier leaves, without the steady light and with Max Ray Tracing nothing changes.
+        for (stays, leaves, raw) in [(false, true, false), (false, true, true), (true, false, false), (true, false, true), (true, true, true)] {
+            assert_eq!(light_choice(stays, leaves, raw, true).map(<[u8]>::as_ptr), light_choice(stays, leaves, raw, false).map(<[u8]>::as_ptr));
+        }
     }
 
     #[test]
     fn light_short_matches_light_bindings_and_only_runs_for_max_rt_when_steady_is_off() {
         assert!(LIGHT_SHORT.starts_with(b"DXBC") && u32::from_le_bytes(LIGHT_SHORT[24..28].try_into().unwrap()) as usize == LIGHT_SHORT.len());
         assert_eq!(declared(LIGHT_SHORT), declared(LIGHT_STEADY));
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, false), None);
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, true).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, false).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
-        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, true).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
-        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, true, false, true), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, false, false), None);
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, true, false, true, false).unwrap().as_ptr(), LIGHT_SHORT.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, false, false).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
+        assert_eq!(light_of(Stage::Compute, LIGHT_STEADY, false, false, true, false).unwrap().as_ptr(), LIGHT_STEADY.as_ptr());
+        assert_eq!(light_of(Stage::Pixel, LIGHT_STEADY, true, false, true, false), None);
     }
 
     #[test]

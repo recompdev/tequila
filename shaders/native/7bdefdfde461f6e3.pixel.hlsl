@@ -19,6 +19,7 @@ ByteAddressBuffer descriptors : register(t0, space2);
 ByteAddressBuffer masks : register(t1, space2);
 Texture2DArray<float4> noise : register(t2, space2);
 Texture2D<float4> ground : register(t3, space2);
+#include "tower_window.hlsli"
 
 struct Varyings {
     noperspective float4 pos : SV_Position;
@@ -1484,7 +1485,9 @@ Targets main(Varyings input) {
     // is zero for an opaque texel. So the room is looked up and lit here, where that
     // is known. Its slopes come from the other lanes of the quad, so a quad leaves
     // it out only where none of its four lanes needs it.
-    uint opens = uint((0.02f <= (1.0f - v701.w)) & (saturate((1.0f - v3951)) > 0.0f));
+    Window window = window_mean(v296, sampler75, float2(v276, v277), v3951, v3951 == v297.w, asfloat(v1047.z) == 1.0f,
+                                asfloat(material[(25u + zero)]).z, 0.02f <= (1.0f - v701.w));
+    uint opens = uint(window.open > 0.0f);
     opens |= QuadReadAcrossX(opens);
     opens |= QuadReadAcrossY(opens);
     precise float v4384 = 0.0f;
@@ -2162,22 +2165,9 @@ Targets main(Varyings input) {
             v4676 = v4383;
         }
     }
-    bool v4678 = (0.15686275f > v3951) & v4364;
-    precise float v4686 = select(v4678, mad(-0.9f, saturate((6.375f * v3951)), 1.0f), 1.0f);
-    precise float v4689 = mad(saturate((1.1860465f * (-0.15686275f + v3951))), -0.1f, 0.1f);
-    precise float v4690 = select(((0.15686275f < v3951) & (!v4678)), v4689, v4686);
-    bool v4694 = (0.05f < v3951) & (asfloat(v1047.z) == 1.0f);
-    precise float v4702;
-    if (v4694) {
-        precise float4 v4698 = asfloat(material[(25u + zero)]);
-        precise float v4700 = v4698.z * v4690;
-        v4702 = v4700;
-    } else {
-        v4702 = 1.0f;
-    }
-    precise float v4711 = select((0.02f <= (1.0f - v701.w)), saturate((1.0f - v3951)), 0.0f);
-    precise float v4713 = saturate((1.2438895f * (-0.19607f + v3951)));
-    precise float v4718 = select(((0.09803922f < v3951) & (0.1764706f > v3951)), (0.4f + v4713), v4713);
+    precise float v4702 = window.light;
+    precise float v4711 = window.open;
+    precise float v4718 = window.own;
     bool v4719 = (v1063 != 1.0f) | (asfloat(v1047.y) != 1.0f);
     precise float v4734;
     precise float v4735;

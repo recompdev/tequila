@@ -12,6 +12,7 @@
 #define WATER_RAYS (1u << 17)
 #define MOTION (1u << 18)
 #define OBJECTS (1u << 19)
+#define WATER_HIT (1u << 20)
 #define MISS 65504.0
 #define LARP_SKY_HIT 64.0
 #define LARP_ROUGH_CUTOFF 0.48
@@ -295,16 +296,24 @@ float resolved(Texture2D<float> rays, float4 info, uint2 p) {
     int2 center = int2(p * uint2(grid) / uint2(width, height));
     float d = rays[center];
     if (d != 0.0) return d;
-    static const int2 offsets[8] = {
-        int2(-1,0), int2(1,0), int2(0,-1), int2(0,1),
-        int2(-1,-1), int2(1,-1), int2(-1,1), int2(1,1)
-    };
-    [loop] for (uint i = 0; i < 8; ++i) {
-        int2 q = center + offsets[i];
-        if (any(q < 0) || any(q >= grid)) continue;
-        d = rays[q];
-        if (d != 0.0) return d;
-    }
+    int2 q0 = center + int2(-1, 0), q1 = center + int2(1, 0), q2 = center + int2(0, -1), q3 = center + int2(0, 1);
+    float d0 = all(q0 >= 0) && all(q0 < grid) ? rays[q0] : 0.0;
+    float d1 = all(q1 >= 0) && all(q1 < grid) ? rays[q1] : 0.0;
+    float d2 = all(q2 >= 0) && all(q2 < grid) ? rays[q2] : 0.0;
+    float d3 = all(q3 >= 0) && all(q3 < grid) ? rays[q3] : 0.0;
+    if (d0 != 0.0) return d0;
+    if (d1 != 0.0) return d1;
+    if (d2 != 0.0) return d2;
+    if (d3 != 0.0) return d3;
+    int2 q4 = center + int2(-1, -1), q5 = center + int2(1, -1), q6 = center + int2(-1, 1), q7 = center + int2(1, 1);
+    float d4 = all(q4 >= 0) && all(q4 < grid) ? rays[q4] : 0.0;
+    float d5 = all(q5 >= 0) && all(q5 < grid) ? rays[q5] : 0.0;
+    float d6 = all(q6 >= 0) && all(q6 < grid) ? rays[q6] : 0.0;
+    float d7 = all(q7 >= 0) && all(q7 < grid) ? rays[q7] : 0.0;
+    if (d4 != 0.0) return d4;
+    if (d5 != 0.0) return d5;
+    if (d6 != 0.0) return d6;
+    if (d7 != 0.0) return d7;
     return 0.0;
 }
 
@@ -360,11 +369,19 @@ float4 load_motion(uint2 group, uint i, out float2 tap) {
 }
 
 // Where the `i`th of the 80 texels around the group's own 64 is in the tile: two rows, two columns at either side, two rows.
+uint2 halo_xy(uint i) {
+    if (i < 24u) return uint2(i < 12u ? i : i - 12u, i < 12u ? 0u : 1u);
+    if (i >= 56u) {
+        uint j = i - 56u;
+        return uint2(j < 12u ? j : j - 12u, j < 12u ? 10u : 11u);
+    }
+    i -= 24u;
+    return uint2((i & 3u) + (i & 2u) * 4u, 2u + (i >> 2u));
+}
+
 uint halo(uint i) {
-    if (i < 24) return i;
-    if (i >= 56) return i + 64;
-    i -= 24;
-    return 24 + i / 4 * 12 + (i & 3) + (i & 2) * 4;
+    uint2 xy = halo_xy(i);
+    return xy.y * 12u + xy.x;
 }
 
 // Opaque near-TLAS hits only. Water has a separate trace, and a neighbour's
@@ -398,9 +415,8 @@ struct Mirror {
 };
 
 // Whether the pixel gets motion of its own. If not, `surface` is the answer.
-bool mirrors(uint2 p, float4 nr, float z, out Mirror m) {
+bool mirrors(uint2 p, float2 surface, float4 nr, float z, out Mirror m) {
     m = (Mirror)0;
-    float2 surface = albedo_in[p].xy;
     if (!all(isfinite(surface)) || any(abs(surface) > MISS)) return false;
     m.surface = surface;
     bool wet = z < 0.0;
@@ -456,7 +472,7 @@ float2 reflected(uint2 p, uint2 at, float4 nr, float2 tap, Mirror m) {
 }
 
 // Return linear roughness for the hit filter and bias mask. Sky returns 2.
-float convert(uint3 id, out bool wet) {
+float convert(uint3 id, float4 scene_info, float4 water_info, out bool wet) {
     wet = false;
     [branch] if ((flags & WATER) != 0u) {
         float4 water;
@@ -468,7 +484,7 @@ float convert(uint3 id, out bool wet) {
             specular_out[id.xy] = float4(EnvBRDFApprox2(0.02, water.a * water.a, angle), 1);
             normals_out[id.xy] = float4(n, water.a);
             float hit = 0.0;
-            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_grid[uint2(0,0)], id.xy);
+            if ((flags & WATER_RAYS) != 0u) hit = resolved(water_hit_in, water_info, id.xy);
             hit_out[id.xy] = hit;
             wet = true;
             return water.a;
@@ -478,6 +494,9 @@ float convert(uint3 id, out bool wet) {
     float4 albedo_texel = albedo_in[id.xy];
     float3 albedo = albedo_texel.rgb;
     float3 specular = specular_in[id.xy].rgb;
+    float rough_texel = normal_texel.r;
+    if ((flags & ROUGH_IN_NORMAL) == 0u)
+        rough_texel = rough_in[id.xy].r;
     // Wave 12B (adapted from NEAT v0.2.0, clemthohere/NEAT-Xbox-compatibility-layer,
     // GPL-3.0-or-later, `0b50429`): an OCT24 normal lives in .gba, so a written texel can have
     // .rgb all zero (its normal's low bytes) and only .a set: the whole texel decides.
@@ -497,9 +516,6 @@ float convert(uint3 id, out bool wet) {
     float3 n = oct24(normal_texel.gba);
     float length_squared = dot(n, n);
     n = normal_ok && length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float rough_texel = normal_texel.r;
-    [branch] if ((flags & ROUGH_IN_NORMAL) == 0u)
-        rough_texel = rough_in[id.xy].r;
     float roughness = saturate(rough_texel);
     roughness = 1.0 - roughness;
     // A texel with a broken normal or roughness is guided as a rough one.
@@ -525,36 +541,76 @@ float convert(uint3 id, out bool wet) {
     specular_out[id.xy] = float4(saturate(larp_valid3(specular)), 1.0);
     normals_out[id.xy] = float4(n, roughness);
     [branch] if ((flags & SCENE_RAYS) != 0u)
-        hit_out[id.xy] = resolved(hit_in, scene_grid[uint2(0,0)], id.xy);
+        hit_out[id.xy] = resolved(hit_in, scene_info, id.xy);
     return roughness;
 }
 
+float larp_hit_full_shared(uint2 at, float rough, bool has_depth)
+{
+    float hit = LARP_SKY_HIT;
+    if (!(rough < larp_reach.y))
+        return hit;
+    int2 hc = int2(at) + 2;
+    float zc = has_depth ? asfloat(tile[hc.y * 12 + hc.x]).y : 0.0;
+    bool edges = has_depth && zc > 0.0;
+    float eps = zc > 0.0 ? max(zc * LARP_DEPTH_EDGE, LARP_DEPTH_EDGE_MIN) : 1e9;
+    float inv_sum = 0.0;
+    float w_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; ++dy)
+    {
+        [unroll] for (int dx = -2; dx <= 2; ++dx)
+        {
+            float2 tap = asfloat(tile[(hc.y + dy) * 12 + hc.x + dx]);
+            bool centre = dx == 0 && dy == 0;
+            float w = centre ? 3.0 : 1.0 / (1.0 + 0.5 * float(dx * dx + dy * dy));
+            bool other = !centre && edges && (tap.y <= 0.0 || abs(tap.y - zc) > eps);
+            w = tap.x == 0.0 || other ? 0.0 : w;
+            inv_sum += w / clamp(tap.x, LARP_MIN_HIT, LARP_SKY_HIT);
+            w_sum += w;
+        }
+    }
+    if (inv_sum > 0.0)
+        hit = lerp(LARP_SKY_HIT, clamp(w_sum / inv_sum, LARP_MIN_HIT, LARP_SKY_HIT),
+            saturate((larp_reach.y - rough) / (larp_reach.y - larp_reach.x)));
+    return hit;
+}
+
 // `convert` with the group's reads of the hit distance in place of each pixel's own, where bit 10 of `flags` says that
-// two texels each way lie over one of the snapshot.
+// two texels each way lie over one of the snapshot, or full-size hit distance using the same 12x12 tile.
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
     [branch] if ((flags & MOTION) != 0u) {
         // The group's own texels first. Sky, matte and moving surfaces keep the title's vector:
         // a group of nothing else does not read the 80 texels around it.
         if (index == 0u) larp_glossy = 0u;
+        bool inside = id.x < width && id.y < height;
+        float2 surface_mv = inside ? albedo_in[id.xy].xy : 0.0;
         float2 tap;
         float4 nr = load_motion(group.xy, (at.y + 2) * 12 + at.x + 2, tap);
         Mirror m;
-        bool inside = id.x < width && id.y < height;
-        bool own = mirrors(id.xy, nr, tap.x, m) && inside;
+        bool own = mirrors(id.xy, surface_mv, nr, tap.x, m) && inside;
         GroupMemoryBarrierWithGroupSync();
-        if (own) InterlockedOr(larp_glossy, 1u);
+        if (WaveActiveAnyTrue(own) && WaveIsFirstLane()) InterlockedOr(larp_glossy, 1u);
         GroupMemoryBarrierWithGroupSync();
-        [branch] if (larp_glossy != 0u) {
-            [loop] for (uint i = index; i < 80; i += 64) {
-                float2 unused;
-                load_motion(group.xy, halo(i), unused);
-            }
+        [branch] if (larp_glossy == 0u) {
+            if (inside) albedo_out[id.xy] = float4(m.surface, 0, 0);
+            return;
         }
+        float2 unused;
+        load_motion(group.xy, halo(index), unused);
+        if (index < 16u) load_motion(group.xy, halo(index + 64u), unused);
         GroupMemoryBarrierWithGroupSync();
         float2 motion = m.surface;
         [branch] if (own) motion = reflected(id.xy, at.xy, nr, tap, m);
         if (inside) albedo_out[id.xy] = float4(motion, 0, 0);
+        return;
+    }
+    // Behind raw_distance.hlsl, which knows only the rays of solid things and has written those of the ground below.
+    [branch] if ((flags & WATER_HIT) != 0u) {
+        float4 water;
+        float depth;
+        if (id.x < width && id.y < height && water_at(id.xy, depth_in[id.xy], water, depth))
+            hit_out[id.xy] = (flags & WATER_RAYS) != 0u ? resolved(water_hit_in, water_grid[uint2(0,0)], id.xy) : 0.0;
         return;
     }
     [branch] if ((flags & (KEEP_WATER | KEEP_RAYS)) != 0u) {
@@ -563,10 +619,17 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
     }
     if ((flags & TRACED_REACH) != 0u)
         larp_reach = float2(LARP_TRACED_START, LARP_TRACED_CUTOFF);
+    // Uniform across the dispatch: read ray-grid headers once per wave instead of per lane.
+    float4 scene_info = 0.0;
+    float4 water_info = 0.0;
+    if ((flags & SCENE_RAYS) != 0u)
+        scene_info = WaveReadLaneFirst(scene_grid[uint2(0, 0)]);
+    if ((flags & (WATER | WATER_RAYS)) == (WATER | WATER_RAYS))
+        water_info = WaveReadLaneFirst(water_grid[uint2(0, 0)]);
     float rough = 2.0;
     if (id.x < width && id.y < height) {
         bool wet;
-        rough = convert(id, wet);
+        rough = convert(id, scene_info, water_info, wet);
         if ((flags & 2u) != 0u)
             write_bias(id.xy, rough);
         if (wet) rough = 2.0;
@@ -581,26 +644,70 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : S
     }
     bool has_depth = (flags & 4u) != 0u;
     bool inverted = (flags & 8u) != 0u;
-    float hit;
+    float hit = LARP_SKY_HIT;
     [branch] if ((flags & 1024u) != 0u) {
         if (index == 0u) {
             larp_glossy = 0u;
         }
         GroupMemoryBarrierWithGroupSync();
-        if (rough < larp_reach.y) {
+        if (WaveActiveAnyTrue(rough < larp_reach.y) && WaveIsFirstLane()) {
             InterlockedOr(larp_glossy, 1u);
         }
         GroupMemoryBarrierWithGroupSync();
         [branch] if (larp_glossy != 0u) {
             tile[index] = asuint(larp_tap(hit_in, depth_in, int2(group.xy * 4u + at.xy) - 2, uint2(hit_width, hit_height),
                 has_depth, inverted, near_plane, far_plane));
+            GroupMemoryBarrierWithGroupSync();
+            float zc = 0.0;
+            [branch] if (has_depth && rough < larp_reach.y) {
+                zc = larp_linear_depth(depth_in[id.xy], inverted, near_plane, far_plane);
+            }
+            hit = larp_hit_shared(at.xy, zc, rough, has_depth);
+        }
+    } else if ((flags & 1u) != 0u && hit_width == width && hit_height == height && width > 0u && height > 0u) {
+        if (index == 0u) {
+            larp_glossy = 0u;
         }
         GroupMemoryBarrierWithGroupSync();
-        float zc = 0.0;
-        [branch] if (has_depth && rough < larp_reach.y) {
-            zc = larp_linear_depth(depth_in[id.xy], inverted, near_plane, far_plane);
+        if (WaveActiveAnyTrue(rough < larp_reach.y) && WaveIsFirstLane()) {
+            InterlockedOr(larp_glossy, 1u);
         }
-        hit = larp_hit_shared(at.xy, zc, rough, has_depth);
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (larp_glossy != 0u) {
+            int2 full_max = int2(int(width) - 1, int(height) - 1);
+            int2 tile_base = int2(group.xy * 8u) - 2;
+            uint2 h0 = halo_xy(index);
+            int2 q0 = clamp(int2(id.xy), int2(0, 0), full_max);
+            int2 q1 = clamp(tile_base + int2(h0), int2(0, 0), full_max);
+            float raw0 = hit_in.Load(int3(q0, 0));
+            float raw1 = hit_in.Load(int3(q1, 0));
+            float dz0 = 0.0, dz1 = 0.0;
+            if (has_depth) {
+                dz0 = depth_in.Load(int3(q0, 0));
+                dz1 = depth_in.Load(int3(q1, 0));
+            }
+            float raw2 = 0.0, dz2 = 0.0;
+            uint2 h2 = uint2(0u, 0u);
+            if (index < 16u) {
+                h2 = halo_xy(index + 64u);
+                int2 q2 = clamp(tile_base + int2(h2), int2(0, 0), full_max);
+                raw2 = hit_in.Load(int3(q2, 0));
+                if (has_depth) dz2 = depth_in.Load(int3(q2, 0));
+            }
+            float d0 = abs(raw0);
+            float z0 = has_depth ? larp_linear_depth(dz0, inverted, near_plane, far_plane) : 0.0;
+            tile[(at.y + 2u) * 12u + at.x + 2u] = asuint(float2(!isfinite(raw0) || d0 <= 0.001 ? 0.0 : d0, z0));
+            float d1 = abs(raw1);
+            float z1 = has_depth ? larp_linear_depth(dz1, inverted, near_plane, far_plane) : 0.0;
+            tile[h0.y * 12u + h0.x] = asuint(float2(!isfinite(raw1) || d1 <= 0.001 ? 0.0 : d1, z1));
+            if (index < 16u) {
+                float d2 = abs(raw2);
+                float z2 = has_depth ? larp_linear_depth(dz2, inverted, near_plane, far_plane) : 0.0;
+                tile[h2.y * 12u + h2.x] = asuint(float2(!isfinite(raw2) || d2 <= 0.001 ? 0.0 : d2, z2));
+            }
+            GroupMemoryBarrierWithGroupSync();
+            hit = larp_hit_full_shared(at.xy, rough, has_depth);
+        }
     } else {
         hit = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
             rough, (flags & 1u) != 0u, has_depth, inverted, near_plane, far_plane);

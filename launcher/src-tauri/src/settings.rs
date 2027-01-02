@@ -57,31 +57,79 @@ const DEPTH_OF_FIELD: &[title::Choice] = &[
     title::Choice { text: "on", value: 1.0 },
 ];
 
+/// The words ANR adds to the title's choices. Only the native version knows them; the classic registry stays as it is.
+const UPSCALERS: &[title::Choice] = &[
+    title::Choice { text: "off", value: 0.0 },
+    title::Choice { text: "dlss", value: 1.0 },
+    title::Choice { text: "fsr", value: 2.0 },
+    title::Choice { text: "xess", value: 3.0 },
+    title::Choice { text: "anr", value: 4.0 },
+];
+const FRAME_GENERATORS: &[title::Choice] = &[
+    title::Choice { text: "dlss", value: 1.0 },
+    title::Choice { text: "fsr", value: 2.0 },
+    title::Choice { text: "xess", value: 3.0 },
+    title::Choice { text: "anr", value: 4.0 },
+];
+/// `5x` and `6x`: the native version alone, by ANR, and by DLSS on an RTX 50.
+const FRAME_GENERATION: &[title::Choice] = &[
+    title::Choice { text: "off", value: 0.0 },
+    title::Choice { text: "2x", value: 1.0 },
+    title::Choice { text: "3x", value: 2.0 },
+    title::Choice { text: "4x", value: 3.0 },
+    title::Choice { text: "5x", value: 4.0 },
+    title::Choice { text: "6x", value: 5.0 },
+];
+
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
     let core = [
         // The native version's own row, by its key and choices (`ray_tracing` in its F10 menu).
         FileSetting {
             key: "ray_tracing", page: Page::Picture, label: "Ray Tracing",
-            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Requires Native. Applies at the next launch.",
+            about: "Off: faster and lighter on video memory, with darker rooms and simpler reflections. Applies at the next launch.",
             choices: TitleChoices::Fixed(&[Choice { text: "hardware", value: 1.0 }, Choice { text: "software", value: 2.0 }, Choice { text: "off", value: 0.0 }]),
             default_detail: Some("hardware"), at_launch: false, free: None,
         },
         FileSetting {
             key: "path_tracing", page: Page::Picture, label: "Path Tracing",
-            about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.",
+            about: "Lite traces contact shadows and fills reflection guides. Full adds sun shadows and diffuse bounce. Requires DLSS Ray Reconstruction and DXR 1.1.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "lite", value: 1.0 }, Choice { text: "full", value: 2.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "standalone_rtao", page: Page::Picture, label: "Standalone RTAO",
-            about: "Trace ambient occlusion while Path Tracing is off. Requires Native, DXR 1.1 and DLSS, FSR or XeSS.",
+            about: "Trace ambient occlusion while Path Tracing is off. Requires DXR 1.1 and DLSS, FSR or XeSS.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
+            default_detail: Some("off"), at_launch: false, free: None,
+        },
+        // VIPT by noasden, GPL-3.0-or-later. It never changes another option, and no other option changes it: only presets put it off.
+        FileSetting {
+            key: "vipt", page: Page::Picture, label: "VIPT Path Tracing",
+            about: "Experimental. Path traced sun, lamps, bounced light and reflections by VIPT. Requires Ray Tracing, DLSS and Ray Reconstruction, and turns none of them on by itself. The first start takes a minute or more.",
+            choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
+            default_detail: Some("off"), at_launch: false, free: None,
+        },
+        FileSetting {
+            key: "vipt_profile", page: Page::Picture, label: "VIPT profile",
+            about: "How many rays VIPT may use. Normal is meant for most cards, Light is the fastest, High and Max cost much more.",
+            choices: TitleChoices::Fixed(&[
+                Choice { text: "normal", value: 0.0 },
+                Choice { text: "light", value: 1.0 },
+                Choice { text: "high", value: 2.0 },
+                Choice { text: "max", value: 3.0 },
+            ]),
+            default_detail: Some("normal"), at_launch: false, free: None,
+        },
+        FileSetting {
+            key: "vipt_split", page: Page::Picture, label: "VIPT comparison",
+            about: "The left half of the picture keeps the game's own light, the right half has VIPT's. Costs more than VIPT alone.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
         FileSetting {
             key: "sharper_textures", page: Page::Picture, label: "Sharper Textures",
-            about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full. Requires Native.",
+            about: "Loads textures based on screen resolution rather than the smaller upscaler render resolution, and keeps loading detail above ~100 km/h. Uses more VRAM; keep off when video memory is almost full.",
             choices: TitleChoices::Fixed(&[Choice { text: "off", value: 0.0 }, Choice { text: "on", value: 1.0 }]),
             default_detail: Some("off"), at_launch: false, free: None,
         },
@@ -95,7 +143,7 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         // that are active in Native F10 (`rr_mode` is retired and listed in `LEGACY_DEAD`).
         FileSetting {
             key: "rr_preset", page: Page::Picture, label: "Ray Reconstruction preset",
-            about: "The model Ray Reconstruction works with. Auto: D.",
+            about: "The model Ray Reconstruction works with. Auto: D. E leaves a ghost behind fast vehicles and spots of light in their shadows.",
             choices: TitleChoices::Fixed(&[
                 Choice { text: "auto", value: 0.0 },
                 Choice { text: "d", value: 4.0 },
@@ -132,12 +180,19 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         .chain(native_ray_tracing())
         .chain(native_picture_and_effects())
         .chain(native_display_and_system())
+        .chain([menu_key()])
         .chain(overlay())
         .chain(sound())
         .filter(|def| !SETTINGS.iter().any(|s| s.key == def.key));
-    SETTINGS.iter().filter(|s| !s.ini_only()).map(|s| FileSetting {
+    SETTINGS.iter().filter(|s| !s.ini_only() && s.key != "rr_mode").map(|s| FileSetting {
         key: s.key, page: s.page, label: s.label, about: s.about,
-        choices: if s.key == "depth_of_field" { TitleChoices::Fixed(DEPTH_OF_FIELD) } else { s.choices },
+        choices: match s.key {
+            "depth_of_field" => TitleChoices::Fixed(DEPTH_OF_FIELD),
+            "upscaler" => TitleChoices::Fixed(UPSCALERS),
+            "frame_generator" => TitleChoices::Fixed(FRAME_GENERATORS),
+            "frame_generation" => TitleChoices::Fixed(FRAME_GENERATION),
+            _ => s.choices,
+        },
         default_detail: s.target.layer_default(), at_launch: s.at_launch(), free: None,
     }).chain(extras)
 }
@@ -167,7 +222,7 @@ scene_levels!(
 );
 
 /// Upscaling, FSR 4 and DLSS 5 neural rendering rows that only the native version keeps.
-fn native_upscaling() -> [FileSetting; 4] {
+fn native_upscaling() -> [FileSetting; 5] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -199,6 +254,13 @@ fn native_upscaling() -> [FileSetting; 4] {
             "off",
         ),
         native(
+            "cutscene_gate",
+            "Frame gen paused in cutscenes",
+            "Frame generation pauses while a cutscene plays and comes back when it ends, so its sound and timing stay right. Game build 1.0.2.1 only.",
+            SWITCH,
+            "off",
+        ),
+        native(
             "nr_passes",
             "NR Passes",
             "Run DLSS 5 on its own result up to ten times. Each pass costs GPU time and memory. Changing the count reloads the model.",
@@ -216,7 +278,7 @@ fn native_upscaling() -> [FileSetting; 4] {
 }
 
 /// Ray tracing & fallback lighting rows that only the native version keeps.
-fn native_ray_tracing() -> [FileSetting; 12] {
+fn native_ray_tracing() -> [FileSetting; 15] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -229,6 +291,12 @@ fn native_ray_tracing() -> [FileSetting; 12] {
         c("off", 0.0), c("10%", 0.03), c("20%", 0.06), c("30%", 0.09), c("40%", 0.12), c("50%", 0.15),
         c("60%", 0.18), c("70%", 0.21), c("80%", 0.24), c("90%", 0.27), c("100%", 0.3),
     ];
+    const WATER_STEADY: &[Choice] = &[c("off", 0.0), c("low", 1.0), c("medium", 2.0), c("high", 3.0)];
+    const WATER_BRIGHTNESS: &[Choice] = &[
+        c("100%", 1.0), c("125%", 1.25), c("150%", 1.5), c("175%", 1.75), c("200%", 2.0),
+        c("225%", 2.25), c("250%", 2.5), c("275%", 2.75), c("300%", 3.0), c("325%", 3.25), c("350%", 3.5), c("375%", 3.75), c("400%", 4.0),
+    ];
+    const WATER_SHARPNESS: &[Choice] = &[c("softest", 0.0), c("soft", 1.0), c("normal", 2.0), c("sharp", 3.0), c("sharpest", 4.0)];
     const LIGHT_ESTIMATE: &[Choice] = &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)];
     const NEUTRAL_PROBE: &[Choice] = &[c("off", 0.0), c("on", 0.3)];
     const FOG_CAP: &[Choice] = &[c("1", 1.0), c("0.5", 0.5), c("0.6", 0.6), c("0.75", 0.75), c("1.5", 1.5), c("2", 2.0), c("no cap", 0.0)];
@@ -310,6 +378,27 @@ fn native_ray_tracing() -> [FileSetting; 12] {
             "Lights the room in mirrors, which is black otherwise. More is brighter. Needs the light estimate. Only with ray tracing off.",
             MIRROR_LIGHT,
             "1",
+        ),
+        native(
+            "water_steady",
+            "Steady water lights",
+            "Lamps and signs mirrored in water do not flicker. Higher is calmer. Needs Max Ray Tracing and Water in Ray Reconstruction.",
+            WATER_STEADY,
+            "off",
+        ),
+        native(
+            "water_brightness",
+            "Water light brightness",
+            "How bright lamps and signs are in water. 100% is as the rays found them. Needs Steady water lights.",
+            WATER_BRIGHTNESS,
+            "100%",
+        ),
+        native(
+            "water_sharpness",
+            "Water sharpness",
+            "Sharper keeps lamps in water small and shaped by the waves, but can show spots. Softer hides spots. Needs Steady water lights.",
+            WATER_SHARPNESS,
+            "normal",
         ),
         // (Not shown: the launcher's own switch stands for it, `Config::follow_steady_light`.)
         native("steady_indirect_light", "", "", SWITCH, "off"),
@@ -412,7 +501,6 @@ fn native_display_and_system() -> [FileSetting; 25] {
         c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0),
     ];
     const LEAVE_OUT: &[Choice] = &[c("run", 1.0), c("left out", 0.0)];
-    const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
     const HUD_PLACEMENT: &[Choice] = &[c("centered", 0.0), c("screen edges", 1.0)];
     const HUD_SCALE: &[Choice] = &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)];
     // Numeric values (not `#1`) so `#` is never stripped as an inline INI comment by either parser.
@@ -536,6 +624,13 @@ fn native_display_and_system() -> [FileSetting; 25] {
             "tequila",
         ),
         native(
+            "photo_mode",
+            "Free-camera photo mode",
+            "End stops the world and frees the camera: fly, zoom, change the hour and the weather, and save a clean picture. With OptiScaler the key is Home. Applies at the next launch.",
+            SWITCH,
+            "off",
+        ),
+        native(
             "dsp_gain",
             "World speaker volume",
             "How loud the echo of rooms and the world's loudspeakers is.",
@@ -583,13 +678,6 @@ fn native_display_and_system() -> [FileSetting; 25] {
             "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160 with LARP_UI_PLANE_4K=0, where the engine draws the interface into the picture itself.",
             HUD_SCALE,
             "100%",
-        ),
-        native(
-            "panel_side",
-            "F9 panel side",
-            "Put the F9 performance overlay in the top left (the default) or the top right corner of the screen. Applies at the next launch; F10 > Interface moves it at once.",
-            PANEL_SIDES,
-            "left",
         ),
         native(
             "pad_first_person",
@@ -645,6 +733,19 @@ fn overlay() -> [FileSetting; 3] {
         ),
         native("first_person_key", "First-person key", "Choose Off to free F7 for another action.", F7, "f7"),
     ]
+}
+
+/// The key of the native version's menu. There is no "off": nobody would find the way back.
+fn menu_key() -> FileSetting {
+    use title::Choice;
+    const fn c(text: &'static str, value: f64) -> Choice {
+        Choice { text, value }
+    }
+    const KEYS: &[Choice] = &[
+        c("f1", 112.0), c("f2", 113.0), c("f3", 114.0), c("f4", 115.0), c("f5", 116.0), c("f6", 117.0), c("f7", 118.0), c("f8", 119.0), c("f9", 120.0),
+        c("f10", 121.0), c("insert", 45.0), c("home", 36.0), c("end", 35.0), c("pageup", 33.0), c("pagedown", 34.0), c("pause", 19.0), c("scrolllock", 145.0),
+    ];
+    native("menu_key", "Menu key", "Opens and closes Tequila's menu in the game. While something else has the key, it is F10.", KEYS, "f10")
 }
 
 /// The Sound page, which only the native version has. (The rows, their choices and texts are those of its own menu, after COROQ 1.5.1,
@@ -726,6 +827,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("ray_reconstruction", "on"),
     ("path_tracing", "off"),
     ("standalone_rtao", "off"),
+    ("vipt", "off"),
     ("sharper_textures", "off"),
     // Max Ray Tracing goes with Ray Reconstruction (`ps5_pro_values_for`): without it the
     // edges of car windows fray and reflections smear while the camera turns.
@@ -847,8 +949,22 @@ impl FileSetting {
     fn has(&self, value: &str) -> bool {
         self.free.is_some_and(|free| free(value))
             || self.choices.iter().any(|choice| choice.text == value)
-            || (self.key == "upscaler_mode" && custom_scale(value).is_some())
+            || between_steps(self.key, value)
     }
+}
+
+/// Whether the file may have `value` for `key` although the menus have no such step.
+fn between_steps(key: &str, value: &str) -> bool {
+    match key {
+        "upscaler_mode" => custom_scale(value).is_some(),
+        "frame_rate" => custom_frame_rate(value).is_some(),
+        _ => false,
+    }
+}
+
+/// A whole number of frames a second that `frame_rate` takes, whether the menus have it or not.
+pub(crate) fn custom_frame_rate(value: &str) -> Option<u32> {
+    value.parse::<u32>().ok().filter(|rate| (10..=1000).contains(rate) && rate.to_string() == value)
 }
 
 /// A part of the output's width that `upscaler_mode` takes beside its named steps.
@@ -874,11 +990,26 @@ fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
                 .find(|choice| (choice.value - number).abs() < 1e-4)
         })
         .map(|choice| choice.text)
-        .or_else(|| Some(value).filter(|value| def.key == "upscaler_mode" && custom_scale(value).is_some()))
+        .or_else(|| Some(value).filter(|value| between_steps(def.key, value)))
+}
+
+/// `panel_side` of the native version until v1.1.0, which knew the two upper corners, as a value of `panel_corner`.
+pub fn corner_of_side(side: &str) -> Option<&'static str> {
+    match side.to_ascii_lowercase().as_str() {
+        "left" => Some("top-left"),
+        "right" => Some("top-right"),
+        _ => None,
+    }
 }
 
 fn parse(text: &str) -> Values {
     let mut values = Values::new();
+    let line = |of: &str| text.trim_start_matches('\u{feff}').lines().filter_map(entry).filter(|(key, _)| *key == of).last();
+    if line("panel_corner").is_none()
+        && let Some(corner) = line("panel_side").and_then(|(_, side)| corner_of_side(side))
+    {
+        values.insert("panel_corner".into(), corner.into());
+    }
     for (key, value) in text
         .trim_start_matches('\u{feff}')
         .lines()
@@ -898,9 +1029,38 @@ fn parse(text: &str) -> Values {
     values
 }
 
+/// What stands in the player's file, whichever way an editor wrote it down: the native version reads it so too
+/// (`larp_core::text::read`). Notepad and PowerShell can save it with two bytes for each letter, older programs with one.
+pub(crate) fn text_of(bytes: Vec<u8>) -> Result<String> {
+    let wide = |read: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|two| read([two[0], two[1]])).collect::<Vec<_>>())
+    };
+    let text = match bytes[..] {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => String::from_utf8(bytes).unwrap_or_else(|error| error.into_bytes().into_iter().map(char::from).collect()),
+    };
+    ensure!(!text.contains('\0'), "It has bytes that are no text");
+    Ok(text)
+}
+
+/// Writes a file of the player's that is no UTF-8 anew as such, its text the same: the classic version reads no other.
+pub fn keep_as_utf8(file: &Path) -> Result<()> {
+    let bytes = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", file.display())),
+    };
+    if std::str::from_utf8(&bytes).is_ok() {
+        return Ok(());
+    }
+    let text = text_of(bytes).with_context(|| format!("Reading {}", file.display()))?;
+    atomic_write(file, text.as_bytes())
+}
+
 pub fn read_optional(path: &Path) -> Result<String> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
+    match fs::read(path) {
+        Ok(bytes) => text_of(bytes).with_context(|| format!("Reading {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error).with_context(|| format!("Reading {}", path.display())),
     }
@@ -1180,6 +1340,7 @@ const PICTURE_QUALITY: &[&str] = &[
     "ray_reconstruction",
     "path_tracing",
     "standalone_rtao",
+    "vipt",
     "rr_mode",
     "rr_preset",
     "beer_rr",
@@ -1255,11 +1416,29 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
 }
 
 /// Saves the current settings.ini to settings-old.ini, then puts every option the launcher or the native version's menu
-/// writes there back to its default. Other lines of the file are kept.
-pub fn reset(data_dir: &Path) -> Result<Values> {
+/// writes there back to its default. Other lines of the file are kept. `None`: there is nothing to reset, in the launch
+/// options neither (`launch_too`: there is), and both files stay as they are. The backup is then still the one of the
+/// reset before, with the player's own settings.
+pub fn reset(data_dir: &Path, launch_too: bool) -> Result<Option<Values>> {
     let values: Values =
         file_settings().filter(|def| !def.at_launch).map(|def| (def.key.into(), DEFAULT.into())).collect();
-    backup_and_write(data_dir, |text| rewrite(&without_native_quality(text), &values))
+    // (The Resolution chosen in the game too, which `rewrite` leaves to the player.)
+    let at_launch = |key: &str| file_settings().any(|def| def.at_launch && def.key == key);
+    let defaults = |text: &str| rewrite(&without_keys(&without_native_quality(text), at_launch), &values);
+    if !launch_too {
+        // (After a reset that turned the launcher's switch for Steady Indirect Light off, saving that switch writes its line.)
+        let nothing = read_optional(&path(data_dir)).is_ok_and(|now| {
+            let now = match last_value(&now, "steady_indirect_light").as_deref() {
+                Some("off") => without_keys(&now, |key| key == "steady_indirect_light"),
+                _ => now,
+            };
+            defaults(&now).is_ok_and(|after| after == now)
+        });
+        if nothing {
+            return Ok(None);
+        }
+    }
+    backup_and_write(data_dir, defaults).map(Some)
 }
 
 fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -> Result<Values> {
@@ -1269,7 +1448,8 @@ fn backup_and_write(data_dir: &Path, new: impl FnOnce(&str) -> Result<String>) -
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
-    let after = new(&String::from_utf8_lossy(&before))?;
+    let text = text_of(before.clone()).with_context(|| format!("Reading {}", current.display()))?;
+    let after = new(&text)?;
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
@@ -1301,6 +1481,7 @@ fn console_values(console: &str) -> Values {
         .collect();
     values.insert("path_tracing".into(), "off".into());
     values.insert("standalone_rtao".into(), "off".into());
+    values.insert("vipt".into(), "off".into());
     values.insert("sharper_textures".into(), "off".into());
     // PS5 Pro RT turns it on.
     values.insert("steady_indirect_light".into(), DEFAULT.into());
@@ -1378,6 +1559,7 @@ fn comment_only(line: &str) -> Option<String> {
 const LEGACY_ALIASES: &[(&str, &str)] = &[
     ("color_filter", "yellow_filter"),
     ("overlay_opacity", "panel_opacity"),
+    ("panel_side", "panel_corner"),
     ("dlss_rr", "ray_reconstruction"),
     ("fullscreen", "display_mode"),
     ("no_vignette", "vignette"),
@@ -1475,10 +1657,10 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             out.push(line.to_owned());
             continue;
         };
-        let Some(def) = defs.get(key) else {
+        if !defs.contains_key(key) {
             out.push(line.to_owned());
             continue;
-        };
+        }
 
         if let Some(new) = changes.get(key) {
             if new != DEFAULT && last.get(key) == Some(&i) {
@@ -1499,10 +1681,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch
-            || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
-        {
+        } else if explicit_defaults.contains(key) || value.eq_ignore_ascii_case(DEFAULT) {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
@@ -1593,6 +1772,8 @@ mod tests {
         for preset in [ps5_pro_values(), console_values("series-s"), console_values("series-x")] {
             assert_eq!(preset["path_tracing"], "off");
             assert_eq!(preset["standalone_rtao"], "off");
+            assert_eq!(preset["vipt"], "off");
+            assert!(!preset.contains_key("vipt_profile") && !preset.contains_key("vipt_split"));
             assert_eq!(preset["sharper_textures"], "off");
         }
         for mode in ["off", "on"] {
@@ -1961,6 +2142,66 @@ mod tests {
         assert!(!has_settings_backup(dir).unwrap());
     }
 
+    /// `text` as Notepad's "ANSI" and its two kinds of "Unicode" write it.
+    fn other_encodings(text: &str) -> [Vec<u8>; 3] {
+        let wide = |mark: [u8; 2], two: fn(u16) -> [u8; 2]| [mark.to_vec(), text.encode_utf16().flat_map(two).collect()].concat();
+        [text.chars().map(|c| c as u8).collect(), wide([0xff, 0xfe], u16::to_le_bytes), wide([0xfe, 0xff], u16::to_be_bytes)]
+    }
+
+    #[test]
+    fn a_file_saved_in_another_encoding_is_read_and_changed_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let own = "; größer, más nítido\r\n[picture]\r\nhdr = on ; für den Fernseher\r\nnewer_key = é\r\n";
+        for bytes in other_encodings(own) {
+            fs::write(&file, &bytes).unwrap();
+            assert_eq!(load(dir.path()).unwrap(), parse(own));
+            // One choice changes its line alone.
+            save(dir.path(), &Values::from([("hdr".into(), "off".into())])).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), own.replace("hdr = on", "hdr = off"));
+            // A preset keeps the player's lines, and the way back has the very bytes.
+            fs::write(&file, &bytes).unwrap();
+            let applied = apply_ps5_pro_preset_for(dir.path(), None).unwrap();
+            assert_eq!(applied.get("hdr").map(String::as_str), Some("on"));
+            let text = fs::read_to_string(&file).unwrap();
+            for line in ["; größer, más nítido\r\n", "hdr = on ; für den Fernseher\r\n", "newer_key = é\r\n"] {
+                assert!(text.contains(line), "{line}");
+            }
+            restore_settings_backup(dir.path()).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+            // For the classic version.
+            keep_as_utf8(&file).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), own);
+        }
+        for bytes in other_encodings("resolution = 2560x1440 ; für mich\r\n") {
+            fs::write(&file, &bytes).unwrap();
+            assert_eq!(chosen_resolution(dir.path()).unwrap().as_deref(), Some("2560x1440"));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_text_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path());
+        keep_as_utf8(&file).unwrap();
+        assert!(!file.exists(), "none is made");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for bytes in [b"h\0d\0r\0".as_slice(), b"\xe9h\0d\0r\0"] {
+            fs::write(&file, bytes).unwrap();
+            assert!(load(dir.path()).is_err());
+            assert!(apply_ps5_pro_preset_for(dir.path(), None).is_err());
+            assert!(save(dir.path(), &Values::from([("hdr".into(), "off".into())])).is_err());
+            assert!(!has_settings_backup(dir.path()).unwrap());
+            let _ = keep_as_utf8(&file);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        // What is UTF-8 stays as it is, its mark too.
+        fs::write(&file, "\u{feff}hdr = on ; é\n").unwrap();
+        keep_as_utf8(&file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), "\u{feff}hdr = on ; é\n".as_bytes());
+    }
+
     #[test]
     fn presets_put_the_native_rr_model_back_and_restore_brings_it_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -2018,7 +2259,7 @@ mod tests {
             "[untested]\r\nalpha_transmission = ultra\r\nunknown_key = untouched\r\n",
         );
         atomic_write(&path(dir), own.as_bytes()).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().unwrap().values().all(|value| value == DEFAULT));
         let text = fs::read_to_string(path(dir)).unwrap();
         assert!(load(dir).unwrap().values().all(|value| value == DEFAULT), "{text}");
         assert!(!text.contains("rr_preset"), "{text}");
@@ -2027,11 +2268,59 @@ mod tests {
         }
         restore_settings_backup(dir).unwrap();
         assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
-        // Without a file there is nothing to put back.
+        // Without a file there is nothing to reset, and nothing to put back.
         fs::remove_file(path(dir)).unwrap();
-        assert!(reset(dir).unwrap().values().all(|value| value == DEFAULT));
+        assert!(reset(dir, false).unwrap().is_none());
+        assert!(!path(dir).exists() && !backup_path(dir).exists());
+        // With launch options to reset, both are of that moment.
+        assert!(reset(dir, true).unwrap().unwrap().values().all(|value| value == DEFAULT));
         restore_settings_backup(dir).unwrap();
         assert!(load(dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_reset_leaves_the_players_own_settings_in_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let own = "; mine\r\n[picture]\r\nhdr = on\r\n";
+        atomic_write(&path(dir), own.as_bytes()).unwrap();
+        assert!(reset(dir, false).unwrap().is_some());
+        let after = fs::read(path(dir)).unwrap();
+        for _ in 0..2 {
+            assert!(reset(dir, false).unwrap().is_none());
+            assert_eq!(fs::read_to_string(backup_path(dir)).unwrap(), own);
+            assert_eq!(fs::read(path(dir)).unwrap(), after);
+        }
+        restore_settings_backup(dir).unwrap();
+        assert_eq!(fs::read_to_string(path(dir)).unwrap(), own);
+    }
+
+    #[test]
+    fn a_reset_after_one_that_turned_the_steady_light_off_leaves_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for own in [
+            "; mine\r\n[picture]\r\nhdr = on\r\nsteady_indirect_light = on\r\n",
+            "\u{feff}[picture]\nsteady_indirect_light = on ; as on the console\n",
+            "[untested]\r\nalpha_transmission = ultra\r\n\r\n[picture]\r\nsteady_indirect_light = on",
+            "steady_indirect_light = on\r\n",
+        ] {
+            atomic_write(&path(dir), own.as_bytes()).unwrap();
+            // The launcher's own switch is on with it, so both are reset, and saving the switch writes its line.
+            assert!(reset(dir, true).unwrap().is_some());
+            keep_steady_light(dir, false).unwrap();
+            let after = fs::read(path(dir)).unwrap();
+            for _ in 0..2 {
+                assert!(reset(dir, false).unwrap().is_none(), "{own}");
+                assert_eq!(fs::read_to_string(backup_path(dir)).unwrap(), own);
+                assert_eq!(fs::read(path(dir)).unwrap(), after);
+            }
+            // Turned on since, it is a choice as any other.
+            keep_steady_light(dir, true).unwrap();
+            let chosen = fs::read(path(dir)).unwrap();
+            assert!(reset(dir, false).unwrap().is_some());
+            assert_eq!(fs::read(backup_path(dir)).unwrap(), chosen);
+        }
     }
 
     #[test]
@@ -2132,18 +2421,33 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        // The Resolution chosen in the game counts while the launcher's is on Auto ([`chosen_resolution`]).
+        assert!(updated.contains("resolution = 1280x720 ; launch only\r\n"));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }
 
     const OUTPUT: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
 
-    /// The game reads the file at its start alone, and this row moves nothing on a panel that is already there.
+    /// The side that v1.0.0 kept is shown and shared as the corner it named, until there is a line of the corner's own.
     #[test]
-    fn the_panels_side_says_when_it_counts() {
-        let side = file_settings().find(|def| def.key == "panel_side").unwrap();
-        assert!(side.about.contains("Applies at the next launch"), "{}", side.about);
+    fn a_side_from_before_is_a_corner() {
+        let corner = |text: &str| parse(text).get("panel_corner").cloned();
+        assert_eq!(corner("[picture]\npanel_side = right\n").as_deref(), Some("top-right"));
+        assert_eq!(corner("panel_side = Left").as_deref(), Some("top-left"));
+        assert_eq!([corner("panel_side = default"), corner("panel_side = up"), corner("")], [None, None, None]);
+        for text in ["panel_side = right\npanel_corner = bottom-left", "panel_corner = bottom-left\npanel_side = right"] {
+            assert_eq!(corner(text).as_deref(), Some("bottom-left"));
+        }
+        assert_eq!(corner("panel_corner = default\npanel_side = right"), None);
+        assert!(file_settings().all(|def| def.key != "panel_side"), "one row for it");
+        // A choice or a reset leaves nothing of the old line; another row's change leaves it alone.
+        let old = "[picture]\npanel_side = right\n";
+        let to = |key: &str, value: &str| rewrite(old, &Values::from([(key.into(), value.into())])).unwrap();
+        assert_eq!(parse(&to("panel_corner", "bottom-right"))["panel_corner"], "bottom-right");
+        assert!(!to("panel_corner", "bottom-right").contains("panel_side"));
+        assert!(!to("panel_corner", DEFAULT).contains("panel"));
+        assert!(to("panel_scale", "125%").contains("panel_side = right"));
     }
 
     #[test]
@@ -2231,6 +2535,24 @@ mod tests {
         assert!(!valid_choice("audio_device_name", "a # b") && !valid_choice("audio_device_name", "a\nb"));
         assert!(valid_choice("audio_device_name", &output_name(" Desk; #2\n")));
         assert!(!valid_choice("audio_volume", "101%") && !valid_choice("audio_speakers", "9.1"));
+    }
+
+    #[test]
+    fn the_menus_key_is_the_native_versions_and_never_off() {
+        let source = include_str!("../../../native/crates/larp-game/src/settings.rs");
+        let def = menu_key();
+        let row = source.split_once("key: \"menu_key\",").unwrap().1.split_once("env:").unwrap().0;
+        assert!(row.contains(&format!("label: \"{}\",", def.label)) && row.contains("choices: MENU_KEYS,"));
+        assert!(source.contains("Target::MenuKey => Some(\"f10\"),"));
+        let theirs = source.split_once("const MENU_KEYS: &[Choice] = &[").unwrap().1.split_once("];").unwrap().0;
+        let theirs: Vec<_> = theirs.split("c(\"").skip(1).map(|c| c.split_once('"').unwrap().0).collect();
+        assert_eq!(def.choices.iter().map(|c| c.text).collect::<Vec<_>>(), theirs);
+        assert!(valid_choice(def.key, "f1") && !valid_choice(def.key, "off") && !valid_choice(def.key, "f11"));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        save(dir, &Values::from([(def.key.into(), "f1".into())])).unwrap();
+        apply_console_preset(dir, "series-x").unwrap();
+        assert_eq!(load(dir).unwrap()[def.key], "f1");
     }
 
     /// The native version's own table, from its source: the same keys with the same values.
@@ -2408,6 +2730,31 @@ mod tests {
         assert!(!valid_choice("f10_style", "invalid"));
     }
 
+    /// An old settings.ini key absent from Native must not be offered as a control.
+    #[test]
+    fn settings_missing_in_natives_table_are_hidden() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shown = definitions();
+        let Ok(native) = fs::read_to_string(repo.join("native/crates/larp-game/src/settings.rs")) else { return };
+        let reno4 = fs::read_to_string(repo.join("crates/larp-game/src/reno4_rows.rs")).unwrap_or_default();
+        for def in SETTINGS {
+            let key = format!("\"{}\"", def.key);
+            let there = native.contains(&key) || (native.contains("reno4_rows.rs") && reno4.contains(&key));
+            assert!(there || !shown.iter().any(|row| row.key == def.key), "{}", def.key);
+        }
+    }
+
+    #[test]
+    fn the_fsr_version_is_offered_and_kept_as_written() {
+        let def = definitions().into_iter().find(|def| def.key == "fsr_version").unwrap();
+        assert_eq!((def.choices, def.default_detail, def.launch_only), (vec!["auto", "3.1"], Some("auto"), false));
+        let temp = tempfile::tempdir().unwrap();
+        let edits = Values::from([("fsr_version".into(), "3.1".into())]);
+        assert_eq!(save(temp.path(), &edits).unwrap(), edits);
+        assert_eq!(load(temp.path()).unwrap(), edits);
+        assert!(!valid_choice("fsr_version", "9"));
+    }
+
     #[test]
     fn newly_added_native_settings_round_trip() {
         let temp = tempfile::tempdir().unwrap();
@@ -2436,7 +2783,7 @@ mod tests {
             ("mip_bias", "auto-soft"),
             ("hud_placement", "screen edges"),
             ("hud_scale", "125%"),
-            ("panel_side", "right"),
+            ("panel_corner", "bottom-right"),
             ("pad_first_person", "stick_clicks"),
             ("camera_notice", "off"),
             ("leave_out", "left out"),
@@ -2449,12 +2796,17 @@ mod tests {
             ("pause_idle", "5 min"),
             ("record_side", "off"),
             ("screenshot_folder", "pictures"),
+            ("photo_mode", "on"),
             ("dsp_gain", "150%"),
             ("stretch", "on"),
             ("pause_bars", "off"),
             ("cutscene_bars", "off"),
+            ("cutscene_gate", "on"),
             ("preload_workers", "8"),
             ("adapter", "2"),
+            ("vipt", "on"),
+            ("vipt_profile", "high"),
+            ("vipt_split", "on"),
             ("rr_preset", "e"),
             ("exposure", "+0.5"),
             ("hw_rt_host", "card"),
@@ -2469,6 +2821,9 @@ mod tests {
         assert_eq!(load(temp.path()).unwrap(), edits);
         // Presets leave f10_style and other non-quality settings intact.
         apply_console_preset(temp.path(), "series-x").unwrap();
-        assert_eq!(load(temp.path()).unwrap().get("f10_style").map(String::as_str), Some("game"));
+        let after = load(temp.path()).unwrap();
+        assert_eq!(after.get("f10_style").map(String::as_str), Some("game"));
+        // VIPT goes off with the other light, its profile stays the player's.
+        assert_eq!(["vipt", "vipt_profile", "vipt_split"].map(|key| after[key].as_str()), ["off", "high", "on"]);
     }
 }

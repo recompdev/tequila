@@ -3,27 +3,21 @@
 //! The launcher knows this process alone: it shows the game as running until this one ends, shows its exit code, and ends it when the player presses Stop.
 //! So it stays until the game is gone, also one that began anew as another process, and the game ends when this process does, in its own good order: it
 //! holds a handle of this process and waits for it (`native/`'s `system::ending`).
-//!
-//! The game can also be left for the classic version (F1 > Tools > "Start the game as"). It then sets an event and ends, and this process goes on with
-//! the classic start under the same launcher.
 
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use anyhow::{Context, Result};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
     WaitForSingleObject,
 };
 
-/// For the game's program: handles of this process and of the event, which it inherits, as does one that it begins anew.
+/// For the game's program: a handle of this process, which it inherits, as does one that it begins anew.
 const TIED: &str = "TEQUILA_STARTER";
-/// For a `tequila.exe` the game's program starts: the player wants the classic version.
-pub(super) const CLASSIC: &str = "TEQUILA_CLASSIC";
 
 pub(super) struct Handle(HANDLE);
 
@@ -47,34 +41,24 @@ impl Drop for Handle {
 
 pub(super) struct Tether {
     this: Handle,
-    classic: Handle,
 }
 
 impl Tether {
     pub(super) fn new() -> Result<Tether> {
-        let inherited = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
-        // SAFETY: a handle of this process that says no more than whether it still runs, and an event without a name.
-        unsafe {
-            Ok(Tether {
-                this: Handle::of(OpenProcess(PROCESS_SYNCHRONIZE, 1, std::process::id())).context("a handle of this process")?,
-                classic: Handle::of(CreateEventW(&inherited, 1, 0, std::ptr::null())).context("an event")?,
-            })
-        }
+        // SAFETY: a handle of this process that says no more than whether it still runs.
+        let this = Handle::of(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 1, std::process::id()) }).context("a handle of this process")?;
+        Ok(Tether { this })
     }
 
     pub(super) fn tie(&self, run: &mut Command) {
-        run.env(TIED, format!("{},{}", self.this.0 as usize, self.classic.0 as usize));
-    }
-
-    pub(super) fn wants_classic(&self) -> bool {
-        self.classic.is_set()
+        run.env(TIED, (self.this.0 as usize).to_string());
     }
 
     /// Waits for the end of the game, and of those it began anew as; the last one's exit code.
     pub(super) fn follow(&self, mut game: Child, program: &Path) -> Result<i32> {
         let mut code = game.wait()?.code().unwrap_or(1);
         // (One that begins anew is started before the one before it ends, and that ends in good order. A crash is the end.)
-        while code == 0 && !self.wants_classic() {
+        while code == 0 {
             let Some((id, next)) = running(program) else { break };
             println!("native         the game began anew (process {id})");
             // SAFETY: a handle of ours that can be waited for and asked.
@@ -96,16 +80,6 @@ pub(super) fn keep_our_output() {
         // SAFETY: a mark on a handle of this process, or on none, which the call says.
         unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
     }
-}
-
-/// Whether the start that this process' game came from still waits for it. (In a process the game started.)
-pub(super) fn somebody_waits() -> bool {
-    let starter = std::env::var(TIED).ok();
-    // SAFETY: the process' first thread, before any other.
-    unsafe { std::env::remove_var(TIED) };
-    let Some(starter) = starter.as_deref().and_then(|tied| tied.split_once(',')?.0.parse::<usize>().ok()) else { return false };
-    // SAFETY: a handle this process inherited, or none, which the call says.
-    unsafe { WaitForSingleObject(starter as HANDLE, 0) == WAIT_TIMEOUT }
 }
 
 /// A running process of this program.
@@ -216,28 +190,24 @@ mod tests {
         other.wait().unwrap();
     }
 
-    /// The other process of the test below, which asks for the classic version as the game does.
+    /// The other process of the test below: it waits for the one that started it, as the game does.
     #[test]
     fn stands_in_for_the_game() {
         if std::env::var_os("TEQUILA_TEST_ASKS").is_none() {
             return;
         }
-        let tied = std::env::var(TIED).unwrap();
-        let event = tied.split_once(',').unwrap().1.parse::<usize>().unwrap();
-        assert!(somebody_waits() && std::env::var_os(TIED).is_none() && !somebody_waits());
-        // SAFETY: the event this process inherited.
-        assert_ne!(unsafe { windows_sys::Win32::System::Threading::SetEvent(event as HANDLE) }, 0);
+        let starter = std::env::var(TIED).unwrap().parse::<usize>().unwrap();
+        // SAFETY: the handle this process inherited.
+        assert_eq!(unsafe { WaitForSingleObject(starter as HANDLE, 0) }, windows_sys::Win32::Foundation::WAIT_TIMEOUT);
     }
 
     #[test]
-    fn the_game_can_ask_for_the_classic_version() {
+    fn the_game_can_wait_for_the_one_that_started_it() {
         let tether = Tether::new().unwrap();
-        assert!(!tether.wants_classic());
         let mut other = Command::new(std::env::current_exe().unwrap());
         other.args(["--exact", "native::follow::tests::stands_in_for_the_game"]).env("TEQUILA_TEST_ASKS", "1").stdout(Stdio::null());
         tether.tie(&mut other);
         assert!(other.status().unwrap().success());
-        assert!(tether.wants_classic());
     }
 
     #[test]

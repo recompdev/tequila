@@ -41,6 +41,9 @@ mod prebuild;
 pub(super) use prebuild::{MAX_GEOMETRIES, Prebuild};
 pub(super) mod room;
 
+#[path = "../journal/taps/rays.rs"]
+pub(crate) mod tap;
+
 /// LARP_PC_RT_V2=0 restores RC2 sizing, decode lookup, bindings and build ordering.
 pub(super) fn rt_v2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -401,6 +404,13 @@ struct Taken {
     update_scratch: u64,
     /// Per-geometry cached unpacked 16-bit index buffers in [`Rays::ib_cache`].
     unpacked_ibs: Vec<Option<CachedIb>>,
+}
+
+impl Taken {
+    fn built_instances(&self) -> Option<u64> {
+        self.built?;
+        self.beside.filter(|_| !self.geometry).map(|(place, _)| place)
+    }
 }
 
 /// Programs of ours that run for builds.
@@ -779,6 +789,7 @@ impl Rays {
                 } else {
                     CODE[i]
                 };
+                let code = if i == Program::Positions as usize && super::renewed::normals::kept() { super::renewed::normals::WRITES } else { code };
                 pipeline(device, &signature, code)
             };
             let programs = [make(0)?, make(1)?, make(2)?, make(3)?];
@@ -1289,6 +1300,12 @@ impl Rays {
         self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place))
     }
 
+    /// VIPT caches addresses across lists. Check the build, kind and table under
+    /// one guard so address reuse cannot pair a TLAS with a BLAS's triangle data.
+    pub(super) fn built_instances(&self, address: u64) -> Option<u64> {
+        self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.built_instances())
+    }
+
     /// A buffer the lists recorded so far still use.
     pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
@@ -1408,6 +1425,19 @@ impl Rays {
 
 fn serves(have: u64, beside: u64) -> bool {
     beside != 0 && have >= beside && have <= 2 * beside.next_multiple_of(4096)
+}
+
+#[test]
+fn vipt_requires_a_built_tlas_at_a_reused_address() {
+    let mut taken = Taken { beside: Some((64, 512)), ..Default::default() };
+    assert_eq!(taken.built_instances(), None);
+    taken.built = Some(Built { flags: 0, sum: 42, small: false });
+    assert_eq!(taken.built_instances(), Some(64));
+    taken.geometry = true;
+    assert_eq!(taken.built_instances(), None);
+    taken.geometry = false;
+    taken.beside = None;
+    assert_eq!(taken.built_instances(), None);
 }
 
 #[test]

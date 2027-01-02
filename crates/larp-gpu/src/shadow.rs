@@ -185,6 +185,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Demand-committed tiled backing for the Strand Hair buffer (`crate::hairtiled`).
+    hair_tiled: Option<crate::hairtiled::HairTiledHandle>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2438,18 +2440,19 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.vram_bytes(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
+            let accounted = self.vram_bytes();
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(accounted, Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.copy_capacity(), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(accounted, Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -3164,6 +3167,12 @@ impl Shadow {
         self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |lease| lease.alloc_len)
     }
 
+    /// VRAM bytes accounted to this shadow (0 for `hair_tiled`, whose backing heaps are
+    /// tracked directly by `hostmem::heap`; otherwise `copy_capacity()`).
+    fn vram_bytes(&self) -> u64 {
+        if self.hair_tiled.is_some() { 0 } else { self.copy_capacity() }
+    }
+
     fn direct_copy(start: u64, len: u64, slice: crate::directslab::DirectAlloc) -> Self {
         let mut copy = Self::new_with_tracking(slice.buffer, std::ptr::null_mut(), slice.gpu, start, len, false);
         copy.direct_slab = Some(slice.lease);
@@ -3356,6 +3365,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            hair_tiled: None,
             direct_slab: None,
             copy_slab: None,
             prefetched: AtomicBool::new(false),
@@ -3432,6 +3442,19 @@ impl Shadow {
             }
             buffer
         });
+        // Keep alias placements ahead of hairtiled, ownedslab, and committed buffers.
+        let mut hair_tiled = None;
+        let pooled = if pooled.is_none() && taken && readback.is_none() {
+            match crate::hairtiled::try_alloc(start, len) {
+                Some((buffer, handle)) => {
+                    hair_tiled = Some(handle);
+                    Some(buffer)
+                }
+                None => None,
+            }
+        } else {
+            pooled
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -3458,15 +3481,17 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.hair_tiled = hair_tiled;
         shadow.taken = taken;
+        let accounted = shadow.vram_bytes();
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
-        OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(accounted, Ordering::Relaxed);
         if window {
             OWNED_LIVE[2].fetch_add(1, Ordering::Relaxed);
         }
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(accounted, Ordering::Relaxed);
             shadow.readback = readback;
         }
         tracing::trace!(

@@ -1,6 +1,6 @@
 [package]
 name = "tequila-launcher"
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 
 [workspace]
@@ -14,6 +14,7 @@ hex = "0.4"
 ammonia = "4"
 anyhow = "1"
 larp-modman = { path = "../../crates/larp-modman" }
+tequila-journal = { path = "../../native/crates/tequila-journal" }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 ego-tree = "0.11"

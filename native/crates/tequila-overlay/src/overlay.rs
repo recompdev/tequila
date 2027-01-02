@@ -232,6 +232,18 @@ pub fn ask_panel_opacity(percent: u32) {
     PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
 }
 
+pub use minibar::corner_named;
+
+/// Move the F9 panels to a corner from the next picture on: 0 top left (the default), 1 top right, 2 bottom left, 3 bottom right.
+pub fn ask_panel_corner(corner: u32) {
+    minibar::ask_corner(corner);
+}
+
+/// Whether the F9 panels are at the right, and at the bottom.
+pub fn panel_corner() -> [bool; 2] {
+    minibar::corner()
+}
+
 /// Visual style / layout theme for the F10 in-game settings menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MenuStyle {
@@ -951,6 +963,9 @@ fn prepare_corner_tequila(snapshot: &tequila_perf::PerfSnapshot, output: CornerO
     let theme = theme::glass_theme();
     let CornerOutput { width, height, panel_percent } = output;
     let mut snapshot = snapshot.clone();
+    if crate::of(|now| now.anti_lag2) {
+        snapshot.reflex_label = Some("AL2".to_owned());
+    }
     if let Some(vram) = &mut snapshot.vram {
         pools(vram, theme.metric);
     }

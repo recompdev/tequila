@@ -7,10 +7,6 @@ const TEXTS: Record<MaxRtLoss, [title: string, why: string]> = {
     'Max Ray Tracing will stay off',
     'You turned Max Ray Tracing on, but the game will start without it: it gets too little graphics memory. More than 10 GB are needed.',
   ],
-  paused: [
-    'Max Ray Tracing will be paused',
-    'You turned Max Ray Tracing on, but it is paused while Frame Generation runs: the game gets too little graphics memory for both. More than 10 GB are needed.',
-  ],
 }
 
 /** Asks before the game starts. Escape is Cancel; `never`: the player does not want to be asked again. */

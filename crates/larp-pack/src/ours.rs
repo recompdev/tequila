@@ -76,6 +76,11 @@ impl Native {
     }
 }
 
+/// Whether ours for program `hash` stays out, with the rules of the programs `off` turned off.
+fn stays_out(hash: u64, off: &[u64]) -> bool {
+    [FACE_RIG, CUT_TO_WHOLE].contains(&hash) || off.contains(&hash)
+}
+
 /// Runs on AMD's cards under Wine alone, with 64 lanes (`shader_replace.rs`, `FACE_RIG`): never here.
 const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 /// Written and measured for NVIDIA's cards; elsewhere the translation runs (`WAVE7_NVIDIA` there).
@@ -197,7 +202,7 @@ struct Named {
 
 impl Ours {
     fn allowed(&self) -> bool {
-        ![FACE_RIG, CUT_TO_WHOLE].contains(&self.hash) && (self.hash != NVIDIA_ALONE || emit::host_nvidia()) && waves(self.code) && {
+        !stays_out(self.hash, &emit::switched_off()) && (self.hash != NVIDIA_ALONE || emit::host_nvidia()) && waves(self.code) && {
             let promoted = [self.cbvs, self.srvs, self.tsrvs, self.tuavs].iter().any(Option::is_some);
             !promoted || emit::promote_bindings_enabled()
         }
@@ -474,6 +479,19 @@ mod tests {
         let first = psv.as_ptr() as usize - o.code.as_ptr() as usize + 4 + psv[0] as usize + 8;
         other[first + 8..first + 16].fill(9);
         assert!(why(&other, b"what it binds", false).starts_with("it binds register"));
+    }
+
+    #[test]
+    fn ours_stay_out_with_the_rule_they_have_in_them() {
+        let (water, none) = (emit::without_rules(true, false), Vec::new());
+        for hash in [0x6871_d6e4_b3ac_9a10, 0x6f22_5b64_1c5b_0708] {
+            assert!(OURS.iter().any(|o| o.hash == hash));
+            assert!(stays_out(hash, &water) && !stays_out(hash, &none), "{hash:016x}");
+        }
+        assert!(stays_out(FACE_RIG, &none));
+        let lines = crate::turned_off(&water);
+        assert_eq!(lines.lines().filter(|l| !l.is_empty()).count(), 3);
+        assert!(lines.contains("\n6871d6e4b3ac9a10 ") && crate::turned_off(&none).is_empty());
     }
 
     #[test]

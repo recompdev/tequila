@@ -6,7 +6,7 @@
 //! what it draws into and its structures for rays keep their places. (Without it Windows chooses what goes, and brings it back late.)
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
@@ -21,6 +21,10 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
+/// With less than this free a card of more than 10 GiB counts as tight ([`Pressure::sample`]). The streaming target
+/// (`pressure::target_for`) never keeps more than this free, so it does not act before this does: tight from
+/// `used > room - ROOMY_HEADROOM`, thinning and eviction from `used > room - margin`, with `margin <= ROOMY_HEADROOM`.
+pub(super) const ROOMY_HEADROOM: u64 = 1 << 30;
 
 /// Published by the files worker from its local DXGI sample, after the player's cap. The other allocators need no driver call or lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +136,21 @@ enum Tier {
     Four,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The card a test is about, in place of the one of this PC (which is looked at only when the renderer starts).
+    static TESTED: std::cell::Cell<Option<Tier>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` as on a card of 6 GB that has nothing of ours lying outside.
+#[cfg(test)]
+pub(super) fn on_six<T>(f: impl FnOnce() -> T) -> T {
+    let before = TESTED.replace(Some(Tier::Six));
+    let done = f();
+    TESTED.set(before);
+    done
+}
+
 /// Whether nothing of ours lies outside the card (`outside` bytes do), nor did a while ago.
 fn calm(outside: u64, now: u64, until: &AtomicU64) -> bool {
     if outside >= super::strayed::WORTH_A_WORD {
@@ -143,6 +162,10 @@ fn calm(outside: u64, now: u64, until: &AtomicU64) -> bool {
 
 /// Whether the renderer's card is a calm 4 GB or 6 GB card with its own budget tier. (Under Wine nobody says what was put away.)
 fn tier() -> Tier {
+    #[cfg(test)]
+    if let Some(tier) = TESTED.get() {
+        return tier;
+    }
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static WINE: OnceLock<bool> = OnceLock::new();
     static UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +193,39 @@ fn raised(bytes: u64, tier: Tier) -> u64 {
         Tier::Four if bytes >= FOUR_LEAST => bytes.max(FOUR_ROOM),
         _ => bytes,
     }
+}
+
+/// On Windows 11 WDDM, clicking a window on another monitor slashes an unfocused 8 GB discrete card's reported DXGI budget from ~7.1-7.25 GiB down
+/// to ~6.3 GiB (~78% non-foreground quota) even when >7 GiB of physical VRAM is free and Windows has evicted 0 MiB (`strayed::known() < WORTH_A_WORD`).
+/// While no memory of ours lies outside the card and no allocation was refused, keep the settled foreground floor (`7,063 MiB`) so `space.rs` never
+/// panic-spills local heaps over PCIe on multi-monitor setups (strictly skipped on UMA / integrated GPUs). `LARP_PC_VRAM_8GB_OPT=0`: go strictly by
+/// what Windows reports when unfocused.
+const EIGHT_ROOM: u64 = 7063 << 20;
+const EIGHT_CARDS: std::ops::RangeInclusive<u64> = 7680 << 20..=8704 << 20;
+const EIGHT_LEAST: u64 = 5888 << 20;
+
+fn eligible_8gb(memory: u64, uma: bool, refused: bool, is_calm: bool) -> bool {
+    !uma && !refused && is_calm && EIGHT_CARDS.contains(&memory)
+}
+
+fn eight() -> bool {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static WINE: OnceLock<bool> = OnceLock::new();
+    static UMA: OnceLock<bool> = OnceLock::new();
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    let Some(card) = super::card::get() else { return false };
+    if !EIGHT_CARDS.contains(&card.memory) || !trims().tune_8gb || !trims().unfocused_8gb {
+        return false;
+    }
+    if *WINE.get_or_init(crate::panels::f1::base::rig::on_wine) || *UMA.get_or_init(super::card::is_uma) {
+        return false;
+    }
+    let is_calm = calm(super::strayed::known(), BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64, &UNTIL);
+    eligible_8gb(card.memory, false, super::card::refused(), is_calm)
+}
+
+fn raised_8gb(bytes: u64, eight: bool) -> u64 {
+    if eight && bytes >= EIGHT_LEAST { bytes.max(EIGHT_ROOM) } else { bytes }
 }
 
 /// So much of `room` is left free, or memory is short; with generated pictures more, for caches only.
@@ -211,6 +267,21 @@ pub(super) fn spill_under(value: Option<&str>) -> Option<u64> {
     value.and_then(|v| v.trim().parse::<u64>().ok()).and_then(|mb| mb.checked_mul(1 << 20))
 }
 
+/// When the engine last began to make all its pictures anew for another upscaler, with ANR before or after it.
+static REMAKES: Mutex<Option<Instant>> = Mutex::new(None);
+/// So long new buffers stay on a small card then while this much is left. The old pictures and what made them are still there, so the card looks full for a
+/// moment, and 320 MiB of buffers came to lie beside it for the rest of the run: 7 frames a second in place of 20 on an RTX 3070 Ti of 8 GB.
+const REMAKING: Duration = Duration::from_secs(10);
+pub(super) const REMAKING_LEAST: u64 = 64 << 20;
+
+pub(super) fn remakes() {
+    *REMAKES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+pub(super) fn remaking() -> bool {
+    REMAKES.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|since| since.elapsed() < REMAKING)
+}
+
 /// Once a frame: see [`copies_full`].
 pub(super) fn publish_room_left(left: bool) {
     ROOM_LEFT.store(left, Relaxed);
@@ -234,7 +305,7 @@ fn usual_headroom(room: u64, fg: bool) -> u64 {
     } else if room <= SMALL {
         1536 << 20
     } else {
-        1 << 30
+        ROOMY_HEADROOM
     }
 }
 
@@ -273,7 +344,7 @@ impl Pressure {
 pub(super) fn pressure() -> Pressure {
     match PRESSURE.load(Relaxed) {
         // Wake the worker's short trim interval even before its next DXGI poll.
-        _ if super::card::short() || governor::tight() => Pressure::Tight,
+        _ if super::card::short() || governor::tight() || super::flush::tight() => Pressure::Tight,
         p if p == Pressure::Tight as u8 => Pressure::Tight,
         p if p == Pressure::Small as u8 => Pressure::Small,
         _ => Pressure::Normal,
@@ -284,6 +355,7 @@ pub(super) struct Trims {
     pub tune_4gb: bool,
     pub tune_6gb: bool,
     pub tune_8gb: bool,
+    pub unfocused_8gb: bool,
     pub cache: bool,
     pub burst: bool,
     pub heaps: bool,
@@ -300,6 +372,7 @@ pub(super) fn trims() -> &'static Trims {
             tune_4gb: on("LARP_PC_VRAM_4GB_OPT"),
             tune_6gb: on("LARP_PC_VRAM_6GB_OPT"),
             tune_8gb: on("LARP_PC_8GB_TUNE"),
+            unfocused_8gb: on("LARP_PC_VRAM_8GB_OPT"),
             cache: on("LARP_PC_VRAM_CACHE"),
             burst: on("LARP_PC_VRAM_BURST"),
             heaps: on("LARP_PC_VRAM_HEAPS"),
@@ -308,6 +381,109 @@ pub(super) fn trims() -> &'static Trims {
             targets: on("LARP_PC_VRAM_TARGETS"),
         }
     })
+}
+
+// ---- What saves memory of a card of 6 to 12 GB and is not to be seen ------------------------------------------------------------------------
+//
+// From Xiaohu (`larpxiaohu/xiaohu-launcher` v4.2.3 to v4.3.0, GPL-3.0-or-later): `render/limit.rs` (`CARD_SET`), `render/card.rs` (`VRAM_RESERVE`) and
+// `panels/f1/base/begin.rs` (`FULL_CARD`, `SMALL_ONES`, `EIGHT_GB_PACK_VARS`). Its `CARD_LINE` and `VRAM_PRESSURE` are in no list here: both take
+// detail from textures. What it calls `VRAM_HEADROOM`, `KEPT_BY_ROOM` and `FG_SPARE_BACK` Native has for every card already: [`headroom`] with
+// `super::pressure`, `LARP_PC_KEPT_BY_ROOM`, and the idle copies of `super::screen`.
+
+/// `LARP_PC_VRAM_PACK`: all of it in one word. Without one it is on by itself on NVIDIA's cards sold with 12 GB or less, by [`parts_for`]. `=1`: all of
+/// it on any card. `=0`: none. What a part's own switch says goes before it, so each can be left out, or had alone.
+const PACK: &str = "LARP_PC_VRAM_PACK";
+pub(super) const FREE_DEAD: &str = "LARP_PC_FREE_DEAD_TARGETS";
+pub(super) const BY_PAGES: &str = "LARP_PC_DEAD_BY_PAGES";
+pub(super) const PROACTIVE: &str = "LARP_PC_FREE_DEAD_PROACTIVE";
+pub(super) const LAZY_UAV: &str = "LARP_PC_LAZY_UAV_BIRTH";
+pub(super) const TIGHT_HEAPS: &str = "LARP_PC_SPACE_TIGHT_HEAPS";
+pub(super) const LAZY_COPIES: &str = "LARP_PC_LAZY_COPIES";
+pub(super) const SMALL_ROOMS: &str = "LARP_PC_FIXED_ROOM_SMALL";
+const RESERVE: &str = "LARP_PC_VRAM_RESERVE";
+
+/// Cards sold with 8 GB and less show less than this, and those with 12 GB less than the other.
+const EIGHT_BELOW: u64 = 9 << 30;
+const TWELVE_BELOW: u64 = 25 << 29;
+const EIGHT: &[&str] = &[SMALL_ROOMS, FREE_DEAD, BY_PAGES, PROACTIVE, LAZY_UAV, TIGHT_HEAPS, LAZY_COPIES, RESERVE];
+/// (The rooms set aside for good are some ten MiB: too little to matter there.)
+const TWELVE: &[&str] = &[FREE_DEAD, BY_PAGES, PROACTIVE, LAZY_UAV, TIGHT_HEAPS, LAZY_COPIES, RESERVE];
+
+/// The parts for a card of `vendor`, or a limit of the player's, with so many bytes (0: nobody knows). `said`: what [`PACK`] says, if anything.
+fn parts_for(said: Option<bool>, vendor: u32, bytes: u64) -> &'static [&'static str] {
+    match said {
+        Some(true) => EIGHT,
+        Some(false) => &[],
+        // (Nobody has tried it on other makers' cards.)
+        None if vendor != super::driver_profile::NVIDIA || bytes == 0 => &[],
+        None if bytes < EIGHT_BELOW => EIGHT,
+        None if bytes < TWELVE_BELOW => TWELVE,
+        None => &[],
+    }
+}
+
+/// What a switch says, if it says anything.
+fn own_word(switch: &str) -> Option<bool> {
+    std::env::var_os(switch).is_some_and(|v| !v.is_empty()).then(|| larp_core::switch::on(switch))
+}
+
+fn decided(own: Option<bool>, switch: &str, parts: &[&str]) -> bool {
+    own.unwrap_or_else(|| parts.contains(&switch))
+}
+
+/// Whether the part with this switch is on: as its own switch says; without a word of its own, where it is one of [`PACK`]'s.
+pub(super) fn in_pack(switch: &str) -> bool {
+    decided(own_word(switch), switch, pack())
+}
+
+fn pack() -> &'static [&'static str] {
+    static PARTS: OnceLock<&[&str]> = OnceLock::new();
+    if let Some(parts) = PARTS.get() {
+        return parts;
+    }
+    let (said, card) = (own_word(PACK), super::card::get());
+    if said.is_none() && card.is_none() {
+        // (Too early to say. Asked again later.)
+        return &[];
+    }
+    PARTS.get_or_init(|| {
+        let (vendor, bytes) = card.map_or((0, 0), |card| (card.vendor, capped(card.memory)));
+        let parts = parts_for(said, vendor, bytes);
+        if !parts.is_empty() {
+            let names: Vec<&str> = parts.iter().map(|name| name.trim_start_matches("LARP_PC_")).collect();
+            tracing::info!("PC renderer: what saves the card's memory unseen is on, on {} MiB ({PACK}=0: not): {}", bytes >> 20, names.join(", "));
+        }
+        parts
+    })
+}
+
+/// How much of a card's memory Windows is asked to keep for us: what it offers, and no more than we may have. Nothing on larger cards.
+fn to_reserve(budget: u64, offered: u64, most: u64) -> u64 {
+    if (2 << 30..TWELVE_BELOW).contains(&budget) { offered.min(most) } else { 0 }
+}
+
+/// `LARP_PC_VRAM_RESERVE=1`: Windows is told once how much of the card we need, so that it takes from other programs first when there is not enough for
+/// all. Nothing of ours is larger for it.
+pub(super) fn reserve() {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4};
+    let Some(card) = super::card::get().filter(|_| in_pack(RESERVE)) else { return };
+    // SAFETY: plain creations and questions, and the answer goes into a structure of ours.
+    let done = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|all| all.EnumAdapterByLuid::<IDXGIAdapter3>(card.device.GetAdapterLuid())).and_then(|adapter| {
+            let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut said)?;
+            let bytes = to_reserve(said.Budget, said.AvailableForReservation, capped(said.Budget));
+            if bytes != 0 {
+                adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes)?;
+            }
+            Ok(bytes)
+        })
+    };
+    match done {
+        Ok(0) => {}
+        Ok(bytes) => tracing::info!("PC renderer: Windows keeps {} MiB of the card for the game first ({RESERVE}=0: not asked)", bytes >> 20),
+        Err(why) => tracing::info!(%why, "PC renderer: Windows keeps nothing of the card for the game"),
+    }
 }
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
@@ -329,8 +505,26 @@ pub(crate) fn beside() -> bool {
     BESIDE.load(Relaxed)
 }
 
-/// Of so many bytes that there are, those the game may have.
+/// Bytes that something of ours is about to take in one piece, and is to find free ([`ask`]).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// So much is to become free soon, on top of the usual (0: no more). Whoever fills the card leaves it alone, and textures nobody shows make room.
+pub(super) fn ask(bytes: u64) {
+    ASKED.store(bytes, Relaxed);
+}
+
+/// What is asked for now, for those to whom a card that is to make room is not a full one ([`super::pressure`]).
+pub(super) fn asked() -> u64 {
+    ASKED.load(Relaxed)
+}
+
+/// Of so many bytes that there are, those the game may have now: [`whole`], less what is asked for.
 pub(crate) fn of(bytes: u64) -> u64 {
+    whole(bytes).saturating_sub(ASKED.load(Relaxed))
+}
+
+/// Of so many bytes that there are, those the game may have.
+pub(super) fn whole(bytes: u64) -> u64 {
     let active = tier();
     let whole = raised(bytes, active);
     if whole > bytes {
@@ -343,7 +537,18 @@ pub(crate) fn of(bytes: u64) -> u64 {
             tracing::info!("PC renderer: a card of {gb} GB: Windows gives {} MiB, the game goes by {} ({opt}=0: by what Windows gives)", bytes >> 20, whole >> 20);
         });
     }
-    capped(whole)
+    let whole8 = raised_8gb(whole, eight());
+    if whole8 > whole {
+        static SAID8: Once = Once::new();
+        SAID8.call_once(|| {
+            tracing::info!(
+                "PC renderer: a card of 8 GB: Windows gives {} MiB while unfocused, the game goes by {} while 0 MiB is evicted (LARP_PC_VRAM_8GB_OPT=0: by what Windows gives)",
+                whole >> 20,
+                whole8 >> 20,
+            );
+        });
+    }
+    capped(whole8)
 }
 
 fn capped(bytes: u64) -> u64 {
@@ -359,7 +564,14 @@ pub(super) fn left([used, room]: [u64; 2]) -> i64 {
 }
 
 fn spill_at(room: u64) -> u64 {
-    room.saturating_sub((room / 10).max(FREE))
+    static MIB: OnceLock<u64> = OnceLock::new();
+    let mib = *MIB.get_or_init(|| std::env::var("LARP_PC_SPILL_FREE_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|v| *v <= 4096).unwrap_or(0));
+    room.saturating_sub(spill_free(room, mib))
+}
+
+/// What of a limit of `room` stays free of the files' textures: `mib` (`LARP_PC_SPILL_FREE_MB`), or by itself (0) a tenth, and [`FREE`] at the least.
+fn spill_free(room: u64, mib: u64) -> u64 {
+    if mib > 0 { mib << 20 } else { (room / 10).max(FREE) }
 }
 
 /// Show a separate target only when a cap or the texture placement policy sets one.
@@ -406,6 +618,49 @@ fn fits_beside([budget, used]: [u64; 2], bytes: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_not_seen_is_chosen_by_the_size_of_the_card() {
+        const NVIDIA: u32 = super::super::driver_profile::NVIDIA;
+        let parts = |said, vendor, mib: u64| parts_for(said, vendor, mib << 20);
+        // Cards of 6 and 8 GB; of 10 and 12; of 16 and 24, and nobody knows.
+        assert!([5_920, 7_891, 8_192].iter().all(|&mib| parts(None, NVIDIA, mib) == EIGHT));
+        assert!([10_053, 11_995, 12_288].iter().all(|&mib| parts(None, NVIDIA, mib) == TWELVE));
+        assert!([16_048, 24_576, 0].iter().all(|&mib| parts(None, NVIDIA, mib).is_empty()));
+        // Other makers' by a word alone, as larger ones.
+        assert!(parts(None, 0x1002, 8_192).is_empty() && parts(None, 0x8086, 8_192).is_empty());
+        assert!(parts(Some(true), 0x1002, 8_192) == EIGHT && parts(Some(true), NVIDIA, 16_048) == EIGHT);
+        assert!([5_920, 8_192, 12_288].iter().all(|&mib| parts(Some(false), NVIDIA, mib).is_empty()));
+    }
+
+    #[test]
+    fn nothing_of_it_takes_detail_from_textures() {
+        assert!(TWELVE.iter().all(|part| EIGHT.contains(part)) && EIGHT.iter().filter(|part| !TWELVE.contains(part)).eq([&SMALL_ROOMS]));
+        for seen in ["CARD_LINE", "VRAM_PRESSURE", "TARGET_ALIASING", "TEXTURE_STEP"] {
+            assert!(!EIGHT.iter().any(|part| part.contains(seen)), "{seen}");
+        }
+        for small_one in [PROACTIVE, LAZY_UAV, TIGHT_HEAPS, LAZY_COPIES] {
+            assert!(EIGHT.contains(&small_one) && TWELVE.contains(&small_one), "{small_one}");
+        }
+    }
+
+    #[test]
+    fn a_parts_own_switch_goes_before_the_pack() {
+        for &part in EIGHT {
+            assert!(decided(None, part, EIGHT) && !decided(None, part, &[]), "{part}");
+            assert!(!decided(Some(false), part, EIGHT) && decided(Some(true), part, &[]), "{part}");
+        }
+        assert!(!in_pack("LARP_PC_TEST_NOBODY_SETS_THIS"));
+    }
+
+    #[test]
+    fn windows_keeps_no_more_than_it_offers_and_we_may_have() {
+        const MIB: u64 = 1 << 20;
+        let of = |budget: u64, offered: u64, most: u64| to_reserve(budget * MIB, offered * MIB, most * MIB) / MIB;
+        assert_eq!(of(7_073, 3_900, 7_073), 3_900);
+        assert_eq!(of(7_073, 3_900, 3_000), 3_000, "the player's limit");
+        assert_eq!([of(1_500, 900, 1_500), of(15_200, 7_900, 15_200), of(0, 0, 0)], [0; 3]);
+    }
 
     #[test]
     fn the_margin_is_how_far_the_card_s_memory_fell_within_seconds_lately() {
@@ -588,6 +843,15 @@ mod tests {
     }
 
     #[test]
+    fn the_streaming_target_of_a_roomy_card_never_acts_before_the_tight_line() {
+        const MIB: u64 = 1 << 20;
+        for room in (10_241..=25_000).step_by(97).map(|mib| mib * MIB) {
+            let (_, target) = super::super::pressure::target_for(room, room + 1024 * MIB);
+            assert!(room - target <= usual_headroom(room, false), "{room}");
+        }
+    }
+
+    #[test]
     fn only_a_calm_card_of_6_gb_counts_as_one_with_5632_mib() {
         const MIB: u64 = 1 << 20;
         // RTX 4050, RTX 3050 6 GB, GTX 1060; and none of 4, 8 and more.
@@ -600,6 +864,28 @@ mod tests {
         }
         for mib in [5152, 7131, 7400, 11_147, 15_000] {
             assert_eq!(raised(mib * MIB, Tier::Other), mib * MIB);
+        }
+    }
+
+    #[test]
+    fn only_a_calm_discrete_card_of_8_gb_ignores_unfocused_6300_mib_cap() {
+        const MIB: u64 = 1 << 20;
+        assert!([7899, 8018, 8188, 8192].iter().all(|mib| EIGHT_CARDS.contains(&(mib * MIB))));
+        assert!([4096, 6144, 10_240, 12_282, 16_048].iter().all(|mib| !EIGHT_CARDS.contains(&(mib * MIB))));
+        // Strictly skips UMA / integrated GPUs, refused allocations, and non-calm cards.
+        assert!(eligible_8gb(8018 * MIB, false, false, true));
+        assert!(!eligible_8gb(8018 * MIB, true, false, true));
+        assert!(!eligible_8gb(8018 * MIB, false, true, true));
+        assert!(!eligible_8gb(8018 * MIB, false, false, false));
+        assert!(!eligible_8gb(6144 * MIB, false, false, true));
+        assert_eq!(raised_8gb(6309 * MIB, true), 7063 * MIB);
+        assert_eq!(raised_8gb(6354 * MIB, true), 7063 * MIB);
+        // Foreground budgets >= 7063 MiB, genuine heavy-app starvation < 5888 MiB, or disabled/evicting states pass through unchanged.
+        for mib in [7073, 7249, 8018, 5500, 3000, 0] {
+            assert_eq!(raised_8gb(mib * MIB, true), mib * MIB);
+        }
+        for mib in [6309, 7073, 7249] {
+            assert_eq!(raised_8gb(mib * MIB, false), mib * MIB);
         }
     }
 
@@ -639,5 +925,7 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+        assert_eq!(spill_free(10 * GIB, 0), GIB);
+        assert_eq!(spill_free(10 * GIB, 350), 350 << 20);
     }
 }

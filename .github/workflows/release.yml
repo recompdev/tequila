@@ -79,7 +79,7 @@ jobs:
           cache-on-failure: true
           save-if: "true"
 
-      - name: Build native library and tool
+      - name: Build native library, tools and mod host
         shell: pwsh
         env:
           BUILD_ID: ${{ needs.prepare.outputs.build_id }}
@@ -149,12 +149,16 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Native lib build failed with exit code $LASTEXITCODE." }
             cargo build --release --locked -p tequila-game --bin tequila-native --target $targetTriple
             if ($LASTEXITCODE -ne 0) { throw "Native bin build failed with exit code $LASTEXITCODE." }
+            cargo build --release --locked -p tequila-modhost --target $targetTriple
+            if ($LASTEXITCODE -ne 0) { throw "Mod host build failed with exit code $LASTEXITCODE." }
+            cargo build --release --locked -p tequila-modtool --target $targetTriple
+            if ($LASTEXITCODE -ne 0) { throw "Mod tool build failed with exit code $LASTEXITCODE." }
           } finally {
             Pop-Location
           }
 
           $ErrorActionPreference = 'Stop'
-          foreach ($name in @('tequila_native.dll', 'tequila-native.exe')) {
+          foreach ($name in @('tequila_native.dll', 'tequila-native.exe', 'tequila_modhost.dll', 'tequila-modtool.exe')) {
             if (-not (Test-Path -LiteralPath (Join-Path $nativeOutput $name) -PathType Leaf)) {
               throw "The native build made no $name in '$nativeOutput'."
             }
@@ -169,6 +173,8 @@ jobs:
           path: |
             native/target/x86_64-pc-windows-msvc/release/tequila_native.dll
             native/target/x86_64-pc-windows-msvc/release/tequila-native.exe
+            native/target/x86_64-pc-windows-msvc/release/tequila_modhost.dll
+            native/target/x86_64-pc-windows-msvc/release/tequila-modtool.exe
 
   build-launcher:
     needs: prepare
@@ -427,7 +433,7 @@ jobs:
           if (-not $carried) { throw 'tequila.exe does not carry the list of pipelines.' }
           Write-Host 'tequila.exe carries the list of pipelines.'
 
-      - name: Upload classic binaries, shaders, and Agility SDK
+      - name: Upload tequila.exe and Agility SDK
         uses: actions/upload-artifact@v4
         with:
           name: classic-bin
@@ -435,7 +441,6 @@ jobs:
           retention-days: 1
           path: |
             target/x86_64-pc-windows-msvc/release/tequila.exe
-            target/shader-replace
             D3D12
 
   package-and-release:
@@ -464,20 +469,11 @@ jobs:
           name: launcher-bin
           path: target/launcher/release
 
-      - name: Download classic binaries, shaders, and Agility SDK
+      - name: Download tequila.exe and Agility SDK
         uses: actions/download-artifact@v4
         with:
           name: classic-bin
           path: .
-
-      - name: Refresh shader output timestamps
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $now = [DateTime]::UtcNow
-          Get-ChildItem -LiteralPath 'target\shader-replace' -Recurse -File | ForEach-Object {
-            $_.LastWriteTimeUtc = $now
-          }
 
       - name: Package portable Windows x64 release
         shell: pwsh

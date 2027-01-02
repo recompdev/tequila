@@ -358,6 +358,7 @@ mod win {
             if matches!(name.as_str(), "tequila.exe" | "vodka.exe" | "larp.exe")
                 && !crate::native::is_native_process(pid)
                 && !crate::native::is_helper_process(pid)
+                && !crate::native::has_left(pid)
             {
                 return Some(pid);
             }
@@ -707,15 +708,10 @@ mod win {
         Some(base)
     }
 
-    /// Whether the console's game is loaded in the process.
-    pub fn runs_classic(pid: u32) -> bool {
-        !crate::native::is_native_process(pid) && find_image_base(pid).is_some()
-    }
-
     pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         let pid = preferred_pid
-            .filter(|&p| process_start_time(p).is_some())
-            .or_else(|| crate::native::game(None).map(|game| game.pid))
+            .filter(|&p| process_start_time(p).is_some() && !crate::native::has_left(p))
+            .or_else(|| crate::native::game(None).filter(|game| game.left().is_none()).map(|game| game.pid))
             .or_else(find_game_pid)?;
         let started_at = process_start_time(pid).unwrap_or_else(super::now_unix_secs);
         let base_snapshot = GameSnapshot {
@@ -804,13 +800,7 @@ mod win {
     pub fn sample(_preferred_pid: Option<u32>, _regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         None
     }
-
-    pub fn runs_classic(_pid: u32) -> bool {
-        false
-    }
 }
-
-pub use win::runs_classic;
 
 /// The running game, if one is. Its memory is read for what the player is
 /// doing only with `regions`.

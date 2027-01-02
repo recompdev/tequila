@@ -59,7 +59,7 @@ const COLOURS: [(&str, [Colour; 4]); 10] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Look {
-    /// Whether they are on the right side, and at the bottom; none: `panel_side` of the settings says the side.
+    /// Whether they are on the right side, and at the bottom; none: `panel_corner` of the settings says it.
     pub(super) corner: Option<[bool; 2]>,
     /// How strong the small one's shade is, and how much one sees through the ground of the whole one (0 to 1).
     pub(super) opacity: f32,

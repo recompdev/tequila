@@ -1,4 +1,4 @@
-"""Check group synchronization in the native lamp shaders with the pack's DXC.
+"""Check tile means and group synchronization in the native lamp shaders with the pack's DXC.
 
 Run with python shaders/native/test_lamp_shadows.py. Set DXC to select a compiler.
 """
@@ -29,6 +29,36 @@ def compile_shader(source, folder):
 
 
 class LampShadows(unittest.TestCase):
+    def test_single_value_tiles(self):
+        # Extract the actual first moment and table selection. Let DXC fold them for
+        # all 65 binary coverages, two out-of-range sums, and an allocated tile.
+        native = ROOT / "shaders/native"
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            for key in TRACES:
+                with self.subTest(key=key):
+                    text = (native / f"{key}.compute.hlsl").read_text(encoding="utf-8")
+                    [choice] = re.findall(r"uint _\d+ = (_\d+ \? _\d+ : lamp_tile_mean\(_\d+\));", text)
+                    valid, entry, mean = re.findall(r"_\d+", choice)
+                    self.assertIn(f"uint {entry} = 256u + ", text)
+                    self.assertIn(f" = {mean} * {mean};", text)
+                    [(total, scaled)] = re.findall(rf"float {mean} = \((_\d+) == 0\.0f\) \? 0\.0f : (_\d+);", text)
+                    [moment] = re.findall(rf"float {scaled} = [\d.e+-]+f \* {total};\s+float {mean} = [^;]+;", text)
+                    unit = 1 << 23 if TRACES[key] > 1 else 1
+                    cases = [(lit, False) for lit in range(-1, 66)] + [(32, True)]
+                    source = folder / "coverage.hlsl"
+                    code = (native / "lamp_tile_mean.hlsli").read_text(encoding="utf-8")
+                    code += "\nRWBuffer<uint> outTile : register(u0);\n[numthreads(1,1,1)] void main() {\n"
+                    for i, (lit, allocated) in enumerate(cases):
+                        code += (f"{{ bool {valid} = {int(allocated)}; uint {entry} = 256u + 7u; "
+                                 f"float {total} = {lit * unit}.0f; {moment} outTile[{i}] = {choice}; }}\n")
+                    source.write_text(code + "}\n", encoding="utf-8")
+                    listing = compile_shader(source, folder)
+                    stores = re.findall(r"@dx\.op\.bufferStore\.i32\(.*?, i32 (\d+), i32 undef, i32 (\d+),", listing)
+                    expected = {i: 263 if allocated else min(255, max(0, (lit * 255 + 32) // 64))
+                                for i, (lit, allocated) in enumerate(cases)}
+                    self.assertEqual({int(i): int(value) for i, value in stores}, expected)
+
     def check_paths(self, listing, count):
         # Follow every branch, including both sides of tile and lane predicates.
         # A block reached with two different barrier sequences is a divergent

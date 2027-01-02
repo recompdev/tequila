@@ -180,7 +180,7 @@ fn a_model_that_changes_nothing_leaves_the_picture() {
         gpu.run(|l| unsafe {
             let mut outputs = Outputs::new(l, view_generation());
             encode(&bridge, &mut outputs, (&picture, seen), &shown, key, white);
-            resolve(&bridge, &mut outputs, (&picture, seen), [&shown, &shown], &out, constants(key, white, true, colour));
+            resolve(&bridge, &mut outputs, (&picture, seen), [&shown, &shown], &out, constants(key, white, true, colour, 0.0));
         });
         let (before, after) = (read(&gpu, &picture, SIZE), read(&gpu, &out, SIZE));
         assert!(apart(&before, &after, bits) <= 1, "format {format}, {work:?}, {colour} of the colour: {} apart", apart(&before, &after, bits));
@@ -209,7 +209,7 @@ fn bridge_wrap_rebinds_rotating_pictures_and_rebuilt_outputs() {
                     // SAFETY: distinct outputs on an open list. One ring at most per submission.
                     unsafe {
                         encode(&bridge, &mut outputs, (picture, PROXY), shown, key, None);
-                        resolve(&bridge, &mut outputs, (picture, PROXY), [shown, shown], out, constants(key, None, true, 1.0));
+                        resolve(&bridge, &mut outputs, (picture, PROXY), [shown, shown], out, constants(key, None, true, 1.0, 0.0));
                     }
                 }
             }).0;
@@ -246,7 +246,7 @@ fn the_model_s_change_is_laid_on_the_picture() {
     gpu.run(|l| unsafe {
         let mut outputs = Outputs::new(l, view_generation());
         encode(&bridge, &mut outputs, (&picture, PROXY), &shown, key, None);
-        resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key, None, true, 1.0));
+        resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key, None, true, 1.0, 0.0));
     });
     let want = vec![0xff40_4040; (SIZE[0] * SIZE[1]) as usize];
     assert!(apart(&read(&gpu, &out, SIZE), &want, 8) <= 1);
@@ -267,7 +267,7 @@ fn the_picture_keeps_its_colours_if_they_are_to_stay() {
         gpu.run(|l| unsafe {
             let mut outputs = Outputs::new(l, view_generation());
             encode(&bridge, &mut outputs, (&picture, PROXY), &shown, key(SIZE, 28, false), None);
-            resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key(SIZE, 28, false), None, true, colour));
+            resolve(&bridge, &mut outputs, (&picture, PROXY), [&shown, &given], &out, constants(key(SIZE, 28, false), None, true, colour, 0.0));
         });
         read(&gpu, &out, SIZE)[0]
     };
@@ -335,7 +335,7 @@ fn the_model_s_steps_do_not_move_black_in_hdr() {
         let was = read(&gpu, &shown, SIZE);
         let given = filled(&gpu, SIZE, PROXY, |x, y| (was[(y * SIZE[0] + x) as usize] & 255).saturating_add_signed(steps).min(255) * 0x1_0101 | 0xff00_0000);
         // SAFETY: as above.
-        gpu.run(|l| unsafe { resolve(&bridge, &mut Outputs::new(l, view_generation()), (&picture, seen), [&shown, &given], &out, constants(key, white, true, 1.0)) });
+        gpu.run(|l| unsafe { resolve(&bridge, &mut Outputs::new(l, view_generation()), (&picture, seen), [&shown, &given], &out, constants(key, white, true, 1.0, 0.0)) });
         read(&gpu, &out, SIZE)[..SIZE[0] as usize].iter().map(|t| t & ((1 << bits) - 1)).collect::<Vec<_>>()
     };
     let level = |x: u32| 4 * x;
@@ -394,7 +394,7 @@ fn the_model_leaves_the_black_of_an_hdr_night() {
             let mut outputs = Outputs::new(l, view_generation());
             encode(&bridge, &mut outputs, (&picture, ten), &shown, key, white);
             done = passes(&features, &mut outputs, &shown, [&given, &given], size, &inputs, n == 0);
-            resolve(&bridge, &mut outputs, (&picture, ten), [&shown, &given], &out, constants(key, white, true, 1.0));
+            resolve(&bridge, &mut outputs, (&picture, ten), [&shown, &given], &out, constants(key, white, true, 1.0, 0.0));
         });
         done.expect("a picture");
     }

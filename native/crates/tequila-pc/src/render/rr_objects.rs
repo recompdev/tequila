@@ -20,7 +20,7 @@ fn motion_opt() -> bool {
 }
 
 fn enabled() -> bool {
-    motion_opt() && reflections::motion() && !super::super::raw::goes() && super::super::dlss::has_dlss()
+    motion_opt() && reflections::motion() && !super::super::raw::goes() && super::super::dlss::may_reconstruct()
 }
 
 struct Trace {

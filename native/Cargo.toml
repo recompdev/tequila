@@ -23,12 +23,16 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+tequila-anr = { path = "crates/tequila-anr" }
 tequila-input = { path = "crates/tequila-input" }
+tequila-journal = { path = "crates/tequila-journal" }
 tequila-overlay = { path = "crates/tequila-overlay" }
 tequila-pc = { path = "crates/tequila-pc" }
 tequila-sound = { path = "crates/tequila-sound" }
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
+# A copy of the saves at each start; the classic version has it too.
+larp-backups = { path = "../crates/larp-backups" }
 larp-loader = { path = "crates/larp-loader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-game = { path = "crates/larp-game" }
@@ -41,6 +45,11 @@ larp-opus = { path = "crates/larp-opus" }
 larp-modman = { path = "../crates/larp-modman" }
 # What stands in the place it has at 16:9 on a wider picture; the classic version has it too.
 larp-wide = { path = "../crates/larp-wide" }
+# Windows' own HDR for the time of the game; the classic version has it too.
+larp-hdr = { path = "../crates/larp-hdr" }
+# People, cars and leaves for reflected rays; the classic version has it too.
+larp-rays = { path = "../crates/larp-rays" }
+larp-triggers = { path = "../crates/larp-triggers" }
 
 
 # External crates

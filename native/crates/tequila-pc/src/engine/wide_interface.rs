@@ -2,6 +2,8 @@
 //! interface as wide as itself: `larp-wide`, which the classic version has as well. Here is what it needs of this version.
 use larp_wide::{Loader, Picture};
 
+mod map_sidebar;
+
 const LOADER: Loader = Loader {
     // SAFETY (all three): as the callers have it, which is what these ask for.
     call_site: |site, old, ours| unsafe { larp_loader::call_site(site, old, ours) }.map_err(|e| e.to_string()),
@@ -29,7 +31,11 @@ pub unsafe fn install(base: usize, output: (u32, u32), interface: (u32, u32), ed
 pub(super) unsafe fn put(base: usize, output: (u32, u32), interface: (u32, u32), edges: bool) -> larp_wide::Done {
     // SAFETY: by contract.
     unsafe {
-        let done = larp_wide::install(base, &LOADER, &Picture { output, interface, edges });
+        let mut done = larp_wide::install(base, &LOADER, &Picture { output, interface, edges });
+        if map_sidebar::supported(output, interface) && crate::render::map_resolution::requested() {
+            let result = larp_wide::install_solid_rectangle(base, &LOADER, map_sidebar::FILL, map_sidebar::PANEL, map_sidebar::background);
+            done.push(("map sidebar: 4:3 map menu background", result));
+        }
         if larp_wide::centred() {
             super::hud_width::in_the_middle(base, output.0, output.1);
         } else {

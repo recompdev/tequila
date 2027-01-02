@@ -6,8 +6,10 @@ writes to the game archives.
 
 ## Setup
 
-Use the Windows runtime with title data from build `1.0.2.1`. For a stock
-start, leave the vehicle directory empty or absent. For add-ons, install
+Use Tequila 2.0 on Windows with title data from build `1.0.2.1`. Put the
+files below beside the top-level `tequila.exe`. Tequila manages the program
+inside `native/` itself. For a stock start, leave the vehicle directory
+empty or absent. For add-ons, install
 [VISE Core and its general-purpose loose-file plugin](https://github.com/letilav0/VISE)
 beside Tequila, with `plugins/vise-vfs.asi` enabled, its default `mods`
 directory and streaming enabled. No separate vehicle loader is used.
@@ -82,6 +84,11 @@ starting the game. Use `--directory`, `--stock` and, with `--prepare`,
 `--output` for other paths. At launch `TEQUILA_VEHICLES` and
 `TEQUILA_VEHICLE_STOCK` override the default package and base directories.
 
+Launch through Tequila or run `tequila.exe run <path-to-game-exe> --execute`.
+The host mounts the files just before starting the Native game and keeps
+them available through game restarts. Shader preparation and the `vehicles`
+command leave the live files, menu index and profile identities alone.
+
 Start the game again after changing packages. In VISE Menu, open **Vehicle
 Menu → Vehicle Spawner**. Choose **Installed Add-ons** or enter the ID or
 the full `0x` plus 16 hexadecimal digits printed during validation. This is
@@ -107,8 +114,10 @@ desired set. Removing a package never edits the save.
 - Check the log for the folder name, validation result and model hash.
   Resolve missing resources, conflicting IDs or duplicate keys before launch.
 - `LARP_NO_MODS=1` and the mod manager's `all-off.txt` markers disable
-  vehicle discovery. A profile that previously used add-ons still needs
-  them enabled. The inspection command works with mods disabled.
+  vehicle discovery. Tequila checks `mods/`, `native/mods/` and the folder
+  selected by `LARP_MODS_DIR`. Relative mod paths start in `native/`.
+  A profile that previously used add-ons still needs them enabled.
+  The inspection command works with mods disabled.
 - Leave the managed stream folder and handling file free of other overrides.
   If a file or the VISE index changes externally, Tequila preserves the change
   for review. After an interrupted session the next start checks its receipt.

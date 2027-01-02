@@ -632,6 +632,7 @@ impl Reads {
             }
         }
         let n = reads.len();
+        crate::journal::reads_wait(n);
         lock(&self.lanes).submit(lane, reads);
         if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
     }
@@ -673,6 +674,7 @@ impl Reads {
                 }
             };
             done = Some(next.lane);
+            let at_work = crate::journal::reader_at_work();
             if spare {
                 self.more.notify_one();
             }
@@ -696,6 +698,7 @@ impl Reads {
             // urgent burst is already backing up. Use queue age, not assembly time.
             let delayed = carry && queued >= Duration::from_millis(1);
             self.finish(next, &mut room, behind.filter(|_| !self.guard || !(critical || delayed)));
+            drop(at_work);
             if !carry {
                 drop(raised.take());
             }
@@ -704,15 +707,19 @@ impl Reads {
 
     /// Does a read, and says so. Meanwhile the disk can look for what comes behind it.
     fn finish(&self, underway: Underway, room: &mut Room, behind: Option<Read>) {
-        let Underway { read, landing, left, number, queued, .. } = underway;
+        let Underway { read, landing, left, number, queued, lane, .. } = underway;
         if let Some(read) = behind {
             let began = Instant::now();
             self.soon(&read);
             self.counts.prefetch_us.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         }
         let there = matches!(landing, Landing::There);
+        let began = crate::journal::moment();
         let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room, queued);
         self.counts.reads.fetch_add(1, Relaxed);
+        if let (Some(began), Source::File(file, at)) = (began, read.from) {
+            crate::journal::read(&crate::journal::Read { file: &file.name, at, stored: read.stored, unpacked: read.bytes, urgency: lane, queued, began, ok });
+        }
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
         }
@@ -840,6 +847,7 @@ impl Reads {
                 let began = Instant::now();
                 let n = store.get(&key, &file.name, out, other);
                 self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                crate::journal::disk(began);
                 if let Some(n) = n {
                     self.counts.kept.fetch_add(1, Relaxed);
                     return Ok(n);
@@ -919,11 +927,54 @@ impl Reads {
                 let began = Instant::now();
                 file.read(at, out).map_err(|e| Wrong::Gone(e.to_string()))?;
                 self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                crate::journal::disk(began);
             }
             // SAFETY: the engine's memory, which has as many bytes until the read has landed.
             Source::Memory(at) => out.copy_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, out.len()) }),
         }
         Ok(())
+    }
+}
+
+/// Unpacks reads of the game's own files on the thread that asks, with nothing kept of them: for the work before play
+/// ([`super::pools`]), which has no reading threads.
+pub(super) struct Direct {
+    tables: Tables,
+    unpacker: larp_deflate::Decompressor,
+    packed: Vec<u8>,
+}
+
+impl Direct {
+    pub(super) fn new() -> Result<Direct, String> {
+        Ok(Direct {
+            tables: Tables::builtin().map_err(|why| format!("no packed texture can be read: {why:?}"))?,
+            unpacker: larp_deflate::Decompressor::new().ok_or("no memory to unpack anything")?,
+            packed: Vec::new(),
+        })
+    }
+
+    /// Fills `out`, which has as many bytes as the read. What is damaged is taken from the drive itself once, as in play.
+    pub(super) fn read(&mut self, read: &Read, out: &mut [u8]) -> Result<(), String> {
+        let Source::File(file, at) = read.from else { return Err("it is not in a file".into()) };
+        let stored = read.stored as usize;
+        if read.packing == Packing::None {
+            let (there, rest) = out.split_at_mut_checked(stored).ok_or("it is longer than its place")?;
+            rest.fill(0);
+            return file.read(at, there).map_err(|e| e.to_string());
+        }
+        self.packed.clear();
+        self.packed.try_reserve(stored).map_err(|_| "the PC has no memory left for it")?;
+        self.packed.resize(stored, 0);
+        file.read(at, &mut self.packed).map_err(|e| e.to_string())?;
+        let Direct { tables, unpacker, packed } = self;
+        let mut unpack = |packed: &[u8]| match read.packing {
+            Packing::Blocks(format) => bcpack::decode(format, packed, out, tables).map_err(|e| format!("a packed texture: {e:?}")),
+            _ => unpacker.zlib(packed, out).map(|n| out[n..].fill(0)).map_err(|e| format!("a packed stream: {e:?}")),
+        };
+        unpack(packed).or_else(|why| {
+            let again = file.from_drive(at, stored).map_err(|e| format!("{why}; from the drive itself: {e}"))?;
+            unpack(&again).map_err(|e| format!("{why}; from the drive itself, too: {e}"))
+        })
     }
 }
 
@@ -1026,6 +1077,7 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
             ReaderShield::Late { .. } => "lifted only for what is late",
         }
     );
+    crate::journal::readers(workers);
     for i in 0..workers {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))

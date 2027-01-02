@@ -11,8 +11,30 @@ const STREAM: &[&str] = &[
 const DATA: &[&str] = &["panim", "wav", "ogg", "json", "bin", "xml", "meta"];
 /// Also found in the folders that have no format of their own.
 const MEDIA: &[&str] = &[
-    "dgtex", "mp3", "flac", "opus", "awc", "rel", "dat", "png", "jpg", "jpeg", "webp", "dds",
-    "ttf", "otf", "rpf", "ytd", "ydr", "ymt", "yft",
+    "dgtex",
+    "mp3",
+    "flac",
+    "opus",
+    "awc",
+    "rel",
+    "dat",
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "dds",
+    "ttf",
+    "otf",
+    "rpf",
+    "ytd",
+    "ydr",
+    "ymt",
+    "yft",
+    "ttpf",
+    "costume",
+    "character",
+    "shape",
+    "dtx",
 ];
 
 pub(super) fn recognized(rel: &str) -> bool {
@@ -30,14 +52,17 @@ pub(super) fn recognized(rel: &str) -> bool {
             "audio" | "fonts" | "intimacy" | "rpf" | "common" => {
                 is(STREAM) || is(DATA) || is(MEDIA)
             }
-            _ => false,
+            _ if install::is_reserved(dir) => false,
+            _ => is(&["ttpf", "costume", "character", "shape"]),
         }
 }
 
 /// A file name that only a mod's content has, wherever an archive puts it.
 pub(super) fn content(file: &str) -> bool {
-    install::has_extension(file, &["asi", "dll", "lua", "luau", "dxbc", "dgtex", "panim", "rpf"])
-        || install::has_extension(file, STREAM)
+    const CONTENT: &[&str] = &[
+        "asi", "dll", "lua", "luau", "dxbc", "dgtex", "panim", "rpf", "ttpf", "costume", "shape",
+    ];
+    install::has_extension(file, CONTENT) || install::has_extension(file, STREAM)
 }
 
 pub(super) fn active_file(rel: &str) -> bool {
@@ -109,7 +134,8 @@ fn vacant(root: &Path, rel: &str, target: &str, hash: &str) -> Result<Option<Str
 /// Adds the missing Native copies of the library's packages. One whose place is
 /// taken is skipped and noted, so that it never stops a change.
 pub(super) fn mirror(root: &Path, lib: &mut Library, notes: &mut Vec<String>) -> Result<bool> {
-    if !runner(root, lib) {
+    let full = runner(root, lib);
+    if !full && !root.join("native").is_dir() {
         return Ok(false);
     }
     let claimed = claimed(&installer::claims(root));
@@ -126,7 +152,11 @@ pub(super) fn mirror(root: &Path, lib: &mut Library, notes: &mut Vec<String>) ->
         for (rel, hash) in &package.files {
             let target = format!("native/{rel}");
             let key = filekey(&target);
-            if !mirrored(rel) || mine.contains(&key) {
+            // Scripts and plugins run without the loader that reads the assets.
+            let code = ["scripts/", "plugins/", "profiles/"]
+                .iter()
+                .any(|a| rel.starts_with(a));
+            if !(code || full && mirrored(rel)) || mine.contains(&key) {
                 continue;
             }
             let free = !owned.contains(&key) && !claimed.contains_key(&key);
@@ -251,6 +281,22 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_package_keeps_no_identical_native_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let src = root.join("one");
+        put(&src, "scripts/a.luau", b"a")?;
+        add(root, &[src], false, None)?;
+        let id = read(root)?.last;
+        put(root, "native/scripts/a.luau", b"a")?;
+        action(root, "toggle", &id, "")?;
+        assert!(!root.join("native/scripts/a.luau").exists());
+        action(root, "toggle", &id, "")?;
+        assert_eq!(fs::read(root.join("native/scripts/a.luau"))?, b"a");
+        Ok(())
+    }
+
+    #[test]
     fn a_changed_file_of_a_disabled_package_is_left_alone() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -314,12 +360,20 @@ mod tests {
     fn only_vise_data_in_the_expected_directories_is_mirrored() {
         assert!(recognized("mods/Stream/A/B.ZMAP"));
         assert!(recognized("mods/Textures/Name.DGTEX"));
+        assert!(content("doom_body.TTPF") && content("doom.costume"));
+        assert!(content("skin0.shape"));
         for rel in [
             "mods/audio/a.wav",
             "mods/fonts/a.ttf",
             "mods/intimacy/x/a.panim",
             "mods/rpf/a.rpf",
             "mods/common/a.meta",
+            "mods/common/a.ttpf",
+            "mods/common/a.costume",
+            "mods/doom/doom.costume",
+            "mods/doom/doom_body.ttpf",
+            "mods/doom/hero.character",
+            "mods/doom/skin0.shape",
             "mods/stream/a.panim",
             "mods/textures/a.json",
         ] {
@@ -344,6 +398,9 @@ mod tests {
             "mods/compat/a.bin",
             "mods/removed/a.wav",
             "mods/disabled/a.wav",
+            "mods/disabled/a.ttpf",
+            "mods/.Disabled/a.costume",
+            "mods/removed/a.character",
         ] {
             assert!(!recognized(rel), "{rel}");
         }

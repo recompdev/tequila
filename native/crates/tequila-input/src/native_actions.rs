@@ -534,6 +534,10 @@ struct EngineState {
     controls_ptr: u64,
     layout_seat: Option<Seat>,
     logged_layouts: [Option<PadLayout>; 3],
+    /// What the game last said of its layout, on foot, in a car and in a boat.
+    known_layouts: [Option<PadLayout>; 3],
+    /// Scans in a row without any active button of the seat's table.
+    silent_scans: u64,
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
@@ -552,6 +556,29 @@ struct EngineState {
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
     sources_registered: bool,
+}
+
+impl EngineState {
+    /// The layout after a scan. Its buttons go off and come back with the weapon wheel, a car's door or a scene, and by then a key
+    /// may be down already: until the game says something else, what it said last holds. After [`SCAN_CADENCE`] scans that say
+    /// nothing at all the keys are literal, for whatever took the buttons away.
+    fn settle_layout(&mut self, masks: &LayoutMasks, slot: usize) -> PadLayout {
+        let now = masks.resolve(self.layout_seat);
+        let known = &mut self.known_layouts[slot];
+        if masks.silent() {
+            self.silent_scans += 1;
+            return known.filter(|_| self.silent_scans <= SCAN_CADENCE).unwrap_or(now);
+        }
+        self.silent_scans = 0;
+        if let Some(last) = *known && masks.allow(last) {
+            return last;
+        }
+        // (Buttons that cannot be told apart leave the keys literal, which says nothing about the game.)
+        if masks.allow(now) {
+            *known = Some(now);
+        }
+        now
+    }
 }
 
 fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
@@ -805,20 +832,24 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             }
             let patch_native = cfg.enabled && subscribed;
             if changed {
-                LAYOUT.store(0, Ordering::Release);
+                st.silent_scans = 0;
+                let known = layout_seat.and_then(|seat| Some(PadLayout::tag(seat) | st.known_layouts[layout_slot(seat)]?.0));
+                LAYOUT.store(known.unwrap_or(0), Ordering::Release);
             }
-            if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
+            let rescan = due_scan || changed;
+            // The weapon wheel takes the buttons away, and no key goes by the layout while it is open.
+            let read_pad = (rescan || st.silent_scans > 0) && !crate::mouselook::radial_wheel_active();
+            let pad_seat = layout_seat.filter(|_| read_pad);
+            let patch_native_now = rescan && patch_native;
+            if pad_seat.is_some() || patch_native_now {
                 if let Some((count, cptr)) = controls_header(base as u64) {
                     let candidates = collect_target_mappings(base as u64, count, cptr, &st);
-                    if let Some(seat) = layout_seat {
-                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
+                    if let Some(seat) = pad_seat {
+                        let slot = layout_slot(seat);
+                        let masks = read_layout(base as u64, count, cptr, &st, &candidates);
+                        let layout = st.settle_layout(&masks, slot);
                         let packed = PadLayout::tag(seat) | layout.0;
                         LAYOUT.store(packed, Ordering::Release);
-                        let slot = match seat {
-                            Seat::Driver => 1,
-                            Seat::BoatDriver => 2,
-                            _ => 0,
-                        };
                         if st.logged_layouts[slot] != Some(layout) {
                             st.logged_layouts[slot] = Some(layout);
                             tracing::info!(
@@ -828,7 +859,7 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                             );
                         }
                     }
-                    if patch_native {
+                    if patch_native_now {
                         bind_actions(base, &mut st, count, cptr, &candidates);
                     }
                 } else {
@@ -1007,6 +1038,15 @@ fn choose_pad_source(sources: u16, preferred: u8) -> Option<u8> {
     }
 }
 
+/// Where [`EngineState`] keeps the layout of a seat.
+fn layout_slot(seat: Seat) -> usize {
+    match seat {
+        Seat::Driver => 1,
+        Seat::BoatDriver => 2,
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 struct LayoutMasks {
     common: [u16; 14],
@@ -1019,6 +1059,21 @@ impl LayoutMasks {
         masks[usize::from(target.source)] |= mask;
     }
 
+    /// The buttons a source has now, a seat's own controls first.
+    fn of(&self, from: usize) -> u16 {
+        if self.specific[from] != 0 { self.specific[from] } else { self.common[from] }
+    }
+
+    /// No control of the table has a button now.
+    fn silent(&self) -> bool {
+        (0..self.common.len()).all(|from| self.of(from) == 0)
+    }
+
+    /// Every button there is lies where `layout` has it.
+    fn allow(&self, layout: PadLayout) -> bool {
+        (0..self.common.len()).all(|from| self.of(from) == 0 || self.of(from) & (1 << layout.source(from as u8)) != 0)
+    }
+
     fn resolve(&self, seat: Option<Seat>) -> PadLayout {
         let foot = seat == Some(Seat::None);
         // Standard moves sprint A -> LS, crouch LS -> B and jump X -> A.
@@ -1028,8 +1083,8 @@ impl LayoutMasks {
         let standard = foot && self.common[6] == 1 << 10
             && self.common[10] == 1 << 5 && self.common[7] == 1 << 6;
         let mut layout = PadLayout::default();
-        for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
-            let mask = if specific != 0 { specific } else { common };
+        for from in 0..self.common.len() {
+            let mask = self.of(from);
             if standard && from == 5 && (mask == 0 || mask & (1 << 7) != 0) {
                 layout.set(5, 7);
             } else if let Some(to) = choose_pad_source(mask, from as u8) {
@@ -1051,7 +1106,7 @@ impl LayoutMasks {
 }
 
 /// Read only. The game's save and physical controller mappings stay intact.
-unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> PadLayout {
+unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, candidates: &[u64]) -> LayoutMasks {
     let mut masks = LayoutMasks::default();
     for &mapping in candidates {
         let ctl = unsafe { ((mapping + 0x18) as *const u16).read_unaligned() };
@@ -1061,7 +1116,7 @@ unsafe fn read_layout(base: u64, count: usize, cptr: u64, st: &EngineState, cand
             masks.include(target, mask);
         }
     }
-    masks.resolve(st.layout_seat)
+    masks
 }
 
 struct MinigameScan {
@@ -1962,7 +2017,7 @@ mod tests {
         }
         let scan = |controls: &[[u8; CONTROL_SIZE]; 4], mappings: &[[u64; 9]; 4]| {
             let candidates = mappings.each_ref().map(|mapping| mapping.as_ptr() as u64);
-            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }
+            unsafe { read_layout(base, controls.len(), controls.as_ptr() as u64, &st, &candidates) }.resolve(foot)
         };
         let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
         assert_eq!(scan(&controls, &mappings), standard, "active chord");
@@ -2009,6 +2064,47 @@ mod tests {
             masks.common[missing] = 0;
             assert_eq!(masks.resolve(foot), classic);
         }
+    }
+
+    #[test]
+    fn a_layout_outlasts_the_weapon_wheel_and_a_car_and_gives_way_to_another() {
+        let of = |routes: &[(u8, u8)]| {
+            let mut masks = LayoutMasks::default();
+            for &(from, to) in routes {
+                masks.include(LayoutTarget { source: from, specific: false }, 1 << to);
+            }
+            masks
+        };
+        let classic = PadLayout::default();
+        let standard = PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)]);
+        let played = || of(&[(6, 10), (10, 5), (7, 6), (5, 7), (11, 11)]);
+        let silent = LayoutMasks::default();
+        let mut st = EngineState { layout_seat: Some(Seat::None), ..Default::default() };
+        assert_eq!(st.settle_layout(&silent, 0), classic, "nothing is known yet");
+        assert_eq!(st.settle_layout(&played(), 0), standard);
+        // The buttons are off for a moment: the keys stay where they are.
+        for _ in 0..SCAN_CADENCE {
+            assert_eq!(st.settle_layout(&silent, 0), standard);
+        }
+        assert_eq!(st.settle_layout(&silent, 0), classic, "a longer scene has literal keys");
+        assert!(st.silent_scans > 0, "which is looked at every frame from then on");
+        assert_eq!(st.settle_layout(&played(), 0), standard);
+        assert_eq!(st.silent_scans, 0);
+        // Some of them are off: the others say that the layout is still the same one.
+        for some in [&[(6, 10)][..], &[(10, 5), (7, 6)], &[(6, 10), (10, 5)], &[(11, 11)]] {
+            assert_eq!(st.settle_layout(&of(some), 0), standard, "{some:?}");
+        }
+        // One is somewhere else: this is what counts, but it is not a whole layout to come back to.
+        assert_eq!(st.settle_layout(&of(&[(6, 7)]), 0), classic);
+        assert_eq!(st.known_layouts[0], Some(standard));
+        // Each seat has its own.
+        st.layout_seat = Some(Seat::Driver);
+        assert_eq!(st.settle_layout(&of(&[(6, 11), (11, 6)]), 1), PadLayout::with_routes(&[(6, 11), (11, 6)]));
+        assert_eq!(st.known_layouts[0], Some(standard));
+        // The player chose another layout in the game's settings.
+        st.layout_seat = Some(Seat::None);
+        assert_eq!(st.settle_layout(&of(&[(6, 6), (10, 10), (7, 7), (5, 5)]), 0), classic);
+        assert_eq!(st.settle_layout(&silent, 0), classic);
     }
 
     #[test]

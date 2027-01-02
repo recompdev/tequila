@@ -81,6 +81,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
@@ -460,6 +461,11 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
 }
 
+/// Reads the title's current camera from the installed camera source, if any.
+pub(crate) fn title_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// The title's viewport camera on the thread that records its upscaler dispatch, as Beer RR's
 /// fallback pose: world-to-view rotation (right-handed, `-Z` forward), position and lens scale.
 /// `None` where there is no record, or it is of another lens than the dispatch's.
@@ -804,7 +810,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -1595,6 +1601,11 @@ struct Presenting {
     /// FSR 2x queues exactly one real picture per successful generated call.
     waiting: Option<Instant>,
     cadence: Cadence,
+    /// Dedicated `COMPUTE` queue runner for FSR generation (`LARP_FG_QUEUE=1|high`).
+    beside: Option<crate::fgqueue::Runner>,
+    /// Fence point on `beside` that `GRAPHICS` must wait behind before reading
+    /// the generated frame or reusing shared textures.
+    beside_wait: Option<crate::fgqueue::Ready>,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1617,6 +1628,7 @@ impl Presenting {
     fn new(owner: Generator, host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let beside = (owner == Generator::Fsr).then(|| crate::fgqueue::generation(&host.device)).flatten();
         Some(Presenting {
             owner,
             swap_chain: swap_chain.clone(),
@@ -1634,11 +1646,19 @@ impl Presenting {
             retiring: Vec::new(),
             waiting: None,
             cadence: Cadence::default(),
+            beside,
+            beside_wait: None,
             earlier: None,
             anew: true,
             failures: 0,
             kept_failures: 0,
         })
+    }
+
+    /// The state our pictures rest in between lists (`COMMON` when crossing
+    /// between `GRAPHICS` and the dedicated `COMPUTE` queue).
+    fn rest(&self) -> D3D12_RESOURCE_STATES {
+        if self.beside.is_some() { D3D12_RESOURCE_STATE_COMMON } else { PICTURE_REST }
     }
 
     fn observe(&self) -> u64 {
@@ -1677,6 +1697,21 @@ impl Presenting {
         retire_completed(&mut self.retiring, done);
         if self.waiting.take().is_some() {
             CANCELED.fetch_add(1, Relaxed);
+        }
+        self.beside_wait = None;
+        if let Some(runner) = self.beside.as_mut() {
+            match runner.wait_until(Instant::now() + Duration::from_secs(2)) {
+                crate::fgqueue::WaitStatus::Complete => {}
+                crate::fgqueue::WaitStatus::Removed => crate::host::fail(format_args!(
+                    "FSR compute queue resize: device removed, sent {}",
+                    runner.sent()
+                )),
+                crate::fgqueue::WaitStatus::TimedOut => crate::host::fail(format_args!(
+                    "FSR compute queue resize timed out after 2 s, sent {}, observed {}",
+                    runner.sent(),
+                    runner.observe()
+                )),
+            }
         }
         self.reset_cadence();
         self.release_images();
@@ -1763,10 +1798,17 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) -> Show {
         let Some(pictures) = self.pictures.clone() else { return Show::NotSubmitted };
+        if let Some(ready) = self.beside_wait.take()
+            && let Err(error) = host.graphics_wait_behind(&ready.fence, ready.value)
+        {
+            tracing::warn!(%error, "FSR compute queue: graphics queue could not wait behind generation");
+            return Show::NotSubmitted;
+        }
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        let rest = self.rest();
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
@@ -1793,6 +1835,9 @@ impl Presenting {
             // SAFETY: an open list of ours, the swap chain's current buffer
             // and textures of ours in their states of rest.
             unsafe {
+                if rest != PICTURE_REST {
+                    list.ResourceBarrier(&[transition(source, rest, PICTURE_REST)]);
+                }
                 if whole {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
@@ -1810,6 +1855,9 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
+                if rest != PICTURE_REST {
+                    list.ResourceBarrier(&[transition(source, PICTURE_REST, rest)]);
+                }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         }, |cadence| shown == Shown::Kept || cadence.permit(Instant::now(), false));
@@ -1822,6 +1870,7 @@ impl Presenting {
             return Show::NotSubmitted;
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        crate::antilag::frame_type(matches!(shown, Shown::Generated(_)));
         let (sync_interval, flags) = crate::host::present_params();
         let entered = Instant::now();
         // SAFETY: the submitted list fills the current buffer of this swap chain.
@@ -1922,8 +1971,9 @@ impl Presenting {
             ..Default::default()
         };
         let streamline = self.owner == Generator::Dlss;
-        let kept = texture(&desc, if streamline { HUDLESS_REST } else { PICTURE_REST })?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let rest = self.rest();
+        let kept = texture(&desc, if streamline { HUDLESS_REST } else { rest })?;
+        let generated = (0..count).map(|_| texture(&desc, rest)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -2124,7 +2174,10 @@ fn clean_idle_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap().0 >= p.sent) {
+    if presenting.as_mut().is_some_and(|p| {
+        p.reap().0 >= p.sent
+            && p.beside.as_mut().is_none_or(|b| b.reap() == crate::fgqueue::WaitStatus::Complete)
+    }) {
         *presenting = None;
     }
 }
@@ -2368,6 +2421,56 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
+    if let Some(runner) = p.beside.as_mut()
+        && runner.reap() == crate::fgqueue::WaitStatus::Removed
+    {
+        crate::host::fail(format_args!("FSR compute queue reap: device removed, sent {}", runner.sent()));
+    }
+    if let Some(ready) = p.beside_wait.take() {
+        let _ = host.graphics_wait_behind(&ready.fence, ready.value);
+    }
+    let (rest, beside) = (p.rest(), p.beside.is_some());
+    let generate = |list: &ID3D12GraphicsCommandList, context: &crate::fsrfg::Context| {
+        // FSR 2x has exactly one generated output.
+        let output = &pictures.generated[0];
+        let [right, up, forward, position] = view.axes();
+        let frame = crate::fsrfg::Frame {
+            swap_chain,
+            depth: &inputs.copies.depth,
+            vectors: &inputs.copies.vectors,
+            picture: &pictures.kept,
+            output,
+            size,
+            format,
+            render: inputs.render,
+            jitter: inputs.jitter,
+            vectors_scale: inputs.vectors_scale,
+            planes: inputs.planes,
+            fov: inputs.fov,
+            frame_ms,
+            reset,
+            position,
+            up,
+            right,
+            forward,
+        };
+        // SAFETY: an open list of ours and textures of ours in `rest`.
+        unsafe {
+            list.ResourceBarrier(&[
+                transition(&pictures.kept, rest, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(output, rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
+        let result = context.generate(list, &frame);
+        // SAFETY: restore textures to `rest` so either queue may take them next.
+        unsafe {
+            list.ResourceBarrier(&[
+                transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest),
+                transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rest),
+            ]);
+        }
+        result
+    };
     let ran = p.run_if(host, finished, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -2385,7 +2488,7 @@ pub(crate) fn present(
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, rest, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -2393,42 +2496,29 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                // FSR 2x has exactly one generated output.
-                let output = &pictures.generated[0];
-                list.ResourceBarrier(&[transition(output, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-                let [right, up, forward, position] = view.axes();
-                let frame = crate::fsrfg::Frame {
-                    swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
-                    picture: &pictures.kept,
-                    output,
-                    size,
-                    format,
-                    render: inputs.render,
-                    jitter: inputs.jitter,
-                    vectors_scale: inputs.vectors_scale,
-                    planes: inputs.planes,
-                    fov: inputs.fov,
-                    frame_ms,
-                    reset,
-                    position,
-                    up,
-                    right,
-                    forward,
-                };
-                failure = feature.context.generate(list, &frame).err();
-                list.ResourceBarrier(&[transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)]);
-            }
-            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, rest)]);
+        }
+        if !beside
+            && let Some(feature) = &feature
+        {
+            failure = generate(list, &feature.context).err();
         }
     }, |_| true);
+    if ran
+        && let Some(runner) = p.beside.as_mut()
+        && let Some(feature) = &feature
+    {
+        let ran_compute = runner.behind(&p.fence, p.sent)
+            && runner.run(&host.device, |list| {
+                failure = generate(list, &feature.context).err();
+            });
+        if ran_compute {
+            runner.hold(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+            p.beside_wait = Some(runner.ready());
+        } else {
+            failure = Some("the list on the compute queue did not run".to_owned());
+        }
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
@@ -2439,6 +2529,9 @@ pub(crate) fn present(
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
+                if let Some(runner) = p.beside.as_mut() {
+                    runner.hold(Box::new(old.clone()));
+                }
                 p.retire(Box::new(old));
             }
         }

@@ -105,6 +105,31 @@ fn lists_only_mods_with_kind_size_and_position() {
 }
 
 #[test]
+fn either_disabled_folder_counts_as_disabled() {
+    for name in ["disabled", ".disabled", "Disabled", ".DISABLED"] {
+        assert!(is_disabled_dir(name), "{name}");
+    }
+    for name in ["removed", "disabled.txt", "..disabled", "mods"] {
+        assert!(!is_disabled_dir(name), "{name}");
+    }
+    let temp = Temp::new();
+    let dir = temp.mods();
+    temp.file("mods/.disabled/b.dll", "b");
+    temp.file("mods/disabled/c.dll", "c");
+    assert_eq!(names(&dir), [off("b.dll"), off("c.dll")]);
+    set_enabled(&dir, "b.dll", false).unwrap();
+    assert!(temp.has("mods/.disabled/b.dll"));
+    set_enabled(&dir, "b.dll", true).unwrap();
+    assert_eq!(temp.read("mods/b.dll"), "b");
+    set_enabled(&dir, "b.dll", false).unwrap();
+    assert_eq!(temp.read("mods/disabled/b.dll"), "b");
+    temp.file("mods/.disabled/c.dll", "other");
+    assert_eq!(kind(set_enabled(&dir, "c.dll", true)), ErrorKind::AlreadyExists);
+    remove(&dir, "c.dll").unwrap();
+    assert!(!temp.has("mods/disabled/c.dll") && !temp.has("mods/.disabled/c.dll"));
+}
+
+#[test]
 fn parses_load_order_edge_cases() {
     let text = "\u{feff}# comment\r\n\r\n  b.dll  \r\n\t\nA.asi\n  # indented comment\nB.DLL\n\
                 name # not a comment.dll\nmissing.dll";

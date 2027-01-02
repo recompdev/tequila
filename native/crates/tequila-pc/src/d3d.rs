@@ -38,7 +38,19 @@ pub(crate) mod tests {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: a plain creation.
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
-        device
+        device.inspect(keep)
+    }
+
+    /// Gives the process a queue for dispatches with its first device, before a test has work for the card, and keeps it until the process ends, as the
+    /// game keeps its own. Where the only queue of that kind came or went beside the other tests' work, an RTX 4070 Ti hung now and then, and the device
+    /// that all tests share was gone (`docs/testing.md`).
+    pub(crate) fn keep(device: &ID3D12Device) {
+        static KEPT: std::sync::OnceLock<Option<ID3D12CommandQueue>> = std::sync::OnceLock::new();
+        KEPT.get_or_init(|| {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+            // SAFETY: a plain creation.
+            unsafe { device.CreateCommandQueue(&desc) }.ok()
+        });
     }
 
     /// What the debug layer has said against the use of `device` since the last call: its warnings, errors and worse.

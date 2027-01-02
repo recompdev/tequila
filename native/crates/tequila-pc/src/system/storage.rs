@@ -461,7 +461,7 @@ fn watched_file(name: &str) -> bool {
 }
 
 /// Whether a plugin replaces textures in the requests Native reads itself.
-pub(super) fn client_connected() -> bool {
+pub(crate) fn client_connected() -> bool {
     CLIENT.get().is_some()
 }
 

@@ -290,7 +290,7 @@ fn category_of_key(key: &str) -> Option<usize> {
         // Display
         "resolution" | "display_mode" | "frame_rate" | "sync_interval" | "scaling_mode" => DISPLAY_PAGE,
         // Upscaling
-        "upscaler" | "upscaler_mode" | "upscaler_sharpener" | "upscaler_sharpening"
+        "upscaler" | "upscaler_mode" | "fsr_version" | "upscaler_sharpener" | "upscaler_sharpening"
         | "frame_generation" | "frame_generator" | "reflex" | "frame_warp" | "frame_warp_reach"
         | "neural_rendering" | "neural_rendering_scale" | "nr_intensity" | "nr_structure"
         | "nr_tone" | "nr_skin" | "nr_preset" | "nr_style" => UPSCALING_PAGE,
@@ -339,7 +339,7 @@ fn category_of_key(key: &str) -> Option<usize> {
         | "tree_tessellation_enabled" | "imposter_quality" | "grass_lod" | "lod_scale"
         | "small_cull_threshold" | "damage_models_enabled" | "decoration_resolution_shift" => TEXTURES_LOD_PAGE,
         // Interface
-        "f10_style" | "panel_scale" | "panel_opacity" | "perf_alerts" | "hud_placement" => INTERFACE_PAGE,
+        "f10_style" | "panel_scale" | "panel_opacity" | "panel_corner" | "perf_alerts" | "hud_placement" => INTERFACE_PAGE,
         _ => return None,
     })
 }
@@ -1964,7 +1964,7 @@ fn show(s: &mut State) {
         CAMERA_WORLD_PAGE => "Camera views, draw distance, and world density.",
         QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
         TEXTURES_LOD_PAGE => "Texture streaming, LOD scales, and per-asset limits.",
-        INTERFACE_PAGE => "F10 menu style, panel scale, opacity, and perf alerts.",
+        INTERFACE_PAGE => "F10 menu style, panel scale, opacity, position, and perf alerts.",
         _ => unreachable!("Controls has its own panel"),
     };
     rows.push(row(

@@ -1,5 +1,7 @@
 //! The texts of the F1 menu: Darner's own in every language it has (`locales/*.json`), as a table in the program.
+mod build_normals;
 mod build_pictures;
+mod build_vipt;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -210,6 +212,11 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Whether the target is MinGW's (`x86_64-pc-windows-gnullvm`) and not MSVC's.
+fn mingw() -> bool {
+    std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "gnu")
+}
+
 /// `forward/nvngx.rs` as a library in `OUT_DIR`, which `render/neural_direct.rs` has in it. (As in Darner's build.)
 fn forwarder(name: &str) {
     let source = format!("forward/{name}.rs");
@@ -225,8 +232,8 @@ fn forwarder(name: &str) {
     let status = std::process::Command::new(var("RUSTC"))
         .args(["--crate-type", "cdylib", "--crate-name", &module, "--edition", "2021"])
         .args(["-C", "opt-level=2", "-C", "panic=abort", "-C", "strip=symbols", "-C", "target-feature=+crt-static"])
-        // (A debug record would name this machine's folders in the program.)
-        .args(["-C", "link-arg=/DEBUG:NONE"])
+        // (A debug record would name this machine's folders in the program. MinGW's linker writes none, and does not know the option.)
+        .args((!mingw()).then_some(["-C", "link-arg=/DEBUG:NONE"]).into_iter().flatten())
         .arg("--target")
         .arg(var("TARGET"))
         .arg("-o")
@@ -248,12 +255,19 @@ fn main() {
         println!("cargo:rustc-cfg=retail_pt_hooks");
     }
     build_pictures::write();
+    build_normals::write();
+    build_vipt::write();
     forwarder("nvngx");
     forwarder("fmp");
     // (What stands between AMD's compiler and the program: `src/render/guard.rs`.)
     println!("cargo:rerun-if-changed=guard");
     cc::Build::new().cpp(true).file("guard/antilag.cpp").compile("tequila_antilag");
-    cc::Build::new().file("guard/seh_guard.c").compile("tequila_guard");
+    let mut guard = cc::Build::new();
+    if mingw() {
+        // (`__try` and `__except`, which MSVC knows by itself.)
+        guard.flag("-fms-extensions");
+    }
+    guard.file("guard/seh_guard.c").compile("tequila_guard");
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir)

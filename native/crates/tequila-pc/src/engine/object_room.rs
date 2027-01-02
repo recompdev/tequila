@@ -64,6 +64,13 @@ pub(super) fn look() {
     }
 }
 
+/// How many places are in use in each of the two pools, and how many there are.
+pub(crate) fn full() -> [Option<(u32, u32)>; 2] {
+    let base = BASE.load(Relaxed);
+    // SAFETY: the base `install` was given.
+    [POOL, NAMED_POOL].map(|pool| if base == 0 { None } else { unsafe { used(base, pool) } })
+}
+
 /// How full the pools are, for the log.
 pub(crate) fn line() -> Option<String> {
     let base = BASE.load(Relaxed);

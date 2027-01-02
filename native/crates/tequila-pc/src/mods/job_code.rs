@@ -179,7 +179,7 @@ fn libraries(dir: &Path, folders: usize, why: &mut Vec<String>) -> Vec<PathBuf> 
     let mut found = Vec::new();
     for path in entries.into_iter().map(|entry| entry.path()) {
         if path.is_dir() {
-            if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".disabled")) {
+            if path.file_name().is_some_and(|name| larp_modman::is_disabled_dir(&name.to_string_lossy())) {
                 continue;
             }
             if folders > 1 {

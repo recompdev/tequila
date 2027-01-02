@@ -10,9 +10,11 @@
 //! in the same order with the same fused forms: [`plain`], one strand at
 //! a time, the reference of the tests; `half`, eight lanes in 256-bit
 //! registers (AVX2 and FMA); `wide`, sixteen lanes in 512-bit registers
-//! (AVX-512F). The form is chosen once, by what the processor has.
+//! (AVX-512F). The form is chosen once, by what the processor has and
+//! by what the player allows ([`limit`]).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::sse;
 use super::strands::root;
@@ -264,11 +266,38 @@ pub fn forms() -> Vec<(&'static str, Form)> {
     all
 }
 
-/// The form of this process: the widest the processor can run, chosen at
-/// the first call and kept.
+/// Most strands a step the walk may take.
+static LIMIT: AtomicUsize = AtomicUsize::new(N);
+
+/// From here on no form with more than `lanes` strands a step is used.
+pub fn limit(lanes: usize) {
+    LIMIT.store(lanes, Ordering::Relaxed);
+}
+
+/// The form of this process: the widest the processor can run and
+/// [`limit`] allows.
 pub fn form() -> (&'static str, Form) {
-    static CHOSEN: OnceLock<(&'static str, Form)> = OnceLock::new();
-    *CHOSEN.get_or_init(|| forms()[0])
+    /// The form for a limit of sixteen strands, of eight, and of fewer.
+    static BY_LIMIT: OnceLock<[(&'static str, Form); 3]> = OnceLock::new();
+    let by_limit = BY_LIMIT.get_or_init(|| {
+        let all = forms();
+        let within = |limit: usize| *all.iter().find(|(name, _)| width(name) <= limit).expect("one strand a step is always there");
+        [within(N), within(8), within(1)]
+    });
+    by_limit[match LIMIT.load(Ordering::Relaxed) {
+        N.. => 0,
+        8.. => 1,
+        _ => 2,
+    }]
+}
+
+/// Strands a step of the form of this name.
+fn width(name: &str) -> usize {
+    match name {
+        "avx512" => 16,
+        "avx2-fma" => 8,
+        _ => 1,
+    }
 }
 
 #[cfg(test)]

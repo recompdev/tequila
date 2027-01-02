@@ -33,6 +33,46 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
     r.expect("a buffer")
 }
 
+pub(crate) fn texture_2d(device: &ID3D12Device, width: u64, height: u32, mips: u16, format: u32) -> ID3D12Resource {
+    let mut r: Option<ID3D12Resource> = None;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: mips,
+        Format: DXGI_FORMAT(format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    // SAFETY: a plain committed texture in COMMON state for copy/DirectStorage destination.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut r,
+        )
+    }
+    .expect("a 2D texture");
+    r.expect("a 2D texture")
+}
+
+/// `TEQUILA_TEST_CARD`: the card with this in its name, where a PC has several; else Windows' own choice.
+fn named() -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter1> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let name = std::env::var("TEQUILA_TEST_CARD").ok()?.to_lowercase();
+    // SAFETY: plain queries.
+    unsafe {
+        let all: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        (0..).map_while(|i| all.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|d| String::from_utf16_lossy(&d.Description).to_lowercase().contains(&name)))
+    }
+}
+
 impl Gpu {
     /// `None` without a card (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
@@ -47,8 +87,13 @@ impl Gpu {
                 }
             }
             let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
+            match named() {
+                Some(card) => D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_1, &mut device),
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device),
+            }
+            .ok()?;
             let device = device?;
+            crate::d3d::tests::keep(&device);
             super::cvv::tried(&device);
             // (So that all that the tests record has it: `TEQUILA_TRAIL=1`.)
             if std::env::var("TEQUILA_TRAIL").is_ok_and(|v| v == "1") {

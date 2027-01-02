@@ -1049,7 +1049,22 @@ pub(crate) fn boot_refused(frame: BootFrame, why: &'static str) {
     }
 }
 
+/// The picture after the last one that Ray Reconstruction made of raw rays; nought: none yet.
+static BOOT_RAN: AtomicU64 = AtomicU64::new(0);
+/// So many pictures may come without one (a cut, a map) before it counts as not running.
+const BOOT_RAN_FOR: u64 = 60;
+
+fn ran_lately(ran: u64, presented: u64) -> bool {
+    ran != 0 && presented.saturating_sub(ran) <= BOOT_RAN_FOR
+}
+
+/// Whether Max Ray Tracing makes the pictures now, for the panels.
+pub(crate) fn boot_running() -> bool {
+    boot_mode() && ran_lately(BOOT_RAN.load(Relaxed), crate::queue::presented())
+}
+
 pub(crate) fn boot_evaluated(frame: BootFrame, hit: bool, reconstructed: bool, submitted: bool) {
+    BOOT_RAN.store(if hit && reconstructed { crate::queue::presented() + 1 } else { 0 }, Relaxed);
     let mut beer = beer();
     let frame = if submitted { submitted_boot_frame(&mut beer, frame) } else { frame };
     if let Some(work) = beer.work(frame) {
@@ -2113,9 +2128,14 @@ fn sibling_line(hash: u64, keep: u16, result: SiblingResult) -> String {
     }
 }
 
-/// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`).
+/// Whether `LARP_RR_RAW` asks for an armed boot (`1` or `arm`), or FSR Ray
+/// Regeneration (`LARP_RAYREGEN=1`) is ready and `LARP_RR_RAW` was not
+/// explicitly forced off.
 pub fn requested() -> bool {
     mode() != Mode::Off
+        || (crate::rayregen::ready()
+            && !std::env::var("LARP_RR_RAW")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
 }
 
 /// Whether this boot is armed: the flag asked for it and the title-state report was complete.
@@ -2170,15 +2190,19 @@ fn wanted_at_boot(mode: Mode, title: TitleMode) -> bool {
     match title {
         TitleMode::Hooks => mode == Mode::Wanted,
         TitleMode::Full => false,
-        TitleMode::Beer => mode != Mode::Off,
+        TitleMode::Beer => mode != Mode::Off || crate::rayregen::ready(),
     }
 }
 
 fn issue_with(issue: impl FnOnce(&mut Chain, Inputs) -> Option<Token>) -> bool {
     let inputs = Inputs {
         presents: crate::queue::presented(),
-        rr_denoising: crate::dlss::rr_denoising(),
-        rr_broken: crate::dlss::rr_broken(),
+        rr_denoising: crate::dlss::rr_denoising() || crate::rayregen::active(),
+        rr_broken: if crate::rayregen::armed() {
+            crate::rayregen::given_up()
+        } else {
+            crate::dlss::rr_broken()
+        },
     };
     let (token, judged, asked, compute_form, wanted) = {
         let mut chain = chain();
@@ -2804,6 +2828,13 @@ mod tests {
         ready_ledger(&mut chain);
         assert!(chain.issue(1, STEADY).raw);
         chain
+    }
+
+    #[test]
+    fn max_ray_tracing_runs_only_as_long_as_it_makes_pictures() {
+        assert!(!ran_lately(0, 0) && !ran_lately(0, 500));
+        assert!(ran_lately(501, 500) && ran_lately(501, 501 + BOOT_RAN_FOR));
+        assert!(!ran_lately(501, 502 + BOOT_RAN_FOR));
     }
 
     #[test]

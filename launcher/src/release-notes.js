@@ -1,6 +1,6 @@
 /**
  * Pure Markdown parser and validation helpers for GitHub Release patch notes.
- * Returns structured data only (never HTML) so the dialog renders via
+ * Returns structured data only (never HTML) so the page renders via
  * createElement + textContent with zero innerHTML and zero runtime deps.
  */
 
@@ -10,10 +10,40 @@ export const MAX_INLINE_RUNS = 2_000
 
 const UNSAFE_URL_CHARS = /[\s<>'"\p{Cc}\p{Cf}]/u
 
-/** True when UpdateInfo carries GitHub release notes worth displaying. */
-export function hasReleaseNotes(info) {
-  if (!info || info.source === 'Local') return false
-  return typeof info.notes === 'string' && info.notes.trim().length > 0
+/** Whether an address may be a link in the notes (release_notes.rs has the last word). */
+export function isGithubPage(url) {
+  return /^https:\/\/github\.com\//i.test(url) && safeReleaseUrl(url) !== null
+}
+
+/** The marks of a version in the list. "Experimental": a release candidate, as elsewhere in the launcher. */
+export function noteTags(note) {
+  return [
+    note.isCurrent && 'Installed',
+    note.isNewer && 'Available',
+    note.isNew && 'New',
+    note.candidate && 'Experimental',
+  ].filter(Boolean)
+}
+
+/**
+ * The version to show: the one asked for, else the one that is shown already, else the installed one, else the newest
+ * that is not newer than it (a build of one's own is not in the list).
+ */
+export function pickNote(notes, wanted, shown) {
+  const has = version => Boolean(version) && notes.some(n => n.version === version)
+  if (has(wanted)) return wanted
+  if (has(shown)) return shown
+  return (notes.find(n => n.isCurrent) ?? notes.find(n => !n.isNewer) ?? notes[0])?.version ?? ''
+}
+
+/** The row an arrow key, Home or End goes to, or -1 for another key. */
+export function noteForKey(key, index, count) {
+  if (!count) return -1
+  if (key === 'ArrowDown') return Math.min(index + 1, count - 1)
+  if (key === 'ArrowUp') return Math.max(index - 1, 0)
+  if (key === 'Home') return 0
+  if (key === 'End') return count - 1
+  return -1
 }
 
 /** Validate a URL for inert text display; rejects unsafe schemes, creds, and control/bidi chars. */
@@ -242,7 +272,7 @@ export function parseInline(text) {
       }
     }
 
-    // Link [label](url) -> inert label + safe http(s) URL (no clickable anchor).
+    // Link [label](url) -> label + safe http(s) URL. The page decides whether it opens.
     if (ch === '[') {
       const delims = nextLinkDelims(i + 1)
       if (delims && delims.closeParen !== -1) {

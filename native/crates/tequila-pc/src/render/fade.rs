@@ -265,7 +265,7 @@ impl Fades {
         let (old, of) = if let Some(f) = was {
             (f.shows.clone(), f.levels)
         } else {
-            let shard = v.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            let shard = v.keeps.lock(slot);
             let Keep::File(old, Some(of)) = shard.get(&slot)? else { return None };
             (old.clone(), *of)
         };

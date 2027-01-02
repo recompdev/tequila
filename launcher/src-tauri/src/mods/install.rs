@@ -30,7 +30,7 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const LIMITS: Limits = Limits {
-    files: 20_000,
+    files: 100_000,
     bytes: 16 * 1024 * 1024 * 1024,
 };
 
@@ -559,14 +559,17 @@ fn is_device(name: &str) -> bool {
 
 // ----------------------------------------------------------------- writing --
 
+/// The folders disabled mods wait in. Tequila writes the first; other tools use the second.
+pub(crate) const PARKED_DIRS: [&str; 2] = [DISABLED_DIR, ".disabled"];
+
 /// `larp-modman` refuses to change a mods folder inside the game folder. This
 /// is the same check, for the files that do not go through it.
 pub(crate) fn check_writable(dir: &Path) -> Result<()> {
-    for folder in [
-        dir.to_owned(),
-        dir.join(DISABLED_DIR),
-        dir.join(REMOVED_DIR),
-    ] {
+    let parked = PARKED_DIRS.map(|name| dir.join(name));
+    for folder in [dir.to_owned(), dir.join(REMOVED_DIR)]
+        .into_iter()
+        .chain(parked)
+    {
         let real = folder
             .ancestors()
             .find_map(|part| fs::canonicalize(part).ok());
@@ -848,8 +851,9 @@ pub(crate) fn has_extension(name: &str, extensions: &[&str]) -> bool {
 
 /// Names that `docs/mods.md` gives a meaning in the mods folder.
 pub(crate) fn is_reserved(name: &str) -> bool {
-    [ORDER_FILE, OFF_MARKER, DISABLED_DIR, REMOVED_DIR]
+    [ORDER_FILE, OFF_MARKER, REMOVED_DIR]
         .iter()
+        .chain(&PARKED_DIRS)
         .any(|reserved| same(name, reserved))
 }
 

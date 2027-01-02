@@ -511,6 +511,7 @@ pub(crate) fn frame(took: Duration) {
     LAST_SHOWN.store(now_millis(), Relaxed);
     super::draw_distance::frame();
     super::ultra::frame();
+    larp_rays::frame();
     super::jobpool::say_waits();
     super::view_guard::flipped();
     if let Some(state) = STATE.get() {

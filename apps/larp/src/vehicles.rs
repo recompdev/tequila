@@ -1,5 +1,4 @@
-//! Check packages before starting either backend. The native child and the
-//! Classic process must both see the loose files before loading their mods.
+//! Validate packages offline or mount a fleet for one Native play session.
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 use tequila_vehicles::{Fleet, MenuIndex, Mount};
@@ -61,31 +60,27 @@ pub(super) fn inspect(
     Ok(())
 }
 
-pub(super) fn start() -> Result<Option<(Mount, Option<MenuIndex>)>> {
-    let root = runtime()?;
-    let (directory, stock) = paths(&root);
-    let cfg = larp_core::Config::load()?;
-    let saved = ledger(&cfg);
+pub(super) fn start(
+    root: &Path,
+    cfg: &larp_core::Config,
+    disabled: bool,
+) -> Result<Option<(Mount, Option<MenuIndex>)>> {
+    let saved = ledger(cfg);
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    Mount::recover(&root)?;
+    Mount::recover(root)?;
     if let Some(local) = local.as_deref() {
         MenuIndex::recover(local)?;
     }
     // Honor the mod manager's off switch before touching any packages. A
     // profile that used add-ons still needs its normal compatibility check.
-    if larp_modman::env_off()
-        || larp_modman::is_all_off(&root.join("mods"))
-        || larp_modman::is_all_off(&root.join("native/mods"))
-        || std::env::var_os("LARP_MODS_DIR")
-            .filter(|dir| !dir.is_empty())
-            .is_some_and(|dir| larp_modman::is_all_off(Path::new(&dir)))
-    {
+    if disabled {
         Fleet::default()
             .ledger()
             .check(&saved)
             .context("Mods are disabled. Re-enable them to use this vehicle profile")?;
         return Ok(None);
     }
+    let (directory, stock) = paths(root);
     let fleet = if directory.try_exists()?
         || std::env::var_os("TEQUILA_VEHICLES").is_some_and(|s| !s.is_empty())
     {
@@ -105,7 +100,7 @@ pub(super) fn start() -> Result<Option<(Mount, Option<MenuIndex>)>> {
     let built = fleet.compile(&stock)?;
     let cache = cfg.cache_subdir("vehicles")?;
     let path = built.prepare(&cache)?;
-    let mounted = built.mount(&path, &root)?;
+    let mounted = built.mount(&path, root)?;
     let index = if root.join("plugins/vise-menu.asi").is_file()
         || root.join("plugins/vise-luau.asi").is_file()
     {

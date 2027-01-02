@@ -4,7 +4,7 @@
 .SYNOPSIS
 Runs the local runtime and launcher checks without packaging or launching the game.
 .PARAMETER Scope
-Runtime runs the core library and CLI tests. Launcher builds the UI and tests
+Runtime runs the core library, CLI, mod manager, mod host and mod tool tests. Launcher builds the UI and tests
 the Tauri workspace. Full (the default) runs both.
 .EXAMPLE
 .\scripts\check.ps1 -Scope Runtime
@@ -44,6 +44,12 @@ try {
             '-p', 'larp-gpu', '-p', 'larp-shader', '-p', 'larp-hle', '-p', 'larp-game', '-p', 'larp-ultrawide'
         )
         Invoke-Check $cargo @('test', '--locked', '-p', 'larp')
+        Invoke-Check $cargo @('test', '--locked', '-p', 'larp-modman')
+
+        # The native version is a workspace of its own.
+        Set-Location -LiteralPath (Join-Path $repo 'native')
+        Invoke-Check $cargo @('test', '--locked', '-p', 'tequila-modhost', '-p', 'tequila-modtool')
+        Set-Location -LiteralPath $repo
     }
 
     if ($Scope -ne 'Runtime') {

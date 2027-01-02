@@ -361,7 +361,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 key @ (vibration::STRENGTH_KEY | vibration::TRIGGER_KEY) => {
                     let key = if key == vibration::STRENGTH_KEY { vibration::STRENGTH_KEY } else { vibration::TRIGGER_KEY };
-                    match vibration::parse(&l.value) {
+                    match vibration::parse(key, &l.value) {
                         Some(percent) => plan.controls.vibration.push((key, vibration::text(percent))),
                         None => bad(&mut plan),
                     }

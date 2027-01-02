@@ -1640,7 +1640,7 @@ export default {
   "System managed: Windows grows it when the game needs more memory.": "Géré par le système : Windows l’agrandit quand le jeu a besoin de plus de mémoire.",
   "Take cover on foot or fire from vehicles.": "Se mettre à couvert à pied ou tirer depuis un véhicule.",
   "Tap A": "Appui A",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "Plafond de fréquence d’images cible. Laissez Auto ou choisissez 60 pour un rythme fluide.",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "Fréquence d’images maximale du jeu. Auto conserve les 30 FPS de la console.",
   "Temporal anti-aliasing": "Anticrénelage temporel",
   "Tessellation": "Tessellation",
   "Tessellation level.": "Niveau de détail géométrique des surfaces.",

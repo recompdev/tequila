@@ -235,6 +235,7 @@ impl Session {
                 || line.contains("Unsupported GPU")
                 || line.contains("ended")
                 || line.contains("ran out of virtual memory")
+                || line.contains("ran out of memory")
                 || line.starts_with("Missing ")
         })
         .filter(|line| !NOTES.iter().any(|note| line.starts_with(note)))
@@ -248,15 +249,15 @@ impl Session {
         u32::from_str_radix(note.or_else(said)?, 16).ok()
     }
 
-    /// Why the classic version ran although the native one was asked for.
+    /// Why the native version did not start. Up to 2.0.0-legacy the classic one ran then.
     pub fn native_refused(&self) -> Option<&str> {
         first(rule!(r"(?m)^\[std(?:out|err)\] engine\s+native: not used:[ \t]*(.*?)\r?$"), &self.text)
     }
 
     pub fn renderer(&self) -> Option<&'static str> {
-        if self.native_refused().is_some() || self.text.contains(crate::native::CLASSIC_CHOSEN) {
-            Some(crate::config::ENGINE_CLASSIC)
-        } else if self.text.contains(" tequila_pc::") {
+        // (A log may have both: the native version that did not start, and the classic one of an older release.)
+        let refused = self.native_refused().is_some() || self.text.contains("native: classic chosen by the player");
+        if !refused && self.text.contains(" tequila_pc::") {
             Some(crate::config::ENGINE_NATIVE)
         } else if self.text.contains(" larp_gpu::") || self.text.contains(" larp_hle::") {
             Some(crate::config::ENGINE_CLASSIC)
@@ -292,7 +293,7 @@ impl Session {
         };
         if lost || verdict.contains("graphics card stopped answering") {
             End::DeviceLost
-        } else if verdict.contains("Hang Watchdog") {
+        } else if verdict.contains("Hang Watchdog") || verdict == crate::native::STUCK {
             End::Hang
         } else if verdict.contains("cannot start") || verdict.contains("Unsupported GPU") || verdict.starts_with("Missing ") {
             End::Refused
@@ -339,7 +340,7 @@ impl Session {
         }
         put("windows_build", first(rule!(r"tequila_pc::start: the PC: .*?Windows build (\d+)"), text).and_then(|n| n.parse::<u64>().ok()).map(Into::into));
         put("ram_gib", first(rule!(r"tequila_pc::start: the PC: .*?([\d.]+) GiB of memory"), text).and_then(|n| n.parse::<f64>().ok()).map(Into::into));
-        put("upscaler", first(rule!(r"(?:tequila_pc::render::upscaler: upscaler: |upscaler=)\x22?(DLSS|FSR|XeSS)"), text).map(|name| name.to_ascii_lowercase().into()));
+        put("upscaler", first(rule!(r"(?:tequila_pc::render::upscaler: upscaler: |upscaler=)\x22?(DLSS|FSR|XeSS|ANR)"), text).map(|name| name.to_ascii_lowercase().into()));
         let rays = if text.contains("ray tracing is off: nothing is built for rays") {
             Some(false)
         } else if text.contains("host ray tracing: on") || (self.renderer() == Some("native") && text.contains("everything is in place; the game begins")) {
@@ -396,7 +397,7 @@ pub fn setting_facts<'a>(settings: impl Iterator<Item = (&'a str, &'a str)>) -> 
                 _ => switch.map(Value::from),
             },
             "beer_rr" => switch.map(Value::from),
-            "upscaler" => matches!(value.as_str(), "dlss" | "fsr" | "xess").then(|| json!(value)),
+            "upscaler" => matches!(value.as_str(), "dlss" | "fsr" | "xess" | "anr").then(|| json!(value)),
             "frame_generation" => match value.as_str() {
                 "off" => Some(json!(1)),
                 times => times.strip_suffix('x').and_then(|n| n.parse::<u64>().ok()).map(Value::from),
@@ -593,6 +594,7 @@ mod tests {
             assert_eq!(session.end(), end, "{text}");
             assert_eq!(session.exit_code(), code, "{text}");
         }
+        assert_eq!(session(&format!("[launcher] {}\n", crate::native::STUCK)).end(), End::Hang);
     }
 
     #[test]

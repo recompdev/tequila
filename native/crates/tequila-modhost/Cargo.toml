@@ -1,0 +1,19 @@
+[package]
+name = "tequila-modhost"
+description = "The external mod host: a DLL with a stable C ABI between the engine and native mods (include/tequila_modhost.h)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Cargo names the DLL `tequila_modhost.dll`; packaging ships it as `tequila-modhost.dll`.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+object.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

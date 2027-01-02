@@ -127,6 +127,50 @@ pub(super) enum Made {
     Dedicated(Piece, u64),
 }
 
+/// A feed retry can need an arena for small writes that arrived during a
+/// dedicated allocation. Keep the two reservations independent across retries.
+/// Both are owned by the caller, outside the feed lock.
+pub(super) struct Reservations<T = Made> {
+    arena: Option<T>,
+    dedicated: Option<T>,
+}
+
+impl<T> Reservations<T> {
+    pub(super) fn new() -> Self {
+        Self { arena: None, dedicated: None }
+    }
+
+    pub(super) fn for_flush(&mut self, max_span: u64) -> &mut Option<T> {
+        debug_assert!(max_span <= staging::ARENA_PIECE_MOST);
+        &mut self.arena
+    }
+
+    /// The caller's range may have shrunk after ownership changed. It can
+    /// still use the dedicated buffer it requested. `cut_from` checks capacity.
+    pub(super) fn for_range(&mut self, len: u64) -> &mut Option<T> {
+        if len > staging::ARENA_PIECE_MOST || (self.arena.is_none() && self.dedicated.is_some()) {
+            &mut self.dedicated
+        } else {
+            &mut self.arena
+        }
+    }
+}
+
+impl Reservations {
+    /// Called only after unlocking. A changed range can supersede an earlier
+    /// request of the same kind, but an arena must not displace a large upload.
+    pub(super) fn prepare(&mut self, want: Want) -> bool {
+        let dedicated = match &want {
+            Want::Dedicated(_) => true,
+            Want::Staging(w) => w.is_dedicated(),
+        };
+        let slot = if dedicated { &mut self.dedicated } else { &mut self.arena };
+        drop(slot.take());
+        *slot = want.make();
+        slot.is_some()
+    }
+}
+
 fn eligible(len: u64) -> bool {
     len > 4 << 20 && len <= ONE_MOST && on() && super::FED.get().is_none_or(|heap| heap.fed_mapping().is_none())
 }
@@ -148,7 +192,17 @@ pub(super) fn cut_from(staging: &mut Staging, len: u64, made: &mut Option<Made>)
         *made = pending.map(Made::Staging);
         return result.map_err(Want::Staging);
     }
-    staging.cut(len).map_err(Want::Staging)
+    match staging.cut(len) {
+        Ok(piece) => Ok(piece),
+        Err(want) => {
+            if matches!(made, Some(Made::Dedicated(_, room)) if *room >= len)
+                && let Some(Made::Dedicated(piece, _)) = made.take()
+            {
+                return Ok(piece);
+            }
+            Err(Want::Staging(want))
+        }
+    }
 }
 
 impl Want {
@@ -309,5 +363,25 @@ mod tests {
         assert_eq!(grown(12 * MB), 14 * MB);
         assert_eq!(grown(31 * MB), 32 * MB);
         assert_eq!(grown(40 * MB), 40 * MB);
+    }
+
+    #[test]
+    fn small_flush_cannot_consume_a_dedicated_retry() {
+        let mut pending = Reservations::new();
+        let big = staging::ARENA_PIECE_MOST + 1;
+        *pending.for_range(big) = Some(123);
+        assert!(pending.for_flush(64).take().is_none());
+        *pending.for_flush(staging::ARENA_PIECE_MOST) = Some(456);
+        assert_eq!(pending.for_flush(64).take(), Some(456));
+        assert_eq!(pending.for_range(big).take(), Some(123));
+        assert!(pending.for_range(big).is_none());
+    }
+
+    #[test]
+    fn smaller_retry_can_still_take_its_own_buffer() {
+        let mut pending = Reservations::new();
+        *pending.for_range(8 << 20) = Some(123);
+        assert!(pending.for_flush(256 << 10).take().is_none());
+        assert_eq!(pending.for_range(2 << 20).take(), Some(123));
     }
 }

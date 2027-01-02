@@ -216,7 +216,10 @@ fn local_clock(at: SystemTime) -> Option<String> {
 }
 
 pub(crate) fn autosave_text(saved: Option<(SystemTime, u64)>) -> String {
-    use crate::achievements::text;
+    autosave_in(crate::achievements::text, saved)
+}
+
+fn autosave_in(text: fn(&str) -> String, saved: Option<(SystemTime, u64)>) -> String {
     let Some((clock, minutes)) = saved.and_then(|(at, minutes)| Some((local_clock(at)?, minutes))) else {
         return text("exit_game.autosave_unavailable");
     };
@@ -431,8 +434,10 @@ mod tests {
     fn autosave_line_shows_local_time_and_elapsed_minutes() {
         let at = UNIX_EPOCH + Duration::from_secs(86_400 * 20_000 + 12 * 3600 + 32 * 60);
         let clock = local_clock(at).expect("system local time");
-        assert_eq!(autosave_text(Some((at, 12))), format!("Last autosave: {clock} (12 min ago)"));
-        assert_eq!(autosave_text(None), "Last autosave: unavailable");
+        // (Not in the language of this PC.)
+        let said = |saved| autosave_in(crate::achievements::english, saved);
+        assert_eq!(said(Some((at, 12))), format!("Last autosave: {clock} (12 min ago)"));
+        assert_eq!(said(None), "Last autosave: unavailable");
     }
 
     #[test]

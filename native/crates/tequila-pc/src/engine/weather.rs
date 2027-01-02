@@ -34,6 +34,9 @@ use std::time::{Duration, Instant};
 
 use larp_game::hooks::{Function, Weather};
 
+#[path = "../journal/taps/weather.rs"]
+pub(crate) mod tap;
+
 const MAX_WEATHER_TYPES: usize = 256;
 const MAX_SUBSEASONS: usize = 8;
 

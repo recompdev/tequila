@@ -10288,6 +10288,9 @@ impl State {
         if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
             self.raw_dispatched(list, p);
         }
+        if x != 0 && y != 0 && z != 0 {
+            self.smooth_fog(list, p);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -11299,10 +11302,11 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, list: &HostList, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        let rr_ready = crate::rr::ready();
+        if !rr_ready && !crate::rayregen::active() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == crate::rrhit::RESOLVE) {
+        if rr_ready && p.stages.iter().any(|s| s.shader.hash == crate::rrhit::RESOLVE) {
             if crate::rrhit::wanted() {
                 let frame = crate::rrhit::current_frame();
                 if let Some((resource, cbv_refl_size)) = self.rr_resolve_lookup() {
@@ -11320,6 +11324,29 @@ impl State {
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
+        }
+    }
+
+    /// Right after one of the title's fog reconstruction dispatches: applies
+    /// opt-in depth-aware spatial smoothing (`fogsmooth`) without mutating shader keys.
+    fn smooth_fog(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::fogsmooth::enabled() {
+            return;
+        }
+        let Some(moved) = p.stages.first().and_then(|s| crate::fogsmooth::moved_for(&s.shader.hash)) else {
+            return;
+        };
+        let lookup = |slot: usize, dwords: u64| {
+            let &Root::Table(table) = self.roots_ref(true).get(slot)? else {
+                return None;
+            };
+            let view = crate::descriptor::view(table.checked_add(dwords.checked_mul(4)?)?)?;
+            Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+        };
+        if let Some(bound) = crate::fogsmooth::resolve_bound(moved, lookup)
+            && crate::fogsmooth::smooth(list, bound)
+        {
+            self.after_foreign(list);
         }
     }
 
@@ -15633,6 +15660,7 @@ impl State {
             if p.stages.first().is_some_and(|s| crate::rr::water::wanted(list, &s.shader.hash)) {
                 self.keep_water(list, (bounded, at));
             }
+            self.smooth_fog(list, p);
         } else {
             inc_drawn();
         }

@@ -8,11 +8,13 @@ pub(crate) mod ini;
 pub(crate) mod library;
 pub(crate) mod install;
 pub(crate) mod pe;
+mod sync;
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{Mutex, MutexGuard, TryLockError},
 };
 
@@ -81,6 +83,24 @@ pub struct InstallReport {
     notes: Vec<String>,
 }
 
+/// What the Mods page shows: `ModList` without the checks of every mod file.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModsOverview {
+    library: library::Overview,
+    all_off: bool,
+    env_off: bool,
+    game_folder: Option<PathBuf>,
+}
+
+/// What a `manage_library` change did. The page reads the state again itself.
+#[derive(Debug, Serialize)]
+pub struct ChangeReport {
+    installed: Vec<String>,
+    conflicts: Vec<String>,
+    notes: Vec<String>,
+}
+
 /// The mods that load `.asi` files themselves, in lower case: `ASI_HOSTS` of
 /// both engines.
 const ASI_HOSTS: [&str; 1] = ["vicehook.dll"];
@@ -144,6 +164,22 @@ fn snapshot(dir: PathBuf) -> Result<ModList> {
         mods,
         dir,
     })
+}
+
+fn page(dir: PathBuf) -> ModsOverview {
+    let mut library = library::page_overview(&dir, "vise");
+    // Only an installed package can be given a warning.
+    if let Some(root) = dir.parent()
+        && library.has_package("vise")
+    {
+        library.attribute(root, &compat::scan(&dir).warnings);
+    }
+    ModsOverview {
+        library,
+        all_off: larp_modman::is_all_off(&dir),
+        env_off: larp_modman::env_off(),
+        game_folder: larp_modman::game_folder_of(&dir),
+    }
 }
 
 fn is_asi_host(name: &str) -> bool {
@@ -224,9 +260,26 @@ fn exclusive<T>(
     Ok((done, dir))
 }
 
+/// Refuses a change while Tequila Mod Tool is bisecting the mods.
+fn ensure_no_bisect(dir: &Path) -> Result<()> {
+    let root = dir.parent().context("No installation")?;
+    ensure!(
+        !library::bisect_damaged(root),
+        "ModLibrary/bisect.json is damaged or unreadable. Repair or delete it before changing mods here."
+    );
+    ensure!(
+        !library::bisect_active(root),
+        "A bisect is running in Tequila Mod Tool. Finish or stop it before changing mods here."
+    );
+    Ok(())
+}
+
 /// Runs one change and returns the folder as it then is.
 fn change(config: &Config, operation: impl FnOnce(&Path) -> Result<()>) -> Result<ModList> {
-    let ((), dir) = exclusive(config, operation)?;
+    let ((), dir) = exclusive(config, |dir| {
+        ensure_no_bisect(dir)?;
+        operation(dir)
+    })?;
     snapshot(dir)
 }
 
@@ -249,6 +302,14 @@ pub fn list_mods(config: Config) -> Reply<ModList> {
     reply(mods_dir(&config).and_then(snapshot))
 }
 
+/// `list_mods` for the Mods page, off the window's thread.
+#[tauri::command]
+pub async fn mods_overview(config: Config) -> Reply<ModsOverview> {
+    tauri::async_runtime::spawn_blocking(move || reply(mods_dir(&config).map(page)))
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+}
+
 #[tauri::command]
 pub fn set_mod_enabled(config: Config, name: String, enabled: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
@@ -265,7 +326,10 @@ pub fn install_mods(
     overwrite: bool,
 ) -> Reply<InstallReport> {
     reply((|| {
-        let (outcome, dir) = exclusive(&config, |dir| install::install(dir, &sources, overwrite))?;
+        let (outcome, dir) = exclusive(&config, |dir| {
+            ensure_no_bisect(dir)?;
+            install::install(dir, &sources, overwrite)
+        })?;
         Ok(InstallReport {
             list: snapshot(dir)?,
             installed: outcome.installed,
@@ -287,7 +351,7 @@ pub fn move_mod(config: Config, name: String, position: usize) -> Reply<ModList>
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_mods_off(config: Config, off: bool) -> Reply<ModList> {
     reply(change(&config, |dir| {
         Ok(larp_modman::set_all_off(dir, off)?)
@@ -310,8 +374,133 @@ pub fn open_mods_folder(config: Config) -> Reply<()> {
     })())
 }
 
+const MOD_TOOL: &str = "tequila-modtool.exe";
+
+#[derive(Debug, Serialize)]
+pub struct ModToolStatus {
+    found: bool,
+    path: String,
+    bisect_active: bool,
+    safe_mode: bool,
+    /// An earlier change to the library was interrupted and waits for recovery.
+    pending: bool,
+}
+
+/// The mod tool: in `tools` beside the launcher or tequila.exe, directly beside them, or in `native`.
+fn find_mod_tool(root: Option<&Path>) -> Option<PathBuf> {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    let folders = [
+        beside.as_ref().map(|dir| dir.join("tools")),
+        root.map(|root| root.join("tools")),
+        beside,
+        root.map(Path::to_owned),
+        root.map(|root| root.join("native")),
+    ];
+    folders
+        .into_iter()
+        .flatten()
+        .map(|folder| folder.join(MOD_TOOL))
+        .find(|tool| tool.is_file())
+}
+
+#[tauri::command]
+pub async fn mod_tool_status(config: Config) -> Reply<ModToolStatus> {
+    tauri::async_runtime::spawn_blocking(move || tool_status(&config))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn tool_status(config: &Config) -> ModToolStatus {
+    let root = process::runtime_dir(&config.paths.larp_exe).ok();
+    let tool = find_mod_tool(root.as_deref());
+    ModToolStatus {
+        found: tool.is_some(),
+        path: tool.map(|tool| tool.display().to_string()).unwrap_or_default(),
+        bisect_active: root.as_deref().is_some_and(library::bisect_active),
+        safe_mode: root.as_deref().is_some_and(library::safe_mode),
+        pending: root.is_some_and(|root| root.join("ModLibrary").join("pending.json").is_file()),
+    }
+}
+
+/// Starts the mod tool on the folder of tequila.exe and does not wait for it.
+#[tauri::command]
+pub fn open_mod_tool(config: Config) -> Reply<()> {
+    reply((|| {
+        let root = process::runtime_dir(&config.paths.larp_exe)?;
+        let tool = find_mod_tool(Some(&root)).context("tequila-modtool.exe was not found")?;
+        process::command(tool)
+            .arg("gui")
+            .arg(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Starting Tequila Mod Tool")?;
+        Ok(())
+    })())
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod mod_tool_tests {
+    use super::*;
+
+    #[test]
+    fn the_mod_tool_is_looked_for_in_tools_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert_eq!(find_mod_tool(Some(root)), None);
+        // From the last place searched to the first: each one added wins.
+        for folder in [root.join("native"), root.to_owned(), root.join("tools")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(MOD_TOOL), b"tool").unwrap();
+            assert_eq!(find_mod_tool(Some(root)), Some(folder.join(MOD_TOOL)));
+        }
+    }
+
+    #[test]
+    fn a_damaged_bisect_state_counts_as_a_running_bisect() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(!library::bisect_active(root));
+        let state = root.join("ModLibrary/bisect.json");
+        fs::create_dir_all(state.parent().unwrap()).unwrap();
+        for (text, active) in [
+            ("", true),
+            ("{", true),
+            ("{}", true),
+            (r#"{"active":"no"}"#, true),
+            (r#"{"active":true}"#, true),
+            (r#"{"active":false}"#, false),
+        ] {
+            fs::write(&state, text).unwrap();
+            assert_eq!(library::bisect_active(root), active, "{text}");
+        }
+        // There, but not readable as a file.
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        assert!(library::bisect_active(root));
+    }
+
+    #[test]
+    fn safe_off_never_switches_safe_mode_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("mods")).unwrap();
+        library::action(root, "safe_off", "", "").unwrap();
+        assert!(!library::safe_mode(root));
+        library::action(root, "safe", "", "").unwrap();
+        assert!(library::safe_mode(root));
+        for _ in 0..2 {
+            library::action(root, "safe_off", "", "").unwrap();
+            assert!(!library::safe_mode(root));
+        }
+    }
+}
 
 #[tauri::command]
 pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModList> {
@@ -319,18 +508,21 @@ pub fn set_mod_profile(config: Config, id: String, enabled: bool) -> Reply<ModLi
 }
 
 #[tauri::command(async)]
-pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool, replace_owned:Option<bool>)->Reply<InstallReport>{
+pub fn manage_library(state: tauri::State<'_,crate::Launcher>, config: Config, op:String, id:String, value:String, sources:Vec<PathBuf>, overwrite:bool, replace_owned:Option<bool>)->Reply<ChangeReport>{
  reply((||{
  let _operation=state.operations.try_lock().map_err(|_|anyhow::anyhow!("Another launcher operation is in progress"))?;
+ ensure!(!crate::native::leaving(),crate::native::LEAVING);
  ensure!(!state.runner.busy() && !crate::native::running(),"Close the game before changing mods");
- let (out,dir)=exclusive(&config,|dir|{
+ let (out,_)=exclusive(&config,|dir|{
+  ensure_no_bisect(dir)?;
   install::check_writable(dir)?;
   let root=dir.parent().context("No installation")?;
-  library::recover(root)?;
+  // Discarding is the way out when recovery fails.
+  if op!="discard_journal" { library::recover(root)?; }
   if op=="add" { library::add_with_replace(root,&sources,overwrite,None,replace_owned.unwrap_or(false),Some(&config.paths.game_dir)) }
   else { Ok(install::Outcome{notes:library::action(root,&op,&id,&value)?,..Default::default()}) }
  })?;
- Ok(InstallReport{list:snapshot(dir)?,installed:out.installed,notes:out.notes,conflicts:out.conflicts})
+ Ok(ChangeReport{installed:out.installed,notes:out.notes,conflicts:out.conflicts})
  })())
 }
 

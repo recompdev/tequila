@@ -9,9 +9,11 @@
 use larp_pe::layout::{self, dir, read_u32};
 use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 
-/// Our library, beside the program, and the function of it the program begins with.
+/// Our library, beside the program, and the functions of it the program begins with / forwards.
 pub const LIBRARY: &str = "tequila_native.dll";
 pub const START: &str = "tequila_start";
+const HOST_KEY_IMPORTS: [&str; 3] = ["GetAsyncKeyState", "GetKeyState", "GetKeyboardState"];
+const REFRESH_IMPORT: &str = "tequila_refresh_geometry_v1";
 
 /// Libraries Windows has too, but which only ours may answer: the network (the game stays on this computer) and the gamepads.
 const OURS: [&str; 3] = ["ws2_32.dll", "winhttp.dll", "gameinput.dll"];
@@ -227,20 +229,61 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     // SAFETY: plain words without gaps between them.
     data.set(first, unsafe { std::slice::from_raw_parts((&raw const kept).cast::<u8>(), size_of::<Kept>()) });
 
-    // What it asks for: one function of our library, and of the others what Windows has of them, whose addresses go where the game's code looks.
+    // What it asks for: our startup/refresh functions from our library, and of the others what Windows has of them, whose addresses go where the game's code looks.
     let mut rows = Vec::new();
-    let slot = data.room(8, 16);
-    rows.push(asked(&mut data, LIBRARY, &[ImportEntry { symbol: ImportSymbol::Name { hint: 0, name: START.to_owned() }, iat_slot_rva: slot }]));
+    let slot = data.room(8, 24);
+    rows.push(asked(
+        &mut data,
+        LIBRARY,
+        &[
+            ImportEntry { symbol: ImportSymbol::Name { hint: 0, name: START.to_owned() }, iat_slot_rva: slot },
+            ImportEntry { symbol: ImportSymbol::Name { hint: 0, name: REFRESH_IMPORT.to_owned() }, iat_slot_rva: slot + 8 },
+        ],
+    ));
     // (Windows passes over a library whose first address is empty: until it is filled in, the name stands there, as in the original's.)
-    let name = (rows[0][0] - data.rva) as usize;
-    let name = data.bytes[name..name + 8].to_vec();
-    data.set(slot, &name);
+    let ilt = (rows[0][0] - data.rva) as usize;
+    let ilt_bytes = data.bytes[ilt..ilt + 16].to_vec();
+    data.set(slot, &ilt_bytes);
     for module in info.imports.iter().filter(|m| !OURS.contains(&m.dll.to_ascii_lowercase().as_str())) {
         let had: Vec<(bool, &ImportEntry)> = module.entries.iter().map(|e| (has(&module.dll, &e.symbol), e)).collect();
         for run in had.chunk_by(|a, b| a.0 == b.0).filter(|run| run[0].0) {
             let run: Vec<ImportEntry> = run.iter().map(|(_, e)| (*e).clone()).collect();
             rows.push(asked(&mut data, &module.dll, &run));
         }
+    }
+    let has_emitted = |dll: &str, name: &str| {
+        info.imports.iter().any(|m| {
+            m.dll.eq_ignore_ascii_case(dll)
+                && m.entries.iter().any(|e| {
+                    matches!(&e.symbol, ImportSymbol::Name { name: n, .. } if n == name)
+                        && has(&m.dll, &e.symbol)
+                })
+        })
+    };
+    let host_key_names: Vec<&str> = HOST_KEY_IMPORTS
+        .iter()
+        .copied()
+        .filter(|name| {
+            let sym = ImportSymbol::Name { hint: 0, name: (*name).to_owned() };
+            !has_emitted("USER32.dll", name) && has("USER32.dll", &sym)
+        })
+        .collect();
+    if !host_key_names.is_empty() {
+        let user32_slots = data.room(8, (host_key_names.len() + 1) * 8);
+        let entries: Vec<ImportEntry> = host_key_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ImportEntry {
+                symbol: ImportSymbol::Name { hint: 0, name: (*name).to_owned() },
+                iat_slot_rva: user32_slots + 8 * i as u32,
+            })
+            .collect();
+        let row = asked(&mut data, "USER32.dll", &entries);
+        let ilt_rva = row[0];
+        rows.push(row);
+        let user32_ilt = (ilt_rva - data.rva) as usize;
+        let user32_ilt_bytes = data.bytes[user32_ilt..user32_ilt + 8 * host_key_names.len()].to_vec();
+        data.set(user32_slots, &user32_ilt_bytes);
     }
     let table_len = size_of::<[u32; 5]>() * (rows.len() + 1);
     let imports = data.room(4, table_len);
@@ -263,6 +306,10 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
     {
         exports.push((name.to_owned(), at));
     }
+    const REFRESH_EXPORT: &str = "larp_refresh";
+    const REFRESH_VERSION_EXPORT: &str = "larp_refresh_version";
+    exports.push((REFRESH_EXPORT.to_owned(), 0));
+    exports.push((REFRESH_VERSION_EXPORT.to_owned(), 0));
     const TLS_GETTER: &str = "TequilaNativeTlsSlot";
     if mod_tls {
         exports.push((TLS_GETTER.to_owned(), 0));
@@ -298,6 +345,17 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
         let delta = i32::try_from(i64::from(cell) - i64::from(at + 6)).map_err(|_| "Story service table out of range")?;
         code.put(1, &delta.to_le_bytes());
         code.put(1, &[0xCC; STRIDE as usize - 6]);
+    }
+    // `larp_refresh_version() -> 1`: `mov eax, 1; ret`
+    let refresh_version_rva = code.put(16, &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+    // `larp_refresh(address, length) -> i32`: `jmp [tequila_refresh_geometry_v1]`
+    let refresh_rva = code.put(16, &[0xFF, 0x25]);
+    let refresh_delta = i32::try_from(i64::from(slot + 8) - i64::from(refresh_rva + 6))
+        .map_err(|_| "refresh import slot out of range")?;
+    code.put(1, &refresh_delta.to_le_bytes());
+    for (name, rva) in [(REFRESH_VERSION_EXPORT, refresh_version_rva), (REFRESH_EXPORT, refresh_rva)] {
+        let i = exports.iter().position(|(n, _)| n == name).unwrap();
+        data.set(functions + 4 * i as u32, &rva.to_le_bytes());
     }
     if mod_tls {
         let getter = code.put(16, &larp_loader::native_tls_slot_getter());
@@ -359,11 +417,11 @@ pub fn make_with_mod_tls(original: &[u8], hash: [u8; 32], name: &str, has: &dyn 
 
     // Read back as any reader of such files would.
     let made = ImageInfo::parse(&out).map_err(|e| format!("the program made does not read back: {e}"))?;
-    let ours = made.imports.first().is_some_and(|m| m.dll == LIBRARY && m.entries.len() == 1);
+    let ours = made.imports.first().is_some_and(|m| m.dll == LIBRARY && m.entries.len() == 2);
     if !ours || made.imports.len() != rows.len() || made.entry_rva != code.rva || made.sections.len() != count + 2 {
         return Err("the program made does not read back as it was meant".to_owned());
     }
-    let from_windows = made.import_count() - 1;
+    let from_windows = made.import_count().saturating_sub(2 + host_key_names.len());
     Ok(Made { bytes: out, from_windows, from_us: info.import_count() - from_windows })
 }
 
@@ -625,6 +683,10 @@ mod tests {
                 assert!((base..base + 0x1000_0000).contains(&folder), "not moved with the image: {folder:#x} of {base:#x}");
                 assert_eq!(std::ffi::CStr::from_ptr(folder as *const _).to_str().unwrap(), D3D12_FOLDER);
                 assert_eq!((export(c"NvOptimusEnablement") as *const u32).read(), 1);
+                let refresh_ver: extern "system" fn() -> u32 = std::mem::transmute(export(c"larp_refresh_version"));
+                assert_eq!(refresh_ver(), 1);
+                let refresh_fn = export(c"larp_refresh");
+                assert_eq!((refresh_fn as *const [u8; 2]).read(), [0xFF, 0x25]);
                 let table = export(c"TequilaNativeNgxD3D12") as *mut [usize; 6];
                 assert!(table.is_aligned());
                 assert_eq!(table.read(), [0; 6]);
@@ -644,15 +706,28 @@ mod tests {
                 assert_eq!((begins as *const [u8; 2]).read(), [0xFF, 0x25]);
                 let slot = (begins + 6).wrapping_add_signed(((begins + 2) as *const i32).read_unaligned() as isize);
                 let imports = Mapped { base, size: (own.info.size_of_image).next_multiple_of(0x1000) + 0x10_0000 }.imports(table(base)).unwrap();
-                assert_eq!((imports[0].dll.as_str(), imports[0].entries[0].symbol.to_string().as_str()), (LIBRARY, START));
+                assert_eq!(
+                    (imports[0].dll.as_str(), imports[0].entries[0].symbol.to_string().as_str(), imports[0].entries[1].symbol.to_string().as_str()),
+                    (LIBRARY, START, REFRESH_IMPORT)
+                );
                 assert_eq!(base + imports[0].entries[0].iat_slot_rva as usize, slot);
+                let refresh_fn = GetProcAddress(module, c"larp_refresh".as_ptr().cast()).unwrap() as usize;
+                let refresh_slot = (refresh_fn + 6).wrapping_add_signed(((refresh_fn + 2) as *const i32).read_unaligned() as isize);
+                assert_eq!(base + imports[0].entries[1].iat_slot_rva as usize, refresh_slot);
                 for row in &imports {
                     assert_ne!(((base + row.entries[0].iat_slot_rva as usize) as *const u64).read(), 0, "{}: Windows would pass over it", row.dll);
                 }
-                // The others put their addresses where the original wants them, each its own.
+                for key_fn in HOST_KEY_IMPORTS {
+                    assert!(
+                        imports.iter().any(|m| m.dll.eq_ignore_ascii_case("USER32.dll") && m.entries.iter().any(|e| e.symbol.to_string() == key_fn)),
+                        "missing host compatibility import USER32.dll!{key_fn}"
+                    );
+                }
+                // The others put their addresses where the original wants them, each its own (plus synthetic USER32 host-key imports).
                 let wanted: Vec<_> = own.info.imports.iter().flat_map(|m| m.entries.iter().map(|e| (m.dll.clone(), e.symbol.to_string(), e.iat_slot_rva))).collect();
                 for (dll, symbol, slot) in imports[1..].iter().flat_map(|m| m.entries.iter().map(|e| (m.dll.clone(), e.symbol.to_string(), e.iat_slot_rva))) {
-                    assert!(wanted.contains(&(dll.clone(), symbol.clone(), slot)), "{dll} {symbol} {slot:#x}");
+                    let is_host_key = dll.eq_ignore_ascii_case("USER32.dll") && HOST_KEY_IMPORTS.contains(&symbol.as_str());
+                    assert!(is_host_key || wanted.contains(&(dll.clone(), symbol.clone(), slot)), "{dll} {symbol} {slot:#x}");
                 }
             }
         });

@@ -10,10 +10,28 @@
 //! The steps *between* meshes can change live. Only the 403 primary models get
 //! finer steps. All near/far pairs with a picture share the handoff multiplier.
 //!
+//! **The gap by itself** (`LARP_TREE_GAP`, [`gap`]). The setting writes one number
+//! (`+0x5eb78b8`: 1, 1, 1.5, 2 for low to ultra) and only the imposter start reads
+//! it ([`HANDOFF`]). With High a tree is gone from where its mesh ends to half as
+//! far again, with Ultra to twice as far. Without a longer reach that read takes
+//! the title's own 1.0, so the picture begins where the mesh ends.
+//! - The whole change above with reach 1 (`LARP_TREE_REACH=0`, or Medium at the
+//!   start) does so at every quality, also for one raised during play.
+//! - Where the whole change is refused, the one instruction is mended alone for
+//!   who starts above Medium, after a check of its own surroundings.
+//! - `LARP_TREE_GAP=0` leaves the title's instruction. Above its own quality trees
+//!   then vanish again, so `settings/held.rs` holds it unless
+//!   `LARP_TREES_ABOVE_RETAIL=1`. `=1` mends it alone at any quality too.
+//! - A longer reach sets the same place to its own factor, whatever the switch says.
+//!
 //! Adapted from LarpSandwich Native (MochaMishu, trees.rs and tree_change.rs)
-//! and larp-more-better (tree v10), both GPL-3.0-or-later.
+//! and larp-more-better (tree v10), both GPL-3.0-or-later. The gap mend alone is
+//! adapted from Xiaohu v4.3.0 (larpxiaohu/xiaohu-launcher, `engine/tree_quality.rs`,
+//! `XIAOHU_NATIVE_TREE_GAP`, GPL-3.0-or-later). EngineHook 3.4.0 (SavageCore and
+//! contributors, GPL-3.0-or-later) mends the same place in its title fix "Trees at
+//! every distance" (`sites/title-fixes.toml`, `tree_stand_in_factor`).
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::{image, patch_pair::SavedPatch, tree_keys};
 
@@ -66,6 +84,14 @@ const EACH: usize = 0xe8;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static REACH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// Whether pictures begin where the meshes end, whatever the quality.
+static WHOLE: AtomicBool = AtomicBool::new(false);
+
+/// Trees stay at every distance above the title's own quality. Settled by [`install`],
+/// also where that could not change the steps between meshes.
+pub(super) fn gap_closed() -> bool {
+    WHOLE.load(Ordering::Acquire)
+}
 
 fn reach() -> f32 {
     f32::from_bits(REACH.load(Ordering::Relaxed))
@@ -100,6 +126,83 @@ fn handoff(times: f32) -> [u8; 8] {
     let mut code = STOCK;
     code[4..].copy_from_slice(&((constant(times) - HANDOFF - 8) as u32).to_le_bytes());
     code
+}
+
+/// Mends the gap alone, or leaves it.
+const GAP_SWITCH: &str = "LARP_TREE_GAP";
+/// Low 0, medium 1, high 2, ultra 3: up to medium the title's factor is 1.
+const MEDIUM: f64 = 1.0;
+
+/// What the mend alone relies on: the title's 1.0 and its table of factors, the
+/// instructions before and behind the multiplication, the one reader of what is
+/// stored there, and the setting's write of the number it reads.
+#[rustfmt::skip]
+const GAP_GUARDS: &[(usize, &[u8])] = &[
+    (ONE, &[0, 0, 128, 63]),
+    (QUALITIES, &[0, 0, 128, 63, 0, 0, 128, 63, 0, 0, 192, 63, 0, 0, 0, 64]),
+    (0x00dc_576b, &[0xc5, 0xb2, 0x59, 0xc0]),
+    (HANDOFF, &STOCK),
+    (0x00dc_577d, &[0xc5, 0xfa, 0x11, 0x05, 0xb3, 0x0f, 0x8b, 0x06]),
+    (IMPOSTER_FACTOR, &[0xc5, 0xfa, 0x10, 0x05, 0xe0, 0xf4, 0x80, 0x02, 0xc3]),
+    (0x05eb_78b8, &[0xc5, 0xfa, 0x11, 0x0d, 0x78, 0x58, 0xa0, 0x00]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gap {
+    /// Pictures begin where they do at Medium.
+    Closed,
+    /// The switch says no.
+    TurnedOff,
+    /// Medium or below at the start: there is no gap to mend.
+    NotRaised,
+}
+
+/// `raw` is the switch's own word, `quality` what the player has at the start.
+fn gap(raw: Option<&str>, quality: Option<f64>) -> Gap {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no" | "stock" | "game") => Gap::TurnedOff,
+        Some("1" | "on" | "true" | "yes") => Gap::Closed,
+        _ if quality.is_some_and(|q| q > MEDIUM) => Gap::Closed,
+        _ => Gap::NotRaised,
+    }
+}
+
+/// The mend alone, where the whole change is not in. Whether it is in now.
+///
+/// # Safety
+/// As for [`install`].
+unsafe fn close_gap(
+    base: usize,
+    gap: Gap,
+    write: impl FnOnce(&Edit) -> Result<(), String>,
+) -> Result<bool, String> {
+    if gap != Gap::Closed {
+        tracing::info!(
+            "trees: where their pictures begin is left as the title has it ({GAP_SWITCH}: {gap:?})"
+        );
+        return Ok(false);
+    }
+    if let Some(&(at, _)) = GAP_GUARDS
+        .iter()
+        .find(|&&(at, old)| !image::matches(base, at, old))
+    {
+        tracing::warn!("trees: unexpected bytes at +{at:#x}, the gap before their pictures stays");
+        return Ok(false);
+    }
+    let edit = Edit::Bytes(HANDOFF, STOCK, handoff(1.0));
+    let result = write(&edit);
+    if result.is_ok() && edit.installed(base) {
+        tracing::info!(
+            "trees: pictures begin where the meshes end at every quality ({GAP_SWITCH}=0: as the title has it)"
+        );
+        return Ok(true);
+    }
+    tracing::warn!(
+        "trees: failed to change +{HANDOFF:#x} ({result:?}), the gap before their pictures stays"
+    );
+    // SAFETY: exclusive startup access to this verified, idle image.
+    unsafe { undo(base, &edit) }?;
+    Ok(false)
 }
 
 type Ptr = *const u8;
@@ -659,6 +762,21 @@ fn edits(base: usize, times: f32, detail: Option<f32>) -> Vec<Edit> {
     edits
 }
 
+/// [`edits`], without the one of [`HANDOFF`] where the switch leaves the gap. A
+/// longer reach needs its other half there, so the switch has no say in it.
+fn plan(base: usize, times: f32, detail: Option<f32>, gap: Gap) -> Vec<Edit> {
+    let mut edits = edits(base, times, detail);
+    if !whole(times, gap) {
+        edits.retain(|edit| edit.original().0 != HANDOFF);
+    }
+    edits
+}
+
+/// Whether the whole change has each picture begin where its mesh ends.
+fn whole(times: f32, gap: Gap) -> bool {
+    times > 1.0 || gap != Gap::TurnedOff
+}
+
 fn mismatch(base: usize, times: f32, edits: &[Edit]) -> Option<usize> {
     let extra = if times > 1.0 { REACH_GUARDS } else { &[] };
     GUARDS
@@ -672,6 +790,23 @@ fn mismatch(base: usize, times: f32, edits: &[Edit]) -> Option<usize> {
                 (!image::matches(base, at, &(base + target).to_le_bytes())).then_some(at)
             })
         })
+}
+
+/// Puts back what `edit` replaced, if anything else is there now.
+///
+/// # Safety
+/// Exclusive startup access to the verified, idle image.
+unsafe fn undo(base: usize, edit: &Edit) -> Result<(), String> {
+    let (at, old) = edit.original();
+    if image::matches(base, at, old) {
+        return Ok(());
+    }
+    let saved = SavedPatch {
+        addr: base + at,
+        orig: old.to_vec(),
+    };
+    // SAFETY: by contract.
+    unsafe { saved.restore() }.map_err(|e| format!("trees: rollback at +{at:#x}: {e}"))
 }
 
 /// Commit both sides together. On a refusal, include the current site in the
@@ -694,16 +829,8 @@ unsafe fn apply_all(
         let at = edit.original().0;
         tracing::warn!("trees: failed to change +{at:#x} ({result:?}), restoring retail distances");
         for prior in edits[..=i].iter().rev() {
-            let (at, old) = prior.original();
-            if !image::matches(base, at, old) {
-                let saved = SavedPatch {
-                    addr: base + at,
-                    orig: old.to_vec(),
-                };
-                // SAFETY: exclusive startup access to this verified, idle image.
-                unsafe { saved.restore() }
-                    .map_err(|e| format!("trees: rollback at +{at:#x}: {e}"))?;
-            }
+            // SAFETY: exclusive startup access to this verified, idle image.
+            unsafe { undo(base, prior) }?;
         }
         return Ok(false);
     }
@@ -717,7 +844,11 @@ fn supported(hash: &str) -> bool {
 /// # Safety
 /// `base` is the verified, relocated image. Settings are loaded and no title
 /// code can run until the entire change and its settings gate are in place.
+///
+/// Whether the whole change is in, and with it the group slots. [`gap_closed`]
+/// says whether trees are safe above the title's own quality.
 pub(super) unsafe fn install(hash: &str, base: usize) -> Result<bool, String> {
+    WHOLE.store(false, Ordering::Release);
     if !supported(hash) {
         tracing::warn!("trees: not this title build, their quality stays the title's own");
         return Ok(false);
@@ -728,12 +859,36 @@ pub(super) unsafe fn install(hash: &str, base: usize) -> Result<bool, String> {
         .and_then(|s| crate::settings::wanted(s.target));
     let times = initial_reach(quality, std::env::var("LARP_TREE_REACH").ok().as_deref());
     let detail = multiplier(std::env::var("LARP_TREE_DISTANCE").ok().as_deref());
+    let gap = gap(std::env::var(GAP_SWITCH).ok().as_deref(), quality);
     // SAFETY: startup contract above.
-    unsafe { install_at(base, times, detail) }
+    let (on, whole) = unsafe { install_or_mend(base, times, detail, gap) }?;
+    WHOLE.store(whole, Ordering::Release);
+    Ok(on)
 }
 
-unsafe fn install_at(base: usize, times: f32, detail: Option<f32>) -> Result<bool, String> {
-    let edits = edits(base, times, detail);
+/// Whether the whole change is in, and whether the gap is closed with it or alone.
+unsafe fn install_or_mend(
+    base: usize,
+    times: f32,
+    detail: Option<f32>,
+    gap: Gap,
+) -> Result<(bool, bool), String> {
+    // SAFETY: as for `install`. A refused change left every byte as it was.
+    unsafe {
+        if install_at(base, times, detail, gap)? {
+            return Ok((true, whole(times, gap)));
+        }
+        Ok((false, close_gap(base, gap, |e| e.apply(base))?))
+    }
+}
+
+unsafe fn install_at(
+    base: usize,
+    times: f32,
+    detail: Option<f32>,
+    gap: Gap,
+) -> Result<bool, String> {
+    let edits = plan(base, times, detail, gap);
     // SAFETY: verified image, before any of the hooks can run.
     let on = unsafe { apply_all(base, times, &edits, |e| e.apply(base)) }?;
     if on {
@@ -741,7 +896,12 @@ unsafe fn install_at(base: usize, times: f32, detail: Option<f32>) -> Result<boo
         BASE.store(base, Ordering::Release);
         let detail = detail.map_or_else(|| "live tree_quality".to_owned(), |k| format!("{k}x"));
         tracing::info!(
-            "trees: 3D reach {times}x, mesh detail {detail}, stock imposter loading distance"
+            "trees: 3D reach {times}x, mesh detail {detail}, stock imposter loading distance, gap before pictures {}",
+            if whole(times, gap) {
+                "closed"
+            } else {
+                "as the title has it (LARP_TREE_GAP=0)"
+            }
         );
     }
     Ok(on)

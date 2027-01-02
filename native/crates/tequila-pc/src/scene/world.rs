@@ -6,12 +6,94 @@
 //! 12-20. The engine's own teleport places the player: setting the entity's
 //! coordinates from the tick hung or crashed the title in about one call of
 //! twenty. `PAUSE_CLOCK` hangs the title and is never called.
+//!
+//! What Photo Mode asks (the calendar, the weather kept whole, who is dead, whose camera it is) is from Xiaohu 4.3.0
+//! (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later), `native/crates/xiaohu-native-pc/src/scene/world.rs`.
 
 use super::camera::{self, Pose};
-use super::natives::{Cells, Native, Natives};
+use super::natives::{Cells, Extra, Native, Natives};
 
 /// A ped as the natives name it: two cells.
 pub(super) type Ped = [u64; 2];
+
+/// The title's calendar as it keeps it: weekday, day, month, year, hour, minute, second, milliseconds.
+pub(super) type Calendar = [i32; 8];
+
+/// Everything the title's weather natives write, as it stood: put back whole, the weather goes on where it was, whoever ruled it (a
+/// script, or the title's own cycle). The places and lengths are Xiaohu Classic's (`apps/xiaohu/src/mod_api/scene/snapshot.rs`, `WeatherHold`,
+/// GPL-3.0-or-later), for the same build.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Weather(pub(super) [u8; WEATHER_BYTES]);
+
+impl std::fmt::Debug for Weather {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Weather(forced {})", i32::from_le_bytes([self.0[0x8c], self.0[0x8d], self.0[0x8e], self.0[0x8f]]))
+    }
+}
+
+/// From here the weather's numbers are counted, in the title's image.
+const WEATHER_AT: usize = 0xAB4_6140;
+pub(super) const WEATHER_BYTES: usize = 0xc0;
+/// Each piece: where it begins from [`WEATHER_AT`], and its length. How far the title's own cycle is shifted, the two kinds and their
+/// blend, the kind faded in over them, how long that holds, whether it all stands still, a scripted change, and last the forced kind:
+/// until that is written the title leaves the rest alone.
+const WEATHER_PIECES: [(usize, usize); 9] = [(0x00, 8), (0x50, 12), (0x6c, 1), (0x70, 16), (0x80, 7), (0x88, 4), (0x90, 1), (0xa8, 20), (0x8c, 4)];
+/// The title's kinds of weather: their number, and a pointer to them; each begins with its name.
+const KIND_COUNT: usize = 0xAB4_5E80;
+const KINDS: usize = 0xAB4_5EB8;
+const KIND: usize = 0x38;
+const MOST_KINDS: u32 = 4096;
+/// Names that stand for other kinds: their number, and a pointer to pairs of names (from, to).
+const ALIAS_COUNT: usize = 0xAB4_5ED4;
+const ALIASES: usize = 0xAB4_5ED8;
+/// The places in that table of the two kinds the title mixes now: from, to (read as the title's own search for a weather reads them).
+const KINDS_NOW: usize = 0xAB4_6190;
+const CALENDAR: usize = 0xAB5_CDC0;
+/// A byte: the title shows its loading screen. Another: its scripts say that a mission is on.
+const LOADING: usize = 0x712_7450;
+const MISSION: usize = 0x98F_84A8;
+/// A pointer to an object of the title's, and in it a byte: its scripts are paused, as in its own menus (Classic's `natives.rs`,
+/// `are_scripts_paused`).
+const PAUSED_OBJECT: usize = 0x7BC_4FF0;
+const PAUSED: usize = 0x6F6;
+/// `(entity) -> bool`, true for none at all, and `(entity) -> i32`, 0 at the end: somebody is dead when both say so (Xiaohu Classic's
+/// `natives.rs`, `is_dead`).
+const IS_ENTITY_DEAD: Extra = Extra { id: 0x18AF_B445_82A4_E077, at: 0x3C0_DDB0 };
+const GET_ENTITY_HEALTH: Extra = Extra { id: 0x158C_3F08_7DC9_7878, at: 0x3C0_9F50 };
+
+/// Instructions of the title's own that name each of these places: what it is, where the instruction stands, its bytes (the last four say how
+/// far from its end the place is, but for a compared byte behind them), and the place.
+const NAMED: [(&str, usize, &[u8], usize); 9] = [
+    ("the weather", 0x15D_DD0D, &[0x48, 0x89, 0x3D, 0x2C, 0x84, 0x56, 0x09], WEATHER_AT),
+    ("the number of weathers", 0x236_F41A, &[0x8B, 0x05, 0x60, 0x6A, 0x7D, 0x08], KIND_COUNT),
+    ("the weathers", 0x6E_73BD, &[0x48, 0x8B, 0x05, 0xF4, 0xEA, 0x45, 0x0A], KINDS),
+    ("the number of their other names", 0x235_C837, &[0x89, 0x35, 0x97, 0x96, 0x7E, 0x08], ALIAS_COUNT),
+    ("their other names", 0x235_C83D, &[0x48, 0x8B, 0x0D, 0x94, 0x96, 0x7E, 0x08], ALIASES),
+    ("the calendar", 0x7_1EF0, &[0xC5, 0xFC, 0x10, 0x05, 0xC8, 0xAE, 0xAE, 0x0A], CALENDAR),
+    ("the loading screen", 0x21B_6FC0, &[0x8A, 0x05, 0x8A, 0x04, 0xF7, 0x04], LOADING),
+    ("the mission", 0x289_C4F6, &[0x80, 0x3D, 0xAB, 0xBF, 0x05, 0x07, 0x00], MISSION),
+    ("the pause", 0x29E_CF29, &[0x48, 0x8B, 0x35, 0xC0, 0x80, 0x1D, 0x05], PAUSED_OBJECT),
+];
+
+/// Whether the numbers Photo Mode reads and writes are where they are expected, by [`NAMED`]: `read` gives so many bytes of the image from
+/// there, or none outside it. The first that is not, else.
+fn named(read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> Result<(), String> {
+    for (what, at, code, _) in NAMED {
+        let found = read(at, code.len());
+        if found.as_deref() != Some(code) {
+            return Err(format!("{what}: title+{at:#x} is {found:02x?}, not {code:02x?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The same of the image at `base`, `size` bytes of it. To be asked before anything of [`World`] for Photo Mode is.
+pub(super) fn is_known(base: usize, size: usize) -> Result<(), String> {
+    named(|at, len| {
+        // SAFETY: inside the mapped image.
+        (at + len <= size).then(|| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec())
+    })
+}
 
 pub(super) trait World {
     fn player(&self) -> Ped;
@@ -83,6 +165,55 @@ pub(super) trait World {
         Ok(())
     }
     fn title_cameras(&self) {}
+    /// How far that camera leans to the side, in degrees, until `title_cameras`.
+    fn camera_roll(&self, _degrees: f32) {}
+    /// Somebody else's camera has the picture now: a script of the title's, or a mod.
+    fn others_camera(&self) -> bool {
+        false
+    }
+    /// How often the title stopped showing the camera of `show_from` since it was made.
+    fn camera_stopped(&self) -> u32 {
+        0
+    }
+    /// Whether that one is dead. `None`: this title cannot be asked.
+    fn dead(&self, _ped: Ped) -> Option<bool> {
+        None
+    }
+    /// The title shows its loading screen.
+    fn loading(&self) -> bool {
+        false
+    }
+    /// The title's scripts say that a mission is on.
+    fn mission(&self) -> bool {
+        false
+    }
+    /// The title has its scripts paused: one of its own menus is up.
+    fn paused(&self) -> bool {
+        false
+    }
+    /// The calendar, whole; putting it back whole undoes every change of the clock.
+    fn calendar(&self) -> Option<Calendar> {
+        None
+    }
+    fn set_calendar(&self, _calendar: &Calendar) {}
+    /// The kind of weather the title takes this name for (a name may stand for another kind's), by its number; `None`: it has none
+    /// of that name.
+    fn weather_kind(&self, name: u32) -> Option<u32> {
+        Some(name)
+    }
+    /// The weather as it stands, whole; `None` where it cannot be read, and is then not to be changed.
+    fn weather(&self) -> Option<Weather> {
+        None
+    }
+    /// The angle of view the game's own camera had last, in degrees up and down; `None` where nobody knows it.
+    fn view_angle(&self) -> Option<f32> {
+        None
+    }
+    /// The name (its number) of the weather the title is at, or goes to; `None` where it cannot say.
+    fn weather_now(&self) -> Option<u32> {
+        None
+    }
+    fn weather_back(&self, _kept: &Weather) {}
 }
 
 /// How far the picture's camera is from the player, in metres.
@@ -213,8 +344,128 @@ impl World for Natives<'_> {
         camera::show(self, pose)
     }
     fn title_cameras(&self) {
-        camera::end();
+        camera::end(self);
     }
+    fn camera_roll(&self, degrees: f32) {
+        camera::roll(degrees);
+    }
+    fn others_camera(&self) -> bool {
+        camera::others()
+    }
+    fn camera_stopped(&self) -> u32 {
+        camera::shown_again()
+    }
+    fn dead(&self, ped: Ped) -> Option<bool> {
+        static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*KNOWN.get_or_init(|| self.has(&IS_ENTITY_DEAD) && self.has(&GET_ENTITY_HEALTH)) {
+            return None;
+        }
+        let dead = self.call_extra(&IS_ENTITY_DEAD, &mut cells(&ped), 2, 1).0[0] & 0xFF != 0;
+        Some(dead && self.call_extra(&GET_ENTITY_HEALTH, &mut cells(&ped), 2, 1).0[0] as u32 as i32 <= 0)
+    }
+    fn loading(&self) -> bool {
+        // SAFETY: a byte of the title's image, which is the build the natives were found in.
+        unsafe { crate::title::get::<u8>(self.base() + LOADING) != 0 }
+    }
+    fn mission(&self) -> bool {
+        // SAFETY: as above.
+        unsafe { crate::title::get::<u8>(self.base() + MISSION) != 0 }
+    }
+    fn paused(&self) -> bool {
+        // SAFETY: a pointer in the title's image and, where it is one, a byte of the object it points to, as the title reads it.
+        unsafe {
+            let object: usize = crate::title::get(self.base() + PAUSED_OBJECT);
+            (0x1_0000..0x8000_0000_0000).contains(&object) && crate::title::get::<u8>(object + PAUSED) != 0
+        }
+    }
+    fn calendar(&self) -> Option<Calendar> {
+        // SAFETY: the title's own numbers in its image, on the thread its natives write them on.
+        let calendar: Calendar = unsafe { crate::title::get(self.base() + CALENDAR) };
+        calendar_is_one(&calendar).then_some(calendar)
+    }
+    fn set_calendar(&self, calendar: &Calendar) {
+        // SAFETY: the image of the build the natives were found in, on the thread its natives write the calendar on.
+        unsafe { put_calendar(self.base(), calendar) };
+    }
+    fn weather_kind(&self, name: u32) -> Option<u32> {
+        let pointer = |p: usize| (0x1_0000..0x8000_0000_0000).contains(&p) && p.is_multiple_of(8);
+        // SAFETY: the title's own tables, read as its search reads them, on the thread its
+        // natives run on; empty before it has loaded them.
+        unsafe {
+            let mut name = name;
+            let aliases: u32 = crate::title::get(self.base() + ALIAS_COUNT);
+            if (1..=MOST_KINDS).contains(&aliases) {
+                let pairs: usize = crate::title::get(self.base() + ALIASES);
+                if !pointer(pairs) {
+                    return None;
+                }
+                for i in 0..aliases as usize {
+                    let [from, to]: [u32; 2] = crate::title::get(pairs + i * 8);
+                    if from == name {
+                        name = to;
+                    }
+                }
+            }
+            let count: u32 = crate::title::get(self.base() + KIND_COUNT);
+            let kinds: usize = crate::title::get(self.base() + KINDS);
+            (name != 0 && (1..=MOST_KINDS).contains(&count) && pointer(kinds) && (0..count as usize).any(|i| crate::title::get::<u32>(kinds + i * KIND) == name)).then_some(name)
+        }
+    }
+    fn view_angle(&self) -> Option<f32> {
+        crate::engine::view_angle::lens()
+    }
+    fn weather_now(&self) -> Option<u32> {
+        // SAFETY: the title's own numbers and its table of kinds, read as its natives read them, on their thread.
+        unsafe {
+            let count: u32 = crate::title::get(self.base() + KIND_COUNT);
+            let kinds: usize = crate::title::get(self.base() + KINDS);
+            let [_, to]: [u32; 2] = crate::title::get(self.base() + KINDS_NOW);
+            ((1..=MOST_KINDS).contains(&count) && to < count && kinds >= 0x1_0000 && kinds.is_multiple_of(8))
+                .then(|| crate::title::get::<u32>(kinds + to as usize * KIND))
+                .filter(|&name| name != 0)
+        }
+    }
+    fn weather(&self) -> Option<Weather> {
+        let mut kept = Weather([0; WEATHER_BYTES]);
+        for (at, len) in WEATHER_PIECES {
+            // SAFETY: the title's own numbers in its image.
+            unsafe { std::ptr::copy_nonoverlapping((self.base() + WEATHER_AT + at) as *const u8, kept.0.as_mut_ptr().add(at), len) };
+        }
+        Some(kept)
+    }
+    fn weather_back(&self, kept: &Weather) {
+        // SAFETY: as for the calendar.
+        unsafe { put_weather(self.base(), kept) };
+    }
+}
+
+/// Writes the title's calendar, if these are the numbers of one.
+///
+/// # Safety
+/// `base` is the image of build 1.0.2.1, and the title does not write its calendar meanwhile: its script thread, or a title that
+/// stands (its pause menu).
+pub(super) unsafe fn put_calendar(base: usize, calendar: &Calendar) {
+    if calendar_is_one(calendar) {
+        // SAFETY: by contract; plain numbers, as the title's own natives write them.
+        unsafe { ((base + CALENDAR) as *mut Calendar).write_unaligned(*calendar) };
+    }
+}
+
+/// Writes the title's weather back whole, the forced kind last.
+///
+/// # Safety
+/// As [`put_calendar`], for the weather.
+pub(super) unsafe fn put_weather(base: usize, kept: &Weather) {
+    for (at, len) in WEATHER_PIECES {
+        // SAFETY: by contract; plain numbers in the title's image.
+        unsafe { std::ptr::copy_nonoverlapping(kept.0.as_ptr().add(at), (base + WEATHER_AT + at) as *mut u8, len) };
+    }
+}
+
+/// Whether these eight numbers are a calendar: a day, a month from 0, an hour, a minute, a second, milliseconds. (All noughts are
+/// none: a title that has not set its clock yet.)
+pub(super) fn calendar_is_one(c: &Calendar) -> bool {
+    c.iter().any(|&n| n != 0) && (0..7).contains(&c[0]) && (0..=31).contains(&c[1]) && (0..12).contains(&c[2]) && (0..24).contains(&c[4]) && (0..60).contains(&c[5]) && (0..60).contains(&c[6]) && (0..1000).contains(&c[7])
 }
 
 /// A world for tests: the player stands where the last teleport put it, the
@@ -237,6 +488,24 @@ pub(super) struct Fake {
     pub(super) no_camera: std::cell::Cell<bool>,
     /// Wanted levels and invincibility, as asked (each `go` asks the second too).
     pub(super) player_asks: std::cell::RefCell<Vec<String>>,
+    /// What Photo Mode asks about: another's camera, a death, a loading screen, a mission, how often the camera was stopped.
+    pub(super) others: std::cell::Cell<bool>,
+    pub(super) dies: std::cell::Cell<bool>,
+    pub(super) loads: std::cell::Cell<bool>,
+    pub(super) on_mission: std::cell::Cell<bool>,
+    pub(super) in_menu: std::cell::Cell<bool>,
+    pub(super) stopped: std::cell::Cell<u32>,
+    /// The weather cannot be read.
+    pub(super) no_weather: std::cell::Cell<bool>,
+    /// The weather the title is at, by its name's number; nought: it does not say.
+    pub(super) weather_is: std::cell::Cell<u32>,
+    /// The angle of the game's own camera; nought: nobody knows it.
+    pub(super) angle: std::cell::Cell<f32>,
+    /// In this title "clear" is another name for the sunny kind.
+    pub(super) clear_is_sunny: std::cell::Cell<bool>,
+    /// Where the camera of `show_from` was last, with its lean.
+    pub(super) shown: std::cell::Cell<Option<(Pose, f32)>>,
+    pub(super) roll: std::cell::Cell<f32>,
 }
 
 #[cfg(test)]
@@ -280,10 +549,58 @@ impl World for Fake {
             return Err("no camera".into());
         }
         self.did.borrow_mut().push(format!("from {} {} {}", pose.at[0], pose.at[1], pose.at[2]));
+        self.shown.set(Some((*pose, self.roll.get())));
         Ok(())
     }
     fn title_cameras(&self) {
         self.did.borrow_mut().push("title cameras".into());
+        self.roll.set(0.0);
+    }
+    fn camera_roll(&self, degrees: f32) {
+        self.roll.set(degrees);
+    }
+    fn others_camera(&self) -> bool {
+        self.others.get()
+    }
+    fn camera_stopped(&self) -> u32 {
+        self.stopped.get()
+    }
+    fn dead(&self, _ped: Ped) -> Option<bool> {
+        Some(self.dies.get())
+    }
+    fn loading(&self) -> bool {
+        self.loads.get()
+    }
+    fn mission(&self) -> bool {
+        self.on_mission.get()
+    }
+    fn paused(&self) -> bool {
+        self.in_menu.get()
+    }
+    fn calendar(&self) -> Option<Calendar> {
+        Some([3, 14, 5, 2026, 9, 30, 42, 500])
+    }
+    fn set_calendar(&self, c: &Calendar) {
+        self.did.borrow_mut().push(format!("calendar {}:{}:{}", c[4], c[5], c[6]));
+    }
+    fn weather_kind(&self, name: u32) -> Option<u32> {
+        // (This title has no fog.)
+        if name == super::joaat("fog") {
+            return None;
+        }
+        Some(if self.clear_is_sunny.get() && name == super::joaat("clear") { super::joaat("sunny") } else { name })
+    }
+    fn weather(&self) -> Option<Weather> {
+        (!self.no_weather.get()).then(|| Weather([7; WEATHER_BYTES]))
+    }
+    fn weather_now(&self) -> Option<u32> {
+        Some(self.weather_is.get()).filter(|&name| name != 0)
+    }
+    fn view_angle(&self) -> Option<f32> {
+        Some(self.angle.get()).filter(|&angle| angle != 0.0)
+    }
+    fn weather_back(&self, kept: &Weather) {
+        self.did.borrow_mut().push(format!("weather back {}", kept.0[0]));
     }
     fn press(&self, _control: u32, _value: f32) {
         self.presses.set(self.presses.get() + 1);
@@ -329,6 +646,34 @@ mod tests {
         assert_eq!(f32::from_bits((xy >> 32) as u32), -2.0);
         assert_eq!(f32::from_bits(z as u32), 30.25);
         assert_eq!(z >> 32, 0);
+    }
+
+    #[test]
+    fn the_weather_is_kept_whole_and_the_forced_kind_written_last() {
+        let mut covered = [false; WEATHER_BYTES];
+        for (at, len) in WEATHER_PIECES {
+            assert!(at + len <= WEATHER_BYTES && covered[at..at + len].iter().all(|&c| !c), "piece {at:#x} overlaps or is too long");
+            covered[at..at + len].fill(true);
+        }
+        assert_eq!(WEATHER_PIECES.iter().map(|p| p.1).sum::<usize>(), 73);
+        assert_eq!(WEATHER_PIECES[8], (0x8c, 4), "the forced kind comes last");
+        // Only something that is a calendar is ever written back.
+        assert!(calendar_is_one(&[3, 14, 5, 2026, 9, 30, 42, 500]));
+        assert!(!calendar_is_one(&[0; 8]) && !calendar_is_one(&[3, 14, 5, 2026, 24, 0, 0, 0]) && !calendar_is_one(&[3, 14, 12, 2026, 9, 0, 0, 0]));
+    }
+
+    #[test]
+    fn the_places_are_those_the_titles_own_instructions_name() {
+        for (what, at, code, place) in NAMED {
+            // (The mission's compares with a byte behind the distance.)
+            let behind = usize::from(code[0] == 0x80);
+            let distance = code[code.len() - 4 - behind..code.len() - behind].try_into().map(i32::from_le_bytes).unwrap();
+            assert_eq!((at + code.len()).checked_add_signed(distance as isize), Some(place), "{what}");
+        }
+        let good = |at: usize, len: usize| NAMED.iter().find(|n| n.1 == at).map(|n| n.2[..len].to_vec());
+        assert_eq!(named(good), Ok(()));
+        assert!(named(|at, len| good(at, len).map(|mut b| { b[0] ^= u8::from(at == 0x7_1EF0); b })).is_err_and(|why| why.starts_with("the calendar")));
+        assert!(named(|_, _| None).is_err() && is_known(0x1000, 0x100).is_err());
     }
 
     #[test]

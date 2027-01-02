@@ -25,6 +25,7 @@ struct Slot {
 pub(crate) struct Bound {
     pub frame: u64,
     pub slots: SmallVec<[usize; 8]>,
+    pub depth: usize,
     pub size: [u32; 2],
 }
 
@@ -230,7 +231,8 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 /// The probe observes all passes. Normal tracking needs a depth view and
 /// exactly the configured number of color slots, including null slots.
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
-    probe_frames().is_some() || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
+    probe_frames().is_some()
+        || tracking_map(targets, has_depth && (super::ready() || crate::rayregen::active()), super::map).is_some()
 }
 
 // Only the parsed layout is fixed for the run. Recheck readiness at each
@@ -399,7 +401,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
-    let eligible = complete && depth_resource != 0 && super::ready();
+    let eligible = complete && depth_resource != 0 && (super::ready() || crate::rayregen::active());
     let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
         slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
             if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
@@ -452,7 +454,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         }
         let render = crate::dlss::dispatch_sizes().map(|[w, h, _, _]| [w, h]);
         let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).record_guarded(
-            Bound { frame, slots: resolved.iter().map(|s| s.resource).collect(), size },
+            Bound { frame, slots: resolved.iter().map(|s| s.resource).collect(), depth: depth_resource, size },
             render,
         );
         if kept {
@@ -562,8 +564,8 @@ mod tests {
         let mut cache = SizeCache::default();
         let main = [1920, 1080];
         let aux = [1280, 720];
-        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], size: main });
-        cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], size: aux });
+        cache.record(Bound { frame: 12, slots: smallvec::smallvec![1], depth: 10, size: main });
+        cache.record(Bound { frame: 13, slots: smallvec::smallvec![2], depth: 11, size: aux });
         cache.reset(Some(13));
         assert!(cache.latest_for(main).is_none());
         assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
@@ -574,7 +576,7 @@ mod tests {
     const MAIN: [u32; 2] = [2560, 1440];
 
     fn bind(frame: u64) -> Bound {
-        Bound { frame, slots: smallvec::smallvec![1], size: MAIN }
+        Bound { frame, slots: smallvec::smallvec![1], depth: 10, size: MAIN }
     }
 
     fn frame_served(cache: &SizeCache) -> Option<u64> {
@@ -644,8 +646,8 @@ mod tests {
     #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![1, 2, 3], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![1, 2, 3], depth: 10, size: [2560, 1440] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], depth: 11, size: [1024, 1024] });
         let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
         assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
         assert_eq!(main.frame, 100);
@@ -655,7 +657,7 @@ mod tests {
     #[test]
     fn latest_for_returns_none_when_only_other_size_exists() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: smallvec::smallvec![9, 8, 7], depth: 10, size: [1024, 1024] });
         assert!(cache.latest_for([2560, 1440]).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
     }
@@ -663,14 +665,14 @@ mod tests {
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: smallvec::smallvec![2], size: [2560, 1440] });
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], depth: 10, size: [2560, 1440] });
+        cache.record(Bound { frame: 11, slots: smallvec::smallvec![2], depth: 11, size: [2560, 1440] });
         let updated = cache.latest_for([2560, 1440]).unwrap();
         assert_eq!(updated.frame, 11);
         assert_eq!(updated.slots.as_slice(), &[2]);
 
         for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
+            cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], depth: 10, size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
     }
@@ -680,28 +682,28 @@ mod tests {
         let main = [2560, 1440];
         let aux = [1024, 576];
         let mut cache = SizeCache::default();
-        assert!(cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![1], size: main }, Some(main)));
+        assert!(cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![1], depth: 10, size: main }, Some(main)));
         // Same frame and the next: passed over.
-        assert!(!cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![9], size: aux }, Some(main)));
-        assert!(!cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![9], size: aux }, Some(main)));
+        assert!(!cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![9], depth: 11, size: aux }, Some(main)));
+        assert!(!cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![9], depth: 11, size: aux }, Some(main)));
         assert!(cache.latest_for(aux).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some(main), "the fallback message names the scene's size");
         // The render size itself is never passed over (a smaller scene after a mode change).
-        assert!(cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![5], size: aux }, Some(aux)));
+        assert!(cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![5], depth: 10, size: aux }, Some(aux)));
         // REPLACED_AFTER frames without the larger one: any size is taken.
         let other = [1280, 720];
-        assert!(cache.record_guarded(Bound { frame: 100 + REPLACED_AFTER, slots: smallvec::smallvec![6], size: other }, None));
+        assert!(cache.record_guarded(Bound { frame: 100 + REPLACED_AFTER, slots: smallvec::smallvec![6], depth: 10, size: other }, None));
         // A larger set is always taken.
-        assert!(cache.record_guarded(Bound { frame: 103, slots: smallvec::smallvec![7], size: [3840, 2160] }, None));
+        assert!(cache.record_guarded(Bound { frame: 103, slots: smallvec::smallvec![7], depth: 10, size: [3840, 2160] }, None));
     }
 
     #[test]
     fn stale_bindings_leave_the_cache_after_fresh_frames() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [1920, 1080] });
-        assert!(cache.record_guarded(Bound { frame: 10 + FRESH_FRAMES, slots: smallvec::smallvec![2], size: [3840, 2160] }, None));
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], depth: 10, size: [1920, 1080] });
+        assert!(cache.record_guarded(Bound { frame: 10 + FRESH_FRAMES, slots: smallvec::smallvec![2], depth: 10, size: [3840, 2160] }, None));
         assert!(cache.latest_for([1920, 1080]).is_some(), "still within FRESH_FRAMES");
-        assert!(cache.record_guarded(Bound { frame: 11 + FRESH_FRAMES, slots: smallvec::smallvec![3], size: [3840, 2160] }, None));
+        assert!(cache.record_guarded(Bound { frame: 11 + FRESH_FRAMES, slots: smallvec::smallvec![3], depth: 10, size: [3840, 2160] }, None));
         assert!(cache.latest_for([1920, 1080]).is_none(), "older than FRESH_FRAMES");
         assert_eq!(FRESH_FRAMES, 8);
         assert_eq!(REPLACED_AFTER, 2);

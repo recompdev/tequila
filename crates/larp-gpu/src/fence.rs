@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -126,6 +126,13 @@ fn drain_active_signals(fence: &Fence) {
     }
 }
 
+enum Wake {
+    Event(usize),
+    /// Private to one blocking call. Stored under `waiters`; also polled with
+    /// Acquire/Release between `settle` and `set`.
+    Blocking(Arc<AtomicBool>),
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -137,12 +144,12 @@ struct Fence {
     /// rewind (`set(new < prev)`) is draining in-flight signals under
     /// `waiters`. Monotonic `set()` calls never write to this field.
     rewind_seq: AtomicU64,
-    /// Events to set once the value reaches theirs (handles as integers).
+    /// Events and blocking calls to complete once the value reaches theirs.
     /// Also serializes value publication with waiter selection so D3D12
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
-    waiters: Mutex<smallvec::SmallVec<[(u64, usize); 2]>>,
+    waiters: Mutex<smallvec::SmallVec<[(u64, Wake); 2]>>,
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
@@ -365,8 +372,8 @@ impl Fence {
             }
         }
         // If a rewind was observed (odd `seq0` or `rewind_seq` changed across
-        // the fast-path check), re-check under `waiters` before calling
-        // `settle` so a rewind that still leaves `value` reached (e.g. `9 -> 3`
+        // the fast-path check), re-check under `waiters` before spinning or
+        // settling so a rewind that still leaves `value` reached (e.g. `9 -> 3`
         // while waiting for `2`) returns `S_OK` without needlessly settling.
         if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
             let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,17 +385,27 @@ impl Fence {
         if spin_until(|| self.reached(value), NULL_EVENT_SPIN) {
             return S_OK;
         }
+        // Settlement can deliver a signal and a rewind in the same batch.
+        // Register before draining or settling and remember this call's
+        // completion even if the fence has already fallen back when we wake.
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
+        let reached = Arc::new(AtomicBool::new(false));
+        waiters.push((value, Wake::Blocking(Arc::clone(&reached))));
+        drop(waiters);
         let mut drain = Some(drain);
         let mut settle = Some(settle);
         let mut settle_unless_coming = || {
-            if self.signal_coming(value) || self.reached(value) {
+            if reached.load(Ordering::Acquire) || self.signal_coming(value) || self.reached(value) {
                 return;
             }
             if let Some(drain) = drain.take() {
                 drain();
             }
             // A signal can be posted or land while the worker drains.
-            if !self.reached(value) && !self.signal_coming(value)
+            if !reached.load(Ordering::Acquire) && !self.reached(value) && !self.signal_coming(value)
                 && let Some(settle) = settle.take()
             {
                 settle();
@@ -402,7 +419,7 @@ impl Fence {
             let (guard, slept) = self
                 .changed
                 .wait_timeout_while(waiters, NULL_EVENT_SLICE, |_| {
-                    let pending = self.value.load(Ordering::Acquire) < value;
+                    let pending = !reached.load(Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     timer.observe(pending);
                     pending
@@ -488,7 +505,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    waiters.as_mut().unwrap().push((value, event as usize));
+    waiters.as_mut().unwrap().push((value, Wake::Event(event as usize)));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -524,17 +541,19 @@ pub(crate) fn set(this: This, value: u64) {
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {
-                list.retain(|&mut (wanted, event)| {
-                    let reached = wanted <= value;
-                    if reached {
-                        if inline_len < inline.len() {
-                            inline[inline_len] = event;
-                            inline_len += 1;
-                        } else {
-                            overflow.push(event);
-                        }
+                list.retain(|(wanted, wake)| {
+                    if *wanted > value {
+                        return true;
                     }
-                    !reached
+                    match wake {
+                        Wake::Blocking(reached) => reached.store(true, Ordering::Release),
+                        Wake::Event(event) if inline_len < inline.len() => {
+                            inline[inline_len] = *event;
+                            inline_len += 1;
+                        }
+                        Wake::Event(event) => overflow.push(*event),
+                    }
+                    false
                 });
             }
         }
@@ -670,10 +689,51 @@ mod test_hooks {
     }
 }
 
+/// Whether `this` currently has at least one registered waiter (tests).
+#[cfg(test)]
+pub(crate) fn has_waiters(this: This) -> bool {
+    !fence(this).waiters.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Both the synthetic signal pair and the queue test finish settlement at 2
+/// after passing 7. A blocked caller must not need another signal to return.
+#[cfg(test)]
+pub(crate) fn check_null_wait_across_rewind(this: This, settle: impl FnOnce(This) + Send) {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let held = FenceRef::retain(this);
+    let (settled, ready) = mpsc::channel();
+    let (done, returned) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            let ptr = held.as_this();
+            let hr = fence(ptr).wait_null_event_with(
+                7,
+                || {},
+                || {
+                    settle(ptr);
+                    assert_eq!(value(ptr), 2);
+                    settled.send(()).unwrap();
+                },
+            );
+            done.send(hr).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let result = returned.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            // Rescue the old implementation so the failing test can exit.
+            set(this, 7);
+        }
+        waiter.join().unwrap();
+        assert_eq!(result.expect("lost the completion at 7 during settlement"), S_OK);
+        assert_eq!(value(this), 2);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -728,6 +788,32 @@ mod tests {
         assert_eq!(fence(f.ptr()).wait_null_event_with(5, || panic!("drained a fast hit"), || panic!("settled a fast hit")), S_OK);
         assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
         assert_eq!(set_event_on_completion(f.ptr(), 3, std::ptr::null_mut()), S_OK);
+    }
+
+    #[test]
+    fn null_wait_survives_rewind_during_settlement() {
+        let f = TestFence::new(0);
+        check_null_wait_across_rewind(f.ptr(), |ptr| {
+            set(ptr, 7);
+            set(ptr, 2);
+        });
+
+        // A new wait at the same threshold needs a fresh signal.
+        let mut pending = false;
+        let hr = fence(f.ptr()).wait_null_event_with(
+            7,
+            || {},
+            || {
+                set(f.ptr(), 6);
+                pending = fence(f.ptr()).waiters.lock().unwrap().iter().any(|(wanted, wake)| {
+                    *wanted == 7 && matches!(wake, Wake::Blocking(done) if !done.load(Ordering::Relaxed))
+                });
+                set(f.ptr(), 7);
+            },
+        );
+        assert!(pending);
+        assert_eq!(hr, S_OK);
+        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
     }
 
     #[test]

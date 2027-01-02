@@ -141,14 +141,15 @@ pub(crate) struct Options {
     pub(crate) style: u32,
     pub(crate) intensity: f32,
     pub(crate) tone: f32,
+    pub(crate) lights: bool,
     pub(crate) structure: f32,
     pub(crate) skin: f32,
     pub(crate) mask: bool,
     pub(crate) ui: bool,
 }
 
-/// As Tequila gives them (`crates/larp-gpu/src/dlss/nr.rs`).
-pub(crate) const DEFAULTS: Options = Options { preset: 0, style: 0, intensity: 1.0, tone: 0.0, structure: 1.0, skin: -1.0, mask: true, ui: true };
+/// As Tequila gives them (`crates/larp-gpu/src/dlss/nr.rs`), with Darner's `lights` preservation on by default.
+pub(crate) const DEFAULTS: Options = Options { preset: 0, style: 0, intensity: 1.0, tone: 0.0, lights: true, structure: 1.0, skin: -1.0, mask: true, ui: true };
 impl Options {
     /// The model wants them when it is made and for every picture.
     fn tell(&self, map: Map) {
@@ -339,7 +340,10 @@ struct Constants {
     white: f32,
     most: f32,
     colour: f32,
+    lights: f32,
 }
+/// So much of a light's own brightness stays at least, where that is asked for.
+const LIGHT_KEPT: f32 = 0.95;
 const WORDS: u32 = (size_of::<Constants>() / 4) as u32;
 
 /// Three views a pass reads through and one it writes through.
@@ -1100,10 +1104,11 @@ pub(super) unsafe fn over(
     // (Nothing is made yet: nothing would be made for nothing.)
     let part = if s.made.is_none() { s.settles = Settles { counts: part, wish: None }; part } else { s.settles.to(part, Instant::now()) };
     let color = f32::from_bits(COLOR.load(Relaxed));
+    let lights = held(&OPTIONS).lights;
     let key = Key {
         epoch: EPOCH.load(Relaxed),
         passes: REQUESTED_PASSES.load(Relaxed),
-        laid: color < 1.0,
+        laid: color < 1.0 || lights,
         size,
         work: worked_at(size, part),
         format: desc.Format.0 as u32,
@@ -1181,7 +1186,7 @@ pub(super) unsafe fn over(
         keeps.push(Box::new(inputs.copies.clone()));
         let reset = inputs.said.reset || s.last.is_none_or(|last| last.elapsed() > GAP);
         // SAFETY: the caller's; what is ours is kept with the list, and lies at home between presents.
-        unsafe { made.work(device, list, (picture, seen), (white, color), &inputs, reset) }?;
+        unsafe { made.work(device, list, (picture, seen), (white, color, lights), &inputs, reset) }?;
         Ok(made)
     });
     match done {
@@ -1209,7 +1214,7 @@ impl Made {
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
         (picture, seen): (&ID3D12Resource, DXGI_FORMAT),
-        (white, color): (Option<f32>, f32),
+        (white, color, lights): (Option<f32>, f32, bool),
         inputs: &Inputs,
         reset: bool,
     ) -> Result<(), String> {
@@ -1224,7 +1229,7 @@ impl Made {
         unsafe {
             encode(bridge, &mut outputs, (picture, seen), shown, self.key, white);
             passes(&self.features, &mut outputs, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
-            resolve(bridge, &mut outputs, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
+            resolve(bridge, &mut outputs, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color, if lights { LIGHT_KEPT } else { 0.0 }));
         }
         Ok(())
     }
@@ -1258,7 +1263,7 @@ fn one_tap() -> bool {
     *ON.get_or_init(|| says("LARP_NR_ENCODE_ONE_TAP"))
 }
 
-fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Constants {
+fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32, lights: f32) -> Constants {
     Constants {
         resolve: resolve.into(),
         hdr: key.hdr.into(),
@@ -1269,6 +1274,7 @@ fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Consta
         white: white.unwrap_or(1.0).max(80.0),
         most: MOST,
         colour,
+        lights,
     }
 }
 
@@ -1279,7 +1285,7 @@ fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Consta
 unsafe fn encode<'a>(bridge: &Bridge, outputs: &mut Outputs<'a>, picture: (&ID3D12Resource, DXGI_FORMAT), shown: &'a ID3D12Resource, key: Key, white: Option<f32>) {
     // SAFETY: the caller's.
     unsafe {
-        bridge.pass(outputs, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
+        bridge.pass(outputs, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0, 0.0));
     }
 }
 

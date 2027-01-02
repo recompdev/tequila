@@ -272,8 +272,9 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
-/// has no runtime, and its dispatches record nothing.
-pub(crate) fn create(desc: *const u8) -> (Context, u32) {
+/// has no runtime, and its dispatches record nothing. `three`: the player
+/// asks for FSR 3.1 in place of the runtime's own pick.
+pub(crate) fn create(desc: *const u8, three: bool) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
@@ -303,9 +304,14 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the FSR context is made");
-    // The runtime's pick first (FSR 4 where the card has it), then each
-    // FSR 3.x it offers: a refused FSR 4 still leaves the title upscaled.
-    let (result, mut context, forced) = ffx::create_with_fallback(&offered, None, |over| {
+    let asked = if three { ffx::newest_3_1(&offered) } else { None };
+    if three && asked.is_none() {
+        tracing::warn!(?offered, "FSR: 3.1 is asked for, but the runtime does not offer it; its own pick is made");
+    }
+    // The one asked for, else the runtime's pick (FSR 4 where the card has
+    // it), then each FSR 3.x it offers: a refused FSR 4 still leaves the
+    // title upscaled.
+    let (result, mut context, forced) = ffx::create_with_fallback(&offered, asked, |over| {
         // The chain: upscale -> backend -> [version] -> [override].
         let mut after: *mut Header = over.map_or(std::ptr::null_mut(), |o| &mut o.header);
         if version.is_some() {
@@ -337,7 +343,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         title_flags = format_args!("{:#x}", title.flags),
         auto_exposure = flags & AUTO_EXPOSURE != 0,
         pre_exposure = pre_exposure_override(),
-        fallback = forced.is_some(),
+        asked_3_1 = three,
+        fallback = forced != asked,
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),

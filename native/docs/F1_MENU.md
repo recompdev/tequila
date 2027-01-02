@@ -1,6 +1,6 @@
 # The F1 menu: everything Darner's has
 
-The player does not meet this menu: Tequila's own panels are the ones on F9 (figures), F10 (settings) and F11 (puts an alert away), drawn by `crates/tequila-overlay` from the same sources as the classic way's (`crates/tequila-pc/src/panels/tequila`). `LARP_F1_MENU=1` puts the menu below on F1, with F2 to F4; without it those keys are the game's. Which way the game runs is the launcher's choice, not the row "engine".
+The player does not meet this menu: Tequila's own panels are the ones on F9 (figures), F10 (settings) and F11 (puts an alert away), drawn by `crates/tequila-overlay` from the same sources as the classic way's (`crates/tequila-pc/src/panels/tequila`). `LARP_F1_MENU=1` puts the menu below on F1, with F2 to F4; without it those keys are the game's.
 
 Made from Darner's source (`settings/look.rs`, `extra.rs`, `menu.rs`, `neural.rs`, `studio.rs`, `tools.rs`, `keybinds.rs`, `online.rs`, `trainer.rs`) and the native program at f31793634, 2026-12-23. "works": the native program's settings or bindings.ini do it today, by its code, not by a run. "nat-xx": that branch adds it; "(to be asked)": it fits there, but nothing there shows it yet. "nobody": no branch has it.
 
@@ -86,6 +86,9 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | --- | --- | --- |
 | Ray tracing | menu `ray_tracing` | works |
 | Ray Reconstruction (DLSS) | menu `ray_reconstruction` | works |
+| VIPT Path Tracing | menu `vipt` | works at once, off by default. The row says what VIPT does now, or what it waits for |
+| VIPT profile | menu `vipt_profile` | works at once: Normal, Light, High, Max |
+| VIPT comparison | menu `vipt_split` | works at once: the left half keeps the game's light |
 | Ray Reconstruction preset | menu `rr_preset` | works |
 | Reflection quality | `reflection_quality` | works |
 | RT build (hardware) | menu `hw_rt_host` | works (one choice: there is one way) |
@@ -310,7 +313,7 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | FRAME GEN TYPE | `frame_generator` | nat-fg |
 | Frame generation pacing | menu `fg_backend` | nat-fg (to be asked) |
 | FSR 4 INT8 MODEL | menu `fsr4_int8` | works |
-| Frame gen paused in cutscenes | menu `cutscene_gate` | nat-fg (to be asked) |
+| Frame gen paused in cutscenes | `cutscene_gate` | works |
 | FRAME GEN PAUSED IN MOVIES | menu `movie_gate` | nat-fg (to be asked) |
 
 ### Compatibility mods
@@ -338,7 +341,7 @@ What the two do in Darner (`crates/darner-gpu/src/mfg.rs`, `slfg.rs`, `apps/darn
 | --- | --- | --- |
 | WHAT LIMITS FPS (F2) | menu `what_limits_fps` | works (`rows::set`, at once): `LARP_WHAT_LIMITS_FPS`, F2, `panels/limits.rs` |
 | FPS AT THE TOP (F4) | menu `fps_line` | works |
-| FPS AND STATS POSITION | menu `panel_corner` | works for the F9 panel (`panel_side`, two corners); nat-f3 for F3 |
+| FPS AND STATS POSITION | menu `panel_corner` | works for the F9 panel (else the setting `panel_corner`); nat-f3 for F3 |
 | Start-up advice | menu `advisor` | works (`rows::set`, next start): `LARP_ADVISOR=0` for none. Memory below its rated speed, and the driver's small room for shaders |
 
 ### HUD
@@ -642,7 +645,7 @@ Needs `darner-coop`, `darner-mp` in the native program. Settings: `online\menyoo
 | Quick tools: undo, redo, pin, revert, reset section, menu scale, original toolbar, return |  | nat-menu |
 | Hold V: the menu hidden; hold B: compare with the last edit |  | nat-menu |
 | Settings advisor: 7 goals, apply now |  | nat-menu |
-| Settings advisor: 7 goals, run benchmark; plan page; results page | `optimise`, `route`, `bench_run.rs` | the run works (`scene::bench::ready` and `results`): measured at three places instead of along a flight, the winner is not saved as a slot. The menu's pages: nat-menu |
+| Settings advisor: 7 goals, run benchmark; plan page; results page | `optimise`, `route`, `bench_run.rs` | the run works (`scene::bench::ready` and `results`): measured at three places, each from a camera that stands still, instead of along a flight, the winner is not saved as a slot. The menu's pages: nat-menu |
 | Profiles: 6 slots (save, load, rename, duplicate, restore session, before a test, earlier session, import, export) | `GraphicsProfiles\profile-N.ini` | nat-menu |
 | Changed settings: each with its opening value |  | nat-menu |
 | About |  | nat-menu |

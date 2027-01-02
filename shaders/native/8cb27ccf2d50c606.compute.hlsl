@@ -7,6 +7,12 @@
 // describes one entry for the group ahead of the walk, and every lane adds the
 // descriptions up in the order of the lists.
 // Keep the group's memory below 4096 bytes: an RTX 4080 loses 7 % above that.
+// How long a probe remembers is not the title's rule but Denny's ("42-calmer-and-quick", GPL-3.0-or-later):
+// - at least one whole round of 32 frames, unless the title wants next to none;
+// - four frames when nearly all directions change the same way (a lamp goes on or out, a door opens);
+// - in clutter, where few probes look at the same place, the memory is not cut to the range of this frame's few rays.
+// What is kept is a mean with weights above zero and at most 31 parts in 32 of the old: no pattern can grow in it.
+// shaders/replace/8cb27ccf2d50c606.compute.hlsl has the same rules, for cards other than NVIDIA's.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 8cb27ccf2d50c606.compute.dxil shaders/native/8cb27ccf2d50c606.compute.hlsl
 
 cbuffer UserData : register(b0) { uint4 ud[2]; };
@@ -64,6 +70,8 @@ groupshared float4 entry[ENTRIES * 4u];
 // cell's first entry. All zero where it takes nothing, which adds nothing.
 groupshared float4 entrySum[25];
 groupshared float moment[7];
+// Of each wave: how its directions changed, that squared, and their weight.
+groupshared float3 turned[2];
 groupshared Tile walk;
 
 static const float K2_255 = asfloat(0x3c008081u);
@@ -712,52 +720,72 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float g2132 = g1620;
     float g2133 = g1925;
     float g2134 = g1619;
+    bool lightTurned = false;
     if (mode != 0u)
     {
+        // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
+        float n1776 = A1;
+        float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
+        // Recover the 8x8 lane coordinates from the flattened index
+        // here instead of carrying them through both walks.
+        uint xStart = (gi & 7u) - 1u, yStart = (gi >> 3) - 1u;
+        [unroll]
+        for (uint shift = 0u; shift < 18u; shift += 2u)
+        {
+            // Packed two-bit coordinates in the original column order.
+            uint qx = xStart + ((0x2a540u >> shift) & 3u);
+            uint qy = yStart + ((0x24924u >> shift) & 3u);
+            if (qx < 8u && qy < 8u && (qx | qy) != 0u)
+            {
+                float3 c = nbr[qy * 8u + qx].xyz;
+                n1776 = 1.0f + n1776;
+                float pR = lm2(expo.x, c.x);
+                float pG = lm2(expo.x, c.y);
+                float pB = lm2(expo.x, c.z);
+                nB = mad(expo.x, c.z, nB);
+                nG = mad(expo.x, c.y, nG);
+                nR = mad(expo.x, c.x, nR);
+                nG2 = mad(pG, pG, nG2);
+                nB2 = mad(pB, pB, nB2);
+                nR2 = mad(pR, pR, nR2);
+            }
+        }
+        // A1 starts at one and adds at most 4096 + 24 saturated
+        // weights. Even with nine taps both count reciprocals are nonzero.
+        float ic = 1.0f / n1776;
+        float mG = lm1(nG, ic);
+        float mG2 = lm1(nG2, ic);
+        float mR = lm1(nR, ic);
+        float mR2 = lm1(nR2, ic);
+        float mB = lm1(nB, ic);
+        float mB2 = lm1(nB2, ic);
+        float sdG = sqrt(abs(mad(-mG, mG, mG2)));
+        float sdR = sqrt(abs(mad(-mR, mR, mR2)));
+        float sdB = sqrt(abs(mad(-mB, mB, mB2)));
+        // About two rays lie behind each direction, so one direction, or the few that face a lamp, says little about whether the light
+        // changed. Noise is up in some and down in others; a lamp switched on or off moves nearly all of them the same way.
+        float was = mad(LUM_B, g820, mad(LUM_R, g822, LUM_G * g821));
+        float now = mad(LUM_B, mB, mad(LUM_R, mR, LUM_G * mG));
+        float turn = (now - was) / (now + was + 1e-5f);
+        bool counts = pos394 && isfinite(turn);
+        float3 sums = WaveActiveSum(counts ? float3(turn * dz, turn * dz * (turn * dz), dz) : 0.0f);
+        // (As below: do not assume which group index starts the second wave.)
+        uint half_ = WaveActiveAnyTrue(gi == 0u) ? 0u : 1u;
+        if (WaveIsFirstLane())
+            turned[half_] = sums;
+        GroupMemoryBarrierWithGroupSync();
+        sums = turned[0] + turned[1];
+        lightTurned = (sums.x * sums.x > 20.25f * sums.y) && (abs(sums.x) > 0.1f * sums.z) && (sums.z > 8.0f);
+
         uint lim = asuint(P[28].z);
+        bool keeps = lim >= 8u;
+        lim = keeps ? max(lim, 32u) : lim;
         t1936 = int(min(lim, t908 + 1u));
-        t1940 = min(asfloat(P[3].z), 1.0f - 1.0f / float(t1936));
+        t1936 = lightTurned ? min(t1936, 4) : t1936;
+        float most = asfloat(P[3].z);
+        t1940 = min(keeps ? max(most, 0.96875f) : most, 1.0f - 1.0f / float(t1936));
         if (pos394)
         {
-            // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
-            float n1776 = A1;
-            float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
-            // Recover the 8x8 lane coordinates from the flattened index
-            // here instead of carrying them through both walks.
-            uint xStart = (gi & 7u) - 1u, yStart = (gi >> 3) - 1u;
-            [unroll]
-            for (uint shift = 0u; shift < 18u; shift += 2u)
-            {
-                // Packed two-bit coordinates in the original column order.
-                uint qx = xStart + ((0x2a540u >> shift) & 3u);
-                uint qy = yStart + ((0x24924u >> shift) & 3u);
-                if (qx < 8u && qy < 8u && (qx | qy) != 0u)
-                {
-                    float3 c = nbr[qy * 8u + qx].xyz;
-                    n1776 = 1.0f + n1776;
-                    float pR = lm2(expo.x, c.x);
-                    float pG = lm2(expo.x, c.y);
-                    float pB = lm2(expo.x, c.z);
-                    nB = mad(expo.x, c.z, nB);
-                    nG = mad(expo.x, c.y, nG);
-                    nR = mad(expo.x, c.x, nR);
-                    nG2 = mad(pG, pG, nG2);
-                    nB2 = mad(pB, pB, nB2);
-                    nR2 = mad(pR, pR, nR2);
-                }
-            }
-            // A1 starts at one and adds at most 4096 + 24 saturated
-            // weights. Even with nine taps both count reciprocals are nonzero.
-            float ic = 1.0f / n1776;
-            float mG = lm1(nG, ic);
-            float mG2 = lm1(nG2, ic);
-            float mR = lm1(nR, ic);
-            float mR2 = lm1(nR2, ic);
-            float mB = lm1(nB, ic);
-            float mB2 = lm1(nB2, ic);
-            float sdG = sqrt(abs(mad(-mG, mG, mG2)));
-            float sdR = sqrt(abs(mad(-mR, mR, mR2)));
-            float sdB = sqrt(abs(mad(-mB, mB, mB2)));
             float3 c33 = asfloat(P[33].xyz);
             float ex2 = mad(c33.x, oneX, c33.y);
             float lG = lm2x(ex2, g821);
@@ -778,9 +806,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float y1c = max(asfloat(0x3c23d70au), y1);
             float d0 = sq1(y0) - sq1(y2);
             float bl = mad(-c33.z, sq1(y1c), abs(d0));
-            // saturate(legacy_mul(+inf, bl)) is exactly the positive predicate.
-            clamped = bl > 0.0f;
-            float k2078 = clamped ? 1.0f : 0.0f;
+            // The title draws the memory into this frame's range. In the open two dozen probes make that range; in clutter it is a few rays,
+            // and one frame without a hit on the lamp wiped the lamp out of the memory.
+            float open = saturate(mad((A1 - 1.0f) / float(cells - 1u), 3.3333333f, -1.1666666f));
+            open = lightTurned ? 1.0f : open;
+            clamped = lightTurned || (bl > 0.0f && open > 0.5f);
+            float k2078 = (lightTurned || bl > 0.0f) ? open : 0.0f;
             float hG = mad(k2078, cG - g821, g821);
             float hR = mad(k2078, cR - g822, g822);
             float hB = mad(k2078, cB - g820, g820);
@@ -920,7 +951,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     uint e = (asuint(max(max(max(asfloat(0x37800000u), cR), cG), cB)) + 125845504u) & 0x7f800000u;
     float bias = asfloat(e);
     uint packed = (asuint(bias + cB) << 18) | ((e << 4) + 268435456u) | (asuint(bias + cG) << 9) | (asuint(bias + cR) & 511u);
-    int frames = int((1.0f - hist) * float(t1936));
+    int frames = lightTurned ? t1936 : int((1.0f - hist) * float(t1936));
     tileState[ti] = float4(st.x, asfloat((uint(15.0f * t2282) << 4) | uint(15.0f * t2256)), st.z, st.w);
     tilePack[ti] = float4(asfloat(packed), 0.0f, 0.0f, 0.0f);
     tileCount[ti] = asfloat(uint(max(frames, 1))).xxxx;

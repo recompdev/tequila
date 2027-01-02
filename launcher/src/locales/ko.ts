@@ -1622,7 +1622,7 @@ export default {
   "System managed: Windows grows it when the game needs more memory.": "시스템 관리: 게임에 메모리가 더 필요할 때 Windows가 자동으로 크기를 늘립니다.",
   "Take cover on foot or fire from vehicles.": "도보 시 엄폐하거나 차량에서 사격합니다.",
   "Tap A": "A 짧게 누르기",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "목표 프레임 제한입니다. 부드러운 페이싱을 위해 자동을 유지하거나 60을 선택하세요.",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "게임의 최대 프레임 상한입니다. 자동은 콘솔의 30 FPS를 유지합니다.",
   "Temporal anti-aliasing": "TAA (시간적 안티앨리어싱)",
   "Tessellation": "테셀레이션",
   "Tessellation level.": "지형·표면의 테셀레이션 세분화 단계입니다.",

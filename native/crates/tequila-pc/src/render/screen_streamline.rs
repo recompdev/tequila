@@ -17,7 +17,7 @@
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::super::dlss_inputs::{says, screen_opt2};
-use super::super::generate::{Generator, Inputs, MOST, View};
+use super::super::generate::{Generator, Inputs, MOST_BY_DLSS, View};
 use super::super::streamline::{Constants, Extent, Recovery, Tag, Tags};
 use super::generated::copy_all;
 use super::*;
@@ -208,7 +208,7 @@ impl Flow {
     /// them were DLSS's. (Behind presents without, it counts those too.)
     fn counts(&mut self, makes: bool, shown: u32) -> u32 {
         let before = std::mem::replace(&mut self.on, makes);
-        if makes && before { shown.saturating_sub(1).min(4 * (MOST + 1)) } else { 0 }
+        if makes && before { shown.saturating_sub(1).min(4 * (MOST_BY_DLSS + 1)) } else { 0 }
     }
 }
 
@@ -1185,7 +1185,7 @@ mod tests {
         // (A hundred presents of a menu are in the first answer.)
         assert_eq!([flow.counts(true, 101), flow.counts(true, 4), flow.counts(true, 1), flow.counts(true, 0)], [0, 3, 0, 0]);
         assert_eq!([flow.counts(false, 1), flow.counts(true, 9), flow.counts(true, 2)], [0, 0, 1]);
-        assert_eq!(flow.counts(true, u32::MAX), 16, "no such number is taken at its word");
+        assert_eq!(flow.counts(true, u32::MAX), 24, "no such number is taken at its word");
     }
 
     #[test]

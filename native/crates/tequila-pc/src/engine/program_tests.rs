@@ -8,6 +8,28 @@ pub(crate) struct Laid {
     pub base: usize,
 }
 
+impl Laid {
+    /// The program's code as it is now.
+    pub(super) fn code(&self) -> &[u8] {
+        let text = self.text();
+        // SAFETY: the section lies in the program, which stays.
+        unsafe { std::slice::from_raw_parts((self.base + text.start) as *const u8, text.len()) }
+    }
+
+    fn text(&self) -> std::ops::Range<usize> {
+        let text = self.info.sections.iter().find(|s| s.name.starts_with(".text")).expect("it has code");
+        text.rva as usize..(text.rva + text.virtual_size) as usize
+    }
+
+    /// Something in `place` is not as it was in `before` ([`Self::code`]), and nothing outside of it.
+    pub(super) fn assert_changed_only_in(&self, before: &[u8], place: std::ops::Range<usize>) {
+        let first = self.text().start;
+        let changed: Vec<usize> = self.code().iter().zip(before).enumerate().filter(|(_, (now, was))| now != was).map(|(at, _)| first + at).collect();
+        assert!(!changed.is_empty(), "nothing was changed in {place:x?}");
+        assert!(changed.iter().all(|at| place.contains(at)), "changed outside of {place:x?}: {changed:x?}");
+    }
+}
+
 pub(crate) fn lay_out() -> Laid {
     let file = std::fs::read(std::env::var_os("TEQUILA_TEST_PROGRAM").expect("TEQUILA_TEST_PROGRAM")).unwrap();
     assert_eq!(blake3::hash(&file).to_hex().as_str(), crate::title::BUILD, "another build of the game");
@@ -123,6 +145,8 @@ const CHANGED: &[(usize, &str)] = &[
     (0x000A_8B7C, "how small an object the reflections keep, through an opening"),
     (0x016E_FAB6, "RT scene fill for path traced plant shadows"),
     (0x01DF_5040, "the start of the levels of detail"),
+    (0x006E_2EB0, "a model that waits for another one"),
+    (0x0258_B081, "a model that has come with another file"),
     (0x0235_6CC2, "whether the pause menu has Exit Game"),
 ];
 
@@ -170,12 +194,43 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
             ("LARP_PC_HAND_OVER", &[0x2A_451D]),
             ("LARP_WATER_STEP", &[0x262_66F3, 0xAA_2A63, 0xAA_2A9A]),
+            ("LARP_KEEP_DRAWN_SHADER", &[0x328_F9A1]),
+            ("LARP_CUTSCENE_QUESTION", &[0x1D7_B380]),
+            ("LARP_COUNTDOWN_CARRY", &[0x222_60F7]),
+            ("LARP_MANY_DOORS", &[0x4D_B4E2, 0x4D_BD4E]),
+            ("LARP_FIX_HALF_PLACED", &[0xE5_0F92, 0xE5_1040]),
+            ("LARP_WORLD_CLEAR", &[0x2E1_DD38]),
+            ("LARP_SCRIPT_END", &[0x29D_FB69]),
+            ("LARP_RESET_PASS", &[0x577_D3C0]),
+            ("LARP_MISSING_PART", &[0x2B8_31E0, 0x3BB_31A0]),
+            ("LARP_BROKEN_HALVES", &[0x131_A8FA, 0x131_A940, 0x269_1D0D]),
+            ("LARP_MISSING_BONES", &super::broken_halves::OR_FIRST),
+            ("LARP_MISSING_BONES", &super::broken_halves::OR_NONE),
+            ("LARP_ONE_HAND", &[0x523_C690, 0x35B_3B30, 0x3A_DF90]),
+            ("LARP_STEADY_NEAR_DETAIL", &[0xA1_C6C9, 0xA1_C6E6, 0xA1_C703, 0xA1_C720, 0xA1_C8AB, 0xA1_C8CD, 0xA1_C8EF, 0xA1_C914]),
+            ("LARP_GLASS_UNDER_WATER", &[0x20_5046]),
+            ("LARP_FIX_LIGHT_CACHE", &[0x570_97D1]),
+            ("LARP_FIX_PHOTO_FLASH", &[0x17C_1B25]),
+            ("LARP_SCRIPT_RATE", &[0x3E8_7E6E]),
+            ("LARP_LOADS_SOONER", &[0x4FD_1B5F]),
+            ("LARP_STALE_JOB_GUARD", &[0x27_EFAC]),
         ] {
             let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
             for &rva in sites {
                 assert_eq!(at(laid.base, rva) != at(own.base, rva), enabled, "{option} at title+{rva:#x}");
             }
         }
+        // What the handler of crashes compares at a fault is still the game's own after every change.
+        for (group, _) in larp_loader::TITLE_FAULTS {
+            for (rva, code) in larp_loader::title_fault_code(group) {
+                assert_eq!(std::slice::from_raw_parts((laid.base + rva) as *const u8, code.len()), code, "fault guard {group} at title+{rva:#x}");
+            }
+        }
+        // The trainer finds the cutscene's states behind our jump too.
+        assert_eq!(super::cutscene_question::states_at(), super::enabled("LARP_CUTSCENE_QUESTION").then_some(0xA9E_CAE0));
+        // (This one has a switch that brings the title's own back.)
+        let sun = 0x97_EDE9;
+        assert_eq!(at(laid.base, sun) != at(own.base, sun), !larp_core::switch::on("LARP_SUN_SHADOW_CHEQUERED"), "the sun's shadows at title+{sun:#x}");
         let w = super::places().unwrap().weather.unwrap();
         for (name, rva, _) in super::weather::expected_sites(&w) {
             assert_ne!(at(laid.base, rva), at(own.base, rva), "the weather at +{rva:#x} ({name})");
@@ -198,4 +253,69 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
             }
         }
     }
+}
+
+/// The numbers `larp-rays` knows are the engine's own, as its function for the ray-tracing structures' level writes them and as the rows of the
+/// light's levels have them; and ours take their place at the highest level.
+#[test]
+#[ignore = "needs the game's program"]
+fn the_engine_has_the_numbers_for_rays_that_are_known() {
+    const SETS: usize = 0x5C1_37B0;
+    const STRUCTURE: usize = 0x840_A500;
+    const ROWS: usize = 0x6B4_D760;
+    let laid = lay_out();
+    let get = |rva: usize| {
+        // SAFETY: a variable of the program's, which lies there for good.
+        unsafe { ((laid.base + rva) as *const u32).read_unaligned() }
+    };
+    // SAFETY: as above.
+    unsafe {
+        ((laid.base + 0x852_7DC8) as *mut usize).write_unaligned(laid.base + STRUCTURE);
+        ((laid.base + 0x840_A4F4) as *mut u32).write_unaligned(1);
+    }
+    // (Whether the console is the smaller one, and how large the picture is: a function that gives nothing back.)
+    // SAFETY: the program's memory can be written and run.
+    unsafe {
+        ((laid.base + 0x515_4180) as *mut [u8; 3]).write_unaligned([0x30, 0xC0, 0xC3]);
+        ((laid.base + 0x5C1_3DE0) as *mut u8).write_unaligned(0xC3);
+    }
+    let sets = |level: u32| {
+        let mut data = vec![0u8; 0x1_4000];
+        data[8] = 1;
+        let list = vec![data.as_ptr() as usize; 256];
+        let own: usize;
+        // SAFETY: the engine's function for a level, which needs its argument, the program's variables and a thread's data, all of them there; the
+        // thread's own list is put back.
+        unsafe {
+            let sets: extern "system" fn(u32) = std::mem::transmute(laid.base + SETS);
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) own, options(nostack));
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) list.as_ptr(), options(nostack));
+            sets(level);
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) own, options(nostack));
+        }
+    };
+    let people = || [0x70, 0xC0, 0xC4, 0xC8, 0xCC, 0x90].map(|n| get(STRUCTURE + 0x140 + n));
+    let holes = |row: usize| [0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8].map(|n| get(ROWS + 0x100 * row + n));
+    // SAFETY: the program lies there for good; nothing else reads the switch.
+    unsafe {
+        std::env::set_var("LARP_RT_FARTHER_OBJECTS", "1");
+        larp_rays::install(laid.base);
+    }
+    let far = |m: f32| m.to_bits();
+    let angles = || [0x24, 0x28].map(|n| f32::from_bits(get(STRUCTURE + 0x140 + n)));
+    for (level, own) in [(0, 2.0), (1, 1.5), (2, 1.5), (3, 1.5)] {
+        sets(level);
+        assert_eq!(angles(), [own; 2], "the engine's, level {level}");
+        larp_rays::frame();
+        assert_eq!(angles(), [0.5; 2], "ours, level {level}");
+    }
+    sets(2);
+    let lower = people();
+    larp_rays::frame();
+    assert_eq!(people(), lower, "a lower level stays the engine's");
+    sets(3);
+    assert_eq!(people(), [8, far(4.0), far(8.0), far(12.0), far(16.0), far(6.0)]);
+    assert_eq!([1, 2, 3].map(holes), [[0x83, 0x82, 0x84, 8, 6, 8]; 3], "ours, from the first time on");
+    larp_rays::frame();
+    assert_eq!(people(), [16, far(12.0), far(24.0), far(36.0), far(48.0), far(12.0)]);
 }

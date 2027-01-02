@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::fast::Map;
-use super::space::Space;
+use super::space::{Space, wc_read};
 use super::views::Mapped;
 
 const SHARDS: usize = 64;
@@ -245,7 +245,7 @@ impl Kept {
             if self.space.stamp(address, u64::from(size)) != Some(c.stamp) || !self.space.read(address, there.as_mut_ptr(), n as u64) {
                 return;
             }
-            std::ptr::copy_nonoverlapping(c.at.cpu as *const u8, here.as_mut_ptr(), n);
+            wc_read(c.at.cpu as *const u8, here.as_mut_ptr(), n);
         }
         self.looked.fetch_add(1, Relaxed);
         if there[..n] != here[..n] && self.space.stamp(address, u64::from(size)) == Some(c.stamp) {

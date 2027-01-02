@@ -96,6 +96,11 @@ pub(crate) fn photo(path: PathBuf) {
     }
 }
 
+/// The free camera's picture (`scene/photo.rs`): without anything of ours on it, where the game's own Photo Mode puts its.
+pub(crate) fn take_bare() {
+    photo(crate::player::photos::next().1);
+}
+
 /// Ensures `dir` exists and can actually be written to (Windows Controlled Folder Access can block
 /// file creation inside `Pictures` with `os error 2` even when the folder already exists).
 fn ensure_writable(dir: &Path) -> std::io::Result<()> {

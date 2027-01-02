@@ -41,7 +41,7 @@ pub fn game_path(raw: &str) -> Option<String> {
         && path.ends_with(".rpf")
         && path.split('/').all(|part| {
             !part.is_empty()
-                && !part.ends_with(['.', ' '])
+                && !crate::windows_reserved(part)
                 && !part
                     .chars()
                     .any(|c| c.is_control() || ":?*\"<>|".contains(c))
@@ -130,4 +130,20 @@ pub fn parse(data: &[u8], sha256: impl Fn(&[u8]) -> [u8; 32]) -> Result<Vec<Rang
         return Err("two of its ranges overlap".into());
     }
     Ok(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::game_path;
+
+    #[test]
+    fn a_device_name_is_no_game_path() {
+        for path in ["con.rpf", "x64/NUL/a.rpf", "com1.rpf", "dlc/lpt9.x.rpf"] {
+            assert_eq!(game_path(path), None, "{path}");
+        }
+        assert_eq!(
+            game_path("x64\\Console.rpf").as_deref(),
+            Some("x64/console.rpf")
+        );
+    }
 }

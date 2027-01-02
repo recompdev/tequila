@@ -56,6 +56,13 @@ const catalogs: Record<Locale, () => Promise<Messages>> = {
   'vi': () => merge(import('./locales/vi'), import('./locales/tequila/vi')),
 }
 
+let others = async (_language: string): Promise<Messages> => ({})
+
+/** Words that a part of the launcher keeps in files of its own. The catalogs win on clashes. */
+export function alsoFrom(words: typeof others): void {
+  others = words
+}
+
 const STORAGE_KEY = 'tequila.language'
 
 let language: Locale = 'en'
@@ -125,7 +132,7 @@ export async function setLanguage(value: string): Promise<void> {
   const serial = ++request
   const pref: Language = LAUNCHER_LANGUAGES.some(([v]) => v === value) ? value as Language : 'auto'
   const next = pref === 'auto' ? systemLocale(navigator.languages) : pref as Locale
-  const table = await catalogs[next]()
+  const table = { ...await others(next), ...await catalogs[next]() }
   if (serial !== request) return
   try {
     localStorage.setItem(STORAGE_KEY, pref)

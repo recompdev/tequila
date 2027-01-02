@@ -139,10 +139,19 @@ pub(super) fn for_file(name: &str) -> Option<&'static Pool> {
     }
     let path = name.replace('\\', "/");
     let path = &path[path.find("data/ttdb/")?..];
+    pools()?.get(path)
+}
+
+/// Whether there are loose DGTX files that [`for_file`] puts into the title's pools.
+pub(super) fn present() -> bool {
+    pools().is_some_and(|pools| !pools.is_empty())
+}
+
+fn pools() -> Option<&'static BTreeMap<String, Pool>> {
     if POOLS.get().is_none() && (larp_modman::env_off() || !crate::mods::module_loaded("vise-textures.asi")) {
         return None;
     }
-    let pools = POOLS.get_or_init(|| {
+    Some(POOLS.get_or_init(|| {
         let Ok(exe) = std::env::current_exe() else { return BTreeMap::new() };
         let Some(dir) = exe.parent() else { return BTreeMap::new() };
         let mods = dir.join("mods");
@@ -150,8 +159,7 @@ pub(super) fn for_file(name: &str) -> Option<&'static Pool> {
             return BTreeMap::new();
         }
         scan(&mods.join("textures"))
-    });
-    pools.get(path)
+    }))
 }
 
 pub(super) struct View {

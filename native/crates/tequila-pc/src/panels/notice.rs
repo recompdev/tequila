@@ -23,6 +23,15 @@ pub(super) struct Notice {
 
 static WAITING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
 static AT_ONCE: Mutex<Option<Notice>> = Mutex::new(None);
+/// A line that stays while nothing else is said, until it is taken away: the free camera's keys. (A picture taken there has no panel of ours on
+/// it. From Xiaohu 4.3.0, GPL-3.0-or-later.)
+static STRIP: Mutex<Option<String>> = Mutex::new(None);
+
+/// Shows `line` wherever no other words are seen, from now until `None` takes it away. From any thread.
+pub(crate) fn strip(line: Option<String>) {
+    *lock(&STRIP) = line;
+    tell(Event::Changed);
+}
 
 /// Shows it as soon as those before it have been seen. From any thread; it does not wait.
 pub(crate) fn show(head: impl Into<String>, text: impl Into<String>) {
@@ -52,6 +61,8 @@ pub(super) fn take_brief() -> Option<String> {
 #[derive(Default)]
 pub(super) struct Notices {
     now: Option<(Notice, Instant)>,
+    /// The line that stays, as it was looked at last.
+    strip: Option<String>,
 }
 
 impl Notices {
@@ -61,13 +72,15 @@ impl Notices {
 
     /// Goes on to the next one when it is time. Whether another is seen now, or none any more.
     pub(super) fn turn(&mut self, now: Instant) -> bool {
+        let strip = lock(&STRIP).clone();
+        let another_strip = std::mem::replace(&mut self.strip, strip) != self.strip;
         let at_once = lock(&AT_ONCE).take();
         let mut waiting = lock(&WAITING);
         if let Some(brief) = at_once {
             self.interrupt(brief, &mut waiting, now);
             return true;
         }
-        self.turn_with(&mut waiting, now)
+        self.turn_with(&mut waiting, now) || another_strip
     }
 
     fn interrupt(&mut self, brief: Notice, waiting: &mut VecDeque<Notice>, now: Instant) {
@@ -90,17 +103,21 @@ impl Notices {
 
     pub(super) fn page(&self) -> Option<Page> {
         const MARGIN: f32 = 1.0;
-        let (notice, _) = self.now.as_ref()?;
-        let letters = notice.text.chars().count().max(notice.head.chars().count()) as f32;
-        let wide = (0.62 * letters + 2.0 * MARGIN).clamp(16.0, 44.0);
+        let (head, text, widest) = match &self.now {
+            Some((notice, _)) => (&*notice.head, &*notice.text, 44.0),
+            // (All of it is to be read, on one line.)
+            None => ("", &**self.strip.as_ref()?, 72.0),
+        };
+        let letters = text.chars().count().max(head.chars().count()) as f32;
+        let wide = (0.62 * letters + 2.0 * MARGIN).clamp(16.0, widest);
         let mut p = Page::wide(wide);
         p.more(0.5);
-        if !notice.head.is_empty() {
+        if !head.is_empty() {
             let y = p.more(1.4);
-            p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.4], &*notice.head, How::of(VALUE).em(0.85).bold());
+            p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.4], head, How::of(VALUE).em(0.85).bold());
         }
         let y = p.more(1.7);
-        p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.7], &*notice.text, How::of(TEXT).bold());
+        p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.7], text, How::of(TEXT).bold());
         p.more(0.5);
         p.fill([0.0, 0.0], [0.24, p.size[1]], ACCENT);
         Some(p)
@@ -124,6 +141,19 @@ mod tests {
         assert_eq!(notices.page().unwrap().text(), ["head", "second"]);
         assert!(notices.turn_with(&mut waiting, t + 2 * STAYS));
         assert!(notices.page().is_none() && !notices.turn_with(&mut waiting, t + 3 * STAYS));
+    }
+
+    #[test]
+    fn a_line_that_stays_is_seen_while_nothing_else_is_said() {
+        let (mut notices, t) = (Notices { strip: Some("keys".into()), ..Default::default() }, Instant::now());
+        assert_eq!(notices.page().unwrap().text(), ["keys"]);
+        let mut waiting = VecDeque::from([Notice { head: "head".into(), text: "first".into() }]);
+        assert!(notices.turn_with(&mut waiting, t));
+        assert_eq!(notices.page().unwrap().text(), ["head", "first"]);
+        assert!(notices.turn_with(&mut waiting, t + STAYS));
+        assert_eq!(notices.page().unwrap().text(), ["keys"]);
+        notices.strip = None;
+        assert!(notices.page().is_none());
     }
 
     #[test]

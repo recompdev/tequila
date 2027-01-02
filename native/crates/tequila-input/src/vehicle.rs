@@ -367,7 +367,7 @@ unsafe fn hold_auto_center(ac: u64, heading: f32, pitch: f32) {
     }
 }
 
-fn in_play(base: usize) -> bool {
+pub(crate) fn in_play(base: usize) -> bool {
     if crate::mouselook::map_active() {
         return false;
     }

@@ -12,7 +12,7 @@ mod look;
 mod small;
 mod specs;
 mod stats;
-mod temps;
+pub(crate) mod temps;
 
 pub(super) fn pc() -> String {
     specs::line()
@@ -346,7 +346,7 @@ impl Overlay {
             };
             Says::Little(Said::of(&few, &look))
         };
-        let pane = self.painted(says, look, picture, settings::panel_scale(), !settings::panel_left());
+        let pane = self.painted(says, look, picture, settings::panel_scale(), settings::panel_corner());
         if let (true, Some(ms)) = (all, numbers.frame) {
             let cost = began.elapsed().as_micros() as f32 * ms / EVERY.as_millis() as f32;
             self.cost += SMOOTH * (cost - self.cost);
@@ -409,10 +409,10 @@ impl Overlay {
     }
 
     /// `scale`: how much larger than usual the player wants it; `right`: on which side, unless `look` says it.
-    fn painted(&mut self, says: Says, mut look: Look, picture: [u32; 2], scale: f32, right: bool) -> Result<Arc<Pane>, String> {
+    fn painted(&mut self, says: Says, mut look: Look, picture: [u32; 2], scale: f32, corner: [bool; 2]) -> Result<Arc<Pane>, String> {
         let [width, height] = picture;
         let percent = (scale * 100.0).round() as u32;
-        let corner = look.corner.unwrap_or([right, false]);
+        let corner = look.corner.unwrap_or(corner);
         look.corner = Some(corner);
         if let Some((said, looked, over, large, pane)) = &self.before
             && (said, looked, over, large) == (&says, &look, &picture, &percent)

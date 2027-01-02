@@ -1883,7 +1883,7 @@ export default {
   "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.": "O Series S usa menos VRAM e atinge 60 FPS mais facilmente; o Series X usa predefinições de consola mais altas.",
   "Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).": "Mostra no ecrã o tempo por fotograma, os FPS e a VRAM usada (F9 liga e desliga em qualquer altura).",
   "Subrender Workers": "Threads de gravação",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "Limite da taxa de fotogramas. Deixe em Auto ou escolha 60 para um ritmo regular.",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "Taxa de fotogramas máxima a que o jogo corre. Auto mantém os 30 FPS da consola.",
   "Ultra Quality (Experimental)": "Ultra qualidade (experimental)",
   "Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.": "Usa a apresentação DXGI com rasgos para a menor latência e G-SYNC/FreeSync. Desligue se vir uma linha horizontal num ecrã sem VRR ou num portátil híbrido.",
   "Which Xbox the game runs as. Series S asks less of the GPU.": "Que Xbox o jogo emula. O Series S exige menos da GPU.",

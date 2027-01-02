@@ -5,7 +5,7 @@ members = ["crates/*", "apps/*"]
 exclude = ["native"]
 
 [workspace.package]
-version = "1.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -15,6 +15,8 @@ publish = false
 # Internal crates
 larp-core = { path = "crates/larp-core" }
 larp-pe = { path = "crates/larp-pe" }
+# A copy of the saves at each start; the native version has it too.
+larp-backups = { path = "crates/larp-backups" }
 larp-loader = { path = "crates/larp-loader" }
 larp-hle = { path = "crates/larp-hle" }
 larp-gpu = { path = "crates/larp-gpu" }
@@ -29,9 +31,16 @@ larp-opus = { path = "crates/larp-opus" }
 larp-modman = { path = "crates/larp-modman" }
 # What stands in the place it has at 16:9 on a wider picture; the native version has it too.
 larp-wide = { path = "crates/larp-wide" }
+# Windows' own HDR for the time of the game; the native version has it too.
+larp-hdr = { path = "crates/larp-hdr" }
+# People, cars and leaves for reflected rays; the native version has it too.
+larp-rays = { path = "crates/larp-rays" }
+larp-triggers = { path = "crates/larp-triggers" }
 larp-recomp = { path = "crates/larp-recomp" }
 larp-archive = { path = "crates/larp-archive" }
 larp-pack = { path = "crates/larp-pack" }
+# Console shaders to DXIL for a card and driver named at run time (from EngineHook).
+tequila-ssa-decompiler = { path = "crates/tequila-ssa-decompiler" }
 
 # External crates
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.

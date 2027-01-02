@@ -39,11 +39,11 @@ const CONTROL_MOST: usize = 4096;
 const CONTROL_NEW: &str = r#"{"followGame":true,"mode":"follow","multiplier":2,"dlssgDefaults":1,"version":13}"#;
 
 /// Whether a start is to have it: the option is on, and nothing else makes the pictures between two. DLSS INT8 does
-/// that itself (the two crash together), and with FSR's or XeSS's own frame generation there would be two at once.
+/// that itself (the two crash together), and with FSR's, XeSS's or ANR's own frame generation there would be two at once.
 pub fn wanted(launch: &LaunchOptions, settings: &Values) -> bool {
     let value = |key: &str| settings.get(key).map(|v| v.trim().to_ascii_lowercase());
     let generates = !matches!(value("frame_generation").as_deref(), None | Some("off" | "default"));
-    let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess"));
+    let other = matches!(value("frame_generator").as_deref(), Some("fsr" | "xess" | "anr"));
     !launch.optiscaler_xefg && launch.xemfg_standalone && launch.use_mfg_unlocker && launch.dlss_int8 == "off" && !(generates && other)
 }
 
@@ -52,6 +52,92 @@ pub fn multiplier(settings: &Values) -> Option<u32> {
     let value = settings.get("frame_generation")?.trim().to_ascii_lowercase();
     let times = value.strip_suffix('x')?.parse().ok()?;
     (2..=6).contains(&times).then_some(times)
+}
+
+/// The settings the unlocker will read in a program in `dir`, and what is in them.
+pub fn settings_file(dir: &Path) -> (PathBuf, Map<String, Value>) {
+    let path = control(dir, std::env::var_os("RTX_MFG_CONFIG_PATH"));
+    let map = read(&path).ok().flatten().and_then(|text| parsed(&text).ok()).unwrap_or_default();
+    (path, map)
+}
+
+/// What the unlocker's own menu says of DLSS's multiplier, where it does not follow the game.
+#[derive(Debug, PartialEq)]
+pub enum OwnMode {
+    Dynamic,
+    Fixed(u64),
+}
+
+/// As the unlocker reads it: without `followGame` the file is from before there was such a choice, and does not follow.
+pub fn own_mode(map: &Map<String, Value>) -> Option<OwnMode> {
+    let times = map.get("multiplier").and_then(Value::as_u64)?;
+    if map.get("followGame").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    Some(if map.get("mode").and_then(Value::as_str) == Some("dynamic") { OwnMode::Dynamic } else { OwnMode::Fixed(times) })
+}
+
+/// Sets one value there, or takes it out for the unlocker's own default. A new file has what the unlocker asks of one.
+pub fn set_value(dir: &Path, key: &str, value: Option<Value>) -> Result<()> {
+    let gone = value.is_none();
+    change(dir, gone, |text| match value {
+        // (A preset B without the mark of a newer version is taken for the old default.)
+        Some(value) if key == "dlssgPreset" => with(&with(text, "dlssgDefaults", 1)?, key, value),
+        Some(value) => with(text, key, value),
+        None => without(text, key),
+    })
+}
+
+/// NVIDIA's Dynamic MFG on, or DLSS's multiplier left to the game.
+pub fn set_dynamic(dir: &Path, on: bool) -> Result<()> {
+    change(dir, !on, |text| with(&with(text, "followGame", !on)?, "mode", if on { "dynamic" } else { "follow" }))
+}
+
+/// `only_there`: a file that is not there is not begun for it.
+fn change(dir: &Path, only_there: bool, new: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    let path = control(dir, std::env::var_os("RTX_MFG_CONFIG_PATH"));
+    let there = read(&path)?;
+    if there.is_none() && only_there {
+        return Ok(());
+    }
+    let text = completed(there.as_deref().unwrap_or(CONTROL_NEW)).with_context(|| format!("Reading {}", path.display()))?;
+    let new = new(&text).with_context(|| format!("Changing {}", path.display()))?;
+    ensure!(new.len() <= CONTROL_MOST, "{} would get too long for the unlocker", path.display());
+    if there.as_deref() != Some(&new) {
+        put(&path, new.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// `text` with what the unlocker asks of a file. (One with a line or two from a guide it would pass over.)
+fn completed(text: &str) -> Result<String> {
+    let mut text = text.to_owned();
+    if !parsed(&text)?.contains_key("multiplier") {
+        for (key, value) in parsed(CONTROL_NEW)? {
+            if !parsed(&text)?.contains_key(&key) {
+                text = with(&text, &key, value)?;
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// `text` without `key`, whose value is a number or a word, and every other character as it was.
+fn without(text: &str, key: &str) -> Result<String> {
+    let mut wanted = parsed(text)?;
+    if wanted.remove(key).is_none() {
+        return Ok(text.to_owned());
+    }
+    let name = format!("\"{key}\"");
+    let start = text.find(&name).context("not there")?;
+    let end = start + text[start..].find([',', '}']).context("not an object")?;
+    let new = if text[end..].starts_with(',') {
+        format!("{}{}", &text[..start], text[end + 1..].trim_start())
+    } else {
+        format!("{}{}", text[..start].trim_end().trim_end_matches(','), &text[end..])
+    };
+    ensure!(parsed(&new).ok() == Some(wanted), "{key} cannot be taken out");
+    Ok(new)
 }
 
 fn whole(dir: &Path) -> bool {
@@ -164,15 +250,7 @@ fn with(text: &str, key: &str, value: impl Into<Value>) -> Result<String> {
 
 /// The settings switched on. Those that say no count for XeMFG get `times`.
 fn switched_on(text: &str, times: Option<u32>) -> Result<String> {
-    let mut text = text.to_owned();
-    if !parsed(&text)?.contains_key("multiplier") {
-        // (A file with a line or two from a guide, which the unlocker would pass over.)
-        for (key, value) in parsed(CONTROL_NEW)? {
-            if !parsed(&text)?.contains_key(&key) {
-                text = with(&text, &key, value)?;
-            }
-        }
-    }
+    let mut text = completed(text)?;
     if let Some(times) = times
         && !parsed(&text)?.contains_key("xemfgFrames")
     {
@@ -725,7 +803,7 @@ mod tests {
         assert!(!wanted(&launch, &dlss), "off by default");
         launch.xemfg_standalone = true;
         assert!(wanted(&launch, &dlss) && wanted(&launch, &Values::new()));
-        for other in ["fsr", "xess"] {
+        for other in ["fsr", "xess", "anr"] {
             assert!(!wanted(&launch, &values(&[("frame_generation", "2x"), ("frame_generator", other)])));
             assert!(wanted(&launch, &values(&[("frame_generation", "off"), ("frame_generator", other)])));
         }

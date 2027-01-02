@@ -234,7 +234,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "larp"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -242,17 +242,11 @@ dependencies = [
  "flate2",
  "larp-core",
  "larp-game",
- "larp-gpu",
- "larp-hle",
  "larp-loader",
  "larp-modman",
  "larp-pack",
  "larp-pe",
- "larp-recomp",
  "larp-shader",
- "larp-tracy",
- "larp-ultrawide",
- "larp-wide",
  "memchr",
  "mimalloc",
  "tequila-vehicles",
@@ -264,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "larp-archive"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "larp-shader",
@@ -273,8 +267,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-backups"
+version = "2.0.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
 name = "larp-core"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -284,21 +286,21 @@ dependencies = [
 
 [[package]]
 name = "larp-deflate"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-formats"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "larp-game"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "larp-core",
  "larp-formats",
@@ -312,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "larp-gpu"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -329,8 +331,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-hdr"
+version = "2.0.0"
+dependencies = [
+ "tracing",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "larp-hle"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "larp-core",
@@ -338,10 +349,12 @@ dependencies = [
  "larp-formats",
  "larp-game",
  "larp-gpu",
+ "larp-hdr",
  "larp-loader",
  "larp-opus",
  "larp-pe",
  "larp-tracy",
+ "larp-triggers",
  "opus-pure",
  "tracing",
  "windows",
@@ -351,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "larp-loader"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -359,6 +372,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "larp-triggers",
  "thiserror",
  "tracing",
  "windows-sys",
@@ -366,27 +380,29 @@ dependencies = [
 
 [[package]]
 name = "larp-modman"
-version = "1.1.0"
+version = "2.0.0"
 
 [[package]]
 name = "larp-opus"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "larp-pack"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "larp-archive",
  "larp-shader",
+ "tequila-ssa-decompiler",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "larp-pe"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "object",
  "thiserror",
@@ -394,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "larp-pipeline"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -404,8 +420,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-rays"
+version = "2.0.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "larp-recomp"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "tracing",
@@ -414,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "larp-shader"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "blake3",
  "larp-tracy",
@@ -426,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "larp-tracy"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
@@ -434,15 +457,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-triggers"
+version = "2.0.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
 name = "larp-ultrawide"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "miniz_oxide",
 ]
 
 [[package]]
 name = "larp-wide"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "windows-sys",
 ]
@@ -711,8 +742,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tequila-ssa-decompiler"
+version = "2.0.0"
+dependencies = [
+ "thiserror",
+ "windows",
+ "zlib-rs",
+]
+
+[[package]]
 name = "tequila-vehicles"
-version = "1.1.0"
+version = "2.0.0"
 dependencies = [
  "anyhow",
  "blake3",

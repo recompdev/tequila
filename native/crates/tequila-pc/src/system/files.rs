@@ -8,12 +8,13 @@
 
 mod dgtex;
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
@@ -62,11 +63,104 @@ fn mounts(folder: &Path, temporary: &Path, storage: &Path) -> [Drive; 3] {
 /// How many words the engine has room for in a path, with its end.
 const ROOM: usize = 256;
 
+/// `path` without a leading `\\?\`, for telling which of the engine's drives it is on.
+fn bare(path: &str) -> &str {
+    match path.as_bytes() {
+        [b'\\' | b'/', b'\\' | b'/', b'?', b'\\' | b'/', ..] => &path[4..],
+        _ => path,
+    }
+}
+
 /// A path of the engine's in the way the console spells it.
 fn spelled(path: &str) -> String {
     // (`xg:` and `xd:` are `g:` and `d:`.)
-    let path = if path.starts_with("xg:") || path.starts_with("xd:") { &path[1..] } else { path };
-    path.replace('/', "\\")
+    let rest = bare(path);
+    let other = rest.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("xg:") || start.eq_ignore_ascii_case("xd:"));
+    if other {
+        let drive = rest.as_bytes()[1].to_ascii_lowercase() as char;
+        format!("{drive}{}", rest[2..].replace('/', "\\"))
+    } else {
+        path.replace('/', "\\")
+    }
+}
+
+/// The rebuilt packed files of `mods\rpf`, by their lower-case place on `g:`.
+type Rebuilt = HashMap<String, PathBuf>;
+
+/// The file in `mods\rpf` that is read in place of the engine's `path`. The folders are listed once: with nothing in them, asking costs nothing.
+/// `LARP_MODS_RPF=0`, `LARP_NO_MODS=1` or `all-off.txt` turn them off.
+fn rebuilt(path: &str) -> Option<&'static Path> {
+    static FOUND: OnceLock<Rebuilt> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let off = rebuilt_off(larp_modman::env_off(), std::env::var("LARP_MODS_RPF").ok().as_deref());
+        let exe = std::env::current_exe().ok().filter(|_| !off);
+        exe.as_deref()
+            .and_then(Path::parent)
+            .map(all_rebuilt)
+            .unwrap_or_default()
+    });
+    if found.is_empty() {
+        return None;
+    }
+    found.get(&place(path)?).map(PathBuf::as_path)
+}
+
+/// Whether `LARP_NO_MODS` or `LARP_MODS_RPF` (`rpf`) turns the rebuilt files off.
+fn rebuilt_off(no_mods: bool, rpf: Option<&str>) -> bool {
+    no_mods || rpf.is_some_and(|value| value.trim() == "0")
+}
+
+/// The place of `path` on `g:`, in small letters. Nothing: it is elsewhere, or could lead out of a folder.
+fn place(path: &str) -> Option<String> {
+    let spelled = spelled(path);
+    let (drive, rel) = bare(&spelled).split_at_checked(3)?;
+    let p: Vec<_> = rel.split('\\').filter(|&s| s != ".").collect();
+    let inside = drive.eq_ignore_ascii_case(r"g:\")
+        && !rel.contains([':', '\0'])
+        && !p.is_empty()
+        && !p.iter().any(|&s| s.is_empty() || s == "..");
+    inside.then(|| p.join("\\").to_lowercase())
+}
+
+/// What lies in the `mods\rpf` folders for the program in the folder `program`: Tequila's folder, or `native` in it.
+fn all_rebuilt(program: &Path) -> Rebuilt {
+    let native = program
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("native"));
+    let root = native
+        .then(|| program.parent())
+        .flatten()
+        .unwrap_or(program);
+    let mods = [root.join("mods"), root.join("native").join("mods")];
+    let mut found = Rebuilt::new();
+    if !mods.iter().any(|dir| larp_modman::is_all_off(dir)) {
+        // (Where both have a file, the first one's counts.)
+        for dir in &mods {
+            list_rebuilt(&dir.join("rpf"), "", &mut found);
+        }
+    }
+    found
+}
+
+fn list_rebuilt(dir: &Path, under: &str, found: &mut Rebuilt) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = format!(
+            "{under}{}",
+            entry.file_name().to_string_lossy().to_lowercase()
+        );
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if under.is_empty() && larp_modman::is_disabled_dir(&name) {
+                continue;
+            }
+            list_rebuilt(&path, &format!("{name}\\"), found);
+        } else if (name.ends_with(".rpf") || name.ends_with(".ttpf")) && path.is_file() {
+            found.entry(name).or_insert(path);
+        }
+    }
 }
 
 /// Resolve a drive exactly once, at the call to Windows. The engine appends '*' to the gallery root *after* widening it (+5BB757F).
@@ -413,6 +507,18 @@ fn is_gone(why: &io::Error) -> bool {
 /// How often that was.
 pub(super) static AGAIN: AtomicU64 = AtomicU64::new(0);
 
+/// Whether any `.ttpf` texture pool opened in this session was replaced, overlaid, or extended by a DGTX mod.
+static MODDED_TTPF: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_modded_ttpf() -> bool {
+    MODDED_TTPF.load(Relaxed)
+}
+
+/// Whether loose DGTX files go into `.ttpf` pools, as far as is known before one is opened.
+pub(crate) fn has_loose_textures() -> bool {
+    dgtex::present()
+}
+
 /// A file of the game's, as the engine knows it.
 #[repr(C)]
 pub(super) struct GameFile {
@@ -483,7 +589,7 @@ const PIECE: u64 = 128 << 20;
 
 impl GameFile {
     /// Makes the engine's object of a file.
-    fn new(file: File) -> io::Result<GameFile> {
+    pub(super) fn new(file: File) -> io::Result<GameFile> {
         let pool = dgtex::for_file(&file.name);
         Self::with_pool(file, pool)
     }
@@ -512,6 +618,7 @@ impl GameFile {
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
             made.bytes = word(8) & 0xFF_FFFF_FFFF;
             if let Some(view) = pool.and_then(|pool| pool.open(file, &words, made.bytes)) {
+                MODDED_TTPF.store(true, Relaxed);
                 // Both read paths now see the same directory and immutable tail.
                 let _ = file.textures.set(view);
                 made.bytes = view.bytes;
@@ -524,6 +631,30 @@ impl GameFile {
             made.mark = sixteen(&head[table..]);
         }
         Ok(made)
+    }
+
+    /// Where each of its blocks lies, and what stands behind that, for a name of the file's ([`super::pools`]).
+    pub(super) fn hash_head(&self, hasher: &mut blake3::Hasher) {
+        for word in self.table() {
+            hasher.update(&word.to_le_bytes());
+        }
+        hasher.update(&self.mark);
+    }
+
+    /// So many bytes of it from `at` on, and what is packed together with the last of them: [`GameFile::reads`] has those.
+    pub(super) fn whole(&self, at: u64, bytes: u64) -> Option<u64> {
+        let table = self.table();
+        let last = at.checked_add(bytes)?.checked_sub(1)?;
+        if table.is_empty() {
+            return (last < self.bytes).then_some(bytes);
+        }
+        let i = table.partition_point(|word| (word >> 30 & 0x3F_FFFF) <= last / PART).checked_sub(1)?;
+        let block = Block::between(*table.get(i)?, *table.get(i + 1)?);
+        let end = block.first + block.bytes;
+        if last >= end {
+            return None;
+        }
+        Some(if block.packing == Some(Packing::None) { bytes } else { end - at })
     }
 
     fn table(&self) -> &[u64] {
@@ -691,7 +822,10 @@ extern "C" fn open_stream(name: *const c_char, how: *const c_char) -> Stream {
 extern "system" fn attributes(path: *const c_char) -> u32 {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return INVALID_FILE_ATTRIBUTES };
-    let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
+    let there: Vec<u16> = match rebuilt(&path) {
+        Some(host) => host.as_os_str().encode_wide().chain([0]).collect(),
+        None => real(drives(), &path).into_iter().chain([0]).collect(),
+    };
     // SAFETY: a path with its end.
     unsafe { GetFileAttributesW(there.as_ptr()) }
 }
@@ -701,11 +835,23 @@ fn opened(path: *const c_char) -> *const GameFile {
     // SAFETY: the engine's text.
     let Some(path) = (unsafe { path_of(path) }) else { return std::ptr::null() };
     let there: Vec<u16> = real(drives(), &path).into_iter().chain([0]).collect();
-    let replacement = crate::mods::profiles::replacement(&path).and_then(|p| {
+    let replacement = crate::mods::profiles::replacement(bare(&path)).and_then(|p| {
         use std::os::windows::ffi::OsStrExt;
         let wide:Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
         File::open(&wide, &p.to_string_lossy()).map_err(|why|tracing::warn!("mod content {path}: {why}")).ok()
     });
+    let replacement = replacement.or_else(|| {
+        let host = rebuilt(&path)?;
+        let wide: Vec<_> = host.as_os_str().encode_wide().chain([0]).collect();
+        // (Under the engine's name: it is the same file to everything that asks by name.)
+        let file = File::open(&wide, &path)
+            .map_err(|why| tracing::warn!("mods: {}: {why}", host.display()))
+            .ok()?;
+        tracing::info!("mods: {path} is read from {}", host.display());
+        Some(file)
+    });
+    // (Either kind counts: the Fast-Stream Cache must not serve the stock pool in a mod's place.)
+    let replaced = replacement.is_some();
     // (A mod's own copy of a file is read as it is: the patches name places in the stock one.)
     let file = match replacement.map_or_else(|| File::open(&there, &path).map(|file| File { overlay: crate::mods::overlays::of(&path), ..file }), Ok) {
         Ok(file) => file,
@@ -715,9 +861,18 @@ fn opened(path: *const c_char) -> *const GameFile {
             return std::ptr::null();
         }
     };
+    if (replaced || file.overlay.is_some()) && path.to_ascii_lowercase().ends_with(".ttpf") {
+        MODDED_TTPF.store(true, Relaxed);
+    }
     listed(format_args!("{path} has {} bytes", file.bytes));
     match GameFile::new(file) {
-        Ok(file) => Box::leak(Box::new(file)),
+        Ok(file) => {
+            let file: &'static GameFile = Box::leak(Box::new(file));
+            if crate::render::gdeflate_loader::on() {
+                super::pools::opened(file);
+            }
+            file
+        }
         Err(why) => {
             said(format_args!("{path} cannot be read: {why}"));
             std::ptr::null()
@@ -813,3 +968,114 @@ pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, stora
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod spelled_tests {
+    use super::{bare, spelled};
+
+    #[test]
+    fn the_other_spellings_of_a_drive_are_taken_in_any_case() {
+        for name in ["xg:/a/b", "XG:/a/b", r"Xg:\a\b", r"\\?\XG:\a\b"] {
+            assert_eq!(spelled(name), r"g:\a\b", "{name}");
+        }
+        assert_eq!(spelled("XD:/a"), r"d:\a");
+        assert_eq!(spelled(r"\\?\C:\a"), r"\\?\C:\a");
+        assert_eq!(bare(r"\\?\g:\a"), r"g:\a");
+        assert_eq!(bare("x"), "x");
+    }
+}
+
+#[cfg(test)]
+mod rebuilt_tests {
+    use super::{all_rebuilt, place, rebuilt_off};
+
+    #[test]
+    fn dot_parts_are_skipped() {
+        for (name, at) in [
+            (r"g:\.\common.rpf", "common.rpf"),
+            ("g:/./data/./a.rpf", r"data\a.rpf"),
+            (r"\\?\XG:\.\data\a.rpf", r"data\a.rpf"),
+        ] {
+            assert_eq!(place(name).as_deref(), Some(at), "{name}");
+        }
+        for name in [r"g:\.", r"g:\.\", r"g:\.\\a", r"g:\.\..\a", r"g:\a\", r"platform:\data.rpf"] {
+            assert_eq!(place(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_folders_and_all_off_count_for_nothing() {
+        let root = std::env::temp_dir().join(format!("tequila-rebuilt-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        };
+        write("mods/rpf/Disabled/c.rpf");
+        write("native/mods/rpf/disabled/d.ttpf");
+        write("mods/rpf/.disabled/e.rpf");
+        write("mods/rpf/a.rpf");
+        let found = all_rebuilt(&root);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["a.rpf"]);
+        write("mods/all-off.txt");
+        assert!(all_rebuilt(&root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn either_switch_turns_the_rebuilt_files_off() {
+        assert!(!rebuilt_off(false, None) && !rebuilt_off(false, Some("1")));
+        assert!(rebuilt_off(true, None) && rebuilt_off(false, Some(" 0 ")));
+    }
+
+    #[test]
+    fn only_places_inside_the_drive_are_taken() {
+        for name in [
+            r"g:\A\b.rpf",
+            "g:/a/B.rpf",
+            r"\\?\g:\a\b.rpf",
+            "xg:/a/b.rpf",
+        ] {
+            assert_eq!(place(name).as_deref(), Some(r"a\b.rpf"), "{name}");
+        }
+        for name in [
+            r"t:\a",
+            "g:",
+            r"g:\",
+            r"g:\\a",
+            r"g:\..\a",
+            "g:/a/../b",
+            r"g:\c:\a",
+            "g:\\a\0",
+            "a.rpf",
+        ] {
+            assert_eq!(place(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn rebuilt_files_are_found_from_either_program_folder_until_all_is_off() {
+        let root = std::env::temp_dir().join(format!("tequila-rebuilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let first = write("mods/rpf/Sub/A.rpf");
+        write("native/mods/rpf/sub/a.rpf");
+        let second = write("native/mods/rpf/b.ttpf");
+        write("mods/rpf/notes.txt");
+        for program in [root.clone(), root.join("native")] {
+            let found = all_rebuilt(&program);
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[r"sub\a.rpf"], first);
+            assert_eq!(found["b.ttpf"], second);
+        }
+        write("native/mods/all-off.txt");
+        assert!(all_rebuilt(&root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

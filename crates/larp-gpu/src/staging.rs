@@ -31,7 +31,7 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+pub(crate) const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
@@ -282,6 +282,10 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    pub(crate) fn is_dedicated(&self) -> bool {
+        self.own
+    }
+
     fn bytes(&self) -> u64 {
         if self.own { self.len } else { ARENA }
     }

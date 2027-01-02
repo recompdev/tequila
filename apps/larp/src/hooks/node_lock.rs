@@ -75,33 +75,45 @@ impl Step {
     }
 }
 
+/// Identity tag for a live node at an address so an orphaned note from a
+/// freed node cannot match a different node allocated at the same address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NodeTag {
+    class: usize,
+    owner: usize,
+}
+
 const SHARDS: usize = 64;
 
 /// The steps that hold their node's lock: a few at any time.
-struct Held([Mutex<Vec<(usize, Step)>>; SHARDS]);
+struct Held([Mutex<Vec<(usize, Step, NodeTag)>>; SHARDS]);
 
 impl Held {
     const fn new() -> Self {
         Self([const { Mutex::new(Vec::new()) }; SHARDS])
     }
 
-    fn of(&self, node: usize) -> MutexGuard<'_, Vec<(usize, Step)>> {
+    fn of(&self, node: usize) -> MutexGuard<'_, Vec<(usize, Step, NodeTag)>> {
         let shard = (node >> 4 ^ node >> 10) % SHARDS;
         self.0[shard].lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn note(&self, node: usize, step: Step) {
+    fn note(&self, node: usize, step: Step, tag: NodeTag) {
         let mut held = self.of(node);
-        if !held.contains(&(node, step)) {
-            held.push((node, step));
+        if let Some(slot) = held.iter_mut().find(|h| h.0 == node && h.1 == step) {
+            slot.2 = tag;
+        } else {
+            held.push((node, step, tag));
         }
     }
 
-    /// Drops the note. False if there was none.
-    fn end(&self, node: usize, step: Step) -> bool {
+    /// Drops any note for `(node, step)`. Returns true only when its identity
+    /// tag matches `tag`, so an orphaned note from a freed node is purged
+    /// without releasing a newly allocated node's lock.
+    fn end(&self, node: usize, step: Step, tag: NodeTag) -> bool {
         let mut held = self.of(node);
-        let at = held.iter().position(|&h| h == (node, step));
-        at.map(|at| held.swap_remove(at)).is_some()
+        let at = held.iter().position(|h| h.0 == node && h.1 == step);
+        at.is_some_and(|at| held.swap_remove(at).2 == tag)
     }
 }
 
@@ -160,19 +172,28 @@ enum Done {
 }
 
 /// The driver asked, for a step that `waits` for another turn or not.
-fn turn(held: &Held, node: usize, lock: &AtomicU64, step: Step, waits: bool, skip: bool, wake: Wake) -> Done {
-    if skip && waits && held.end(node, step) && give_back(lock, wake) {
+fn turn(
+    held: &Held,
+    node: usize,
+    tag: NodeTag,
+    lock: &AtomicU64,
+    step: Step,
+    waits: bool,
+    skip: bool,
+    wake: Wake,
+) -> Done {
+    if skip && waits && held.end(node, step, tag) && give_back(lock, wake) {
         return Done::GivenBack;
     }
     Done::Nothing
 }
 
 /// The first half asked: unless left out it takes the lock next.
-fn begins(held: &Held, node: usize, step: Step, skip: bool) {
+fn begins(held: &Held, node: usize, tag: NodeTag, step: Step, skip: bool) {
     if skip {
-        held.end(node, step);
+        held.end(node, step, tag);
     } else {
-        held.note(node, step);
+        held.note(node, step, tag);
     }
 }
 
@@ -180,13 +201,14 @@ fn begins(held: &Held, node: usize, step: Step, skip: bool) {
 fn ends(
     held: &Held,
     node: usize,
+    tag: NodeTag,
     lock: &AtomicU64,
     step: Step,
     skip: bool,
     wake: Wake,
     patience: Duration,
 ) -> Done {
-    let noted = held.end(node, step);
+    let noted = held.end(node, step, tag);
     if skip {
         return if noted && give_back(lock, wake) { Done::GivenBack } else { Done::Nothing };
     }
@@ -239,6 +261,16 @@ unsafe fn lock_of<'a>(node: usize) -> &'a AtomicU64 {
     unsafe { &*((node + NODE_LOCK) as *const AtomicU64) }
 }
 
+/// The identity tag of `node` (its function table and owning entity).
+///
+/// # Safety
+/// `node` is a live node of the title's.
+unsafe fn tag_of(node: usize, owner: usize) -> NodeTag {
+    // SAFETY: by contract; a live node's first word is its function table.
+    let class = unsafe { (node as *const usize).read() };
+    NodeTag { class, owner }
+}
+
 unsafe extern "system" fn driver_asked(network: usize, owner: usize, task: usize, timed: u32) -> u8 {
     let title = TITLE.get().expect("published before the call sites");
     // SAFETY: the title's own arguments.
@@ -251,9 +283,9 @@ unsafe extern "system" fn driver_asked(network: usize, owner: usize, task: usize
         };
         let step = if timed as u8 != 0 { Step::Timed } else { Step::Untimed };
         // SAFETY: as above.
-        let lock = unsafe { lock_of(node) };
+        let (lock, tag) = unsafe { (lock_of(node), tag_of(node, owner)) };
         let before = lock.load(Ordering::Relaxed);
-        let done = turn(&HELD, node, lock, step, step.waits(state), true, title.wake);
+        let done = turn(&HELD, node, tag, lock, step, step.waits(state), true, title.wake);
         if done != Done::Nothing {
             report(done, "driver", step, node, network, before);
         }
@@ -268,14 +300,16 @@ fn half_asked(network: usize, owner: usize, node: usize, first: bool, step: Step
     if !ON.load(Ordering::Relaxed) {
         return answer;
     }
+    // SAFETY: the node this half works on.
+    let tag = unsafe { tag_of(node, owner) };
     if first {
-        begins(&HELD, node, step, answer != 0);
+        begins(&HELD, node, tag, step, answer != 0);
         return answer;
     }
     // SAFETY: the node this half works on.
     let lock = unsafe { lock_of(node) };
     let before = lock.load(Ordering::Relaxed);
-    let done = ends(&HELD, node, lock, step, answer != 0, title.wake, PATIENCE);
+    let done = ends(&HELD, node, tag, lock, step, answer != 0, title.wake, PATIENCE);
     if done != Done::Nothing {
         report(done, "half", step, node, network, before);
     }
@@ -352,6 +386,7 @@ mod tests {
 
     const FREE: u64 = 0x1_0000_007f;
     const TAKEN: u64 = 0x7f;
+    const TAG_A: NodeTag = NodeTag { class: 0xc1a5_0001, owner: 0x0e00_0001 };
 
     /// `+0x62d0` for one permit: with more sleepers than permits the slot
     /// stays, else the lock is free of it.
@@ -374,14 +409,14 @@ mod tests {
 
     /// The title's halves around the question.
     fn first_half(held: &Held, lock: &AtomicU64, step: Step, skip: bool) {
-        begins(held, 0x1000, step, skip);
+        begins(held, 0x1000, TAG_A, step, skip);
         if !skip {
             assert!(take(lock, Duration::ZERO));
         }
     }
 
     fn second_half(held: &Held, lock: &AtomicU64, step: Step, skip: bool) -> Done {
-        let done = ends(held, 0x1000, lock, step, skip, wake, Duration::from_millis(5));
+        let done = ends(held, 0x1000, TAG_A, lock, step, skip, wake, Duration::from_millis(5));
         if !skip && done != Done::LeftOut {
             lock.fetch_add(ONE, Ordering::AcqRel);
         }
@@ -418,7 +453,7 @@ mod tests {
     fn a_waiting_step_that_is_left_out_does_not_keep_the_lock() {
         let (held, lock) = (Held::new(), AtomicU64::new(FREE));
         let turn = |step: Step, state: u8, skip| {
-            turn(&held, 0x1000, &lock, step, step.waits(state), skip, wake)
+            turn(&held, 0x1000, TAG_A, &lock, step, step.waits(state), skip, wake)
         };
         first_half(&held, &lock, Step::Timed, false);
         // It asked for another turn (bit 0 clear), and the task still counts.
@@ -469,10 +504,39 @@ mod tests {
         first_half(&held, &lock, Step::Timed, false);
         // Its place holds a new node with a free lock.
         lock.store(FREE, Ordering::Relaxed);
-        assert_eq!(turn(&held, 0x1000, &lock, Step::Timed, true, true, wake), Done::Nothing);
+        assert_eq!(turn(&held, 0x1000, TAG_A, &lock, Step::Timed, true, true, wake), Done::Nothing);
         assert_eq!(lock.load(Ordering::Relaxed), FREE);
-        held.note(0x1000, Step::Timed);
+        held.note(0x1000, Step::Timed, TAG_A);
         assert_eq!(second_half(&held, &lock, Step::Timed, false), Done::Taken);
+        assert_eq!((lock.load(Ordering::Relaxed), open(&held)), (FREE, 0));
+    }
+
+    #[test]
+    fn reused_address_with_different_tag_does_not_release_new_nodes_lock() {
+        let (held, lock) = (Held::new(), AtomicU64::new(FREE));
+        let other_class = NodeTag { class: 0xc1a5_0002, owner: TAG_A.owner };
+        let other_owner = NodeTag { class: TAG_A.class, owner: 0x0e00_0002 };
+
+        // Old node takes lock and disappears without ending its step.
+        first_half(&held, &lock, Step::Timed, false);
+        assert_eq!(lock.load(Ordering::Relaxed), TAKEN);
+
+        // New node of a different class reuses 0x1000 and currently holds its lock.
+        assert_eq!(turn(&held, 0x1000, other_class, &lock, Step::Timed, true, true, wake), Done::Nothing);
+        assert_eq!((lock.load(Ordering::Relaxed), open(&held)), (TAKEN, 0));
+
+        // Same class, different owner at 0x1000: second-half skip must not free its lock.
+        held.note(0x1000, Step::Untimed, TAG_A);
+        assert_eq!(
+            ends(&held, 0x1000, other_owner, &lock, Step::Untimed, true, wake, Duration::from_millis(5)),
+            Done::Nothing
+        );
+        assert_eq!((lock.load(Ordering::Relaxed), open(&held)), (TAKEN, 0));
+
+        // New node's own first half overwrites any orphaned note so its own skip works.
+        held.note(0x1000, Step::Timed, TAG_A);
+        begins(&held, 0x1000, other_owner, Step::Timed, false);
+        assert_eq!(turn(&held, 0x1000, other_owner, &lock, Step::Timed, true, true, wake), Done::GivenBack);
         assert_eq!((lock.load(Ordering::Relaxed), open(&held)), (FREE, 0));
     }
 

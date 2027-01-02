@@ -6,14 +6,15 @@
 //! Inside `mods\` beside `tequila.exe`:
 //!
 //! - `*.dll`, `*.asi`: enabled mods.
-//! - `disabled\`: disabled mods, never loaded.
+//! - `disabled\`, `.disabled\`: disabled mods, never loaded. Disabling a mod
+//!   moves it to `disabled\`.
 //! - `removed\`: removed mods, kept so that a removal can be undone.
 //! - `load-order.txt`: optional, one file name per line, first loads first.
 //!   Mods it does not list load after the listed ones, by name.
 //! - `all-off.txt`: while it exists, no mod is loaded. (Not named `DISABLED`:
 //!   Windows ignores case, so that would be the `disabled\` folder.)
 //!
-//! Only `.dll` and `.asi` files directly in `mods\` and `mods\disabled\` are
+//! Only `.dll` and `.asi` files directly in `mods\` and its disabled folders are
 //! ever moved, and nothing is deleted except the marker and temporary files.
 //! Every change is refused for a `mods\` folder inside the game folder.
 
@@ -24,9 +25,14 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 pub mod lcp1;
+pub mod manifest;
+pub mod proxies;
 pub mod truekeys;
+pub mod win_errors;
 
 pub const DISABLED_DIR: &str = "disabled";
+/// A second name for the disabled folder: read, never created.
+pub const DOT_DISABLED_DIR: &str = ".disabled";
 pub const REMOVED_DIR: &str = "removed";
 pub const ORDER_FILE: &str = "load-order.txt";
 pub const OFF_MARKER: &str = "all-off.txt";
@@ -39,6 +45,11 @@ const ORDER_HEADER: &str = "# Load order: one mod file name per line, the first 
 
 /// The game's executable: a folder holding it is the game folder.
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
+
+/// Whether a folder called `name` holds disabled mods, in any case.
+pub fn is_disabled_dir(name: &str) -> bool {
+    same_name(name, DISABLED_DIR) || same_name(name, DOT_DISABLED_DIR)
+}
 
 /// The game folder that `dir` is or is inside of, if any.
 pub fn game_folder_of(dir: &Path) -> Option<PathBuf> {
@@ -61,11 +72,12 @@ pub fn game_folder_of(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Refuses a change to a mods folder inside the game folder: by its path, or
-/// once links and junctions are followed, for `mods\` and for the `disabled\`
-/// and `removed\` folders that files move into. Checked when an operation
+/// once links and junctions are followed, for `mods\` and for the disabled
+/// and `removed\` folders that files move into or out of. Checked when an operation
 /// starts: a link made while it runs is not seen.
 fn check_writable(dir: &Path) -> io::Result<()> {
-    for folder in [dir.to_owned(), dir.join(DISABLED_DIR), dir.join(REMOVED_DIR)] {
+    let [disabled, dot_disabled] = disabled_folders(dir);
+    for folder in [dir.to_owned(), disabled, dot_disabled, dir.join(REMOVED_DIR)] {
         let real = resolved(&folder)?;
         if let Some(game) = game_folder_of(&folder).or_else(|| game_folder_of(&real)) {
             return Err(fail(
@@ -229,8 +241,11 @@ pub fn apply_order(order: &[String], files: &mut [PathBuf]) {
 pub fn list(dir: &Path) -> io::Result<Vec<ModEntry>> {
     let mut enabled = mod_files(dir)?;
     apply_order(&read_order(dir), &mut enabled);
-    let mut disabled = mod_files(&dir.join(DISABLED_DIR))?;
-    disabled.sort();
+    let mut disabled = Vec::new();
+    for folder in disabled_folders(dir) {
+        disabled.extend(mod_files(&folder)?);
+    }
+    disabled.sort_by_key(|path| (file_name(path), path.clone()));
     let entry = |path: PathBuf, position: Option<usize>| {
         mod_kind(&path).map(|kind| ModEntry {
             name: file_name(&path),
@@ -249,28 +264,38 @@ pub fn list(dir: &Path) -> io::Result<Vec<ModEntry>> {
         .collect())
 }
 
-/// Moves a mod between `mods\` and `mods\disabled\`. Does nothing when it is
-/// already where it should be.
+/// Moves a mod between `mods\` and its disabled folders, disabling into
+/// `mods\disabled\`. Does nothing when it is already where it should be.
 pub fn set_enabled(dir: &Path, name: &str, enabled: bool) -> io::Result<()> {
     check_writable(dir)?;
     check_name(name)?;
-    let disabled = dir.join(DISABLED_DIR);
-    let (from, to) = if enabled {
-        (disabled.as_path(), dir)
-    } else {
-        (dir, disabled.as_path())
-    };
-    match (find(from, name)?, find(to, name)?) {
-        (Some(_), Some(_)) => Err(fail(
+    let active = find(dir, name)?;
+    let mut disabled = find_disabled(dir, name)?;
+    if active.is_some() && !disabled.is_empty() {
+        return Err(fail(
             ErrorKind::AlreadyExists,
             format!("{name} is both enabled and disabled; remove it, then add the copy you want"),
-        )),
-        (Some(source), None) => {
-            fs::create_dir_all(to)?;
+        ));
+    }
+    if enabled && disabled.len() > 1 {
+        return Err(fail(
+            ErrorKind::AlreadyExists,
+            format!("{name} is in both disabled folders; remove it, then add the copy you want"),
+        ));
+    }
+    let (source, to) = if enabled {
+        (disabled.pop(), dir.to_owned())
+    } else {
+        (active.clone(), dir.join(DISABLED_DIR))
+    };
+    match source {
+        Some(source) => {
+            fs::create_dir_all(&to)?;
             fs::rename(&source, to.join(file_name(&source)))
         }
-        (None, Some(_)) => Ok(()),
-        (None, None) => Err(not_found(name)),
+        None if enabled && active.is_some() => Ok(()),
+        None if !enabled && !disabled.is_empty() => Ok(()),
+        None => Err(not_found(name)),
     }
 }
 
@@ -292,11 +317,8 @@ pub fn add(dir: &Path, source: &Path, overwrite: bool) -> io::Result<PathBuf> {
             format!("{} is not a file", source.display()),
         ));
     }
-    let disabled = dir.join(DISABLED_DIR);
-    let existing: Vec<PathBuf> = [find(dir, name)?, find(&disabled, name)?]
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut existing: Vec<PathBuf> = find(dir, name)?.into_iter().collect();
+    existing.extend(find_disabled(dir, name)?);
     if existing
         .iter()
         .any(|installed| same_file(installed, source))
@@ -332,15 +354,13 @@ pub fn add(dir: &Path, source: &Path, overwrite: bool) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Removes a mod by moving it (both copies, should there be two) to
+/// Removes a mod by moving it (every copy, should there be several) to
 /// `removed\`.
 pub fn remove(dir: &Path, name: &str) -> io::Result<()> {
     check_writable(dir)?;
     check_name(name)?;
-    let found: Vec<PathBuf> = [find(dir, name)?, find(&dir.join(DISABLED_DIR), name)?]
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut found: Vec<PathBuf> = find(dir, name)?.into_iter().collect();
+    found.extend(find_disabled(dir, name)?);
     if found.is_empty() {
         return Err(not_found(name));
     }
@@ -489,6 +509,19 @@ fn find(folder: &Path, name: &str) -> io::Result<Option<PathBuf>> {
     Ok(mod_files(folder)?
         .into_iter()
         .find(|path| same_name(&file_name(path), name)))
+}
+
+fn disabled_folders(dir: &Path) -> [PathBuf; 2] {
+    [dir.join(DISABLED_DIR), dir.join(DOT_DISABLED_DIR)]
+}
+
+/// The disabled copies of the mod called `name`, one per disabled folder.
+fn find_disabled(dir: &Path, name: &str) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for folder in disabled_folders(dir) {
+        found.extend(find(&folder, name)?);
+    }
+    Ok(found)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

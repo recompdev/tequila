@@ -50,9 +50,9 @@ struct Headers {
 }
 
 #[repr(C)]
-struct This {
-    header: Header,
-    version: u64,
+pub(super) struct This {
+    pub(super) header: Header,
+    pub(super) version: u64,
 }
 
 #[repr(C)]
@@ -152,7 +152,7 @@ impl For {
 
 /// Which versions are tried, one after the other: the library's own choice, then each of FSR 3, which runs on every card. (It may name a newer one and
 /// then not make it, for want of a driver, a card or memory.)
-fn tried(offered: &[(u64, String)]) -> Vec<Option<u64>> {
+pub(super) fn tried(offered: &[(u64, String)]) -> Vec<Option<u64>> {
     std::iter::once(None).chain(offered.iter().filter(|(_, name)| name.starts_with("3.")).map(|(id, _)| Some(*id))).collect()
 }
 

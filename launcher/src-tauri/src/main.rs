@@ -9,14 +9,17 @@ mod cpu_profile;
 mod debug_vars;
 mod devmode;
 mod discord_rpc;
+mod external;
 mod flicker_test;
 mod foreground;
 mod game_state;
 mod hardware;
+mod journal;
 mod marketplace;
 mod migrate;
 mod mods;
 mod native;
+mod notes_cache;
 mod optiscaler_xefg;
 mod pcinfo;
 mod pcsetup;
@@ -36,6 +39,7 @@ mod process {
     include!("process.rs");
     mod tests_launch;
 }
+mod release_notes;
 mod report;
 mod runtimes;
 mod saves;
@@ -43,9 +47,12 @@ mod sessions;
 mod settings;
 mod shader_cache;
 mod share;
+mod profile;
 mod support;
+mod test_lock;
 mod trophies;
 mod updater;
+mod version_switch;
 mod xemfg;
 
 use std::{
@@ -91,13 +98,27 @@ struct Bootstrap {
     notice: Option<String>,
     playtime: playtime::PlaytimeSnapshot,
     auto_play: bool,
+    /// The player went back to this version: a newer one is not announced at the start.
+    chosen_version: bool,
+    /// The version that was switched to and did not start, for which this one is back.
+    failed_version: Option<String>,
+    /// The player had the classic version, and this release has none: to be said once.
+    left_classic: bool,
 }
 
 #[tauri::command]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let _lock = state.settings_io.lock().unwrap();
+    let mut left_classic = false;
     let (config, notice) = match Config::load(&state.base) {
         Ok(mut config) => {
+            if config.launch.left_classic {
+                config.launch.left_classic = false;
+                match config.save(&state.base) {
+                    Ok(()) => left_classic = true,
+                    Err(error) => eprintln!("launcher: that the classic version is gone is not said: {error:#}"),
+                }
+            }
             // The choice made in the game's menu is shown, and saved, so that the next save is no change of it.
             if config.follow_pad_menu().unwrap_or(false)
                 && let Err(error) = config.save(&state.base)
@@ -134,6 +155,9 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         notice,
         playtime: state.playtime.snapshot(),
         auto_play: state.auto_play,
+        chosen_version: version_switch::is_chosen(&state.base),
+        failed_version: version_switch::failed_version(std::env::args_os()),
+        left_classic,
     }
 }
 
@@ -242,6 +266,29 @@ fn ps5_pro_rt_preset_values() -> Reply<Values> {
     reply(settings::ps5_pro_rt_preset_values())
 }
 
+/// The page says how it looks: Liquid Glass has round corners cut out of the window, Classic the frame Windows gives it.
+#[tauri::command]
+fn launcher_look(window: tauri::WebviewWindow, classic: bool) -> Reply<()> {
+    reply(window.set_shadow(classic).map_err(Into::into))?;
+    #[cfg(windows)]
+    {
+        CLASSIC_LOOK.store(classic, std::sync::atomic::Ordering::Relaxed);
+        round_launcher(reply(window.hwnd().map_err(Into::into))?.0.cast());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn share_game_profile(state: State<'_, Launcher>, profile: profile::Profile) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(profile::copy(&state.base, profile))
+}
+
+#[tauri::command(async)]
+fn read_game_profile(path: PathBuf, current: profile::Profile) -> Reply<profile::Profile> {
+    reply(profile::read(&path, current))
+}
+
 #[tauri::command(async)]
 fn export_settings(state: State<'_, Launcher>, path: PathBuf, data_dir: PathBuf, launch: LaunchOptions) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
@@ -303,9 +350,9 @@ fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: 
 }
 
 #[tauri::command(async)]
-fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+fn reset_settings(state: State<'_, Launcher>, data_dir: PathBuf, launch_too: bool) -> Reply<Option<Values>> {
     let _lock = state.settings_io.lock().unwrap();
-    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir)))
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::reset(&dir, launch_too)))
 }
 
 #[tauri::command(async)]
@@ -363,6 +410,17 @@ fn start_process(
         .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
     reply(state.runner.start(app, &state.base, config, kind, changes, benchmark.unwrap_or(false), None))
+}
+
+/// Whether this is a closed test whose password has not been entered yet.
+#[tauri::command]
+fn test_locked(state: State<'_, Launcher>) -> bool {
+    test_lock::locked(&state.base)
+}
+
+#[tauri::command(async)]
+fn unlock_test(state: State<'_, Launcher>, password: String) -> Reply<bool> {
+    reply(test_lock::unlock(&state.base, &password))
 }
 
 /// Off the main thread: the player's data is copied first.
@@ -603,7 +661,7 @@ fn runtime_operation(
         !state.runner.busy(),
         "Stop the current LARP operation before installing runtimes"
     );
-    ensure!(!native::running(), native::RUNNING);
+    native::none_runs()?;
     let root = process::runtime_dir(exe)?;
     action(&root)?;
     if let Ok(config) = Config::load(&state.base) {
@@ -691,8 +749,14 @@ fn dev_updates_are_allowed_only_where_the_player_turned_them_on() {
     }
 }
 
+/// A build for testing alone (`TEQUILA_TEST_BUILD` set while it is made) never replaces itself or anything else.
+fn ensure_updates() -> Reply<()> {
+    if option_env!("TEQUILA_TEST_BUILD").is_some() { Err("This test build does not update.".into()) } else { Ok(()) }
+}
+
 #[tauri::command]
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || reply(updater::check(allow_dev_updates(&state))))
         .await
@@ -705,6 +769,7 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
 ) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply((|| {
@@ -716,7 +781,7 @@ async fn install_update(
                 !state.runner.busy(),
                 "Stop TEQUILA before installing an update"
             );
-            ensure!(!native::running(), native::RUNNING);
+            native::none_runs()?;
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
@@ -727,13 +792,29 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
+/// Downloads files of this version that an older launcher left out when it installed it. True: some were added.
 #[tauri::command]
-async fn list_releases(state: State<'_, Launcher>, for_menu: Option<bool>) -> Reply<Vec<updater::ReleaseEntry>> {
-    let state = state.inner().clone();
-    let for_menu = for_menu.unwrap_or(false);
-    async_runtime::spawn_blocking(move || reply(updater::list_releases(allow_dev_updates(&state), for_menu)))
+async fn complete_release(larp_exe: PathBuf) -> Reply<bool> {
+    ensure_updates()?;
+    async_runtime::spawn_blocking(move || reply(updater::complete_release(&larp_exe)))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_releases(
+    state: State<'_, Launcher>,
+    for_menu: Option<bool>,
+    again: Option<bool>,
+) -> Reply<updater::ReleaseList> {
+    let state = state.inner().clone();
+    let look = updater::Look::new(true, again.unwrap_or(false));
+    async_runtime::spawn_blocking(move || {
+        let allow = allow_dev_updates(&state);
+        updater::list_releases(allow, for_menu.unwrap_or(false), look, || release_notes::known_releases(allow))
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -746,6 +827,7 @@ async fn install_release(
     checksums_url: String,
     from_menu: Option<bool>,
 ) -> Reply<updater::UpdateInfo> {
+    ensure_updates()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply((|| {
@@ -757,7 +839,7 @@ async fn install_release(
                 !state.runner.busy(),
                 "Stop TEQUILA before switching versions"
             );
-            ensure!(!native::running(), native::RUNNING);
+            native::none_runs()?;
             if let Some(folder) = native::folder(&larp_exe) {
                 native::stop_later(&folder)?;
             }
@@ -783,10 +865,14 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("kofi", "https://buymeacoffee.com/recompdev"),
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
+    // The last version with Classic, for cards that cannot run the native one.
+    ("legacy", "https://github.com/recompdev/tequila/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("discord-dev", "https://discord.com/developers/applications"),
     // Shown on the Mods page in Chinese only (src/mods/community.js).
     ("vre-zh", "https://vreone.cn/"),
+    // Runtimes: ANR is the player's own download (runtimes.rs, `Source::ByHand`).
+    ("anr", "https://github.com/apex-compute/ANR/releases/tag/v0.2.0"),
 ];
 
 /// The folder `tequila.exe` runs from (its runtimes, the MFG ini), or the
@@ -859,6 +945,24 @@ fn mfg_status(config: Config) -> process::MfgStatus {
     process::mfg_status(&config)
 }
 
+/// What OptiScaler and MFG-Unlocker have in their own files, for the frame generation page.
+#[tauri::command(async)]
+fn external_settings(state: State<'_, Launcher>, config: Config) -> external::External {
+    let _lock = state.settings_io.lock().unwrap();
+    external::load(&config)
+}
+
+#[tauri::command(async)]
+fn save_external_setting(state: State<'_, Launcher>, config: Config, id: String, value: String) -> Reply<external::External> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        // (The tools write their files too while a game runs, and would take this back.)
+        let busy = state.runner.kind().is_some() || game_state::sample(None, None).is_some();
+        ensure!(!busy, "Close the game first: while it runs, change this in the tool's own menu.");
+        external::save(&config, &id, &value)
+    })())
+}
+
 /// Deletes what the native version made from the game's files. Returns the bytes freed.
 #[tauri::command]
 async fn clean_native(state: State<'_, Launcher>, config: Config) -> Reply<u64> {
@@ -916,7 +1020,7 @@ fn with_saves<T>(state: &Launcher, access: SaveAccess, action: impl FnOnce() -> 
     if matches!(access, SaveAccess::Replace) {
         ensure!(!state.runner.busy(), "Stop TEQUILA before replacing saves");
         // (Also one that an earlier launcher started.)
-        ensure!(!native::running(), native::RUNNING);
+        native::none_runs()?;
     }
     action()
 }
@@ -990,6 +1094,68 @@ async fn restore_save_backup(state: State<'_, Launcher>, data_dir: PathBuf, name
 #[tauri::command]
 async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
     save_operation(state, SaveAccess::Inspect, move |_| saves::open_saves_folder(&data_dir)).await
+}
+
+/// The folder `chosen` stands for, as the game reads `screenshot_folder`, and whether it is the default one.
+fn screenshots_dir(chosen: &str, data_dir: &Path, profile: Option<PathBuf>) -> Result<(PathBuf, bool)> {
+    let profile = || profile.context("The user folder could not be located");
+    Ok(match chosen.trim().to_ascii_lowercase().as_str() {
+        "" | "default" | "tequila" => (data_dir.join(saves::TITLE).join("screenshots"), true),
+        "pictures" => (profile()?.join("Pictures").join("Tequila"), false),
+        "captures" => (profile()?.join("Videos").join("Captures"), false),
+        _ => {
+            let path = PathBuf::from(chosen.trim());
+            ensure!(path.is_absolute(), "The screenshots folder must be a full path");
+            (path, false)
+        }
+    })
+}
+
+/// Rejects files and links; makes the folder only when it is the default one.
+fn check_screenshots_dir(path: &Path, default: bool) -> Result<()> {
+    if default {
+        fs::create_dir_all(path).map_err(runtimes::file_error(path))?;
+    }
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("The screenshots folder does not exist yet: {}", path.display()))?;
+    ensure!(meta.is_dir(), "The screenshots folder is a file or a link: {}", path.display());
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn open_screenshots_folder(state: State<'_, Launcher>, dir: Option<String>) -> Reply<()> {
+    reply((|| {
+        let config = {
+            let _lock = state.settings_io.lock().unwrap();
+            Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base))
+        };
+        let data_dir = config::data_dir(&config.paths.data_dir)?;
+        let chosen = match dir.filter(|dir| !dir.trim().is_empty()) {
+            Some(dir) => dir,
+            None => settings::load(&data_dir)?.remove("screenshot_folder").unwrap_or_default(),
+        };
+        let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        let (path, default) = screenshots_dir(&chosen, &data_dir, profile)?;
+        check_screenshots_dir(&path, default)?;
+        saves::open_in_explorer(&path).context("Opening the screenshots folder")
+    })())
+}
+
+#[derive(Serialize)]
+struct ControllerStatus {
+    xinput_slots: Vec<u8>,
+    remap_apps: Vec<String>,
+    steam_running: bool,
+}
+
+#[tauri::command(async)]
+fn controller_status() -> Reply<ControllerStatus> {
+    let (apps, steam_running) = pcsetup::controller_programs();
+    Ok(ControllerStatus {
+        xinput_slots: pcsetup::xinput_slots(),
+        remap_apps: apps.into_iter().map(str::to_owned).collect(),
+        steam_running,
+    })
 }
 
 #[tauri::command]
@@ -1105,6 +1271,23 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+/// What the native engine's journals take on the disk, in bytes.
+#[tauri::command]
+async fn journals_size(data_dir: PathBuf) -> u64 {
+    async_runtime::spawn_blocking(move || journal::size(&data_dir)).await.unwrap_or(0)
+}
+
+/// The folder of the native engine's journals ([`journal`]).
+#[tauri::command]
+fn open_journals(data_dir: PathBuf) -> Reply<()> {
+    reply((|| {
+        let folder = journal::folder(&config::data_dir(&data_dir)?)?;
+        let explorer = std::env::var_os("WINDIR").map(PathBuf::from).context("The Windows folder could not be located")?.join("explorer.exe");
+        process::command(explorer).arg(folder).spawn().context("Opening the journals' folder")?;
+        Ok(())
+    })())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SupportBundle {
@@ -1130,11 +1313,11 @@ async fn make_report(state: State<'_, Launcher>) -> Reply<report::Report> {
     async_runtime::spawn_blocking(move || {
         let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
         let checks = {
-            let (config, root) = (config.clone(), runtime_root(&state, &config));
+            let config = config.clone();
             std::thread::spawn(move || {
                 let values = settings::load(&config.paths.data_dir).unwrap_or_default();
                 let value = |key: &str| values.get(key).map(String::as_str).unwrap_or_default();
-                pcsetup::quiet_checks(&config, &root, &config.launch.console, value("texture_detail"), value("upscaler"), value("upscaler_mode"))
+                pcsetup::quiet_checks(&config, &config.launch.console, value("texture_detail"), value("upscaler"), value("upscaler_mode"))
             })
         };
         let hardware = hardware::detect();
@@ -1323,6 +1506,9 @@ fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
     std::hint::black_box(BUILD_ID);
+    if version_switch::watch(std::env::args_os()) {
+        return;
+    }
     let play = wants_play(std::env::args_os());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1343,6 +1529,9 @@ fn main() {
             };
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
+            if let Err(error) = version_switch::arrive(&base) {
+                eprintln!("launcher: the settings from before the switch could not be taken over: {error:#}");
+            }
             let config = Config::load(&base);
             let initial_discord = config
                 .as_ref()
@@ -1356,6 +1545,7 @@ fn main() {
                 playtime.clone(),
             );
             marketplace::installer::set_manifest(base.join("marketplace-installed.json"));
+            updater::open_notes_cache(base.join("release-notes.json"));
             app.manage(Launcher {
                 base,
                 operations: Arc::default(),
@@ -1381,6 +1571,7 @@ fn main() {
             #[cfg(windows)]
             match win.hwnd() {
                 Ok(hwnd) => {
+                    round_launcher(hwnd.0.cast());
                     if !platform::windows::icon::apply(hwnd.0.cast()) {
                         eprintln!("launcher: the window taskbar icon could not be applied");
                     }
@@ -1394,6 +1585,12 @@ fn main() {
             marketplace::answer_picture(context.app_handle(), &request, answer);
         })
         .on_window_event(|window, event| {
+            #[cfg(windows)]
+            if window.label() == "main" && matches!(event, WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
+                if let Ok(hwnd) = window.hwnd() {
+                    round_launcher(hwnd.0.cast());
+                }
+            }
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let state = window.state::<Launcher>();
                 state.playtime.end(None);
@@ -1410,11 +1607,16 @@ fn main() {
             read_debug_vars,
             save_config,
             sync_pad_menu,
+            test_locked,
+            unlock_test,
             sync_steady_light,
             load_settings,
             chosen_resolution,
             save_settings,
             export_settings,
+            launcher_look,
+            share_game_profile,
+            read_game_profile,
             ps5_pro_preset_values,
             ps5_pro_rt_preset_values,
             import_settings,
@@ -1438,8 +1640,13 @@ fn main() {
             check_update,
             install_update,
             list_releases,
+            release_notes::release_notes,
+            release_notes::open_release_link,
             install_release,
+            complete_release,
             open_logs,
+            open_journals,
+            journals_size,
             support_bundle,
             make_report,
             copy_report,
@@ -1457,6 +1664,8 @@ fn main() {
             clear_shader_cache,
             game_running,
             mfg_status,
+            external_settings,
+            save_external_setting,
             find_saves,
             import_saves,
             discover_external_saves,
@@ -1464,11 +1673,14 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            open_screenshots_folder,
+            controller_status,
             inspect_tequila_install,
             import_from_tequila,
             inspect_vk_profile,
             import_from_vk,
             mods::list_mods,
+            mods::mods_overview,
             mods::set_mod_profile,
             mods::manage_library,
             mods::preview_mods,
@@ -1479,6 +1691,8 @@ fn main() {
             mods::move_mod,
             mods::set_mods_off,
             mods::open_mods_folder,
+            mods::mod_tool_status,
+            mods::open_mod_tool,
             marketplace::marketplace_use_language,
             marketplace::marketplace_browse,
             marketplace::marketplace_mod_detail,
@@ -1509,4 +1723,120 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");
+}
+
+#[cfg(test)]
+mod screenshots_tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_folder_follows_the_setting_and_rejects_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        let profile = Some(data.join("profile"));
+        let (path, default) = screenshots_dir("tequila", data, profile.clone()).unwrap();
+        assert_eq!((path.clone(), default), (data.join(saves::TITLE).join("screenshots"), true));
+        check_screenshots_dir(&path, default).unwrap();
+        assert!(path.is_dir());
+        let (pictures, default) = screenshots_dir("pictures", data, profile.clone()).unwrap();
+        assert_eq!(pictures, data.join("profile").join("Pictures").join("Tequila"));
+        assert!(check_screenshots_dir(&pictures, default).is_err());
+        assert!(!pictures.exists());
+        assert!(screenshots_dir("relative\\folder", data, profile).is_err());
+        let file = data.join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(check_screenshots_dir(&file, false).is_err());
+    }
+}
+
+/// The launcher looks as it did before Liquid Glass (`launcher_look`). The window opens in Liquid Glass,
+/// rounded and without a Windows shadow (`tauri.conf.json`), until the page asks for Classic.
+#[cfg(windows)]
+static CLASSIC_LOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Clip the actual WebView host so the desktop is visible through the corners.
+#[cfg(windows)]
+fn round_launcher(hwnd: *mut std::ffi::c_void) {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
+        fn IsZoomed(hwnd: *mut c_void) -> i32;
+        fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+        fn ClientToScreen(hwnd: *mut c_void, point: *mut POINT) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRectRgn(x: i32, y: i32, right: i32, bottom: i32) -> *mut c_void;
+        fn CreateRoundRectRgn(x: i32, y: i32, right: i32, bottom: i32, dx: i32, dy: i32) -> *mut c_void;
+        fn DeleteObject(obj: *mut c_void) -> i32;
+    }
+
+    static LAST: Mutex<(usize, [i32; 5])> = Mutex::new((0, [0; 5]));
+    if CLASSIC_LOOK.load(std::sync::atomic::Ordering::Relaxed) {
+        // No real size is negative, so Liquid Glass always cuts its corners again after this.
+        let whole = (hwnd as usize, [-1; 5]);
+        {
+            let Ok(mut last) = LAST.lock() else { return };
+            // Only once: without a region the window is whole, whatever its size.
+            if *last == whole {
+                return;
+            }
+            *last = whole;
+        }
+        // SAFETY: as below. No region: the whole window shows.
+        if unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) } == 0
+            && let Ok(mut last) = LAST.lock()
+        {
+            // Tried again at the next change of size.
+            *last = (0, [0; 5]);
+        }
+        return;
+    }
+    // SAFETY: the main window owns this live handle for the duration of the callback.
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(HWND(hwnd), &mut rect).is_err() {
+            return;
+        }
+        // Restoring and maximizing use different invisible resize margins.
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        if GetClientRect(HWND(hwnd), &mut client).is_err() || ClientToScreen(hwnd, &mut origin) == 0 {
+            return;
+        }
+        let (x, y) = (origin.x - rect.left, origin.y - rect.top);
+        let (w, h) = (client.right, client.bottom);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let diameter = if IsZoomed(hwnd) != 0 { 0 } else { (44 * GetDpiForWindow(hwnd) as i32 + 48) / 96 };
+        let size = (hwnd as usize, [x, y, w, h, diameter]);
+        {
+            // SetWindowRgn can send another size notification synchronously.
+            let Ok(mut last) = LAST.lock() else { return };
+            if *last == size {
+                return;
+            }
+            *last = size;
+        }
+        let region = if diameter == 0 {
+            CreateRectRgn(x, y, x + w, y + h)
+        } else {
+            CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, diameter, diameter)
+        };
+        if region.is_null() || SetWindowRgn(hwnd, region, 1) == 0 {
+            // Windows takes ownership only on success.
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+            if let Ok(mut last) = LAST.lock() {
+                *last = (0, [0; 5]);
+            }
+        }
+    }
 }

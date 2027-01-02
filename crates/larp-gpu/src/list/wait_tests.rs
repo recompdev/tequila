@@ -267,6 +267,67 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 }
 
 #[test]
+#[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers"]
+fn null_wait_survives_rewind_on_guest_queue() {
+    let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let host = host().expect("a D3D12 device with enhanced barriers");
+    assert!(!super::thin::on(), "set LARP_DEFER_LISTS=0");
+    assert!(late(), "test requires deferred submissions");
+
+    static WORDS: GuestWords = GuestWords::new(0);
+    let producer = queue(DIRECT);
+    let commands = list(DIRECT, false);
+    WORDS.increment_after(&commands);
+    let completed = fence();
+    let before = queue_state(host, GRAPHICS).signalled;
+    let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+    submit(&producer, &commands);
+    crate::submitahead::drain(crate::submitahead::Drain::Fence);
+    let state = queue_state(host, GRAPHICS);
+    assert!(state.signalled > before && state.completed < state.signalled);
+
+    let slot = if crate::device::newer() { 16 } else { 14 };
+    let signal: extern "system" fn(This, This, u64) -> crate::object::HRESULT =
+        unsafe { transmute(producer.slot(slot)) };
+    assert_eq!(signal(producer.0, completed.0, 7), S_OK);
+    assert_eq!(signal(producer.0, completed.0, 2), S_OK);
+    assert_eq!(crate::fence::value(completed.0), 0);
+    assert_eq!(WORDS.count(), 0);
+
+    // Call the real guest null-event `SetEventOnCompletion(7, NULL)` while the
+    // queued `7 -> 2` signals are still behind `gate`, then release `gate` and
+    // settle them together so the fence finishes at 2 after passing 7.
+    let wait_slot: extern "system" fn(This, u64, *mut std::ffi::c_void) -> crate::object::HRESULT =
+        unsafe { transmute(completed.slot(9)) };
+    let held = crate::fence::FenceRef::retain(completed.0);
+    let (done, returned) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(move || {
+            let hr = wait_slot(held.as_this(), 7, std::ptr::null_mut());
+            done.send(hr).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::fence::has_waiters(completed.0) {
+            assert!(Instant::now() < deadline, "null-event waiter did not register");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(gate.is_closed(), "the queue gate timed out");
+        drop(gate);
+        crate::submitahead::drain(crate::submitahead::Drain::Fence);
+        crate::host::settle_for_fence(|| false);
+        assert_eq!(WORDS.count(), 1);
+        assert_eq!(crate::fence::value(completed.0), 2);
+        let result = returned.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            crate::fence::set(completed.0, 7);
+        }
+        waiter.join().unwrap();
+        assert_eq!(result.expect("lost the completion at 7 across rewind"), S_OK);
+        assert_eq!(crate::fence::value(completed.0), 2);
+    });
+}
+
+#[test]
 #[ignore = "requires LARP_DEFER_LISTS=0 and D3D12 enhanced barriers with two host queues"]
 fn wait32_mask_on_guest_queues() {
     let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());

@@ -108,10 +108,35 @@ fn an_auto_reset_cpu_wake_and_timeout_leave_the_gpu_wait_armed() {
             assert_eq!(WaitForSingleObject(event, 1000), WAIT_OBJECT_0);
             assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
             wait.arm(b.s.land(), true, |_| Err(())).expect("the existing registration must suffice");
-            b.s.cards[which].signal(done[which] + 1, true);
+            b.s.cards[which].signal(done[which] + 1);
             assert_eq!(WaitForSingleObject(event, 5000), WAIT_OBJECT_0, "queue {which} did not wake the follower");
         }
         assert_eq!(b.s.land()[which], done[which] + 1);
+    }
+    assert!(b.gpu.complaints().is_empty());
+}
+
+/// Each queue in turn waits for a word nobody says, as one whose work never ends: it is named, and asking does not wait for it.
+#[test]
+fn a_queue_that_never_ends_is_named_while_the_game_stands_still() {
+    let Some(b) = Bench::new() else { return };
+    let through = b.s.land();
+    for which in 0..CARDS {
+        let never: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        // SAFETY: a queue and a fence of the bench's, which outlive the wait.
+        unsafe { b.s.cards[which].queue.Wait(&never, 1) }.unwrap();
+        b.s.cards[which].signal(through[which] + 1);
+        let held = (lock(&b.s.cards[which].going), lock(&b.s.end));
+        let told = b.s.standing();
+        drop(held);
+        // SAFETY: as above.
+        unsafe { never.Signal(1) }.unwrap();
+        assert!(told.starts_with("the card is not through") && told.ends_with(&format!(" {} of {}", through[which], through[which] + 1)) && !told.contains(','), "{told}");
+        let since = Instant::now();
+        while b.s.standing() != "the card is through with all its queues were given" {
+            assert!(since.elapsed() < Duration::from_secs(5), "{}", b.s.standing());
+            std::thread::yield_now();
+        }
     }
     assert!(b.gpu.complaints().is_empty());
 }

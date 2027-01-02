@@ -21,7 +21,7 @@ def change(name, pattern, most=None):
 
 OLD = re.search(r'^version = "(.+?)"', pathlib.Path("Cargo.toml").read_text("utf-8"), re.M)[1]
 old = re.escape(OLD)
-for name in ("Cargo.toml", "launcher/src-tauri/Cargo.toml", "native/crates/tequila-overlay/Cargo.toml"):
+for name in ("Cargo.toml", "launcher/src-tauri/Cargo.toml", "native/crates/tequila-overlay/Cargo.toml", "native/crates/tequila-modtool/Cargo.toml"):
     change(name, rf'^(version = "){old}(")', 1)
 for name in ("launcher/package.json", "launcher/src-tauri/tauri.conf.json"):
     change(name, rf'^(\s*"version": "){old}(")', 1)

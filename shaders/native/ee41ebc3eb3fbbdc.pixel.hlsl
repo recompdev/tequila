@@ -27,6 +27,7 @@ SamplerState corner : register(s0, space0);
 Texture2D<float4> ground : register(t3, space2);
 ByteAddressBuffer exposure : register(t132, space1);
 #include "gbuffer_layers.hlsli"
+#include "tower_window.hlsli"
 
 // The relief of a wall: one tap where the view enters it and up to fifteen steps
 // down the view, then the crossing between the last two. Only the first height is
@@ -585,9 +586,10 @@ Output main(Input input)
     float4 v4982 = weather.Load<float4>(536u + v4971);
     float4 v5014 = ground.SampleLevel(nearest, float2(mad(v4982.x, input.uv3.x - v2019.x, 0.5f), mad(v4982.x, input.uv3.y - v2019.y, 0.5f)), 0.0f);
     bool v5154 = 0.0f < v4715;
-    float v5505 = saturate(mad(v4715, 1.2438895f, 1.2438895f * -0.19607f));
-    float v5506 = (0.02f <= (1.0f - v1386.w)) ? saturate(1.0f - v4715) : 0.0f;
-    float v5511 = ((0.09803922f < v4715) && (0.1764706f > v4715)) ? (0.4f + v5505) : v5505;
+    Window window = window_mean(tex1077, colors, float2(v1064, v1065), v4715, !dusty, asfloat(v1804.z) == 1.0f, material[26u + zero].z,
+                                0.02f <= (1.0f - v1386.w));
+    float v5506 = window.open;
+    float v5511 = window.own;
     float v5527, v5528;
     [branch] if ((v1830 != 1.0f) || (asfloat(v1804.y) != 1.0f)) {
         v5527 = v5511;
@@ -1758,15 +1760,7 @@ Output main(Input input)
     float v5110 = (v5089.y < 0.0f) ? v5103 : mad(v5103 - v5089.y, input.color0.w, v5089.y);
     float v5123 = max(0.0f, mad(abs(v5089.x), min(v5083.w, ((v5089.x > 0.0f) ? v5096 : v5078) * v5110) - v5110, v5110));
     float v5129 = v5083.y * v4889;
-    bool v5471 = (0.15686275f > v4715) && v5154;
-    float v5495;
-    [branch] if ((0.05f < v4715) && (asfloat(v1804.z) == 1.0f)) {
-        float4 v5491 = material[26u + zero];
-        float v5493 = v5491.z * (((0.15686275f < v4715) && (!v5471)) ? mad(saturate(mad(v4715, 1.1860465f, 1.1860465f * -0.15686275f)), -0.1f, 0.1f) : (v5471 ? mad(-0.9f, saturate(6.375f * v4715), 1.0f) : 1.0f));
-        v5495 = v5493;
-    } else {
-        v5495 = 1.0f;
-    }
+    float v5495 = window.light;
     float v5530 = exp2((((-1.442695f) * v4990.y) * mad(v5066, v4993, 1.0f)) * v5123);
     float v5531 = exp2((((-1.442695f) * v4990.x) * mad(v5066, v4992, 1.0f)) * v5123);
     float v5532 = exp2((((-1.442695f) * v4990.z) * mad(v5066, v4994, 1.0f)) * v5123);

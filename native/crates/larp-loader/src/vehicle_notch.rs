@@ -74,6 +74,42 @@ pub fn set_pad(pad: usize) {
     PAD.store(pad, Ordering::Relaxed);
 }
 
+/// Told after each of the title's looks at the triggers for a vehicle, on its thread: where the vehicle is that the player is in (0: none), and whether
+/// the title has effects for the triggers there at all (its own gate: they drive it, and it does not fly).
+pub type Watcher = fn(usize, bool);
+
+/// Who is told (0: nobody, and nothing is looked up for it).
+static WATCHER: AtomicUsize = AtomicUsize::new(0);
+
+/// From now on `who` is told.
+pub fn watch(who: Option<Watcher>) {
+    WATCHER.store(who.map_or(0, |who| who as usize), Ordering::Release);
+}
+
+/// The vehicle the title looks at in its producer, found as it finds it, and its gate.
+///
+/// # Safety
+/// `player` is what the title passes its vehicle producer, on its thread.
+unsafe fn driven(player: usize) -> (usize, bool) {
+    if player == 0 {
+        return (0, false);
+    }
+    // SAFETY: the reads and the calls are those of the producer itself.
+    unsafe {
+        let player_id = *((player + 156) as *const u32);
+        let holder = at::<Lookup>(PLAYER_VEHICLE)(player_id);
+        if holder == 0 || *((holder + 16) as *const u8) & 0x20 == 0 {
+            return (0, false);
+        }
+        let vehicle = *((holder + 2200) as *const usize);
+        if vehicle == 0 {
+            return (0, false);
+        }
+        let (id, class) = (*((vehicle + 156) as *const u32), *((vehicle + 250) as *const u8));
+        (vehicle, at::<Gate>(PRODUCER_GATE)(player_id, u64::from(id), class) != 0)
+    }
+}
+
 /// What the PS5 block decides for one frame: whether the notch profile is
 /// applied. `recorded` is its stored throttle.
 fn decide(class: u8, gated: bool, geared: bool, throttle: f32, recorded: &mut f32) -> bool {
@@ -125,6 +161,18 @@ extern "system" fn producer(owner: usize, player: usize) -> u8 {
     if ACTIVE.load(Ordering::Relaxed) {
         // SAFETY: called where the title calls its producer, with its arguments.
         unsafe { notch(owner, player) };
+        if larp_triggers::asked() {
+            // SAFETY: as above; it is told of the title's own vehicle.
+            unsafe { larp_triggers::vehicle(driven(player).0) };
+        }
+    }
+    let watcher = WATCHER.load(Ordering::Acquire);
+    if watcher != 0 {
+        // SAFETY: as above, and only [`watch`] puts anything there.
+        unsafe {
+            let (vehicle, drives) = driven(player);
+            std::mem::transmute::<usize, Watcher>(watcher)(vehicle, drives);
+        }
     }
     result
 }

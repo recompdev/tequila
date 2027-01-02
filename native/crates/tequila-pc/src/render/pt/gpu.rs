@@ -585,7 +585,8 @@ fn resolve(r: &Renderer, s: SceneHandle) -> Option<Scene> {
             return None;
         }
         scene.roots[i] = gpu;
-        if let Some(offset) = r.rays.beside(gpu) {
+        // (Its programs read corners: see `renewed/normals.rs`.)
+        if let Some(offset) = r.rays.beside(gpu).filter(|_| !crate::render::renewed::normals::kept()) {
             scene.positions[i + 1] = pool + offset;
             scene.flags |= [camera::NEAR_POSITIONS, camera::FAR_POSITIONS][i];
         }

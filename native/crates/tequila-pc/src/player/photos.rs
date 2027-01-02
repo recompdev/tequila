@@ -190,6 +190,15 @@ extern "system" fn take(_: *const Object, _user: *const c_void, result: *mut c_v
     if result.is_null() {
         return BAD_ARGUMENT;
     }
+    let (name, path) = next();
+    screenshot::photo(path);
+    // SAFETY: the game's room for the answer.
+    unsafe { result.cast::<Taken>().write_unaligned(Taken::new(&name)) };
+    0
+}
+
+/// The name of a photo taken now, and its file among the player's pictures of this game.
+pub(crate) fn next() -> (String, PathBuf) {
     // SAFETY: plain numbers, filled in by a plain question.
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -197,10 +206,8 @@ extern "system" fn take(_: *const Object, _user: *const c_void, result: *mut c_v
         t
     };
     let name = format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    screenshot::photo(folder().join(format!("{name}.png")));
-    // SAFETY: the game's room for the answer.
-    unsafe { result.cast::<Taken>().write_unaligned(Taken::new(&name)) };
-    0
+    let path = folder().join(format!("{name}.png"));
+    (name, path)
 }
 
 /// `Pictures\Grand Theft Auto VI`, wherever Windows has the pictures.

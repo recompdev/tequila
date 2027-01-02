@@ -7,6 +7,7 @@
 
 import { t, translateDom } from './i18n'
 import { icons, settingsTabs } from './controls'
+import { GLASS } from './look'
 import type { SettingsTab } from './types'
 
 /** What counts as one setting on a tab. */
@@ -147,7 +148,7 @@ export function createSettingsSearch(host: Host) {
     const asked = fold(text)
     const words = asked.split(' ').filter(Boolean)
     if (!words.length) return []
-    entries ??= settingsTabs.flatMap(({ id, label }) => readTab(id, label))
+    entries ??= settingsTabs.filter(tab => GLASS || tab.id !== 'launcher').flatMap(({ id, label }) => readTab(id, label))
     return entries
       .map(entry => ({ entry, score: rank(entry, asked, words) }))
       .filter(({ score }) => score > 0)

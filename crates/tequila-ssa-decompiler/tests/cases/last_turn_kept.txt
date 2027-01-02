@@ -1,0 +1,31 @@
+// A sum whose join is set in one arm only, and read behind the loop.
+program { stage: Compute { threads: [64, 1, 1] }, wave: 64 }
+r0 = { class: Read, shape: Bytes, element: None, channels: 0, bound: Heap }
+r1 = { class: Write, shape: Bytes, element: None, channels: 0, bound: Heap }
+j0 : u32
+j1 : u32
+%0 = Input(DispatchThread(0)) : u32
+{
+  j0 <- 0u
+  j1 <- 0u
+  loop L0 {
+    %1 = Join(j0) : u32
+    %2 = Compare(UnsignedLe) 4u %1 : bool
+    if %2 {
+      break L0
+    }
+    %3 = IntMul %1 4u : u32
+    %4 = Access({ on: { resource: r0 }, at: Bytes(at %3 + 16), what: Load { mask: 1 } }) : u32
+    %5 = Compare(IntNe) %4 0u : bool
+    if %5 {
+      %6 = Join(j1) : u32
+      %7 = IntAdd %6 %4 : u32
+      j1 <- %7
+    }
+    %8 = IntAdd %1 1u : u32
+    j0 <- %8
+  }
+  %9 = Join(j1) : u32
+  %10 = IntMul %0 4u : u32
+  do Access({ on: { resource: r1 }, at: Bytes(at %10), what: Store { mask: 1, data: %9 } }) : u32
+}

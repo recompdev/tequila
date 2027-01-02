@@ -18,6 +18,7 @@ export function isUpscalerActive(upscaler, upscalerMode = '') {
     normalized === 'dlss' ||
     normalized === 'fsr' ||
     normalized === 'xess' ||
+    normalized === 'anr' ||
     normalized === 'dittosr' ||
     normalized === 'auto' ||
     normalized === 'default'
@@ -25,16 +26,34 @@ export function isUpscalerActive(upscaler, upscalerMode = '') {
 }
 
 // Adapted from VK v0.9.2, GPL-3.0-or-later.
-/** Outputs Series S can draw with DLAA or the Native renderer’s FSR Native AA (`WHOLE` in the native version's upscaler.rs, `native_allowed` in the classic dlss.rs). */
+/** Outputs Series S can draw with DLAA or the Native renderer’s FSR Native AA (`WHOLE` in the native version's upscaler.rs). */
 const SERIES_S_NATIVE = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
 
 /** Whether Native / DLAA is drawn as such. Where it is not, the game draws Quality and the saved choice stays. */
-export function allowsNative(console, resolution, upscaler, nvidia, ultrawide = false, nativeRenderer = false, amd = false) {
+export function allowsNative(console, resolution, upscaler, nvidia, ultrawide = false, amd = false) {
   if (console !== 'series-s') return true
   const dlaa = nvidia && (upscaler === 'dlss' || upscaler === 'default')
-  const fsr = nativeRenderer && (upscaler === 'fsr' || (upscaler === 'default' && amd))
-  return (dlaa || fsr) && !ultrawide &&
+  const own = upscaler === 'fsr' || upscaler === 'anr' || (upscaler === 'default' && amd)
+  return (dlaa || own) && !ultrawide &&
     (resolution === 'default' || SERIES_S_NATIVE.has(resolution))
+}
+
+/** What a PS5 Pro preset sets but leaves to the player afterwards: the upscaler's quality, and `PLAYERS_OWN` in settings.rs, which it keeps where the player has a value. */
+const PLAYERS_CHOICE = new Set([
+  'upscaler_mode', 'frame_generation', 'frame_generator', 'frame_rate', 'first_person', 'motion_blur', 'reflex', 'draw_scale',
+])
+/** Off is what these are by themselves: a file from before them has no line. */
+const OFF_BY_ITSELF = new Set(['beer_rr', 'path_tracing', 'standalone_rtao', 'vipt', 'sharper_textures'])
+
+/** Whether `values` are those of a PS5 Pro preset, whatever the player chose of their own. */
+export function presetMatches(values, preset) {
+  const named = Object.entries(preset ?? {}).filter(([key]) => !PLAYERS_CHOICE.has(key))
+  return named.length > 0 && named.every(([key, value]) => {
+    const now = values?.[key]
+    return now === value ||
+      (key === 'ray_reconstruction' && value === 'on' && now === 'force on') ||
+      (OFF_BY_ITSELF.has(key) && value === 'off' && (now ?? 'default') === 'default')
+  })
 }
 
 /** The upscaler modes to offer. One that is saved is always among them, so the list never shows another in its place. */

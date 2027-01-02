@@ -219,8 +219,8 @@ pub(super) fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]:
 }
 
 fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) {
-    const PITCH: u32 = 256;
-    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * height), D3D12_RESOURCE_FLAG_NONE);
+    let pitch = (4 * width).next_multiple_of(256);
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(pitch * height), D3D12_RESOURCE_FLAG_NONE);
     let place = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer nobody releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -233,12 +233,12 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
         from.Map(0, None, Some(&mut p)).unwrap();
         for y in 0..height {
             for x in 0..width {
-                p.cast::<u8>().add((PITCH * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
+                p.cast::<u8>().add((pitch * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
             }
         }
         let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: PITCH },
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: pitch },
         };
         let to = place(into, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
         let of = place(&from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
@@ -735,6 +735,95 @@ fn the_radar_has_a_size_and_a_place_of_its_own() {
     assert_eq!((at(&shot, 14, 21), at(&shot, 4, 21), at(&shot, 50, 2), at(&shot, 60, 2)), (RADAR, 0xff00_0000, REST, 0xff00_0000));
     let shot = look(&wide, [64, 24], || Wanted { at_edge: true, ..PLAIN });
     assert_eq!((at(&shot, 14, 21), at(&shot, 4, 21), at(&shot, 50, 2)), (0xff00_0000, RADAR, REST));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The card with a vehicle's name stands on the radar and is higher than its corner, and the game's large radar is wider than that. Each goes in one piece,
+/// whatever the size, and so does what the generated pictures are told of it.
+#[test]
+fn what_stands_on_the_radar_goes_with_it_in_one_piece() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [320, 180];
+    const RADAR: u32 = 0xff20_c040;
+    const CARD: u32 = 0xff80_1010;
+    const REST: u32 = 0xff10_1080;
+    const BLACK: u32 = 0xff00_0000;
+    let textures = Textures::new(&gpu.device).unwrap();
+    // As seen at 2560x1440 with a name of two lines: the radar from 0.82 of the height on, the card from 0.707 to 0.811. The large radar begins at 0.76
+    // and goes to 0.231 of the width, not 0.175; the card is as wide as before.
+    let interface = |large: bool, card: bool| {
+        move |x: u32, y: u32| match (x, y) {
+            (6..74, 137..176) if large => RADAR,
+            (6..56, 117..135) if large && card => CARD,
+            (6..56, 148..176) if !large => RADAR,
+            (6..56, 128..146) if !large && card => CARD,
+            (6..56, 100..110) | (6..56, 6..20) | (120..200, 130..170) => REST,
+            _ => 0,
+        }
+    };
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, |_, _| BLACK);
+    let wide = texture(&gpu, &textures, 0x200, [430, 180], 28, |_, _| BLACK);
+    let with = texture(&gpu, &textures, 0x300, SIZE, 28, interface(false, true));
+    let without = texture(&gpu, &textures, 0x400, SIZE, 28, interface(false, false));
+    let large = texture(&gpu, &textures, 0x500, SIZE, 28, interface(true, true));
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    let mut look = |under: &Tex, over: &Tex, format: DXGI_FORMAT, wanted: fn() -> Wanted| {
+        pass.wanted = wanted;
+        drawn(&gpu, &mut pass, [under.title.width as u32, under.title.height], format, 0.0, under, false, Some(over))
+    };
+    // From where to where a colour goes in a column and in a row, and how much of it there is.
+    let extent = |s: &Shot, c: u32| {
+        let of: Vec<_> = (0..s.size[1]).flat_map(|y| (0..s.size[0]).map(move |x| (x, y))).filter(|&(x, y)| at(s, x, y) == c).collect();
+        let ends = |n: fn(&(u32, u32)) -> u32| [of.iter().map(n).min().unwrap(), of.iter().map(n).max().unwrap() + 1];
+        (ends(|p| p.0), ends(|p| p.1), of.len() as u32)
+    };
+    let scaled: [(f32, fn() -> Wanted); 4] = [
+        (0.5, || Wanted { scale: 0.5, ..PLAIN }),
+        (0.75, || Wanted { scale: 0.75, ..PLAIN }),
+        (1.25, || Wanted { scale: 1.25, ..PLAIN }),
+        (1.5, || Wanted { scale: 1.5, ..PLAIN }),
+    ];
+    let radars = [(&with, [(CARD, 56.0, 128.0, 146.0), (RADAR, 56.0, 148.0, 176.0)]), (&large, [(CARD, 56.0, 117.0, 135.0), (RADAR, 74.0, 137.0, 176.0)])];
+    for ((scale, wanted), (over, parts)) in scaled.into_iter().flat_map(|s| radars.map(|r| (s, r))) {
+        let shot = look(&under, over, DXGI_FORMAT_R8G8B8A8_UNORM, wanted);
+        for (c, end, from, to) in parts {
+            let ([left, right], [top, bottom], many) = extent(&shot, c);
+            assert_eq!(many, (right - left) * (bottom - top), "{scale}: {c:x} is one piece without a hole");
+            // (A pixel at an edge that lies between two is a mixture.)
+            for (is, of) in [(left, 6.0 * scale), (right, end * scale), (top, 180.0 - (180.0 - from) * scale), (bottom, 180.0 - (180.0 - to) * scale)] {
+                assert!((is as f32 - of).abs() <= 1.0, "{scale}: {c:x} ends at {is}, not at {of}");
+            }
+        }
+        // What does not belong to it stays, except where a larger card covers it.
+        if scale < 1.0 {
+            assert_eq!(extent(&shot, REST).2, 50 * 10 + 50 * 14 + 80 * 40);
+        }
+        let cover = look(&under, over, DXGI_FORMAT_R8_UNORM, wanted);
+        for (x, y) in (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| (x, y))) {
+            let covered = cover.rows[cover.pitch * y as usize + x as usize];
+            assert!(at(&shot, x, y) == BLACK || covered != 0, "{scale}: something is at ({x}, {y}) and nobody is told");
+            // (What covers a pixel by a 255th may leave its colour black.)
+            assert!(at(&shot, x, y) != BLACK || covered <= 1, "{scale}: nothing is at ({x}, {y})");
+        }
+    }
+    for (scale, wanted) in scaled {
+        // Without a card only the radar moves, from the corner it always had.
+        let shot = look(&under, &without, DXGI_FORMAT_R8G8B8A8_UNORM, wanted);
+        let (_, [top, _], _) = extent(&shot, RADAR);
+        assert!((top as f32 - (180.0 - 32.0 * scale)).abs() <= 1.0, "{scale}");
+        assert_eq!(at(&shot, 30, 105), REST, "{scale}");
+    }
+    // At its own size nothing is done to it.
+    let shot = look(&under, &with, DXGI_FORMAT_R8G8B8A8_UNORM, || PLAIN);
+    assert_eq!((extent(&shot, CARD), extent(&shot, RADAR)), (([6, 56], [128, 146], 50 * 18), ([6, 56], [148, 176], 50 * 28)));
+    // On a wider picture it goes to the edge with the radar, as large as it is.
+    let shot = look(&wide, &with, DXGI_FORMAT_R8G8B8A8_UNORM, || Wanted { at_edge: true, ..PLAIN });
+    let ([left, right], [top, bottom], many) = extent(&shot, CARD);
+    assert_eq!(many, (right - left) * (bottom - top));
+    for (is, of) in [(left, 6), (right, 56), (top, 128), (bottom, 146)] {
+        assert!(is.abs_diff(of) <= 1, "it ends at {is}, not at {of}");
+    }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

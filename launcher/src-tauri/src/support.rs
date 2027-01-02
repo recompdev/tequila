@@ -146,6 +146,12 @@ impl Anonymizer {
             .join("\n")
     }
 
+    /// Whether `text` has one of the names in it, or one of the folders.
+    pub(crate) fn finds_in(&self, text: &str) -> bool {
+        let names = |out: String, (name, with): &(Vec<char>, &'static str)| replace_matches(&out, name, with, |after| !after.is_some_and(is_word));
+        self.names.iter().fold(self.clean_folders(text), names) != text
+    }
+
     fn clean_line(&self, line: &str) -> String {
         let mut out = self.clean_folders(&without_cut_path(line));
         for (name, with) in &self.names {
@@ -572,7 +578,6 @@ pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
                     "dataDirSet": !config.paths.data_dir.as_os_str().is_empty(),
                     "cacheDirSet": !config.paths.cache_dir.as_os_str().is_empty(),
                     "customBindings": !config.paths.bindings.as_os_str().is_empty(),
-                    "customShaderReplace": !config.paths.shader_replace.as_os_str().is_empty(),
                 },
             }))
             .unwrap_or_default();
@@ -635,20 +640,16 @@ fn write_log(s: &mut String, name: &str, log: Option<&LogDigest>, tail_lines: us
 }
 
 /// The native version: which of its files are there and how large, its logs, and what its pack lacks. Never a file
-/// made from the game's, only that list of names. `None`: there is nothing of it.
+/// made from the game's, only that list of names. `None`: no `tequila.exe` is chosen.
 fn native_section(config: &Config, logs: &Path) -> Option<String> {
     let folder = native::folder(&config.paths.larp_exe)?;
     // (A log the player asked for elsewhere has the native ones beside it.)
     let start_log = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map_or_else(|| logs.join(native::START_LOG), Into::into);
     let found = native::logs(&native::log_beside(&start_log));
-    if !native::chosen(config) && !folder.is_dir() && found.is_empty() {
-        return None;
-    }
     let mut s = String::new();
     let _ = writeln!(s, "\n== Native version ==");
     if let Ok(state) = native::state(config) {
         let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".into(), gib);
-        let _ = writeln!(s, "Chosen: {}", if native::chosen(config) { "yes" } else { "no" });
         let _ = writeln!(s, "Files missing: {}", if state.missing.is_empty() { "none".into() } else { state.missing.join(", ") });
         let _ = writeln!(s, "Pack made: {}", if state.made { "yes" } else { "no" });
         let _ = writeln!(s, "Made files: {}, pipelines: {}", gib(state.made_bytes), gib(state.pipeline_bytes));
@@ -762,7 +763,8 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         let mut config = Config::default();
         config.paths.larp_exe = temp.path().join("tequila.exe");
-        assert!(native_section(&config, &logs).is_none());
+        // (Before the first start as well: what of a release is missing counts most then.)
+        assert!(native_section(&config, &logs).unwrap().contains("Files missing: native/"));
         let folder = temp.path().join("native");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("render.pack"), b"OF-THE-GAME\n").unwrap();

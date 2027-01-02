@@ -804,6 +804,16 @@ static DEFERRED: AtomicBool = AtomicBool::new(false);
 /// plays the haptics, the pad speaker and the PS5 feel itself.
 pub const DUALSENSE_MOD: [&str; 2] = ["dualsense-ps5.dll", "dualsense_ps5.dll"];
 
+/// Whether haptics stream to a DualSense now.
+pub(super) fn streams() -> bool {
+    streaming(false) || streaming(true)
+}
+
+/// Whether the DualSense's stream runs: for the haptics, and with the in-game strength at 0 (`feedback` off) still for its speaker.
+fn runs(feedback: bool, speaker: bool) -> bool {
+    feedback || speaker
+}
+
 /// Whether haptics stream to a DualSense on this link now: its output
 /// reports must then leave the rumble-emulation bits clear.
 pub(super) fn streaming(bluetooth: bool) -> bool {
@@ -1012,6 +1022,13 @@ pub(super) fn stop() {
     set_bt_speaker_live(false);
     clear_rings();
     wake_player();
+}
+
+/// The player with the speaker on, without the title.
+#[cfg(all(windows, test))]
+pub(super) fn start_for_test() {
+    SPEAKER.store(true, Ordering::Release);
+    start_player();
 }
 
 #[cfg(all(windows, test))]
@@ -1641,7 +1658,8 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             let mut applied = super::super::Feedback::current();
-            if applied.enabled() {
+            let mut running = super::runs(applied.enabled(), SPEAKER.load(Ordering::Relaxed));
+            if running {
                 client.Start()?;
                 set_playing(true);
             }
@@ -1658,6 +1676,8 @@ mod player {
             let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
             let mut hum = Hum::default();
+            let mut road = larp_triggers::road::Road::default();
+            let mut knocks = larp_triggers::knocks::Knocks::default();
             let mut band = Band::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
@@ -1677,19 +1697,20 @@ mod player {
                     break;
                 }
                 let now = super::super::Feedback::current();
-                if now != applied {
-                    if applied.enabled() {
-                        set_playing(false);
+                let run = super::runs(now.enabled(), SPEAKER.load(Ordering::Relaxed));
+                if now != applied || run != running {
+                    // What waits at the endpoint goes. The speaker's route stays while the stream does.
+                    if running {
                         let _ = client.Stop();
                         let _ = client.Reset();
                     }
-                    if now.enabled() {
+                    if run {
                         client.Start()?;
-                        set_playing(true);
                     }
-                    applied = now;
+                    set_playing(run);
+                    (applied, running) = (now, run);
                 }
-                if !applied.enabled() {
+                if !running {
                     continue;
                 }
                 let padding = client.GetCurrentPadding()?;
@@ -1734,9 +1755,10 @@ mod player {
                     }
                     (0, 0.0)
                 };
-                let motors = motors();
+                let feels = applied.enabled();
+                let motors = if feels { motors() } else { (0.0, 0.0) };
                 let humming = motors != (0.0, 0.0);
-                let got = got_haptics.max(got_speaker).max(if humming { want } else { 0 });
+                let got = got_haptics.max(got_speaker).max(if humming || feels && (road.plays() || knocks.plays()) { want } else { 0 });
                 // Nothing to play: let the endpoint run dry (it plays silence)
                 // rather than add latency ahead of the next haptic sound.
                 if got > 0 {
@@ -1748,6 +1770,10 @@ mod player {
                         0.0
                     };
                     frames[got_haptics..got].fill([0.0; 2]);
+                    if feels {
+                        knocks.add(&mut frames[..got], 1.0 / gain);
+                        road.add(&mut frames[..got], 1.0 / gain);
+                    }
                     hum.add(&mut frames[..got], motors, 1.0 / gain);
                     if BAND.load(Ordering::Relaxed) {
                         for frame in &mut frames[..got] {
@@ -1853,6 +1879,8 @@ mod player {
 
         let mut band = Band::new();
         let mut hum = Hum::default();
+        let mut road = larp_triggers::road::Road::default();
+        let mut knocks = larp_triggers::knocks::Knocks::default();
         let mut resampler = SpeakerResampler::default();
         let mut frames = [[0f32; 2]; BT_BLOCK];
         let mut speaker_frames = [[0f32; 2]; BT_BLOCK];
@@ -1868,18 +1896,18 @@ mod player {
         let (mut log_ticks, mut log_audio_pkts, mut log_failed) = (0u64, 0u64, 0u64);
         let initial_enabled = super::super::Feedback::current().enabled();
         let initial_want_speaker = encoder.is_some()
-            && initial_enabled
             && SPEAKER.load(Ordering::Relaxed)
             && BT_SPEAKER.load(Ordering::Relaxed)
             && !link.headphones();
-        BLUETOOTH_STREAMING.store(initial_enabled, Ordering::Release);
+        let initial_run = super::runs(initial_enabled, initial_want_speaker);
+        BLUETOOTH_STREAMING.store(initial_run, Ordering::Release);
         set_bt_speaker_live(initial_want_speaker);
         // Give the BT reader thread a brief window to send the `0x31` haptics-mode
         // and speaker-routing report before the first `0x32`/`0x35` stream packet.
         std::thread::sleep(Duration::from_millis(20));
 
         let short_waits = !std::env::var("LARP_DS_BT_WAIT_OPT").is_ok_and(|v| v.trim() == "0");
-        let mut feedback = initial_enabled;
+        let mut feedback = initial_run;
         let mut next = Instant::now();
         if encoder.is_some() && SPEAKER.load(Ordering::Relaxed) && BT_SPEAKER.load(Ordering::Relaxed)
         {
@@ -1908,16 +1936,16 @@ mod player {
                 break;
             }
             let enabled = super::super::Feedback::current().enabled();
-            feedback = enabled;
-            BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
             let headphones = link.headphones();
             let want_speaker = encoder.is_some()
-                && enabled
                 && SPEAKER.load(Ordering::Relaxed)
                 && BT_SPEAKER.load(Ordering::Relaxed)
                 && !headphones;
-            set_bt_speaker_live(want_speaker);
-            if !enabled {
+            let run = super::runs(enabled, want_speaker);
+            feedback = run;
+            BLUETOOTH_STREAMING.store(run, Ordering::Release);
+            set_bt_speaker_live(want_speaker && run);
+            if !run {
                 clear_rings();
                 speaker_flowing = false;
                 speaker_tail = 0;
@@ -1934,7 +1962,11 @@ mod player {
             };
             frames[got..].fill([0.0; 2]);
             let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
-            hum.add(&mut frames, motors(), 1.0 / gain);
+            if enabled {
+                knocks.add(&mut frames, 1.0 / gain);
+                road.add(&mut frames, 1.0 / gain);
+            }
+            hum.add(&mut frames, if enabled { motors() } else { (0.0, 0.0) }, 1.0 / gain);
             let samples = bluetooth_samples(&mut band, &frames, gain);
 
             let reset_log = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
@@ -2416,6 +2448,47 @@ mod tests {
         assert_eq!(resumed.motors(10, 20).speeds(), (10, 20));
         playstation::set_levels(resumed, 1.0, 1.0);
         assert_eq!(playstation::triggers(), active);
+    }
+
+    /// Nothing is heard: what it plays is silence.
+    #[test]
+    #[ignore = "needs a DualSense on USB: cargo test -p larp-hle a_real_dualsenses_speaker -- --ignored --nocapture"]
+    fn a_real_dualsenses_speaker_plays_on_at_strength_0() {
+        let wait = |what: &str, is: &dyn Fn() -> bool| {
+            let began = std::time::Instant::now();
+            while !is() {
+                assert!(began.elapsed().as_secs() < 8, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let plays = || {
+            lock_speaker().as_mut().unwrap().push(&[0.0; FRAME], &[0.0; FRAME]);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            streaming(false) && lock_speaker().as_ref().unwrap().len == 0
+        };
+        super::super::set_feedback_strength(10);
+        start_for_test();
+        wait("the stream starts", &|| streaming(false));
+        assert!(plays(), "at 10");
+        super::super::set_feedback_strength(0);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(plays(), "at 0");
+        SPEAKER.store(false, Ordering::Release);
+        wait("nothing is left to play", &|| !streaming(false));
+        SPEAKER.store(true, Ordering::Release);
+        wait("the speaker is back, still at 0", &|| streaming(false));
+        assert!(plays());
+        super::super::set_feedback_strength(10);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(plays(), "at 10 again");
+        stop();
+    }
+
+    #[test]
+    fn the_speaker_plays_on_when_the_strength_is_0() {
+        assert!(runs(true, false) && runs(true, true));
+        assert!(runs(false, true), "the speaker is no vibration");
+        assert!(!runs(false, false), "nothing to play");
     }
 
     #[test]

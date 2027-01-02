@@ -1,57 +1,12 @@
-use std::{env, fs, path::PathBuf};
+use std::env;
 
-fn emit_shipped_shaders() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let shaders_dir = manifest_dir.join("../../shaders/replace");
-    println!("cargo:rerun-if-changed={}", shaders_dir.display());
-
-    let mut names: Vec<String> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&shaders_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let shipped = match ext.to_ascii_lowercase().as_str() {
-                "hlsl" => path.with_extension("dxil"),
-                "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs" => path,
-                _ => continue,
-            };
-            if let Some(name) = shipped.file_name().and_then(|n| n.to_str()) {
-                names.push(name.to_ascii_lowercase());
-            }
-        }
-    }
-    names.sort();
-    names.dedup();
-
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let mut code = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
-    for name in &names {
-        code.push_str(&format!("    {name:?},\n"));
-    }
-    code.push_str("];\n");
-    // Raw shadow programs (apps/larp/build.rs raw_set), packaged under raw/.
-    let raw_dir = shaders_dir.join("raw");
-    println!("cargo:rerun-if-changed={}", raw_dir.display());
-    let mut raw: Vec<String> = fs::read_dir(&raw_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
-        .filter(|n| n.ends_with(".compute.hlsl"))
-        .map(|n| n.replace(".hlsl", ".dxil"))
-        .collect();
-    raw.sort();
-    code.push_str("pub(crate) const RAW_SHADERS: &[&str] = &[\n");
-    for name in &raw {
-        code.push_str(&format!("    {name:?},\n"));
-    }
-    code.push_str("];\n");
-    fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
+/// The key of a closed test's password (src/test_lock.rs). A wrong one stops the build: it would make a test nobody can open.
+fn test_lock() {
+    println!("cargo:rerun-if-env-changed=TEQUILA_TEST_LOCK");
+    let key = env::var("TEQUILA_TEST_LOCK").unwrap_or_default();
+    let whole = key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    assert!(key.is_empty() || whole, "TEQUILA_TEST_LOCK is no key: use build-release.ps1 -TestPasswordFile");
+    println!("cargo:rustc-env=TEQUILA_TEST_LOCK_MARK=tequila-test-lock:{key}");
 }
 
 // Ported from VK 1b58668 (GPL-3.0-or-later).
@@ -77,7 +32,7 @@ fn main() {
         .filter(|v| !v.is_empty());
     let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
     println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
-    emit_shipped_shaders();
+    test_lock();
     limit_imports_to_system32();
     tauri_build::build();
 }

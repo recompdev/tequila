@@ -4,7 +4,7 @@
 //! materials one after the other, those of a kind side by side. Pipelines with the same state are a *group* here. When play draws
 //! with one nobody ever drew with, those created beside it in its group are likely to come soon, and so are the same shaders in
 //! another state that is in use. They are loaded from their blobs behind everything a draw waits for. Nothing is ever compiled for
-//! a guess, and none is made while memory is short ([`super::make::guess`]).
+//! a guess, and only a few are made while memory is short ([`super::make::guess`]).
 //!
 //! From LarpSandwich Native (`render/kin.rs`, GPL-3.0-or-later), whose guesses in play this has. `LARP_SHADER_KIN=0` turns it off.
 use std::collections::HashMap;
@@ -153,7 +153,9 @@ fn follow(hear: &Receiver<News>) {
                     GUESSED.fetch_add(made as u64, Relaxed);
                     let met = MET.fetch_add(1, Relaxed) + 1;
                     if met.is_power_of_two() {
-                        tracing::info!(met, guessed = GUESSED.load(Relaxed), "pipelines: new ones met in play, and their neighbours made ahead (LARP_SHADER_KIN)");
+                        let (short_of_ram, no_room) = make::guesses_short_of_ram();
+                        let (commit_free_mb, ram_free_mb) = make::free_mb();
+                        tracing::info!(met, guessed = GUESSED.load(Relaxed), short_of_ram, no_room, commit_free_mb, ram_free_mb, "pipelines: new ones met in play, and their neighbours made ahead (LARP_SHADER_KIN)");
                     }
                 }
             }

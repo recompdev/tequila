@@ -3,8 +3,9 @@
 //! The engine lays its threads out for fourteen equal processors. A PC may have two kinds, and one of the slower ones is no place for a thread a frame
 //! waits for. So where the faster kind has fourteen processors or more, all of the game's threads stay on it, and Windows spreads them there. Of an
 //! AMD with two halves it is the half with the larger cache, or the first. Pipelines made ahead while one plays go to the others. Where the halves have
-//! twelve processors each (7900X, 7900X3D), the renderer's own threads go to the others too, as in Tequila. Where nothing is bound, the threads had
-//! better stay off slow cores that are away from the large cache (Intel's Core Ultra).
+//! twelve processors each (7900X, 7900X3D), the renderer's own threads go to the others too, as in Tequila. A half with a larger cache than the other
+//! holds the game from eight processors on (7950X3D with SMT off). Where nothing is bound, the threads had better stay off slow cores that are away
+//! from the large cache (Intel's Core Ultra).
 //!
 //! - `LARP_CORES`, on what Tequila's names stand for here:
 //!   - `auto` or `ccd`: the above. Smaller cache groups (e.g. four cores on Zen 2) stay together. `fast`: the same without the second half of an AMD, which stays idle.
@@ -18,8 +19,9 @@
 //!   anywhere (`all`).
 //! - `LARP_BG_ECORES`: `0` leaves the work nobody waits for anywhere, `1` moves it even with `LARP_CORES=free`.
 //! - `LARP_JOB_CORES=all`: the engine's workers may use the slower ones too.
-//! - `LARP_PC_PLACEMENT_OPT` (Intel hybrid with SMT, auto mode): prefer the recording pool for main and queue threads where the game is unbound.
-//!   `0` restores the old placement. `1` also experiments with distinct ideal processors for draw and recording threads.
+//! - `LARP_PC_PLACEMENT_OPT` (Intel hybrid, auto mode): with SMT, prefer the recording pool for main and queue threads where the game is unbound.
+//!   `0` restores the old placement. `1` also experiments with distinct ideal processors for draw and recording threads, and where a hybrid is too
+//!   small for a recording pool (6P+4E, 8P+8E without SMT) it prefers the faster cores for the main and queue threads.
 //! - `LARP_DISABLE_ECOQOS=0`: the threads do not each ask for full speed (the program as a whole does, `system::threads`).
 //! - `LARP_TITLE_PRIORITY_MAX`: how high a thread may stand (`off`: as high as it likes); 1 where there are twelve processors or fewer.
 //!
@@ -87,6 +89,8 @@ fn maker() -> [u8; 12] {
 const DRAWS: usize = 0x23C_EFB0;
 const RECORDS: usize = 0x43C_4140;
 const WORKS: usize = 0x221_C1F0;
+/// The same for the journal, in this order.
+pub(crate) const ROUTINES: [usize; 3] = [DRAWS, RECORDS, WORKS];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Placement {
@@ -116,6 +120,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
     let mut over: Vec<(u64, u64)> = caches.iter().filter(|c| c.0 != 0 && c.1 & fast != 0).copied().collect();
     let shared = over.iter().fold(0, |all, c| all | c.1 & known);
     let largest = over.iter().map(|c| c.0).max().unwrap_or(0);
+    let uneven = known & !fast == 0 && over.iter().any(|c| c.0 < largest);
     over.retain(|c| c.0 == largest);
     over.sort_unstable_by_key(|c| c.1.trailing_zeros());
     // One large enough by itself, of several alike; else all of them.
@@ -129,6 +134,8 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
         _ => one.unwrap_or_else(|| over.iter().fold(0, |all, c| all | c.1 & fast)),
     };
     let better = if whole & allowed != 0 { whole & allowed } else { fast & allowed };
+    // The one group with the larger cache (V-Cache) is worth holding to with fewer processors than the console has.
+    let cached = uneven && over.len() == 1 && (over[0].1 & fast & allowed).count_ones() >= 8;
     let rest = fast & allowed & !better;
     if halved && rest.count_ones() >= 8 && known & !fast == 0 && (better == whole || enough(better)) {
         return Placement { bound: Some(better as usize), ours: Some(rest as usize), behind: Some(rest as usize), ..Default::default() };
@@ -140,7 +147,7 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
             let ones = cores.iter().map(|c| c.1 & better).fold(0, |all, c| all | c & c.wrapping_neg());
             [ones, better].into_iter().find(|&m| m != 0 && m != allowed).map(|m| m as usize)
         }
-        _ => (better != allowed && enough(better)).then_some(better as usize),
+        _ => (better != allowed && (enough(better) || cached)).then_some(better as usize),
     };
     // The other half of such an AMD, or the slower ones beside the same cache.
     let halves = mode == Mode::Auto && bound.is_some() && rest.count_ones() >= 8 && known & !fast == 0;
@@ -161,8 +168,15 @@ fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64, mode: Mode) 
 /// On six P-core hybrids the whole game cannot fit. Prefer the recording pool for the main and queue threads,
 /// leaving general workers free to use E-cores. Individual ideal processors spread recording bursts across more
 /// physical cores but can increase adjacent timing deltas, so keep them opt-in even on larger hybrids.
+/// `cores`: only the processors the program may use.
 fn frame_placement(mut at: Placement, cores: &[(u8, u64)], mode: Mode, maker: &[u8], opt: Option<&str>) -> Placement {
     if mode != Mode::Auto || maker != b"GenuineIntel" || !at.slower || off(opt) {
+        return at;
+    }
+    // Too small for a recording pool: only on request, and only the main and queue preference.
+    if at.bound.is_none() && at.recording.is_none() && opt.map(str::trim) == Some("1") {
+        let fastest = cores.iter().map(|c| c.0).max();
+        at.front = fastest.map(|class| cores.iter().filter(|c| c.0 == class).fold(0, |all, c| all | c.1 as usize));
         return at;
     }
     let fast = at.bound.or(at.recording).unwrap_or(0);
@@ -297,7 +311,8 @@ fn placement() -> Placement {
         }
         let (cores, caches) = topology();
         let at = wanted(select(&cores, &caches, allowed as u64, mode), mode, std::env::var("LARP_BG_ECORES").ok().as_deref());
-        let chosen = frame_placement(at, &cores, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
+        let usable: Vec<_> = cores.iter().map(|c| (c.0, c.1 & allowed as u64)).collect();
+        let chosen = frame_placement(at, &usable, mode, &maker(), std::env::var("LARP_PC_PLACEMENT_OPT").ok().as_deref());
         tracing::info!(
             ?mode,
             game = listed(chosen.bound.or(chosen.better)),
@@ -663,6 +678,24 @@ mod tests {
     }
 
     #[test]
+    fn a_larger_cache_holds_the_game_from_eight_processors() {
+        // 7950X3D with SMT off: eight and eight, one with the larger cache.
+        let (low, high) = (0xFF_u64, 0xFF00_u64);
+        let both = cores(0, 0, 16, 1);
+        for (a, b, first, other) in [(96, 32, low, high), (32, 96, high, low)] {
+            let caches = [(a, low), (b, high)];
+            let at = select(&both, &caches, 0xFFFF, Mode::Auto);
+            assert_eq!(at, Placement { bound: Some(first as usize), behind: Some(other as usize), ..Default::default() });
+            assert_eq!(select(&both, &caches, 0xFFFF, Mode::Fast), Placement { bound: Some(first as usize), ..Default::default() });
+        }
+        // Seven of its processors are the process's.
+        assert_eq!(select(&both, &[(96, low), (32, high)], 0xFF7F, Mode::Auto).bound, None);
+        // Alike caches, and six with the larger one.
+        assert_eq!(select(&both, &[(32, low), (32, high)], 0xFFFF, Mode::Auto), Placement::default());
+        assert_eq!(select(&cores(0, 0, 12, 1), &[(96, 0x3F), (32, 0xFC0)], 0xFFF, Mode::Auto), Placement::default());
+    }
+
+    #[test]
     fn nothing_known_binds_nothing() {
         assert_eq!(select(&[], &[], 0xFF, Mode::Auto), Placement::default());
         assert_eq!(placed(&[cores(1, 0, 8, 2), cores(0, 16, 8, 1)], &[]), Placement { bound: Some(0xFFFF), ..Default::default() });
@@ -807,6 +840,69 @@ mod tests {
         }
         assert_eq!(frame_placement(at, &parts, Mode::Auto, b"AuthenticAMD", Some("1")), at);
         assert_eq!(frame_placement(Placement::default(), &[], Mode::Auto, b"GenuineIntel", Some("1")), Placement::default());
+    }
+
+    /// An Intel's placement without `LARP_PC_PLACEMENT_OPT`, which must not depend on the request, and with it at `1`.
+    fn intel(parts: &[(u8, u64)], cache: u64) -> (Placement, Placement) {
+        let all = parts.iter().fold(0, |all, c| all | c.1);
+        let at = select(parts, &[(24, cache)], all, Mode::Auto);
+        assert_eq!(frame_placement(at, parts, Mode::Auto, b"GenuineIntel", None), at);
+        (at, frame_placement(at, parts, Mode::Auto, b"GenuineIntel", Some("1")))
+    }
+
+    #[test]
+    fn six_and_four_prefer_the_fast_cores_only_on_request() {
+        let parts = [cores(1, 0, 6, 2), cores(0, 12, 4, 1)].concat();
+        let (at, with) = intel(&parts, 0xFFFF);
+        assert_eq!(at, Placement { behind: Some(0xF000), slower: true, ..Default::default() });
+        assert_eq!(with, Placement { front: Some(0xFFF), ..at });
+    }
+
+    #[test]
+    fn eight_and_sixteen_stay_bound_to_the_fast_cores() {
+        let parts = [cores(1, 0, 8, 2), cores(0, 16, 16, 1)].concat();
+        let all = 0xFFFF_FFFF;
+        let at = select(&parts, &[(36, all)], all, Mode::Auto);
+        assert_eq!(at, Placement { bound: Some(0xFFFF), behind: Some(0xFFFF_0000), slower: true, ..Default::default() });
+        assert_eq!(frame_placement(at, &parts, Mode::Auto, b"GenuineIntel", None), at);
+        assert_eq!(frame_placement(at, &parts, Mode::Auto, b"GenuineIntel", Some("1")), Placement { ideals: 0x5555, ..at });
+    }
+
+    #[test]
+    fn a_small_hybrid_without_smt_prefers_the_fast_cores_only_on_request() {
+        let parts = [cores(1, 0, 8, 1), cores(0, 8, 8, 1)].concat();
+        let (at, with) = intel(&parts, 0xFFFF);
+        assert_eq!(at, Placement { behind: Some(0xFF00), slower: true, ..Default::default() });
+        assert_eq!(with, Placement { front: Some(0xFF), ..at });
+    }
+
+    #[test]
+    fn a_core_ultra_keeps_its_low_power_cores_out_of_the_preferences() {
+        // Six fast and eight slower beside the large cache, two low-power ones away from it; one processor each.
+        let parts = [cores(2, 0, 6, 1), cores(1, 6, 8, 1), cores(0, 14, 2, 1)].concat();
+        let (at, with) = intel(&parts, 0x3FFF);
+        assert_eq!(at, Placement { behind: Some(0x3FC0), slower: true, better: Some(0x3FFF), ..Default::default() });
+        assert_eq!(with, Placement { front: Some(0x3F), ..at });
+        // The first fast one is not the program's.
+        let usable: Vec<_> = parts.iter().map(|c| (c.0, c.1 & 0xFFFE)).collect();
+        let at = select(&parts, &[(24, 0x3FFF)], 0xFFFE, Mode::Auto);
+        assert_eq!(frame_placement(at, &usable, Mode::Auto, b"GenuineIntel", Some("1")).front, Some(0x3E));
+    }
+
+    #[test]
+    fn an_x3d_keeps_the_game_beside_its_large_cache_whatever_is_requested() {
+        // 7950X3D and 7900X3D, with the large cache on either half.
+        for half in [8, 6] {
+            let parts = cores(0, 0, 2 * half, 2);
+            let (low, high) = ((1u64 << (2 * half)) - 1, ((1u64 << (2 * half)) - 1) << (2 * half));
+            for (caches, large, small) in [([(96, low), (32, high)], low, high), ([(32, low), (96, high)], high, low)] {
+                let at = select(&parts, &caches, low | high, Mode::Auto);
+                // Halves of six also give the renderer the other one.
+                let ours = (half == 6).then_some(small as usize);
+                assert_eq!(at, Placement { bound: Some(large as usize), behind: Some(small as usize), ours, ..Default::default() });
+                assert_eq!(frame_placement(at, &parts, Mode::Auto, b"AuthenticAMD", Some("1")), at);
+            }
+        }
     }
 
     #[test]

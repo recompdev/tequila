@@ -45,6 +45,14 @@ const NOT_ALL: i32 = 3;
 const REFUSES: u32 = 0x8007_000e;
 const REFUSED: &str = "the graphics driver says it has no memory for them, but this PC has enough. Install the driver again (NVIDIA: tick \"Perform a \
      clean installation\"), then use Clear Shader Cache and Prepare Shaders once";
+/// The same under Wine or Proton (issue 660): there, no driver of Windows is installed that could be installed again.
+const REFUSED_WINE: &str = "the graphics driver says it has no memory for them, but this PC has enough. Under Wine or Proton that comes from \
+     the translation to Vulkan or the Linux driver: try another Proton version or driver, then use Clear Shader Cache and Prepare Shaders once";
+
+fn refused(wine: bool) -> &'static str {
+    if wine { REFUSED_WINE } else { REFUSED }
+}
+
 /// How long the compiler has to end what it has begun; and until the first number comes, how long nothing may be heard (`native/`'s `prepare.rs`).
 const PATIENCE: Duration = Duration::from_secs(12);
 const SILENT: Duration = Duration::from_secs(120);
@@ -451,7 +459,7 @@ fn run(mut other: Command, look: &dyn Fn(Far) -> bool, runs: &mut Runs) -> Resul
     }
     if !ended.success() && stopped.is_none() {
         if ended.code() == Some(REFUSES as i32) {
-            bail!(REFUSED);
+            bail!(refused(super::card::on_wine()));
         }
         bail!("the program that makes the pipelines ended with {ended}");
     }
@@ -594,6 +602,7 @@ mod tests {
         // A driver that refuses them all: nobody starts another, and the player hears what to do.
         let (crashes, came) = with_sheet(other("is refused"), &|_| true);
         assert_eq!((crashes, came.unwrap_err().to_string().as_str()), (0, REFUSED));
+        assert!(refused(false) == REFUSED && refused(true).contains("Proton") && !refused(true).contains("NVIDIA"));
         // One that crashes is started again, and all of them count together; not when it was to stop.
         let at = Scratch::new("crashes");
         std::fs::create_dir_all(&at.0).unwrap();

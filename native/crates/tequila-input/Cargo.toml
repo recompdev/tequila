@@ -12,6 +12,7 @@ larp-core.workspace = true
 larp-game.workspace = true
 larp-loader.workspace = true
 larp-opus.workspace = true
+larp-triggers.workspace = true
 tracing.workspace = true
 # The sound device of a DualSense (`haptics.rs`), and the motors in an Xbox pad's triggers (`impulse`).
 windows = { workspace = true, features = [

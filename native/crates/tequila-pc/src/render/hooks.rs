@@ -35,6 +35,8 @@ use super::turns::{Card, Turns};
 use super::views::TITLE;
 use crate::title::get;
 
+#[path = "hair_pieces.rs"]
+mod hair_pieces;
 #[path = "lock_opt_eh.rs"]
 mod lock_opt_eh;
 
@@ -215,6 +217,15 @@ pub(super) fn rays() -> bool {
 
 pub(super) fn draws(object: usize) -> bool {
     STATE.get().is_some_and(|s| s.r.draws(object))
+}
+
+/// Re-uploads `length` CPU bytes at `address` into the GPU buffer copy (`larp_refresh`).
+pub fn refresh_geometry(address: u64, length: usize) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(s) = STATE.get() else { return false };
+        s.r.buffers.refresh_range(address, length)
+    }))
+    .unwrap_or(false)
 }
 
 type Contexts = RwLock<HashMap<usize, &'static Context>>;
@@ -420,7 +431,48 @@ fn barriers(b: usize, back: usize) {
     }
 }
 
+/// `LARP_PC_NO_NOTE_SPLIT` (default ON): keep our D3D12 command list open across bottom-of-pipe
+/// `Order::Note` writes (`PASSED[4]` / `PASSED[9]`) and drain them strictly after `Order::Run(L)` in `close()`.
+pub(super) fn no_note_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_NO_NOTE_SPLIT"))
+}
+
+/// `LARP_PC_NO_MARKER_SPLIT` (default ON): keep our graphics D3D12 command list open across
+/// `+0x50403a0` pass-marker splits (automatically disabled in listing mode, on compute queues, or
+/// for overlap copy-only lists).
+pub(super) fn no_marker_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_NO_MARKER_SPLIT"))
+}
+
+thread_local! {
+    /// True on the calling thread while `O_SPLIT` (`+0x50403a0 -> +0x7270 -> flush`) is executing
+    /// with our D3D12 command list intentionally kept open.
+    static IN_MARKER_SPLIT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct MarkerSplitGuard(bool);
+
+impl MarkerSplitGuard {
+    fn enter() -> Self {
+        Self(IN_MARKER_SPLIT.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for MarkerSplitGuard {
+    fn drop(&mut self) {
+        IN_MARKER_SPLIT.with(|flag| flag.set(self.0));
+    }
+}
+
 extern "system" fn flush(b: usize) {
+    // Under `LARP_PC_NO_MARKER_SPLIT`, `+0x50403a0 -> +0x7270 -> flush` executes while our D3D12 list
+    // stays open: forward pending engine barriers into `c.inbox` and never close `Recorder::open`.
+    if IN_MARKER_SPLIT.with(Cell::get) {
+        barriers(b, GRAPHICS_BLOCK);
+        return;
+    }
     barriers(b, GRAPHICS_BLOCK);
 }
 extern "system" fn async_flush(b: usize) {
@@ -439,6 +491,8 @@ enum Goes {
     Splits,
     /// A graphics queue wait consumes a word but does not publish any of this queue's work.
     Waits,
+    /// A bottom-of-pipe note write: keeps our open list alive when `no_note_split_enabled()` is on.
+    Stays,
     /// The segment ends.
     Ends,
 }
@@ -464,12 +518,12 @@ static PASSED: [Passed; 11] = {
         p("a frame's last segment's end", 0, false, Ends),
         p("a list's split", 0, false, Splits),
         p("a write behind the work", G, false, Behind),
-        p("a word's write behind the work", G, false, Behind),
+        p("a word's write behind the work", G, false, Stays),
         p("a wait", G, false, Waits),
         p("an async segment's end", C, true, Ends),
         p("an async context's end", C, true, Ends),
         p("an async write behind the work", C, true, Behind),
-        p("an async word's write behind the work", C, true, Behind),
+        p("an async word's write behind the work", C, true, Stays),
         p("an async wait", C, true, Behind),
     ]
 };
@@ -478,8 +532,11 @@ static PASSED: [Passed; 11] = {
 fn only_the_graphics_wait_can_continue_a_list() {
     assert!(PASSED[5].goes == Goes::Waits && !PASSED[5].compute);
     assert_eq!(PASSED.iter().filter(|p| p.goes == Goes::Waits).count(), 1);
-    for i in [3, 4, 8, 9, 10] {
+    for i in [3, 8, 10] {
         assert!(PASSED[i].goes == Goes::Behind);
+    }
+    for i in [4, 9] {
+        assert!(PASSED[i].goes == Goes::Stays);
     }
 }
 
@@ -605,14 +662,11 @@ macro_rules! thunks {
 thunks! {
     segment_ends, O_SEGMENT, 0;
     frame_segment_ends, O_FRAME_SEGMENT, 1;
-    list_splits, O_SPLIT, 2;
     label, O_LABEL, 3;
-    label_word, O_LABEL_WORD, 4;
     wait, O_WAIT, 5;
     async_segment_ends, O_ASYNC_SEGMENT, 6;
     async_ends, O_ASYNC_ENDS, 7;
     async_label, O_ASYNC_LABEL, 8;
-    async_label_word, O_ASYNC_LABEL_WORD, 9;
     async_wait, O_ASYNC_WAIT, 10;
 }
 
@@ -634,7 +688,91 @@ macro_rules! slots {
 }
 slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END }
 slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE }
-slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED }
+slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED O_SPLIT O_LABEL_WORD O_ASYNC_LABEL_WORD }
+
+/// `+0x50403a0(ctx, new_tag)`: pass-marker list split (no-op early return + command-list unsplit).
+/// Sole caller `+0x369a50` passes `(rcx = ctx, edx = new_tag)` and ignores return value.
+extern "system" fn list_splits(ctx: usize, new_tag: i32) {
+    if !no_marker_split_enabled() || super::listing::on() {
+        before(ctx, 2, new_tag as usize, 0);
+        original!(O_SPLIT, fn(usize, i32) -> (), ctx, new_tag);
+        return;
+    }
+    // `+0x50403a0` begins with `mov eax, [rcx+8]; cmp eax, edx; cmp eax, -1; jne ret`.
+    // Return immediately without touching our recorder when the title itself is a no-op.
+    if ctx != 0 {
+        // SAFETY: `ctx` is a live graphics context owned by this thread.
+        let cur_tag = unsafe { get::<i32>(ctx + 8) };
+        if cur_tag == new_tag || cur_tag == -1 {
+            return;
+        }
+    }
+    let mut kept_open = false;
+    with(ctx, false, PASSED[2].name, |r| {
+        if r.can_skip_marker_split() {
+            kept_open = true;
+        } else {
+            r.says_end(PASSED[2].name);
+            r.split();
+        }
+        // SAFETY: a call of the engine's with a context this thread has.
+        unsafe { r.barriers() };
+    });
+    if kept_open {
+        let _guard = MarkerSplitGuard::enter();
+        original!(O_SPLIT, fn(usize, i32) -> (), ctx, new_tag);
+        with(ctx, false, PASSED[2].name, |r| {
+            r.note_engine_split();
+            // SAFETY: drain any barriers that `+0x7270 -> flush` queued into `c.inbox`.
+            unsafe { r.barriers() };
+        });
+    } else {
+        original!(O_SPLIT, fn(usize, i32) -> (), ctx, new_tag);
+    }
+}
+
+/// `+0x4ed4670` (`PASSED[4]`) & `+0x248ffd0` (`PASSED[9]`): bottom-of-pipe marker word writes.
+/// Both take `(rcx = block, edx = val)` and invoke `List::writes_note(0x238)` synchronously on this thread.
+fn label_word_inner(block: usize, val: u32, which: u32, orig: &AtomicUsize) {
+    let p = &PASSED[which as usize];
+    if !no_note_split_enabled() || super::listing::on() {
+        before(block, which, val as usize, 0);
+        original!(orig, fn(usize, u32) -> (), block, val);
+        return;
+    }
+    if labels::on() {
+        noted(p, block, val as usize, 0);
+    }
+    let ctx = block.wrapping_sub(p.back);
+    with(ctx, p.compute, p.name, |r| {
+        // SAFETY: drain pending inbox barriers without closing our open D3D12 command list.
+        unsafe { r.barriers() };
+    });
+    let capture = super::objects::NoteCapture::begin();
+    original!(orig, fn(usize, u32) -> (), block, val);
+    let mut notes = capture.finish();
+    if !notes.is_empty() {
+        with(ctx, p.compute, p.name, |r| {
+            for (token, address, value) in notes.drain(..) {
+                r.writes_note(token, address, value);
+            }
+        });
+        for (token, address, value) in notes {
+            // SAFETY: `token` came directly from `writes_note(this: &List, ..)` on this thread.
+            if let Some(list) = unsafe { super::objects::List::at(token) } {
+                list.put(super::submit::Order::Note { address, value });
+            }
+        }
+    }
+}
+
+extern "system" fn label_word(block: usize, val: u32) {
+    label_word_inner(block, val, 4, &O_LABEL_WORD);
+}
+
+extern "system" fn async_label_word(block: usize, val: u32) {
+    label_word_inner(block, val, 9, &O_ASYNC_LABEL_WORD);
+}
 
 /// The engine is about to take a list from its pool.
 fn takes(b: usize, back: usize) {
@@ -901,6 +1039,45 @@ extern "system" fn draw_described(draw: usize, of: usize, more: u64, pass: u64, 
     }
 }
 
+/// The build prefix whose `+0x75480` / `+0x758E3` call site matches [`INSTANCES_UNLOCK_CALL`].
+const INSTANCES_UNLOCK_BUILD: &str = "b99f876b74d4a77f";
+/// The call in `+0x75480` that unlocks its list of instances, and the function it goes to (`jmp +0x4E8ABE0`, which [`unlocked`] hears).
+const INSTANCES_UNLOCK_CALLED: usize = 0x7_58E3;
+const INSTANCES_UNLOCK_CALL: [u8; 5] = [0xE8, 0xE8, 0x52, 0xE1, 0x04];
+const INSTANCES_UNLOCK: usize = 0x4E8_ABD0;
+/// The bytes of an instance's record, and the rows one thread group of the card's instance rotation fix-up compute pass takes.
+const INSTANCE_BYTES: u64 = 64;
+const INSTANCE_GROUP: u64 = 64;
+static UNLOCK_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// The written range for a lock of the list of instances in which `records` were written. `None`: the lock has one already, or nothing was written
+/// (then the whole ring goes, as without this).
+fn instance_range(records: u32, said: [u64; 2]) -> Option<[u64; 2]> {
+    (said == [0, 0] && records != 0).then(|| [0, u64::from(records).next_multiple_of(INSTANCE_GROUP) * INSTANCE_BYTES])
+}
+
+/// `+0x75480` locks a ring of 32,768 instances, writes a record for each that there is (their number stays in `ebx`), unlocks, and hands the builder
+/// that number as `NumDescs`. Nothing said how much was written, so the whole ring went to the card: 2 MiB for each of the engine's two top-level
+/// structures, of which the builder and the fix-up (it stops at the same number) use about a tenth. Without `LARP_PC_TLAS_TRIM=0` the lock is told
+/// its written range, which the engine hands to `Unmap` and [`super::buffers`] copies by. Rounded up to whole groups of the fix-up: every row it
+/// can reach is as before.
+#[unsafe(naked)]
+extern "system" fn instances_unlock(lock: usize) -> u64 {
+    // (`rbx` is the caller's to keep: at the call it is the count.)
+    core::arch::naked_asm!("mov edx, ebx", "jmp {written}", written = sym instances_written)
+}
+
+extern "system" fn instances_written(lock: usize, records: u32) -> u64 {
+    // SAFETY: the engine's open lock (64 bytes) on the calling thread's stack, with its written range at 0x20; then the function the call named.
+    unsafe {
+        let range = (lock + 0x20) as *mut [u64; 2];
+        if let Some(to) = instance_range(records, range.read()) {
+            range.write(to);
+        }
+        std::mem::transmute::<usize, extern "system" fn(usize) -> u64>(UNLOCK_AT.load(Acquire))(lock)
+    }
+}
+
 /// Room in the frames' memory, as passes ask for it through the engine's interface. Mostly for constants, on the 16 bytes that were enough for
 /// the console: a card of a PC takes constants from multiples of 256 only. (Where the engine asks without the interface, the app has changed
 /// the number in its code: `constant_uploads`.)
@@ -974,9 +1151,9 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     let ours = STATE.get().and_then(|s| unsafe { constants_memory(s.base, object, init) }).map(|at| [0, 0, at]);
     let init = ours.as_ref().map_or(init, std::ptr::from_ref);
     let result = original!(O_CREATE, fn(usize, *const Init) -> u64, object, init);
-    if result & 0xff != 0 {
+    if result & 0xff != 0 && !hair_pieces::taken(object) {
         // SAFETY: the buffer the engine has just made.
-        listening("a buffer's creation", |s| unsafe { s.r.buffers.created(object) });
+        listening("a buffer's creation", |s| unsafe { if !ray_scratch::left_bare(s, object) { s.r.buffers.created(object) } });
     }
     result
 }
@@ -1109,12 +1286,13 @@ extern "system" fn frame_ends() -> u64 {
         // SAFETY: the engine's thread at the end of its frame, with the context it goes on to use itself.
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
-            if super::listing::on() {
+            if super::listing::on() && !super::lists::ours() {
                 super::listing::lay("-buffers.txt".into(), s.r.buffers.all().into_bytes());
                 if labels::on() {
                     super::listing::lay("-labels.txt".into(), labels::text(s.base).into_bytes());
                 }
             }
+            crate::journal::frame_records(r);
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
@@ -1124,6 +1302,7 @@ extern "system" fn frame_ends() -> u64 {
         super::frames::ends(s.r.counts.draws.load(Relaxed));
         super::ab::frame();
         s.r.views.settle();
+        crate::journal::frame();
         // SAFETY: the engine's image, with its pool, and records it gave back.
         unsafe {
             s.given_back.frame(s.r.views.now(), |record| {
@@ -1199,13 +1378,20 @@ impl State {
             18 => other(crate::system::others()),
             19 => other(crate::engine::order::line()),
             20 => other(super::reflex::line()),
-            21 => other(super::tickhold::line()),
+            21 => {
+                other(super::tickhold::line());
+                other(super::input_wait::line());
+                other(super::tex_frame_budget::line());
+            }
             22 => other(super::warp::line()),
             23 => other(super::ledger::line()),
             24 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
-            25 => clock::running().into_iter().for_each(|clock| ours(clock.line())),
+            25 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             26 => self.say_unsaid(),
-            27 => other(crate::engine::object_room::line()),
+            27 => {
+                other(crate::engine::object_room::line());
+                other(crate::engine::bones::line());
+            }
             28 => other(crate::engine::job_room::line()),
             _ => {
                 let contexts = self.contexts.read().unwrap_or_else(|e| e.into_inner()).len();
@@ -1236,6 +1422,8 @@ macro_rules! table {
 
 #[path = "hooks_rays.rs"]
 pub(super) mod rays;
+#[path = "ray_scratch.rs"]
+mod ray_scratch;
 
 // ---------------------------------------------------------------------------
 // The table.
@@ -1422,11 +1610,34 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
         }
         larp_loader::call_site(base + place::DESCRIBE_DRAW_CALLED, &place::DESCRIBE_DRAW_CALL, draw_described as *const () as usize)
             .map_err(|e| format!("the description of a draw: {e}"))?;
+        // Guarded by retail build ID and exact call-site bytes: non-matching builds skip safely.
+        if super::dlss_inputs::says("LARP_PC_TLAS_TRIM") && crate::title::BUILD.starts_with(INSTANCES_UNLOCK_BUILD) {
+            UNLOCK_AT.store(base + INSTANCES_UNLOCK, Release);
+            match larp_loader::call_site(base + INSTANCES_UNLOCK_CALLED, &INSTANCES_UNLOCK_CALL, instances_unlock as *const () as usize) {
+                Ok(()) => tracing::info!("PC renderer: the lists of instances say how much of their rings was written (LARP_PC_TLAS_TRIM=0: they do not)"),
+                Err(why) => tracing::warn!("PC renderer: the lists of instances stay whole: {why}"),
+            }
+        }
         rays::install(base)?;
         super::rings::install(base)?;
+        hair_pieces::install(base);
         on256::install(base)?;
         super::asked::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::instance_range;
+
+    #[test]
+    fn a_list_of_instances_says_its_rows_in_whole_groups() {
+        assert_eq!(instance_range(4216, [0, 0]), Some([0, 4224 * 64]));
+        assert_eq!(instance_range(1965, [0, 0]), Some([0, 1984 * 64]));
+        assert_eq!([1, 64].map(|n| instance_range(n, [0, 0])), [Some([0, 4096]); 2]);
+        // Nothing written, or a range that is there already: the lock stays as it is.
+        assert_eq!((instance_range(0, [0, 0]), instance_range(5, [0, 128])), (None, None));
+    }
 }

@@ -3,6 +3,8 @@
 //!
 //! What names the player or the one PC is taken out of every file ([`support::Anonymizer`]), and no save, no memory
 //! dump, no screenshot and nothing made from the game's files ever goes in.
+//!
+//! Of a session with a journal ([`journal`]) its summary is in it too, and the journal itself while there is room.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -20,6 +22,7 @@ use crate::{
     bindings,
     config::Config,
     hardware::Hardware,
+    journal,
     native,
     pcinfo::{self, Module, Pc},
     pcsetup, process, saves,
@@ -35,6 +38,8 @@ const STALL_LINES: usize = 300;
 const MOST_NATIVE_LOGS: usize = 4;
 /// Tail cap per extra runtime/mod log (OptiScaler, MFG-Unlocker, VISE, ReShade, etc.).
 const EXTRA_LOG_MAX_BYTES: u64 = 512 * 1024;
+/// So much of whole journals goes into one report: they shrink to about half in the zip, and a chat takes 10 MB.
+const MOST_JOURNALS: u64 = 14 << 20;
 /// So many reports are kept.
 const MOST_REPORTS: usize = 10;
 const PREFIX: &str = "tequila-report-";
@@ -218,6 +223,7 @@ fn hiding_folders(anonymizer: &Anonymizer, base: &Path, config: Option<&Config>)
         add(Some(&paths.game_dir), "<GAME>");
         add(Some(&paths.data_dir), "<DATA>");
         add(Some(&paths.cache_dir), "<CACHE>");
+        add(Some(&paths.fast_stream_dir), "<FAST_STREAM>");
         add(Some(&paths.shader_replace), "<SHADERS>");
         add(paths.larp_exe.parent(), "<TEQUILA>");
         add(paths.bindings.parent(), "<BINDINGS>");
@@ -318,6 +324,27 @@ fn modules(config: &Config) -> (Vec<Module>, Vec<Module>) {
         }
     }
     (mods, proxies)
+}
+
+/// The journal of each session that has one: what the report says of it, in the order of `sessions`. The newest get the room first.
+fn add_journals(files: &mut Files, folder: Option<&Path>, sessions: &[Session], anonymizer: &Anonymizer) -> Vec<Value> {
+    let mut room = MOST_JOURNALS;
+    let mut add = |n: usize, session: &Session| {
+        let taken = journal::for_report(folder?, |time| session.holds(time), room, |said| anonymizer.finds_in(said))?;
+        let name = |ending| format!("journals/session-{}.{ending}", n + 1);
+        let mut about = json!({ "level": taken.level, "size": taken.size, "left_out": taken.left_out });
+        if let Some(summary) = &taken.summary {
+            files.text(name("txt"), summary, anonymizer);
+            about["summary"] = name("txt").into();
+        }
+        if let Some(whole) = taken.whole {
+            room -= taken.size;
+            files.list.push((name("tqj"), whole));
+            about["whole"] = name("tqj").into();
+        }
+        Some(about)
+    };
+    sessions.iter().enumerate().map(|(n, session)| add(n, session).unwrap_or_default()).collect()
 }
 
 struct Files {
@@ -459,6 +486,7 @@ pub fn make(request: &Request) -> Result<Report> {
     for (n, session) in all.iter().enumerate() {
         files.text(format!("sessions/session-{}.log", n + 1), &sessions::condensed(session), anonymizer);
     }
+    let journals = add_journals(&mut files, title.as_ref().map(|title| title.join("journal")).as_deref(), &all, anonymizer);
     if let Some(session) = prepared.first() {
         files.text("sessions/prepare-shaders.log", &sessions::condensed(session), anonymizer);
     }
@@ -508,6 +536,7 @@ pub fn make(request: &Request) -> Result<Report> {
                 "check": session.check_step(),
                 "facts": facts,
                 "log": format!("sessions/session-{}.log", n + 1),
+                "journal": journals[n],
             })
         })
         .collect();
@@ -521,7 +550,7 @@ pub fn make(request: &Request) -> Result<Report> {
         (
             "engine",
             json!({
-                "classic_build": updater::installed_build_id(&exe),
+                "host_build": updater::installed_build_id(&exe),
                 "native_build": native_folder.as_deref().and_then(|folder| updater::installed_build_id(&folder.join(native::MAKER))),
                 "chosen": config.as_ref().map(|config| &config.launch.engine),
                 "native_folder": native_folder.is_some_and(|folder| folder.is_dir()),
@@ -578,7 +607,7 @@ fn dropfiles_bytes(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+pub(crate) fn copy_file_to_clipboard(path: &Path) -> Result<()> {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE},
         System::{
@@ -650,7 +679,7 @@ fn copy_file_to_clipboard(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
+pub(crate) fn copy_file_to_clipboard(_path: &Path) -> Result<()> {
     anyhow::bail!("Copying a report file to the clipboard is only supported on Windows")
 }
 
@@ -778,6 +807,59 @@ mod tests {
         assert!(String::from_utf8_lossy(&files["settings/launch.json"]).contains("<path>"));
         // What it was made from is as it was.
         assert_eq!(fs::read(base.join("data").join(saves::TITLE).join("saves").join("SGTA50000")).unwrap(), b"THE-SAVE");
+    }
+
+    /// A journal as the engine leaves it, last written at `time` (seconds since 1970).
+    fn journal_at(base: &Path, name: &str, time: u64, card: &str) -> PathBuf {
+        use tequila_journal::{file, kinds::KINDS};
+        let folder = base.join("data").join(saves::TITLE).join("journal");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        let head = file::Head { began: time * 1000, level: 1, every: "every 1 s".into(), facts: vec![("card".into(), card.into())], ..Default::default() };
+        let written = fs::File::create(&path).unwrap();
+        file::Writer::new(&written, &head, KINDS).unwrap().flush().unwrap();
+        written.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(time)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_report_has_the_journals_of_its_sessions() {
+        let (temp, anonymizer) = player();
+        let base = temp.path();
+        let at = |time: &str| sessions::time_in(&format!("{DAY}{time}Z")).unwrap();
+        // Of the crash, whose summary nobody wrote; of the good session before, with one; and of a day that is in no report.
+        journal_at(base, "journal-b.tqj", at("30:05"), "RTX 4060");
+        let good = journal_at(base, "journal-a.tqj", at("04:00"), "of jane doe");
+        fs::write(good.with_extension("txt"), "\u{feff}It ran well for Jane Doe.\r\n").unwrap();
+        fs::write(good.with_extension("mark-1.png"), "THE-PICTURE").unwrap();
+        journal_at(base, "journal-0.tqj", at("04:00") - 86_400, "RTX 4060");
+
+        let report = make_for(base, &anonymizer).unwrap();
+        let files = opened(&path_of(base, &report.name).unwrap());
+        let names: Vec<_> = files.keys().filter(|name| name.starts_with("journals/")).map(String::as_str).collect();
+        assert_eq!(names, ["journals/session-2.tqj", "journals/session-2.txt", "journals/session-3.txt"]);
+        let says = |name: &str| String::from_utf8_lossy(&files[name]).into_owned();
+        assert!(says("journals/session-2.txt").contains("RTX 4060"), "{}", says("journals/session-2.txt"));
+        assert_eq!(says("journals/session-3.txt"), "It ran well for <USER>.\n");
+        let about: Value = serde_json::from_slice(&files["report.json"]).unwrap();
+        let told = |n: usize| &about["sessions"][n]["journal"];
+        assert!(told(0).is_null());
+        assert_eq!((&told(1)["level"], &told(1)["whole"], &told(1)["left_out"]), (&json!(1), &json!("journals/session-2.tqj"), &Value::Null));
+        assert_eq!((&told(2)["whole"], &told(2)["left_out"]), (&Value::Null, &json!("names the player")));
+    }
+
+    #[test]
+    fn a_journal_that_is_too_large_leaves_its_summary() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = journal_at(temp.path(), "journal-a.tqj", 1000, "RTX 4060");
+        let folder = path.parent().unwrap();
+        let take = |room| journal::for_report(folder, |time| time == 1000, room, |_| false).unwrap();
+        assert!(take(1 << 20).whole.is_some());
+        let small = take(1);
+        assert!(small.whole.is_none() && small.summary.is_some() && small.left_out == Some("too large"));
+        assert!(journal::for_report(folder, |time| time == 1, 1 << 20, |_| false).is_none());
+        assert_eq!(journal::size(&temp.path().join("data")), path.metadata().unwrap().len());
+        assert_eq!(journal::size(&temp.path().join("nowhere")), 0);
     }
 
     #[test]

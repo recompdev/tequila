@@ -18,17 +18,30 @@ test('choosing 32:10 picks 3840x1200', () => {
 
 // The same as `auto_draws_no_more_than_the_screen_shows` in src-tauri/src/hardware.rs.
 test('Auto names the size the game starts at', () => {
+  const offered = [
+    '5120x2160', '5120x1440', '3840x2400', '3840x2160', '3440x1440', '2880x1800', '2560x1600', '2560x1440', '2560x1080',
+    '1920x1200', '1920x1080', '1680x1050', '1600x900', '1280x720',
+  ]
   const auto = (console, displayWidth, displayHeight, ultrawide = false) =>
-    autoResolution({ console, ultrawide }, { displayWidth, displayHeight })
+    autoResolution({ console, ultrawide }, { displayWidth, displayHeight }, null, offered)
   assert.equal(auto('series-x', 2560, 1440), '2560x1440')
   assert.equal(auto('series-x', 1920, 1080), '1920x1080')
-  assert.equal(auto('series-x', 2560, 1600), '2560x1440')
-  assert.equal(auto('series-x', 3440, 1440), '2560x1440')
-  assert.equal(auto('series-x', 1600, 900), '1280x720')
+  assert.equal(auto('series-x', 2560, 1600), '2560x1600')
+  assert.equal(auto('series-x', 1920, 1200), '1920x1200')
+  assert.equal(auto('series-x', 3440, 1440), '3440x1440')
+  assert.equal(auto('series-x', 5120, 1440), '5120x1440')
+  assert.equal(auto('series-x', 1600, 900), '1600x900')
+  assert.equal(auto('series-x', 3840, 2400), '3840x2160')
+  assert.equal(auto('series-x', 5120, 2160), '3840x2160')
+  assert.equal(auto('series-x', 2560, 1664), '2560x1440')
+  assert.equal(auto('series-x', 1366, 768), '1280x720')
+  assert.equal(auto('series-x', 1080, 1920), '1280x720')
   assert.equal(auto('series-x', 1024, 768), '1280x720')
   assert.equal(auto('series-x', 3840, 2160), '3840x2160')
   assert.equal(auto('series-x', 5120, 2880), '3840x2160')
   assert.equal(auto('series-s', 2560, 1440), '1920x1080')
+  assert.equal(auto('series-s', 1920, 1200), '1920x1080')
+  assert.equal(auto('series-s', 1680, 1050), '1680x1050')
   assert.equal(auto('series-x', 3440, 1440, true), '3440x1440')
   assert.equal(auto('series-s', 3440, 1440, true), '3440x1440')
 })
@@ -44,11 +57,10 @@ test('Auto goes by the screen Native is told to start on', () => {
     displayHeight: 1080,
     monitors: [{ index: 1, width: 1920, height: 1080 }, { index: 2, width: 2560, height: 1440 }],
   }
-  const auto = (engine, display) => autoResolution({ console: 'series-x', ultrawide: false, engine, display }, hardware)
-  assert.equal(auto('native', '2'), '2560x1440')
-  assert.equal(auto('native', 'default'), '1920x1080')
-  assert.equal(auto('native', '3'), '1920x1080')
-  assert.equal(auto('classic', '2'), '1920x1080')
+  const auto = (display) => autoResolution({ console: 'series-x', ultrawide: false, display }, hardware)
+  assert.equal(auto('2'), '2560x1440')
+  assert.equal(auto('default'), '1920x1080')
+  assert.equal(auto('3'), '1920x1080')
 })
 
 // The same as `a_resolution_chosen_in_the_game_counts_before_auto` in src-tauri/src/hardware.rs.

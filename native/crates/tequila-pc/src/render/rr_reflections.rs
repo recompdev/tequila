@@ -13,14 +13,15 @@ const METRES: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const VECTORS: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 
 const KEEP_WATER: u32 = 1 << 13;
-const WATER: u32 = 1 << 14;
+pub(super) const WATER: u32 = 1 << 14;
 const KEEP_RAYS: u32 = 1 << 15;
 pub(super) const SCENE_RAYS: u32 = 1 << 16;
-const WATER_RAYS: u32 = 1 << 17;
+pub(super) const WATER_RAYS: u32 = 1 << 17;
 const MOTION: u32 = 1 << 18;
 const OBJECTS: u32 = 1 << 19;
+const WATER_HIT: u32 = 1 << 20;
 
-fn water() -> bool {
+pub(super) fn water() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| dlss_inputs::asks("LARP_RR_WATER"))
 }
@@ -35,7 +36,7 @@ pub(super) fn motion() -> bool {
     *ON.get_or_init(|| rays() && dlss_inputs::says("LARP_RR_SPECULAR_MOTION"))
 }
 
-type Pair = [ID3D12Resource; 2];
+pub(super) type Pair = [ID3D12Resource; 2];
 type Pool = Cache<[u32; 2], Pair>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -50,7 +51,11 @@ struct Prepass {
     source: Option<Weak<Tex>>,
     turn: u32,
     ready: bool,
+    /// The camera, as the pass itself has it.
+    view: Option<View>,
     resolved: Option<bool>, // true for the primary resolve, false for the fallback
+    /// Ray Reconstruction has had it. (The pass over the water's light may be told of only after that: lists are recorded beside each other.)
+    taken: bool,
 }
 
 #[derive(Default)]
@@ -58,13 +63,15 @@ struct Pending {
     view: Option<Picture>,
     scene: Option<Picture>,
     water: Option<Prepass>,
+    /// The last water whose surface and rays were both kept.
+    kept: Option<Picture>,
     ambiguous: Option<u64>,
     turn: u32,
 }
 
 impl Pending {
     fn begin(&mut self, picture: Picture, source: Option<Weak<Tex>>) -> Option<u32> {
-        if self.water.as_ref().is_some_and(|w| w.picture.frame == picture.frame) {
+        if self.water.as_ref().is_some_and(|w| !w.taken && w.picture.frame == picture.frame) {
             self.water = None;
             self.ambiguous = Some(picture.frame);
         }
@@ -72,8 +79,26 @@ impl Pending {
             return None;
         }
         self.turn = (self.turn + 1) & 3;
-        self.water = Some(Prepass { picture, source, turn: self.turn, ready: false, resolved: None });
+        self.water = Some(Prepass { picture, source, turn: self.turn, ready: false, view: None, resolved: None, taken: false });
         Some(self.turn)
+    }
+
+    /// The water of this picture for Ray Reconstruction, once.
+    fn take(&mut self, picture: Picture) -> Option<&Prepass> {
+        let water = self.water.as_mut().filter(|p| !p.taken && p.picture == picture && p.ready)?;
+        water.taken = true;
+        Some(water)
+    }
+
+    /// The water for the pass over its light: the depth of its picture, its camera, and whether it is for sure that of this frame. If that is not told
+    /// yet, or by another number, it is the last: on the card the lists come in their order, and what is kept is that of this frame all the same.
+    fn lit(&self, frame: u64, render: [u32; 2]) -> Option<(u32, Option<View>, bool)> {
+        let now = self.water.as_ref().filter(|p| p.ready && p.picture.frame == frame && p.picture.render == render);
+        if let Some(p) = now.filter(|p| p.resolved.is_some()) {
+            return Some((p.picture.depth, p.view, true));
+        }
+        let last = self.kept.filter(|k| k.render == render && frame.abs_diff(k.frame) <= FRESH)?;
+        Some((now.map_or(last.depth, |p| p.picture.depth), now.and_then(|p| p.view), false))
     }
 }
 
@@ -103,7 +128,13 @@ pub(super) struct Snapshots {
     stamp: u32,
 }
 
-fn stamp(frame: u64) -> u32 {
+/// The water of this frame, behind the engine's pass over its rays: its surface and depth, the rays, and what [`Pending::lit`] says of it.
+pub(super) fn water_now(frame: u64, render: [u32; 2]) -> Option<(Arc<Pair>, Arc<Pair>, (u32, Option<View>, bool))> {
+    let of = held(&PENDING).lit(frame, render)?;
+    Some((held(&SURFACES_KEPT).acquire(|s| *s == render)?, held(&WET).acquire(|s| *s == render)?, of))
+}
+
+pub(super) fn stamp(frame: u64) -> u32 {
     (frame % 0xff_ffff) as u32 + 1 // exactly representable as float
 }
 
@@ -130,7 +161,7 @@ pub(super) fn take(w: &Wanted, frame: u64) -> Snapshots {
     if pending.water.as_ref().is_some_and(|p| p.picture.frame < frame) {
         pending.water = None;
     }
-    if let Some(pre) = pending.water.take_if(|p| p.picture == picture && p.ready) {
+    if let Some(pre) = pending.take(picture) {
         result.turn = pre.turn;
         result.surface = held(&SURFACES_KEPT).acquire(|s| *s == w.render);
         if pre.resolved.is_some() {
@@ -166,13 +197,20 @@ fn pair(device: &ID3D12Device, pool: &'static Mutex<Pool>, render: [u32; 2], sur
 // still have descriptors in Native's fixed table. No additional scratch.
 fn auxiliary(device: &ID3D12Device, batch: &Batch, words: &[u32; WORDS], reads: &[Option<Seen>; READS as usize],
     first: Seen, other: Option<Seen>, buffers: [u64; 2]) -> Option<()> {
+    auxiliary_over([words[0], words[1]], device, batch, words, reads, first, other, buffers)
+}
+
+/// [`auxiliary`], dispatched over `area` texels only.
+#[expect(clippy::too_many_arguments, reason = "all of it is the program's")]
+fn auxiliary_over(area: [u32; 2], device: &ID3D12Device, batch: &Batch, words: &[u32; WORDS], reads: &[Option<Seen>; READS as usize],
+    first: Seen, other: Option<Seen>, buffers: [u64; 2]) -> Option<()> {
     let mut slot = held(&PASS);
     let pass = slot.as_mut()?;
     let outputs = [Some(first.0), other.map(|s| s.0)];
     let mut writes = [first; 5];
     writes[3] = other.unwrap_or(first);
     turn_pair(batch.list, outputs, Is::Home, Is::Written);
-    pass.run_with(device, batch, words, reads, &writes, &buffers, [words[0], words[1]].map(|n| n.div_ceil(8)));
+    pass.run_with(device, batch, words, reads, &writes, &buffers, area.map(|n| n.div_ceil(8)));
     turn_pair(batch.list, outputs, Is::Written, Is::Home);
     Some(())
 }
@@ -226,9 +264,43 @@ impl Recorder {
             });
         }
         recorded?;
+        // SAFETY: as above.
+        let view = if super::super::raw::tries().glows() { unsafe { self.own_camera(pipe) } } else { None };
         let mut pending = held(&PENDING);
-        pending.water.as_mut().filter(|p| p.picture == picture && p.turn == turn)?.ready = true;
+        let water = pending.water.as_mut().filter(|p| p.picture == picture && p.turn == turn)?;
+        (water.ready, water.view) = (true, view);
         Some(())
+    }
+
+    /// The camera among the constants of the pass that has just run. Which entry has it is found out once: those that hold a camera that sees as
+    /// the picture's does. One of them may be that of the frame before, which is known.
+    unsafe fn own_camera(&mut self, pipe: Pipe) -> Option<View> {
+        static PLACES: Mutex<(Vec<(u8, u32)>, u32)> = Mutex::new((Vec::new(), 0));
+        let r = self.shared();
+        let known = held(&TOLD).cameras.iter().rev().find(|c| c.drawn).map(|c| c.view)?;
+        let was = super::glow::seen_from();
+        let mut read = |slot, entry| {
+            // SAFETY: the pass has just used this table; what it says is checked.
+            let Some(Says::Constant { address, size }) = (unsafe { self.says(pipe, slot, entry) }) else { return None };
+            let mut bytes = [0u8; VIEW];
+            // SAFETY: `bytes` has as many; what cannot be read is said to be so.
+            if (size as usize) < VIEW || !unsafe { r.space.read(r.space.title_address(address), bytes.as_mut_ptr(), VIEW as u64) } {
+                return None;
+            }
+            View::of(&bytes).filter(|v| v.alike(&known))
+        };
+        let mut places = held(&PLACES);
+        let mut found: Vec<View> = places.0.iter().filter_map(|&(slot, entry)| read(slot, entry)).collect();
+        if found.is_empty() && places.1.is_multiple_of(60) {
+            let all = (0..32).map(|e| (1, e)).chain((0..160).map(|e| (0, e)));
+            let new: Vec<_> = all.filter_map(|(slot, entry)| Some(((slot, entry), read(slot, entry)?))).collect();
+            if !new.is_empty() {
+                tracing::info!("Max Ray Tracing: the water's pass has a camera at {:?}", new.iter().map(|n| n.0).collect::<Vec<_>>());
+                (places.0, found) = new.into_iter().unzip();
+            }
+        }
+        places.1 = places.1.wrapping_add(1);
+        found.iter().find(|v| was.is_none_or(|w| !w.same(v))).or(found.first()).copied()
     }
 
     unsafe fn capture_rays(&mut self, pipe: Pipe, hash: u64) -> Option<()> {
@@ -268,10 +340,14 @@ impl Recorder {
         let mut inputs = [None; READS as usize];
         inputs[4] = Some((&from.resource, format));
         let mut recorded = None;
+        // The program writes only its first texel and those inside the grid the title traced,
+        // which is no larger than the picture or the rays.
+        let rays = size(&from);
+        let area = [picture.render[0].min(rays[0]), picture.render[1].min(rays[1])];
         // SAFETY: same constant range as the title, checked above. The lease covers recording.
         unsafe {
             self.aside_at(std::slice::from_ref(&from), &[], |list| {
-                recorded = auxiliary(&r.device, &Batch::new(list), &constants, &inputs,
+                recorded = auxiliary_over(area, &r.device, &Batch::new(list), &constants, &inputs,
                     (&kept[0], GRID), Some((&kept[1], METRES)), [va; 2]);
             });
         }
@@ -281,13 +357,15 @@ impl Recorder {
             pending.scene = Some(picture);
         } else {
             pending.water.as_mut().filter(|p| p.picture == picture)?.resolved = Some(hash == RESOLVE);
+            pending.kept = Some(picture);
         }
         Some(())
     }
 
     pub(super) unsafe fn capture_reflections(&mut self, pipe: Pipe, hash: u64) -> bool {
         let scene = hash == super::super::rr_hit::RESOLVE;
-        if pipe != Pipe::Compute || !super::super::dlss::has_dlss() || !super::super::rr::on() || super::super::raw::goes()
+        // (Max Ray Tracing has the distances of solid things from the rays themselves, but only this tells it of water.)
+        if pipe != Pipe::Compute || !super::super::dlss::may_reconstruct() || !super::super::rr::on() || (scene && super::super::raw::goes())
             || (!scene && !water()) || (!PREPASS.contains(&hash) && !rays()) {
             return false;
         }
@@ -312,10 +390,10 @@ pub(super) fn water_pass(hash: u64) -> bool {
 }
 
 impl Snapshots {
-    pub(super) fn bind<'a>(&'a self, reads: &mut [Option<Seen<'a>>; READS as usize], constants: &mut [u32; WORDS]) {
+    pub(super) fn bind<'a>(&'a self, reads: &mut [Option<Seen<'a>>; READS as usize], constants: &mut [u32; WORDS], raw: bool) {
         constants[20] = self.stamp;
         constants[21] = self.turn;
-        if let Some(scene) = &self.scene {
+        if let Some(scene) = self.scene.as_ref().filter(|_| !raw) {
             reads[4] = Some((&scene[1], METRES));
             reads[12] = Some((&scene[0], GRID));
             constants[15] |= SCENE_RAYS;
@@ -335,8 +413,14 @@ impl Snapshots {
     }
 }
 
+/// How far what the water mirrors is, over what Max Ray Tracing wrote there: that is of the ground below. `hit` is at home before and after.
+pub(super) fn record_water_hit(device: &ID3D12Device, batch: &Batch, mut constants: [u32; WORDS], reads: &[Option<Seen>; READS as usize], hit: Seen, nothing: u64) -> Option<()> {
+    constants[15] |= WATER_HIT;
+    auxiliary(device, batch, &constants, reads, hit, None, [nothing; 2])
+}
+
 // Subtract the eyes before projection. The world coordinates can be kilometres apart from the origin.
-fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
+pub(super) fn relative(current: &View, old: &View) -> [[f32; 4]; 3] {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| {
         let x = if j == 3 { current.eye[k] - old.eye[k] } else { current.back[j][k] };
         old.back[i][k] * x
@@ -388,6 +472,31 @@ pub(super) fn record_motion<'a>(device: &ID3D12Device, batch: &Batch, found: &'a
 mod tests {
     use super::*;
     use crate::render::testgpu::{Gpu, committed};
+
+    /// Lists are recorded beside each other: Ray Reconstruction may have had the water before the pass over its light is told of.
+    #[test]
+    fn the_light_of_water_has_its_surface_whoever_comes_first() {
+        let size = [1280, 720];
+        let mut pending = Pending::default();
+        let at = |frame| Picture { frame, depth: 7, render: size };
+        assert!(pending.lit(125, size).is_none(), "no water yet");
+        pending.begin(at(125), None).unwrap();
+        assert!(pending.lit(125, size).is_none() && pending.take(at(125)).is_none());
+        let water = pending.water.as_mut().unwrap();
+        (water.ready, water.resolved) = (true, Some(true));
+        pending.kept = Some(at(125));
+        let lit = |p: &Pending, frame, size| p.lit(frame, size).map(|l| (l.0, l.2));
+        assert_eq!(lit(&pending, 125, size), Some((7, true)));
+        assert!(pending.take(at(125)).is_some() && pending.take(at(125)).is_none(), "once");
+        assert_eq!(lit(&pending, 125, size), Some((7, true)), "after Ray Reconstruction too");
+        // The next frame's pass is told of before its water, or Ray Reconstruction forgot it.
+        assert_eq!(lit(&pending, 126, size), Some((7, false)));
+        pending.begin(at(126), None).unwrap();
+        assert_eq!(lit(&pending, 126, size), Some((7, false)));
+        pending.water = None;
+        assert_eq!(lit(&pending, 126, size), Some((7, false)));
+        assert!(pending.lit(126, [640, 360]).is_none() && pending.lit(126 + FRESH, size).is_none(), "another size, or long ago");
+    }
 
     #[test]
     fn two_water_views_cancel_each_other_until_the_next_frame() {
@@ -462,7 +571,7 @@ mod tests {
             reads[6] = Some((&scene, DXGI_FORMAT_R32_FLOAT));
             reads[8] = Some((&glass, DXGI_FORMAT_R8_UNORM));
             let mut w = words(size, None, HAS_DEPTH | DEPTH_INVERTED | ROUGH_IN_NORMAL, size, [1., 100.]);
-            snapshots.bind(&mut reads, &mut w);
+            snapshots.bind(&mut reads, &mut w, false);
             let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
             turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
             held(&PASS).as_mut().unwrap().run_with(device, &batch, &w, &reads, &writes, &[va; 2], [1, 1]);
@@ -499,6 +608,25 @@ mod tests {
         assert!((0xb200..0xb800).contains(&motion[2]), "{motion:x?}"); // glossy road
         assert_eq!(motion[6], 0xb800); // glass
         assert_eq!(motion[10], 0x4400); // moving object
+        // With raw rays the solid things' distances are not ours (here: none, as UNTRACED says), and the water's are.
+        gpu.run(|list| {
+            let batch = Batch::new(list);
+            let mut reads = [None; READS as usize];
+            reads[1] = Some((&normal, SURFACE));
+            reads[3] = Some((&specular, SURFACE));
+            reads[6] = Some((&scene, DXGI_FORMAT_R32_FLOAT));
+            let mut w = words(size, None, HAS_DEPTH | DEPTH_INVERTED | ROUGH_IN_NORMAL | SKIP_HIT | UNTRACED, size, [1., 100.]);
+            snapshots.bind(&mut reads, &mut w, true);
+            assert_eq!(w[15] & (SCENE_RAYS | WATER | WATER_RAYS), WATER | WATER_RAYS);
+            assert!(reads[4].is_none() && reads[12].is_none());
+            let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Home, Is::Written)));
+            held(&PASS).as_mut().unwrap().run_with(device, &batch, &w, &reads, &writes, &[va; 2], [1, 1]);
+            turn_batch(list, &guides.each_ref().map(|g| (g, Is::Written, Is::Home)));
+            record_water_hit(device, &batch, w, &reads, writes[3], va).unwrap();
+        });
+        assert_eq!(hits(), [0x4600, 0, 0x4600, 0, 0, 0, 0, 0x7bff]);
+        assert_eq!(read(&guides[2], FORMATS[2], 8), normals);
         // Two compact records. The second moves +0.5 along X, so the
         // glossy road gets twice the camera-only motion. Water, glass,
         // a moving surface, a far hit and an out-of-range index do not.

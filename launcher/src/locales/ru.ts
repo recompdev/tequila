@@ -1652,7 +1652,7 @@ export default {
   "System managed: Windows grows it when the game needs more memory.": "Размер определяет Windows. Система увеличит файл подкачки при нехватке памяти.",
   "Take cover on foot or fire from vehicles.": "Занять укрытие пешком или стрелять из транспорта.",
   "Tap A": "Нажатие A",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "Верхний предел частоты кадров. Оставьте «Авто» или выберите 60 для равномерного вывода кадров.",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "Максимальная частота кадров игры. «Авто» сохраняет консольные 30 FPS.",
   "Temporal anti-aliasing": "Временное сглаживание",
   "Tessellation": "Тесселяция",
   "Tessellation level.": "Уровень тесселяции.",

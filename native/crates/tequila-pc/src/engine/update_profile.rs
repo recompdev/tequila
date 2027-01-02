@@ -5,6 +5,11 @@
 //! of ours looks at it every millisecond (`LARP_UPDATE_SAMPLE_US`), and where it waits inside its tick, at the title's workers too: the time of that look
 //! then goes to the jobs that run, in equal parts. What comes out adds up to the whole tick, and what is at its top is what the tick is long with.
 //!
+//! A look counts for the time since the look before it: one that reads fifteen workers' stacks comes later than one that reads none, and with a look
+//! a piece the waits without workers (for the render thread) had a fifth too much. The engine runs most of its jobs through three functions that only
+//! call somebody else's (a piece of a batch, the nodes of a graph, a task with children): what they call has a table of its own. And the sound mixer's
+//! worker, which the tick never waits for, is told apart and has no part of a look.
+//!
 //! Nothing of the title is changed for it, and nothing of ours asks whether it is on: without the variable [`start`] returns before the title runs, and
 //! that is all. Threads are known by the functions on their stacks. Where one tick ends and the next begins is read from two words the title keeps
 //! itself: the clock before and after it hands a frame to its render thread (`+0x23cf6a0`).
@@ -26,7 +31,7 @@ use larp_loader::Thread;
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
 };
-use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
 
 use super::title_code::{self, Site};
@@ -49,6 +54,8 @@ const ROWS: usize = 30;
 const SHOWN: f64 = 1.0;
 /// The ticks a tick is compared with to tell whether it is a slow one or a fast one.
 const COMPARED: usize = 128;
+/// With so many jobs or fewer a wait of the tick's is short of work that can run beside each other, and not of processors.
+const FEW: usize = 3;
 /// A tick longer than this is no tick of play, in milliseconds.
 const BROKEN: f64 = 250.0;
 /// Places in the tree, and addresses remembered.
@@ -57,12 +64,21 @@ const MOST: usize = 200_000;
 // ---- The title's side --------------------------------------------------------------------------------------------------------------------
 
 const TICK: Range<u64> = 0x81_2620..0x81_2764;
-const HAND_OVER: Range<u64> = 0x23C_F6A0..0x23C_F7A0;
+/// The function that hands a frame to the render thread ...
+const HANDS: Range<u64> = 0x23C_F6A0..0x23C_F7A0;
+/// ... and of it what is before the second stamp is stored: the wait for the render thread (its calls return to `+0x23cf71b` and `+0x23cf735`). Behind
+/// the stamp the same function runs the sync (`call [rax+0x38]`, which returns to `+0x23cf786`): a join like any other, with the workers' jobs to show.
+const HAND_OVER: Range<u64> = HANDS.start..0x23C_F775;
 /// The clock before the hand-over and after it.
 const STAMPS: [usize; 2] = [0xA21_0D98, 0xA21_0DA0];
 /// What a worker's thread runs, and where in it a job returns to.
 const WORKER: Range<u64> = 0x221_C1F0..0x221_C3EA;
 const JOB: Range<u64> = 0x221_C29C..0x221_C29D;
+/// The engine's three functions that run somebody else's as a job: a piece of a batch, the nodes of a graph, and a task with children. Nearly all job
+/// time is below them, and none of it is theirs.
+const RUNNERS: [u64; 3] = [0x257_0310, 0x6_3CD0, 0x256_FA70];
+/// What the sound mixer's worker runs. The tick waits for none of it.
+const MIXER: [u64; 3] = [0x537_F810, 0x520_7C00, 0x526_8630];
 
 const SITES: [Site; 4] = [
     // The tick hands its frame over: `mov cl, 1; call +0x23cf6a0`.
@@ -116,7 +132,7 @@ const SYSTEMS: [(u32, u32); 32] = [
 const NAMES: [(u32, &str); 4] = [(0xB1_AE00, "CTheScripts"), (0x1D_A1F0, "Network"), (0x21C_1D50, "cscene"), (0x243_1600, "audio")];
 
 /// Others worth a word.
-const KNOWN: [(u32, &str); 10] = [
+const KNOWN: [(u32, &str); 20] = [
     (0x81_2620, "the tick"),
     (0x21B_6CA0, "the update"),
     (0x542_67A0, "calls the systems"),
@@ -127,6 +143,16 @@ const KNOWN: [(u32, &str); 10] = [
     (0x6C_5390, "a join behind the systems"),
     (0x23C_F6A0, "hands the frame to the render thread"),
     (0x4B40, "the engine's lock"),
+    (0x5_69F0, "waits for the render thread"),
+    (0x3D9_7300, "the sync"),
+    (0x258_DB70, "runs a node of a graph itself"),
+    (0x257_0310, "a piece of a batch"),
+    (0x4EA_A040, "a node of a graph as a job"),
+    (0x6_3CD0, "runs the nodes of a graph"),
+    (0x256_FA70, "a task with children"),
+    (0x537_F810, "the sound mixer"),
+    (0x520_7C00, "the sound mixer"),
+    (0x526_8630, "the sound mixer"),
 ];
 
 /// What is known of the title's function at `rva`.
@@ -153,6 +179,9 @@ struct Places {
     worker: Range<u64>,
     job: Range<u64>,
     stamps: [usize; 2],
+    /// Functions that only run somebody else's as a job, and those of the sound mixer's worker.
+    runners: [u64; 3],
+    mixer: [u64; 3],
 }
 
 impl Places {
@@ -165,6 +194,17 @@ impl Places {
             worker: at(WORKER),
             job: at(JOB),
             stamps: STAMPS.map(|rva| base + rva),
+            runners: RUNNERS.map(|rva| base as u64 + rva),
+            mixer: MIXER.map(|rva| base as u64 + rva),
+        }
+    }
+
+    /// What a job is there to run: the function below the innermost of those that only run somebody else's, and without one the job's own first.
+    /// `job`: its functions, the outermost first.
+    fn body(&self, job: &[u64]) -> u64 {
+        match job.iter().rposition(|function| self.runners.contains(function)) {
+            Some(at) => job.get(at + 1).copied().unwrap_or(job[at]),
+            None => job.first().copied().unwrap_or(0),
         }
     }
 
@@ -453,12 +493,13 @@ struct Node {
     own: Times,
 }
 
-/// Part of a look: where, and how much of it.
+/// Part of a look: where, and how much of it. `body`: what the job is there to run ([`Places::body`]; nought: it is no job's).
 struct Part {
     node: u32,
     pc: u64,
     weight: f64,
     kind: Kind,
+    body: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -482,11 +523,20 @@ struct Profile {
     recent: VecDeque<f64>,
     sums: [Sum; 3],
     kinds: [f64; KINDS.len()],
+    /// How many looks the ticks that count had, and the tick that goes on has.
     looks: f64,
+    looked: u32,
     left_out: u64,
-    /// Looks at the workers, and jobs met that ran.
-    joins: u64,
-    jobs: u64,
+    /// The time of the looks at the workers, that time by the jobs met that ran, and of it what had three or fewer.
+    joins: f64,
+    jobs: f64,
+    few: f64,
+    /// The milliseconds of each job's body.
+    bodies: HashMap<u64, Times>,
+    /// What ran beside the tick's waits and is none of their jobs (the sound mixer's), by the function its worker runs: of the tick that goes on, with
+    /// the weight of the look, and the milliseconds of those that count.
+    beside_now: Vec<(u64, f64)>,
+    beside: HashMap<u64, Times>,
 }
 
 impl Profile {
@@ -501,14 +551,25 @@ impl Profile {
             sums: [Sum::default(); 3],
             kinds: [0.0; KINDS.len()],
             looks: 0.0,
+            looked: 0,
             left_out: 0,
-            joins: 0,
-            jobs: 0,
+            joins: 0.0,
+            jobs: 0.0,
+            few: 0.0,
+            bodies: HashMap::new(),
+            beside_now: Vec::new(),
+            beside: HashMap::new(),
         }
     }
 
-    /// A look, or a part of one: the functions from the outermost to the one `pc` is in.
+    /// A look, or a part of one: the functions from the outermost to the one `pc` is in. `weight`: the time it stands for, in any unit: a tick's
+    /// milliseconds are shared out by it.
     fn seen(&mut self, kind: Kind, path: &[u64], pc: u64, weight: f64) {
+        self.seen_of(kind, path, pc, weight, 0);
+    }
+
+    /// The same for a part that is a job's, with its `body`.
+    fn seen_of(&mut self, kind: Kind, path: &[u64], pc: u64, weight: f64, body: u64) {
         let mut node = 0;
         for &key in path {
             node = match self.below.get(&(node, key)) {
@@ -522,37 +583,58 @@ impl Profile {
                 }
             };
         }
-        self.tick.push(Part { node, pc, weight, kind });
+        self.tick.push(Part { node, pc, weight, kind, body });
+    }
+
+    /// While the update waited in its tick for a look of this `weight`, a worker ran `function`, which the tick does not wait for.
+    fn seen_beside(&mut self, function: u64, weight: f64) {
+        self.beside_now.push((function, weight));
+    }
+
+    /// The update waited in its tick for a look of this `weight`, and so many jobs ran.
+    fn joined(&mut self, weight: f64, jobs: usize) {
+        self.joins += weight;
+        self.jobs += weight * jobs as f64;
+        if jobs <= FEW {
+            self.few += weight;
+        }
     }
 
     /// The tick that goes on was not looked at for a while: it does not count.
     fn interrupted(&mut self) {
         self.tick.clear();
+        self.beside_now.clear();
+        self.looked = 0;
         self.whole = false;
     }
 
     /// The tick is over: it took `ms`, `handed` of them for the render thread.
     fn ends(&mut self, ms: f64, handed: f64) {
         let mut tick = std::mem::take(&mut self.tick);
-        let looks: f64 = tick.iter().map(|part| part.weight).sum();
+        let mut beside = std::mem::take(&mut self.beside_now);
+        let looked = std::mem::take(&mut self.looked);
+        // What the looks stand for together: the tick's time is shared out by it.
+        let weights: f64 = tick.iter().map(|part| part.weight).sum();
         // (The loading screen's hand their frames over too.)
         let of_play = tick.iter().any(|part| part.kind != Kind::Outside);
         if std::mem::replace(&mut self.whole, true) && of_play {
-            if ms > 0.0 && ms <= BROKEN {
-                self.counts(&tick, looks, ms, handed);
+            if ms > 0.0 && ms <= BROKEN && weights > 0.0 {
+                self.counts(&tick, &beside, weights, ms, handed);
+                self.looks += f64::from(looked);
             } else {
                 self.left_out += 1;
             }
         }
         tick.clear();
-        self.tick = tick;
+        beside.clear();
+        (self.tick, self.beside_now) = (tick, beside);
     }
 
-    fn counts(&mut self, tick: &[Part], looks: f64, ms: f64, handed: f64) {
+    fn counts(&mut self, tick: &[Part], beside: &[(u64, f64)], weights: f64, ms: f64, handed: f64) {
         let sets = [Some(ALL), self.compared(ms - handed)];
         let sets = || sets.into_iter().flatten();
         for part in tick {
-            let time = ms * part.weight / looks;
+            let time = ms * part.weight / weights;
             let node = &mut self.nodes[part.node as usize];
             sets().for_each(|set| node.own[set] += time);
             let at = (node.key, part.pc);
@@ -560,12 +642,19 @@ impl Profile {
                 *self.addresses.entry(at).or_default() += time;
             }
             self.kinds[part.kind as usize] += time;
+            if part.body != 0 && (self.bodies.len() < MOST || self.bodies.contains_key(&part.body)) {
+                let body = self.bodies.entry(part.body).or_default();
+                sets().for_each(|set| body[set] += time);
+            }
+        }
+        for &(function, weight) in beside {
+            let time = self.beside.entry(function).or_default();
+            sets().for_each(|set| time[set] += ms * weight / weights);
         }
         for set in sets() {
             let sum = &mut self.sums[set];
             *sum = Sum { ticks: sum.ticks + 1, ms: sum.ms + ms, handed: sum.handed + handed };
         }
-        self.looks += looks;
     }
 
     /// Whether a tick of so many milliseconds is one of the slowest quarter of the last ones, or of the fastest.
@@ -627,13 +716,28 @@ impl Profile {
             let [ms, handed, rest] = each(self.sums[set]);
             let _ = writeln!(text, "{what}: {} ticks of {ms:.2} ms, {handed:.2} for the render thread and {rest:.2} without.", self.sums[set].ticks);
         }
-        let _ = writeln!(text, "{:.0} looks, one every {:.0} us; {} ticks left out.\n", self.looks, all.ms * 1000.0 / self.looks.max(1.0), self.left_out);
+        let _ = writeln!(text, "{:.0} looks, one every {:.0} us; {} ticks left out.", self.looks, all.ms * 1000.0 / self.looks.max(1.0), self.left_out);
+        text += "A look counts for the time since the look before it.\n\n";
         let whole = each(all)[0];
         for (kind, what) in KINDS {
             let ms = self.kinds[kind as usize] / all.ticks as f64;
             let _ = writeln!(text, "{ms:8.3} ms {:5.1} %  {what}", ms * 100.0 / whole);
         }
-        let _ = writeln!(text, "While it waits in its tick {:.1} jobs run on average.", self.jobs as f64 / self.joins.max(1) as f64);
+        let joins = if self.joins > 0.0 { self.joins } else { 1.0 };
+        let _ = writeln!(
+            text,
+            "While it waits in its tick {:.1} jobs run on average, and {FEW} or fewer for {:.0} % of that time.",
+            self.jobs / joins,
+            self.few * 100.0 / joins
+        );
+        let mut beside: Vec<(u64, Times)> = self.beside.iter().map(|(&function, &times)| (function, self.each(times))).collect();
+        if !beside.is_empty() {
+            by(&mut beside, |times| times[ALL]);
+            text += "\nBeside those waits, and no part of them: the tick waits for none of the sound mixer's jobs.\nms a tick      %  slow ms\n";
+            for (function, times) in &beside {
+                let _ = writeln!(text, "{} {}", row(*times, whole), label(*function));
+            }
+        }
 
         let times = self.with_callees();
         let mut own = self.by_function(|at| self.nodes[at].own, false);
@@ -652,6 +756,18 @@ impl Profile {
         by(&mut called, |times| times[ALL]);
         for (key, times) in called.iter().take(ROWS).filter(|row| row.1[ALL] > 0.0) {
             let _ = writeln!(text, "{} {}", row(*times, whole), label(*key));
+        }
+        let mut bodies: Vec<(u64, Times)> = self.bodies.iter().map(|(&body, &times)| (body, self.each(times))).collect();
+        if !bodies.is_empty() {
+            let _ = writeln!(
+                text,
+                "\nThe {ROWS} job bodies, with what they call: what a piece of a batch, a node of a graph or a task with children is there to run (a job that is \
+                 none of these is its own).\nms a tick      %  slow ms"
+            );
+            by(&mut bodies, |times| times[ALL]);
+            for (body, times) in bodies.iter().take(ROWS).filter(|row| row.1[ALL] > 0.0) {
+                let _ = writeln!(text, "{} {}", row(*times, whole), label(*body));
+            }
         }
         let _ = writeln!(text, "\nThe {ROWS} functions that have the most more in a slow tick than in a fast one, with what they call.\nms a tick      %  slow ms");
         by(&mut called, |times| times[SLOW] - times[FAST]);
@@ -784,6 +900,7 @@ impl Sampler {
     fn follow(&mut self, mut found: Found, mut goes_on: impl FnMut() -> bool) {
         let a_ms = clock();
         let (mut last, mut written, mut next) = (self.places.stamps(), Instant::now(), Instant::now());
+        let mut looked = counter();
         self.profile.interrupted();
         while goes_on() {
             // The next look has its time however long this one took: looks at the workers take longer, and waits would be met too seldom.
@@ -804,7 +921,10 @@ impl Sampler {
                     (written, next) = (Instant::now(), Instant::now());
                 }
             }
-            if !self.look(&mut found) {
+            let at = counter();
+            let weight = stands_for(at, looked, last[1], a_ms);
+            looked = at;
+            if !self.look(&mut found, weight) {
                 break;
             }
         }
@@ -820,12 +940,13 @@ impl Sampler {
         Duration::from_micros(every * 3 / 4 + self.seed % (every / 2 + 1))
     }
 
-    /// One look. Whether the update thread is still there.
-    fn look(&mut self, found: &mut Found) -> bool {
+    /// One look, which stands for so much time (`weight`, [`stands_for`]). Whether the update thread is still there.
+    fn look(&mut self, found: &mut Found, weight: f64) -> bool {
         let began = Instant::now();
         found.update.stack(&mut self.frames);
         self.stops = (self.stops.0 + began.elapsed(), self.stops.1 + 1);
         let Some(&pc) = self.frames.first() else { return false };
+        self.profile.looked += 1;
         let cut = self.frames.len() >= DEPTH;
         let tick = self.frames.iter().rposition(|pc| self.places.tick.contains(pc));
         // (Too deep to be seen in it: as at the last look.)
@@ -847,12 +968,12 @@ impl Sampler {
                 // It waits. What of the title's asks for that is enough to know.
                 let asks = self.frames[..outer].iter().position(|pc| self.places.title.contains(pc)).unwrap_or(0);
                 self.called(&mut path, asks..outer);
-                self.workers(&mut found.workers, path, pc);
+                self.workers(&mut found.workers, path, pc, weight);
                 return true;
             }
         };
         self.called(&mut path, 0..outer);
-        self.profile.seen(kind, &path, pc, 1.0);
+        self.profile.seen(kind, &path, pc, weight);
         true
     }
 
@@ -864,27 +985,37 @@ impl Sampler {
         }
     }
 
-    /// The update thread waits at the end of `path`: the look goes to the jobs that run, to those that wait if none does, and else to nobody.
-    fn workers(&mut self, workers: &mut [Worker], mut path: Vec<u64>, pc: u64) {
+    /// The update thread waits at the end of `path`: the look (`weight`) goes to the jobs that run, to those that wait if none does, and else to
+    /// nobody. The sound mixer's worker is none of them: the tick does not wait for it.
+    fn workers(&mut self, workers: &mut [Worker], mut path: Vec<u64>, pc: u64, weight: f64) {
         path.push(JOBS);
         let (mut runs, mut waits) = (Vec::new(), Vec::new());
         for worker in workers {
             let Some((job, pc)) = self.job(worker) else { continue };
-            if self.names.met(pc).waits { waits.push((job, pc)) } else { runs.push((job, pc)) }
+            let waiting = self.names.met(pc).waits;
+            match job.first() {
+                Some(&root) if self.places.mixer.contains(&root) => {
+                    if !waiting {
+                        self.profile.seen_beside(root, weight);
+                    }
+                }
+                _ if waiting => waits.push((job, pc)),
+                _ => runs.push((job, pc)),
+            }
         }
-        self.profile.joins += 1;
-        self.profile.jobs += runs.len() as u64;
+        self.profile.joined(weight, runs.len());
         let (kind, jobs) = if runs.is_empty() { (Kind::Blocked, waits) } else { (Kind::Jobs, runs) };
         if jobs.is_empty() {
             path.push(NO_JOB);
-            self.profile.seen(Kind::Nobody, &path, pc, 1.0);
+            self.profile.seen(Kind::Nobody, &path, pc, weight);
             return;
         }
-        let (above, weight) = (path.len(), 1.0 / jobs.len() as f64);
+        let (above, weight) = (path.len(), weight / jobs.len() as f64);
         for (job, pc) in jobs {
             path.truncate(above);
+            let body = self.places.body(&job);
             path.extend(job);
-            self.profile.seen(kind, &path, pc, weight);
+            self.profile.seen_of(kind, &path, pc, weight, body);
         }
     }
 
@@ -924,6 +1055,22 @@ fn clock() -> f64 {
     // SAFETY: writes our own number; it does not fail.
     unsafe { QueryPerformanceFrequency(&mut a_second) };
     a_second.max(1) as f64 / 1000.0
+}
+
+/// What that clock says now.
+fn counter() -> u64 {
+    let mut now = 0;
+    // SAFETY: writes our own number; it does not fail.
+    unsafe { QueryPerformanceCounter(&mut now) };
+    now as u64
+}
+
+/// The milliseconds a look at `at` stands for: those since the look `before` it, or since the tick `began` (its stamp) where that is later, for what was
+/// before belongs to the tick before. Never nothing: every look counts.
+fn stands_for(at: u64, before: u64, began: u64, a_ms: f64) -> f64 {
+    // (A stamp that is later than the look: the tick ended between the two readings.)
+    let from = if began <= at { before.max(began) } else { before };
+    (at.saturating_sub(from) as f64 / a_ms).max(1e-6)
 }
 
 #[cfg(test)]

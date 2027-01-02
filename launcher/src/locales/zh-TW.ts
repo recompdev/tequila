@@ -1639,7 +1639,7 @@ export default {
   "System managed: Windows grows it when the game needs more memory.": "由系統管理。遊戲需要更多記憶體時，Windows 會自動擴大分頁檔。",
   "Take cover on foot or fire from vehicles.": "步行時進入掩體，或在載具中開火。",
   "Tap A": "輕按 A",
-  "Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.": "設定目標影格率上限。建議使用「自動」或選擇 60，以保持流暢。",
+  "Highest frame rate the game runs at. Auto keeps the 30 FPS of the console.": "遊戲執行的最高影格率。「自動」維持主機的 30 FPS。",
   "Temporal anti-aliasing": "時域抗鋸齒",
   "Tessellation": "曲面細分",
   "Tessellation level.": "調整曲面細分級別。",

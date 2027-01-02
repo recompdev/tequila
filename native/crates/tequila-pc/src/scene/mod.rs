@@ -9,7 +9,7 @@
 //! The pieces: `natives.rs` (the title's script natives and the tick they run
 //! on), `world.rs` (what a scene asks of the world), `hold.rs` (the world held
 //! still), `go.rs` (one `go`), `camera.rs` (a camera that stands where the
-//! scene says).
+//! scene says). The player's free camera, which uses the same natives and the same tick, is `photo.rs` with `hud.rs`.
 //!
 //! A shot is asked for here on the script tick and taken from a frame the window shows a little later
 //! ([`crate::render::pictures`]), at full size; the scene waits for the file before its next step, so a
@@ -47,7 +47,9 @@ pub mod bench;
 mod camera;
 mod go;
 mod hold;
+pub(crate) mod hud;
 mod natives;
+pub(crate) mod photo;
 mod report;
 mod world;
 
@@ -113,7 +115,7 @@ enum Step {
 }
 
 /// The keys a scene can press, by name.
-const KEYS: [(&str, u8); 15] = [
+const KEYS: [(&str, u8); 16] = [
     ("up", 0x26),
     ("down", 0x28),
     ("left", 0x25),
@@ -123,6 +125,7 @@ const KEYS: [(&str, u8); 15] = [
     ("tab", 0x09),
     ("pageup", 0x21),
     ("pagedown", 0x22),
+    ("end", 0x23),
     ("delete", 0x2e),
     ("f1", 0x70),
     ("f2", 0x71),
@@ -841,6 +844,8 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 
 /// One tick on the title's script thread (`natives.rs`).
 fn tick(frame: u32, ped_exists: bool, world: &dyn World) {
+    // (Never beside a scene: it is put in only where none runs.)
+    photo::tick(ped_exists, world);
     let may_end = {
         let Ok(mut scene) = SCENE.try_lock() else { return };
         let Some(scene) = scene.as_mut() else { return };

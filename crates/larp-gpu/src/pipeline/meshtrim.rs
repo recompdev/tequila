@@ -1139,6 +1139,13 @@ fn text(text: &str) -> Vec<u64> {
 mod tests {
     use super::*;
 
+    /// Vehicles flickered in 1.0.1-rc1, where this was on by itself.
+    #[test]
+    fn no_mesh_is_packed_unless_asked_for() {
+        assert_eq!([asked_to_pack(""), asked_to_pack("0"), asked_to_pack("off")], [0; 3]);
+        assert_eq!(asked_to_pack("1"), ENOUGH);
+    }
+
     enum Node {
         Block(u32, Vec<Node>),
         Record(Vec<u64>),

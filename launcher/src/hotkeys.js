@@ -1,5 +1,4 @@
-// Tequila's own keys in bindings.ini. Both engines know the same lines (`OWN` in their `mnk.rs`) and the same rules.
-// `Screenshot` is the native engine's only.
+// Tequila's own keys in bindings.ini.
 
 export const HOTKEYS = ['ToggleNeuralRendering', 'ToggleOnFoot', 'ToggleCursorLock', 'ToggleFirstPerson', 'CycleAutoCenter', 'Screenshot']
 

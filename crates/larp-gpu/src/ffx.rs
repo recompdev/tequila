@@ -249,6 +249,12 @@ pub struct OverrideVersion {
     pub version_id: u64,
 }
 
+/// The newest FSR 3.1 the runtime offers (it names the newest first), for a
+/// player who asks for that one ([`crate::dlss::ask_fsr_3_1`]).
+pub(crate) fn newest_3_1(offered: &[(u64, String)]) -> Option<u64> {
+    offered.iter().find(|(_, name)| name.starts_with("3.1")).map(|(id, _)| *id)
+}
+
 /// The providers to try making an effect with, in order: the one asked for
 /// (`None`: the runtime's own pick), then the runtime's pick, then each 3.x
 /// it offers. FSR 3.1 runs on every card: where the runtime lists a newer
@@ -291,7 +297,7 @@ pub(crate) fn create_with_fallback(
         tracing::warn!(
             result,
             version = ?pick.and_then(|id| offered.iter().find(|(v, _)| *v == id).map(|(_, n)| n.as_str())),
-            "FidelityFX: the runtime refused this provider version; trying the next (FSR 4 -> FSR 3.1 fallback)"
+            "FidelityFX: the runtime refused this provider version; trying the next"
         );
         last = (result, handle, pick);
     }
@@ -479,6 +485,11 @@ mod tests {
         assert_eq!(attempts(&offered, Some(0x400)), vec![Some(0x400), None, Some(0x314), Some(0x310)]);
         assert_eq!(attempts(&offered, Some(0x314)), vec![Some(0x314), None, Some(0x310)]);
         assert_eq!(attempts(&[], None), vec![None]);
+        // FSR 3.1 asked for: the newest of it first, whatever is newer beside it.
+        assert_eq!(newest_3_1(&offered), Some(0x314));
+        assert_eq!(attempts(&offered, newest_3_1(&offered)), vec![Some(0x314), None, Some(0x310)]);
+        // Not offered: as if nothing was asked.
+        assert_eq!(newest_3_1(&offered[..1]), None);
     }
 
     #[test]

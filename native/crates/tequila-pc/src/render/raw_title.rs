@@ -16,7 +16,7 @@ const HALVED: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 const WHOLE: &[u8] = &[0; 12];
 
 /// (The first three are changed for `LARP_TITLE_DENOISERS=0` as well, [`super::rr::filters_off`]: they may be done already.)
-const SITES: [Site; 7] = [
+const SITES: [Site; 8] = [
     Site { what: "its reflections are not made larger", at: 0x015E_B674, has: &[0x0f, 0x97, 0x05, 0xdd, 0x28, 0x56, 0x05], gets: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x00] },
     Site { what: "nor smoothed", at: 0x01EE_D726, has: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00], gets: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00] },
     Site { what: "nothing of the frames before is kept", at: 0x0022_AF09, has: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00], gets: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00] },
@@ -24,6 +24,11 @@ const SITES: [Site; 7] = [
     Site { what: "medium reflections at the size that is drawn", at: 0x06B4_D880, has: HALVED, gets: WHOLE },
     Site { what: "high reflections at the size that is drawn", at: 0x06B4_D980, has: HALVED, gets: WHOLE },
     Site { what: "every ray is traced, none looked for in the picture first", at: 0x0359_2879, has: &[0x0f, 0x93, 0xc0], gets: &[0xb0, 0x00, 0x90] },
+    // Where a ray hit something that is on the screen, its program takes the light from the picture before, with this chance (row 47 of its constants).
+    // The engine has it grow from 0 to 1 over the frames since a cut, and the third place makes every frame one: nothing was ever taken, so lamps,
+    // signs and panes were mirrored without their own light. It stores the 1 that lies in xmm3 there. What is not in the picture before any more, as
+    // behind a cut, the program finds out by its depth.
+    Site { what: "what a ray hits on the screen has its light from there", at: 0x0022_B003, has: &[0xc5, 0xfa, 0x11, 0x05, 0xf5, 0x31, 0x54, 0x08], gets: &[0xc5, 0xfa, 0x11, 0x1d, 0xf5, 0x31, 0x54, 0x08] },
 ];
 
 /// Why the title is not changed.

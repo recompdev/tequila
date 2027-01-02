@@ -7,8 +7,10 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-/// Today's strength.
+/// The game's own strength.
 pub const FULL: f32 = 100.0;
+/// The most the grips' strength goes to: what the game asks for is weak on some pads (issues 92 and 614). No motor gets more than it can do.
+pub const MOST: f32 = 200.0;
 
 /// The `controls.ini` keys of the two strengths.
 pub const STRENGTH_KEY: &str = "vibration_strength";
@@ -53,11 +55,16 @@ static TRIGGER: AtomicU32 = AtomicU32::new(0x42C8_0000);
 /// The switches now, a bit per [`Source`].
 static ON: AtomicU8 = AtomicU8::new(ALL_ON);
 
-/// A strength as written (`60`, `60%`): a whole percent from 0 to 100; none
-/// when it is not a number.
-pub fn parse(text: &str) -> Option<f32> {
+/// The most the strength of `key` goes to. The triggers' ends at full: their shaking has its own gain.
+pub fn most(key: &str) -> f32 {
+    if key == STRENGTH_KEY { MOST } else { FULL }
+}
+
+/// The strength of `key` as written (`60`, `60%`): a whole percent from 0 to
+/// its most; none when it is not a number.
+pub fn parse(key: &str, text: &str) -> Option<f32> {
     let n = text.trim().trim_end_matches('%').trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
-    Some(n.clamp(0.0, FULL).round())
+    Some(n.clamp(0.0, most(key)).round())
 }
 
 /// A switch as written: `1` / `on` / `true` or `0` / `off` / `false`.
@@ -102,7 +109,7 @@ pub fn on(source: Source) -> bool {
 /// Sets one strength now (`key` is [`STRENGTH_KEY`] or [`TRIGGER_KEY`]).
 pub fn set_strength(key: &str, percent: f32) {
     let at = if key == TRIGGER_KEY { &TRIGGER } else { &STRENGTH };
-    at.store(percent.clamp(0.0, FULL).to_bits(), Ordering::Relaxed);
+    at.store(percent.clamp(0.0, most(key)).to_bits(), Ordering::Relaxed);
 }
 
 /// Sets one switch now.
@@ -126,7 +133,7 @@ pub(crate) fn sync(get: impl Fn(&str) -> Option<String>) {
 
 /// The strengths and the switches' bits the file's values (`get`) give.
 fn read(get: impl Fn(&str) -> Option<String>) -> (f32, f32, u8) {
-    let percent = |key| get(key).as_deref().and_then(parse).unwrap_or(FULL);
+    let percent = |key: &str| get(key).and_then(|text| parse(key, &text)).unwrap_or(FULL);
     let mut on = ALL_ON;
     for (source, key) in SOURCES {
         if get(key).as_deref().and_then(parse_switch) == Some(false) {
@@ -136,9 +143,14 @@ fn read(get: impl Fn(&str) -> Option<String>) -> (f32, f32, u8) {
     (percent(STRENGTH_KEY), percent(TRIGGER_KEY), on)
 }
 
-/// A motor level (0 to 1) at `percent`.
+/// A motor level (0 to 1) at `percent`: never more than a full motor.
 pub(crate) fn scaled(level: f32, percent: f32) -> f32 {
-    if percent >= FULL { level } else { level * (percent.max(0.0) / FULL) }
+    if percent == FULL {
+        return level;
+    }
+    let level = level * (percent.max(0.0) / FULL);
+    // (No `min`: that would make a full motor of what is no number.)
+    if percent > FULL && level > 1.0 { 1.0 } else { level }
 }
 
 /// What the game's `SetRumble` asked for (grips low and high, triggers left
@@ -156,9 +168,9 @@ fn game_levels_at([low, high, left, right]: [f32; 4], game: bool, grips: f32, tr
 }
 
 /// The gain on a DualSense's haptic sounds: none with Game rumble off, else
-/// the grips' strength.
+/// the grips' strength. Full at most: these are sounds, which would clip.
 pub(crate) fn haptics_scale() -> f32 {
-    if on(Source::Game) { scaled(1.0, strength()) } else { 0.0 }
+    if on(Source::Game) { scaled(1.0, strength().min(FULL)) } else { 0.0 }
 }
 
 /// A trigger level of the vehicle's feedback (0 to 1) as the trigger motor
@@ -181,7 +193,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strengths_parse_as_whole_percents_from_0_to_100() {
+    fn strengths_parse_as_whole_percents_from_0_to_their_most() {
+        let parse = |text| parse(TRIGGER_KEY, text);
+        let grips = |text| super::parse(STRENGTH_KEY, text);
+        assert_eq!((grips("150"), grips("200%"), grips("999")), (Some(150.0), Some(MOST), Some(MOST)));
+        assert_eq!((grips("-5"), grips("inf"), grips("NaN")), (Some(0.0), None, None));
         assert_eq!(parse("60"), Some(60.0));
         assert_eq!(parse(" 75% "), Some(75.0));
         assert_eq!(parse("62.4"), Some(62.0));
@@ -209,6 +225,31 @@ mod tests {
         assert_eq!(scaled(1.0, 0.0), 0.0);
         assert!((scaled(1.0, 40.0) - 0.4).abs() < 1e-6);
         assert!((scaled(0.5, 50.0) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn more_than_full_helps_weak_signals_and_never_passes_a_full_motor() {
+        assert!((scaled(0.3, MOST) - 0.6).abs() < 1e-6);
+        assert_eq!((scaled(0.5, MOST), scaled(0.8, MOST), scaled(1.0, 105.0), scaled(0.0, MOST)), (1.0, 1.0, 1.0, 0.0));
+        assert!(scaled(f32::NAN, MOST).is_nan(), "what is no number is no full motor");
+        for percent in 100..=200 {
+            for level in 0..=100 {
+                let (was, now) = (level as f32 / 100.0, scaled(level as f32 / 100.0, percent as f32));
+                assert!((was..=1.0).contains(&now), "{was} at {percent}% is {now}");
+            }
+        }
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        set_strength(STRENGTH_KEY, 1e9);
+        set_strength(TRIGGER_KEY, 1e9);
+        assert_eq!((strength(), trigger_strength()), (MOST, FULL));
+        let [low, high, left, right] = game_levels([0.25, 0.75, 0.4, 0.9]);
+        assert_eq!([low, high, left, right], [0.5, 1.0, 0.4, 0.9], "only the grips");
+        assert_eq!(haptics_scale(), 1.0, "a DualSense's sounds would clip");
+        assert_eq!(vehicle_trigger(0.5), 0.5);
+        set_on(Source::Game, false);
+        assert_eq!((game_levels([1.0; 4]), haptics_scale()), ([0.0; 4], 0.0));
+        reset_for_test();
     }
 
     #[test]

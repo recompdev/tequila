@@ -198,7 +198,7 @@ const ITEMS_PRO_RT: [(&str, &str); 13] = [
     ("full_reflections", "Full Reflections"),
     ("ray_reconstruction", "Ray Reconst."),
     ("beer_rr", "Beer RR"),
-    ("path_tracing", "Path Tracing"),
+    ("vipt", "Path Tracing (VIPT)"),
     ("standalone_rtao", "Standalone RTAO"),
     ("frame_rate", "Frame Rate Cap"),
     ("reflex", "NVIDIA Reflex"),
@@ -247,6 +247,10 @@ fn taken(vk: u8) -> bool {
 /// A key's message, while no menu is open: what the card's thread is to hear, if it is the card's. `first`: it was up before.
 pub(super) fn wants(vk: usize, down: bool, first: bool) -> Option<Option<u8>> {
     let vk = u8::try_from(vk).ok()?;
+    // (The menu's key opens it over the card too.)
+    if super::is_menu_key(vk.into()) {
+        return None;
+    }
     let own = own_key() == Some(vk) && !taken(vk);
     if !own && !(is_open() && KEYS.contains(&vk)) {
         return None;
@@ -633,6 +637,7 @@ mod tests {
 
     #[test]
     fn it_has_no_key_unless_one_is_named_and_leaves_a_mods_key_alone() {
+        let _one = settings::alone();
         assert_eq!([key_named("F2"), key_named(" insert "), key_named("off"), key_named("f10"), key_named("s"), key_named("")],
             [Some(0x71), Some(0x2d), None, None, None, None]);
         if std::env::var_os(VARIABLE).is_none() {
@@ -644,6 +649,18 @@ mod tests {
         assert!(!taken(0x74));
         tequila_input::reserve_mod_key(5);
         assert!(taken(0x74));
+    }
+
+    #[test]
+    fn the_menus_key_opens_the_menu_over_the_card_too() {
+        use larp_game::settings::Target;
+        let _one = settings::alone();
+        OPEN.store(true, Relaxed);
+        assert_eq!(wants(HOME.into(), true, true), Some(Some(HOME)));
+        super::super::tequila::settings_are(Target::MenuKey, Some(f64::from(HOME)));
+        assert_eq!((wants(HOME.into(), true, true), wants(END.into(), true, true)), (None, Some(Some(END))));
+        super::super::tequila::settings_are(Target::MenuKey, None);
+        OPEN.store(false, Relaxed);
     }
 
     #[test]

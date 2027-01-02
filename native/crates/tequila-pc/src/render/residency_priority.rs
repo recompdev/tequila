@@ -8,7 +8,8 @@
 //! The rule is EngineHook's for the memory of its descriptors (`descriptor/arena_heap.rs`, `residency.rs`, GPL-3.0-or-later).
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device, ID3D12Device1, ID3D12Pageable};
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource};
 use windows::core::Interface;
 
 /// The least of those tables has so much. What is smaller is mostly pieces of uploads (4 MiB, `transfer.rs`): a copy reads each once, and they are
@@ -28,7 +29,12 @@ fn counts(on: bool, bytes: u64) -> bool {
     on && bytes >= LEAST
 }
 
+/// Only a heap or a resource is given to Direct3D. Other objects are `ID3D12Pageable` too, a queue for one, but with a queue the call does not just
+/// fail: the runtime removes the device (`DXGI_ERROR_INVALID_CALL`), and with it all that the process has on the card.
 fn raise(device: &ID3D12Device, memory: &impl Interface) -> windows::core::Result<()> {
+    if memory.cast::<ID3D12Heap>().is_err() && memory.cast::<ID3D12Resource>().is_err() {
+        return Err(E_INVALIDARG.into());
+    }
     let (device, memory) = (device.cast::<ID3D12Device1>()?, memory.cast::<ID3D12Pageable>()?);
     // SAFETY: a live object of this device's; both lists live for the call.
     unsafe { device.SetResidencyPriority(1, &Some(memory), &D3D12_RESIDENCY_PRIORITY_HIGH) }?;
@@ -88,9 +94,12 @@ mod tests {
         assert_eq!(gpu.read_buffer(&table.resource, 28, 4), 0xabcd_1234_u32.to_le_bytes());
     }
 
+    /// (A queue is an `ID3D12Pageable` too. All tests share the device that the call would take away.)
     #[test]
     fn what_is_no_memory_is_refused_without_a_call() {
         let Some(gpu) = Gpu::get() else { return };
         assert!(raise(&gpu.device, &gpu.queue).is_err());
+        // SAFETY: a plain query.
+        unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the device is there");
     }
 }

@@ -130,6 +130,7 @@ unsafe extern "system" fn create(
                 None => kinds.remove(&which),
             };
         }
+        crate::journal::thread_begins(which, what.map_or(routine.map_or(0, |r| r as usize), |at| super::base() + at));
         placement::begins(thread, what);
         if flags & CREATE_SUSPENDED == 0 {
             ResumeThread(thread);

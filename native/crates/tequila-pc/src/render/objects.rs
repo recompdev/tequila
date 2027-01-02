@@ -5,12 +5,13 @@
 //! and is closed, waits for a word and writes one; a queue is given lists, signals a fence and shows a picture; a fence says where its word
 //! is. Those are here. A call of any other is said once in the log, with its place in the table and who made it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 use super::engine;
 use super::labels;
 use super::screen::{Plane, Screen};
+use super::shading_rate;
 use super::submit::{Order, QUEUES, Submission, Word, lock};
 use crate::title::get;
 
@@ -195,6 +196,8 @@ pub(super) struct List {
     /// So many were in it last: the queue takes them with their memory, and the next ones get as much at once.
     usual: AtomicUsize,
     submission: Arc<Submission>,
+    /// The `D3D12_SHADING_RATE` the engine set for the draws to come ([`shading_rate`]).
+    shading_rate: AtomicU8,
 }
 
 /// No more memory than for so many orders is made ahead.
@@ -212,7 +215,7 @@ static LISTS: Table<160> = Table({
     f[72] = writes_word as Method; // 0x240
     f[74] = waits as Method; // 0x250
     // The console's shading rate and the image of it, which the engine sets as it takes a list.
-    f[126] = fine as Method; // 0x3f0
+    f[126] = sets_shading_rate as Method; // 0x3f0
     f[127] = fine as Method; // 0x3f8
     f[128] = fine as Method; // 0x400
     f[32] = fine as Method; // 0x100: where views lie, which each list of ours knows
@@ -225,7 +228,7 @@ static LISTS: Table<160> = Table({
 
 impl List {
     fn new(kind: u32, submission: Arc<Submission>) -> List {
-        List { head: Head::new(&LISTS), kind, console: [0; 300], orders: Mutex::default(), usual: AtomicUsize::new(0), submission }
+        List { head: Head::new(&LISTS), kind, console: [0; 300], orders: Mutex::default(), usual: AtomicUsize::new(0), submission, shading_rate: AtomicU8::new(0) }
     }
 
     /// The list at an address the engine has for one, if it is ours.
@@ -235,6 +238,15 @@ impl List {
     pub(super) unsafe fn at<'a>(object: usize) -> Option<&'a List> {
         // SAFETY: the caller's.
         unsafe { one_of(object, &LISTS) }
+    }
+
+    /// The shading rate of the list at `token`; 1x1 for a list that is not ours.
+    ///
+    /// # Safety
+    /// As [`Self::at`].
+    pub(super) unsafe fn shading_rate_of(token: usize) -> u8 {
+        // SAFETY: the caller's.
+        unsafe { List::at(token) }.map_or(0, |list| list.shading_rate.load(Relaxed))
     }
 
     pub(super) fn put(&self, order: Order) {
@@ -269,6 +281,22 @@ extern "system" fn begins_anew(this: &List) -> i32 {
     if !left.is_empty() {
         this.submission.forgotten(left);
     }
+    this.shading_rate.store(0, Relaxed);
+    DONE
+}
+
+/// The rate and the two combiners (none: both pass through). Compute lists draw nothing.
+extern "system" fn sets_shading_rate(this: &List, rate: u32, combiners: *const u32) -> i32 {
+    if !shading_rate::enabled() || this.kind != 0 {
+        return DONE;
+    }
+    let combiners = if combiners.is_null() {
+        [0; 2]
+    } else {
+        // SAFETY: the engine's two combiners.
+        unsafe { combiners.cast::<[u32; 2]>().read_unaligned() }
+    };
+    this.shading_rate.store(shading_rate::taken(rate, combiners), Relaxed);
     DONE
 }
 
@@ -283,8 +311,53 @@ extern "system" fn writes_word(this: &List, address: u64, value: u64, _caches: u
     this.put(Order::Write { address, value });
 }
 
+thread_local! {
+    static CAPTURE_NOTES: std::cell::RefCell<Option<Vec<(usize, u64, u32)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Captures `Order::Note` writes emitted synchronously on this thread by `O_LABEL_WORD` / `O_ASYNC_LABEL_WORD`
+/// so `Recorder` can emit them strictly after `Order::Run(L)` when `L` closes (`LARP_PC_NO_NOTE_SPLIT`).
+pub(super) struct NoteCapture(Option<Vec<(usize, u64, u32)>>);
+
+impl NoteCapture {
+    pub(super) fn begin() -> Self {
+        let prev = CAPTURE_NOTES.with_borrow_mut(|slot| slot.replace(Vec::new()));
+        Self(prev)
+    }
+
+    pub(super) fn finish(mut self) -> Vec<(usize, u64, u32)> {
+        let prev = self.0.take();
+        let notes = CAPTURE_NOTES.with_borrow_mut(|slot| std::mem::replace(slot, prev).unwrap_or_default());
+        std::mem::forget(self);
+        notes
+    }
+}
+
+impl Drop for NoteCapture {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        let leaked = CAPTURE_NOTES.with_borrow_mut(|slot| std::mem::replace(slot, prev).unwrap_or_default());
+        for (token, address, value) in leaked {
+            // SAFETY: `token` came directly from `writes_note(this: &List, ..)` on this thread.
+            if let Some(list) = unsafe { List::at(token) } {
+                list.put(Order::Note { address, value });
+            }
+        }
+    }
+}
+
 extern "system" fn writes_note(this: &List, address: u64, value: u32) {
-    this.put(Order::Note { address, value });
+    let captured = CAPTURE_NOTES.with_borrow_mut(|slot| {
+        if let Some(buf) = slot.as_mut() {
+            buf.push((std::ptr::from_ref(this) as usize, address, value));
+            true
+        } else {
+            false
+        }
+    });
+    if !captured {
+        this.put(Order::Note { address, value });
+    }
 }
 
 /// The comparison of a counter: goes on when the word is at least as much.

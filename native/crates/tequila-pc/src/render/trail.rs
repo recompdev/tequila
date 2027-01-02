@@ -19,9 +19,10 @@ use super::clock;
 use super::recorder::Open;
 use crate::d3d::err;
 
-/// Lists that have one, by their number (a game has some 350), and how many of a list's last pieces are known.
+/// Lists that have one, by their number (a game has some 350), and how many of a list's last pieces are known. The card may stop at any of them, and a
+/// list that draws has had 720: with 64 kept it was told that the card came to the 64th, and not what that was.
 const LISTS: usize = 2048;
-const KEPT: usize = 64;
+const KEPT: usize = 2048;
 const BYTES: usize = 1 << 16;
 /// What the card writes for a list: it began, so many pieces, it is over.
 const BEGUN: u32 = 1 << 30;
@@ -51,8 +52,21 @@ struct One {
     computes: AtomicBool,
     /// It is closed, and nobody has said that the card is through with it.
     out: AtomicBool,
-    whats: [AtomicU8; KEPT],
-    numbers: [AtomicU64; KEPT],
+    /// Made with the first piece: most numbers are no list's.
+    pieces: OnceLock<Box<[Piece]>>,
+}
+
+/// What it is ([`What`]), and its number.
+#[derive(Default)]
+struct Piece {
+    what: AtomicU8,
+    number: AtomicU64,
+}
+
+impl One {
+    fn piece(&self, n: usize) -> &Piece {
+        &self.pieces.get_or_init(|| (0..KEPT).map(|_| Piece::default()).collect())[n % KEPT]
+    }
 }
 
 struct Trail {
@@ -114,8 +128,7 @@ impl Trail {
                 count: AtomicU32::new(0),
                 computes: AtomicBool::new(false),
                 out: AtomicBool::new(false),
-                whats: std::array::from_fn(|_| AtomicU8::new(0)),
-                numbers: std::array::from_fn(|_| AtomicU64::new(0)),
+                pieces: OnceLock::new(),
             };
             Ok(Trail { seen: std::slice::from_raw_parts(seen as *const AtomicU32, LISTS), buffer, va, computes, lists: (0..LISTS).map(one).collect(), end: OnceLock::new() })
         }
@@ -145,12 +158,15 @@ impl Trail {
         }
         // (Whoever records the list is alone with it.)
         let n = one.count.load(Relaxed);
-        let last = (n as usize).wrapping_sub(1) % KEPT;
-        if n != 0 && one.numbers[last].load(Relaxed) == which && one.whats[last].load(Relaxed) == what as u8 {
-            return;
+        if n != 0 {
+            let last = one.piece(n as usize - 1);
+            if last.number.load(Relaxed) == which && last.what.load(Relaxed) == what as u8 {
+                return;
+            }
         }
-        one.whats[n as usize % KEPT].store(what as u8, Relaxed);
-        one.numbers[n as usize % KEPT].store(which, Relaxed);
+        let piece = one.piece(n as usize);
+        piece.what.store(what as u8, Relaxed);
+        piece.number.store(which, Relaxed);
         one.count.store(n + 1, Release);
         #[cfg(test)]
         tests::told(what as u8, which);
@@ -184,15 +200,20 @@ impl Trail {
                 }
             }
             if under_way.is_empty() {
-                return format!("; none of our lists was under way, {waiting} were not begun: it stopped at work of others (generated pictures, the window's) or between lists");
+                return format!("; none of our lists was under way, {waiting} were not begun: it stopped at work of others (generated pictures, the window's, textures that DirectStorage unpacks) or between lists");
             }
             let mut text = format!("; under way were {} of our lists, {waiting} were not begun", under_way.len());
             for (one, at) in under_way.iter().take(TOLD) {
                 let count = one.count.load(Acquire) as usize;
                 let _ = write!(text, "; a list that {} came to piece {at} of {count}:", if one.computes.load(Relaxed) { "computes" } else { "draws" });
                 let known = count.saturating_sub(KEPT);
-                for n in at.saturating_sub(BEFORE).max(known)..(at + BEHIND).min(count) {
-                    let _ = write!(text, " [{} {}]", n + 1, Self::says(one.whats[n % KEPT].load(Relaxed), one.numbers[n % KEPT].load(Relaxed)));
+                let told = at.saturating_sub(BEFORE).max(known)..(at + BEHIND).min(count);
+                if told.is_empty() && count > 0 {
+                    let _ = write!(text, " only what came after piece {known} is known");
+                }
+                for n in told {
+                    let piece = one.piece(n);
+                    let _ = write!(text, " [{} {}]", n + 1, Self::says(piece.what.load(Relaxed), piece.number.load(Relaxed)));
                 }
             }
             text
@@ -348,6 +369,23 @@ pub(super) mod tests {
         assert_eq!(t.seen[0].load(Relaxed), BEGUN | 2);
         t.lists[0].out.store(true, Relaxed);
         assert!(t.stopped().ends_with(&format!("a list that draws came to piece 2 of 2: [1 clears] [2 ours of trail.rs:{}]", here.line())), "{}", t.stopped());
+
+        // A long list of draws that the card stopped at near its beginning: what it was at is told (a player's had come to piece 64 of 720).
+        let long = |pieces: u64| {
+            let t = Trail::new(&gpu.device).expect("a trail");
+            gpu.run(|l| {
+                t.begins(l, 9, false);
+                (1..=pieces).for_each(|n| t.piece(l, 9, What::Draw, n));
+                t.ends(l, 9);
+            });
+            t.seen[9].store(BEGUN | 64, Relaxed);
+            t.stopped().to_owned()
+        };
+        let says = long(720);
+        assert!(says.contains("a list that draws came to piece 64 of 720: [51 draw 0000000000000033]"), "{says}");
+        assert!(says.ends_with("[64 draw 0000000000000040] [65 draw 0000000000000041] [66 draw 0000000000000042]"), "{says}");
+        let says = long(KEPT as u64 + 700);
+        assert!(says.ends_with(&format!("came to piece 64 of {}: only what came after piece 700 is known", KEPT + 700)), "{says}");
 
         let t = Trail::new(&gpu.device).expect("a trail");
         assert!(t.stopped().starts_with("; none of our lists was under way, 0 were not begun"));

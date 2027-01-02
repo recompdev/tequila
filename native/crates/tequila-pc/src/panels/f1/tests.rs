@@ -191,7 +191,15 @@ fn every_shared_setting_offers_the_same_choices() {
     }
     assert!(shared > larp_game::settings::SETTINGS.len() / 2, "{shared}");
     // This program's own rows are in the menu too, among its start rows, and off or automatic unless chosen.
-    for (key, usual) in [("fog_filter", None), ("path_tracing", Some("off")), ("standalone_rtao", Some("off")), ("rr_preset", Some("auto"))] {
+    for (key, usual) in [
+        ("fog_filter", None),
+        ("path_tracing", Some("off")),
+        ("standalone_rtao", Some("off")),
+        ("vipt", Some("off")),
+        ("vipt_profile", Some("normal")),
+        ("vipt_split", Some("off")),
+        ("rr_preset", Some("auto")),
+    ] {
         assert!(extra::STARTS.iter().any(|row| row.key == key), "{key}");
         let ours = larp_game::settings::SETTINGS.iter().find(|s| s.key == key);
         assert_eq!(ours.and_then(|s| s.target.layer_default()), usual, "{key}");

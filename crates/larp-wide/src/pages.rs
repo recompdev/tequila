@@ -315,6 +315,26 @@ const COLOUR_SHAPE: usize = 0x01a3_2c90;
 const PARENT: usize = 0x70;
 const BEHIND_PAGES: [usize; 3] = [0x0631_0470, 0x0631_2440, 0x061a_16d0];
 
+struct SolidRectangle {
+    name: u32,
+    parent: u32,
+    adjust: fn(&mut [f32; 2], &mut [f32; 2]),
+}
+static SOLID: std::sync::OnceLock<SolidRectangle> = std::sync::OnceLock::new();
+
+impl SolidRectangle {
+    /// # Safety
+    /// A live UI element with either a live parent or no parent.
+    unsafe fn matches(&self, element: usize) -> bool {
+        // SAFETY: same widget name and parent as the native HUD layout.
+        unsafe {
+            let named = |at: usize, name| at != 0 && ((at + 0x134) as *const u32).read_unaligned() == name;
+            named(element, self.name)
+                && named(((element + PARENT) as *const usize).read_unaligned(), self.parent)
+        }
+    }
+}
+
 thread_local! {
     /// Whether the rectangle that this thread makes is that one.
     static BEHIND: Cell<bool> = const { Cell::new(false) };
@@ -346,7 +366,10 @@ unsafe extern "system" fn colour_size(element: usize) -> *const [f32; 2] {
     unsafe {
         let original: unsafe extern "system" fn(usize) -> *const [f32; 2] = title(COLOUR_SIZE);
         let size = original(element);
-        BEHIND.set(is_behind_pages(element, size.read_unaligned(), base()));
+        BEHIND.set(match SOLID.get() {
+            Some(solid) => solid.matches(element),
+            None => is_behind_pages(element, size.read_unaligned(), base()),
+        });
         size
     }
 }
@@ -367,9 +390,13 @@ unsafe extern "system" fn colour_shape(
     // on its stack, for this call only.
     unsafe {
         if BEHIND.take() {
-            let (left, width) = behind_pages(aspect());
-            (*from)[0] = left;
-            (*size)[0] = width;
+            if let Some(solid) = SOLID.get() {
+                (solid.adjust)(&mut *from, &mut *size);
+            } else {
+                let (left, width) = behind_pages(aspect());
+                (*from)[0] = left;
+                (*size)[0] = width;
+            }
         }
         let original: unsafe extern "system" fn(
             usize,
@@ -595,6 +622,30 @@ unsafe extern "system" fn other_size(place: usize, size: *const [f32; 2]) -> usi
     }
 }
 
+fn solid_calls() -> Vec<Put> {
+    vec![
+        Put::Call(COLOUR_SIZE_SITE, COLOUR_SIZE, colour_size as *const () as usize),
+        Put::Call(COLOUR_SHAPE_SITE, COLOUR_SHAPE, colour_shape as *const () as usize),
+    ]
+}
+
+/// Adjust one named solid fill without changing its widget's layout or hit box.
+///
+/// # Safety
+/// As [`crate::install`]. Only for a non-wide picture, before any title code runs.
+pub unsafe fn install_solid_rectangle(
+    base: usize,
+    loader: &Loader,
+    name: u32,
+    parent: u32,
+    adjust: fn(&mut [f32; 2], &mut [f32; 2]),
+) -> Result<(), String> {
+    SOLID.set(SolidRectangle { name, parent, adjust }).map_err(|_| "solid rectangle already installed")?;
+    crate::BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: same two verified calls as the wide page fix.
+    unsafe { put(base, loader, solid_calls()) }
+}
+
 /// # Safety
 /// As [`crate::install`].
 pub(crate) unsafe fn install(base: usize, loader: &Loader) -> Result<(), String> {
@@ -621,16 +672,7 @@ pub(crate) unsafe fn install(base: usize, loader: &Loader) -> Result<(), String>
             OTHER_SIZE,
             other_size as *const () as usize,
         ),
-        at(
-            &[COLOUR_SIZE_SITE],
-            COLOUR_SIZE,
-            colour_size as *const () as usize,
-        ),
-        at(
-            &[COLOUR_SHAPE_SITE],
-            COLOUR_SHAPE,
-            colour_shape as *const () as usize,
-        ),
+        solid_calls(),
     ];
     // SAFETY: by contract; each of ours has the signature of the function it stands in for.
     unsafe { put(base, loader, all.concat()) }
@@ -644,6 +686,25 @@ mod tests {
 
     const WIDE: f32 = 32.0 / 9.0;
     const STAGE: [f32; 2] = [7680.0, 2160.0];
+
+    #[test]
+    fn solid_requires_both_widget_and_parent() {
+        let solid = SolidRectangle { name: 10, parent: 20, adjust: |_, _| {} };
+        let mut parent = [0u8; 0x138];
+        let mut child = [0u8; 0x138];
+        let at = child.as_ptr() as usize;
+        child[0x134..].copy_from_slice(&10u32.to_ne_bytes());
+        // SAFETY: both arrays hold all fields the name check reads.
+        unsafe {
+            assert!(!solid.matches(at));
+            child[PARENT..PARENT+8].copy_from_slice(&(parent.as_ptr() as usize).to_ne_bytes());
+            assert!(!solid.matches(at));
+            parent[0x134..].copy_from_slice(&20u32.to_ne_bytes());
+            assert!(solid.matches(at));
+            child[0x134..].copy_from_slice(&11u32.to_ne_bytes());
+            assert!(!solid.matches(at));
+        }
+    }
 
     #[test]
     fn the_calls_are_the_ones_in_the_title() {

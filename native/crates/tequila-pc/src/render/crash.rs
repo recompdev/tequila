@@ -41,9 +41,31 @@ pub(crate) fn watched() -> bool {
     kept()[0]
 }
 
+/// (The address, the commands, whose they are.)
 fn kept() -> [bool; 3] {
     static KEPT: OnceLock<[bool; 3]> = OnceLock::new();
-    *KEPT.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").map_or([false; 3], |what| [true, what != "faults", what != "faults" && what != "hw"]))
+    *KEPT.get_or_init(|| {
+        let Some(what) = std::env::var_os("LARP_D3D12_DRED") else { return [false; 3] };
+        let kept = asked(&what.to_string_lossy());
+        match kept {
+            Some([.., true]) => tracing::warn!(?what, "PC renderer: the full crash record is on (LARP_D3D12_DRED): it costs many frames a second"),
+            Some(_) => tracing::info!(?what, "PC renderer: crash record (LARP_D3D12_DRED)"),
+            None => tracing::warn!(?what, "PC renderer: LARP_D3D12_DRED is 1, hw, faults or 0: the crash record stays off"),
+        }
+        kept.unwrap_or_default()
+    })
+}
+
+/// What a value of `LARP_D3D12_DRED` asks for, `None` for one that is not known. The full record looks at every instance of a ray list, so it is
+/// there only for who asks for it by name.
+fn asked(what: &str) -> Option<[bool; 3]> {
+    match what.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some([true; 3]),
+        "hw" => Some([true, true, false]),
+        "faults" => Some([true, false, false]),
+        "" | "0" | "off" | "false" => Some([false; 3]),
+        _ => None,
+    }
 }
 
 /// What follows in the list is this.
@@ -95,6 +117,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
         let _ = write!(text, "; the card's device is gone: {why} ({:#010x})", why.code().0);
     }
     text += super::trail::stopped();
+    text += &super::gdeflate_loader::stopped();
     if watched() {
         text += &fault(device);
     }
@@ -213,6 +236,21 @@ fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_full_record_is_there_only_for_who_asks_for_it() {
+        for full in ["1", "on", "TRUE", " 1\r"] {
+            assert_eq!(asked(full), Some([true; 3]), "{full:?}");
+        }
+        for faults in ["faults", "FAULTS", "faults ", "faults\r"] {
+            assert_eq!(asked(faults), Some([true, false, false]), "{faults:?}");
+        }
+        assert_eq!(asked("hw"), Some([true, true, false]));
+        for off in ["", " ", "0", "off", "false"] {
+            assert_eq!(asked(off), Some([false; 3]), "{off:?}");
+        }
+        assert_eq!(asked("fault"), None);
+    }
 
     #[test]
     fn the_name_of_the_command_the_card_was_at_is_found() {

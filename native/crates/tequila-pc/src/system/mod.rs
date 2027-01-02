@@ -6,7 +6,9 @@ pub mod census;
 mod bars;
 pub(crate) mod comfort;
 pub(crate) mod ending;
+pub(crate) mod event_log;
 mod files;
+pub(crate) use files::{has_loose_textures, has_modded_ttpf};
 mod heap_check;
 mod heap_watch;
 mod icon;
@@ -14,7 +16,7 @@ mod imports;
 mod layouts;
 pub(crate) mod memory;
 mod movies;
-mod naps;
+pub(crate) mod naps;
 mod network;
 mod opens;
 pub(crate) mod pieces;
@@ -25,12 +27,13 @@ mod saves;
 pub(crate) use saves::last_autosave;
 pub mod story_events;
 pub(crate) mod pool_size;
+pub(crate) mod pools;
 mod services;
 pub(crate) mod storage;
 mod shield;
 mod skip;
 mod store;
-mod streamed;
+pub(crate) mod streamed;
 mod streams;
 mod tasks;
 mod threads;
@@ -54,6 +57,7 @@ pub(crate) use ending::{again, ends_with_its_start, gone, lost};
 pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
+pub(crate) use window::first_screens_name;
 pub(crate) use larp_core::patience::Patience;
 pub(crate) use saves::{roomy, settle as saves_settle};
 pub(crate) use skip::skip_films;
@@ -221,6 +225,11 @@ fn reading_threads() -> usize {
 /// A frame is over: the pool of what is streamed gets as large as it is to be now.
 pub(crate) fn pool_frame() {
     streamed::frame();
+}
+
+/// The engine aims for so many hundredths of what it streams for a while; none: for all of it again.
+pub(crate) fn streamed_part(hundredths: Option<u64>) {
+    streamed::part(hundredths);
 }
 
 /// Lock-free `[used, budget, cumulative_over_budget_refusals]` from the streamed memory pool.

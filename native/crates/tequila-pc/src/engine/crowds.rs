@@ -29,6 +29,9 @@ pub fn set_cars(asked: Option<f32>) {
     CARS.store(share(asked).to_bits(), Release);
 }
 
+#[path = "../journal/taps/crowds.rs"]
+pub(crate) mod tap;
+
 /// `$ours`: the engine's function (what it is given goes through untouched), and its number times `$by`.
 macro_rules! times {
     ($($ours:ident, $engines:ident, $by:ident;)*) => {$(
@@ -97,6 +100,10 @@ mod tests {
         set_people(Some(1.25));
         set_cars(Some(0.5));
         assert_eq!(all(), [2.0, 2.5, 2.5, 1.0, 1.0]);
+        // The journal hears the same, and changes nothing.
+        tap::listens();
+        tap::listens();
+        assert_eq!((all(), tap::last()), ([2.0, 2.5, 2.5, 1.0, 1.0], [2.0, 2.5, 2.5, 1.0, 1.0]));
         set_people(Some(9.0));
         set_cars(Some(f32::NAN));
         assert_eq!(all(), [2.0, 3.0, 3.0, 2.0, 2.0]);

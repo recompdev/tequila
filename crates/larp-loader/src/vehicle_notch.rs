@@ -125,8 +125,27 @@ extern "system" fn producer(owner: usize, player: usize) -> u8 {
     if ACTIVE.load(Ordering::Relaxed) {
         // SAFETY: called where the title calls its producer, with its arguments.
         unsafe { notch(owner, player) };
+        if larp_triggers::asked() {
+            // SAFETY: as above; it is told of the title's own vehicle.
+            unsafe { larp_triggers::vehicle(driven(player)) };
+        }
     }
     result
+}
+
+/// The vehicle `player` is in (0: none), as [`notch`] finds it.
+///
+/// # Safety
+/// `player` is what the title passes its vehicle producer.
+unsafe fn driven(player: usize) -> usize {
+    if player == 0 {
+        return 0;
+    }
+    // SAFETY: the producer's own reads, and the title's function it calls.
+    unsafe {
+        let holder = at::<Lookup>(PLAYER_VEHICLE)(*((player + 156) as *const u32));
+        if holder == 0 || *((holder + 16) as *const u8) & 0x20 == 0 { 0 } else { *((holder + 2200) as *const usize) }
+    }
 }
 
 /// The PS5 block for source 1937662562, run after the Xbox producer.

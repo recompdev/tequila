@@ -67,7 +67,7 @@ fn native_aa_recovers_from_a_missed_dispatch() {
         message: None,
     };
     let run = |gap: bool, explicit: bool| {
-        let (ctx, code) = create(std::ptr::from_ref(&desc).cast());
+        let (ctx, code) = create(std::ptr::from_ref(&desc).cast(), false);
         assert_eq!(code, ffx::OK);
         let runtime = ctx.runtime.unwrap();
         println!("upscaler {:?}", version());

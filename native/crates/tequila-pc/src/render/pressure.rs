@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use super::card;
+use super::{card, limit};
 
 const MIB: u64 = 1 << 20;
 
@@ -31,6 +31,11 @@ const DEMOTED_LEVEL_FOUR: u64 = 1024 * MIB;
 const DEMOTED_HOLD: u64 = 64 * MIB;
 const SUSTAINED_OVERSHOOT_FRAMES: u32 = 120;
 const ZERO_FREE_FRAMES: u32 = 30;
+/// The memory governor's cache target brings evictions forward by no more than this.
+const EARLIEST: u64 = 512 * MIB;
+/// Budgets of a roomy card between which its headroom widens ([`roomy_margin`]).
+const WIDEN_FROM: u64 = 10 << 30;
+const WIDE_FROM: u64 = 11 << 30;
 
 /// Whether the dynamic VRAM pressure & tier guard is active (`LARP_VRAM_GUARD=0` or `PROSECCO_STREAM6=0` disables).
 pub(crate) fn enabled() -> bool {
@@ -65,6 +70,8 @@ pub(super) fn is_tight_card(dedicated: u64, room: u64) -> bool {
 /// On `< 10 GiB` cards, caps the streaming/cache ceiling at 85% of physical dedicated VRAM
 /// (~5,032 MiB on 5,920 MiB RTX 4050; ~6,963 MiB on 8 GiB) with a `max(effective / 12, 384 MiB)`
 /// headroom margin (~4,613 MiB target on 6 GB), preventing WDDM paging.
+///
+/// Larger cards keep `room - margin`, with `margin` from [`roomy_margin`].
 pub(super) fn target_for(room: u64, dedicated: u64) -> (u64, u64) {
     if room == 0 {
         return (0, 0);
@@ -78,8 +85,47 @@ pub(super) fn target_for(room: u64, dedicated: u64) -> (u64, u64) {
         let margin = (effective / 12).max(384 * MIB);
         (effective, effective.saturating_sub(margin))
     } else {
-        let margin = (room / 32).max(256 * MIB);
-        (room, room.saturating_sub(margin))
+        (room, room.saturating_sub(roomy_margin(room)))
+    }
+}
+
+/// Headroom under the budget of a card of 10 GiB or more:
+/// - `narrow = max(room / 32, 256 MiB)`, which is all there is up to a budget of [`WIDEN_FROM`] (10 GiB);
+/// - `wide = clamp(room / 16, 768 MiB, limit::ROOMY_HEADROOM)` from [`WIDE_FROM`] (11 GiB) on;
+/// - in between a straight line from one to the other, so that a budget that moves by a few MiB does not move the target by hundreds.
+///
+/// `wide` never passes [`super::limit::ROOMY_HEADROOM`], the free memory below which `limit::Pressure` calls such a card tight. So mips are not
+/// thinned for card memory, nor anything evicted to reach the target, while the worker still sees no pressure (up to a budget of 32 GiB; beyond it
+/// `narrow` is the larger one, as it always was).
+fn roomy_margin(room: u64) -> u64 {
+    let narrow = (room / 32).max(256 * MIB);
+    let wide = (room / 16).clamp(768 * MIB, super::limit::ROOMY_HEADROOM);
+    let step = WIDE_FROM - WIDEN_FROM;
+    let into = room.saturating_sub(WIDEN_FROM).min(step);
+    narrow + (u128::from(wide.saturating_sub(narrow)) * u128::from(into) / u128::from(step)) as u64
+}
+
+/// What an eviction for a shortfall takes beyond it, so that the next look does not find the card over its target again.
+pub(super) const CUSHION: u64 = 64 * MIB;
+
+/// The use of card memory that evictions aim for: the target of [`target_for`], brought down to the memory governor's `cache_target` by
+/// [`EARLIEST`] at the most, and, while the card counts as short, below `room - short_margin`.
+pub(super) fn reclaim_goal(room: u64, dedicated: u64, cache_target: u64, short_margin: Option<u64>) -> u64 {
+    let (_, target) = target_for(room, dedicated);
+    let goal = governed_target(target, cache_target);
+    short_margin.map_or(goal, |margin| goal.min(room.saturating_sub(margin)))
+}
+
+fn governed_target(target: u64, cache_target: u64) -> u64 {
+    if cache_target == u64::MAX { target } else { target.min(cache_target.max(target.saturating_sub(EARLIEST))) }
+}
+
+/// How much has to go: nothing at or below `goal`, else what is over it and [`CUSHION`]. What Windows moved off the card (`demoted`) counts as used.
+pub(super) fn shortfall(used: u64, demoted: u64, goal: u64) -> u64 {
+    let demoted = if demoted >= super::strayed::WORTH_A_WORD { demoted } else { 0 };
+    match used.saturating_add(demoted).saturating_sub(goal) {
+        0 => 0,
+        over => over.saturating_add(CUSHION),
     }
 }
 
@@ -372,7 +418,10 @@ pub(crate) fn frame() {
         } else {
             card::memory_used().filter(|&[_, room]| room != 0)
         }
-    };
+    }
+    // (What is asked for in one piece is still free: were it left out here, every request would look like a card without a free byte, and the
+    // textures right before the player would go blurry for it. Those nobody shows make that room.)
+    .map(|[used, room]| [used, room + limit::asked()]);
     if let Some([used, room]) = memory {
         let (effective, _) = target_for(room, dedicated);
         let (t, c) = step_tier(TIER.load(Relaxed), TIER_COOL.load(Relaxed), usage_tier(used, effective));
@@ -536,7 +585,43 @@ mod tests {
         // 12 GB RTX 5070 (12,282 MiB dedicated, 11,147 MiB DXGI budget): keeps full DXGI budget.
         let (eff12, tgt12) = target_for(11_147 * MIB, 12_282 * MIB);
         assert_eq!(eff12, 11_147 * MIB);
-        assert_eq!(tgt12, eff12 - (eff12 / 32).max(256 * MIB));
+        assert_eq!(tgt12, eff12 - roomy_margin(eff12));
+    }
+
+    #[test]
+    fn roomy_cards_keep_more_free_and_smaller_budgets_as_before() {
+        for room in [7_121, 9_318, 10_000, 10_240].map(|mib: u64| mib * MIB) {
+            assert_eq!(roomy_margin(room), (room / 32).max(256 * MIB), "{room}");
+        }
+        assert_eq!(roomy_margin(11_264 * MIB), 768 * MIB);
+        assert_eq!(roomy_margin(14_336 * MIB), 896 * MIB);
+        assert_eq!(roomy_margin(23_369 * MIB), 1024 * MIB);
+        // No jump on the way up, and more budget never lowers the target.
+        let mut last = 0;
+        for mib in 10_000..12_000 {
+            let target = mib * MIB - roomy_margin(mib * MIB);
+            assert!(target >= last && (last == 0 || target - last <= MIB), "{mib}");
+            last = target;
+        }
+    }
+
+    #[test]
+    fn only_what_is_over_the_goal_has_to_go() {
+        let goal = 10_000 * MIB;
+        assert_eq!(shortfall(goal - MIB, 0, goal), 0);
+        assert_eq!(shortfall(goal, 0, goal), 0);
+        assert_eq!(shortfall(goal + 10 * MIB, 0, goal), 10 * MIB + CUSHION);
+        assert_eq!(shortfall(goal - 100 * MIB, 300 * MIB, goal), 200 * MIB + CUSHION);
+        // Crumbs that Windows moved out do not count.
+        assert_eq!(shortfall(goal, super::super::strayed::WORTH_A_WORD - 1, goal), 0);
+
+        let (card, room) = (16_045 * MIB, 14_481 * MIB);
+        let (_, target) = target_for(room, card);
+        assert_eq!(reclaim_goal(room, card, u64::MAX, None), target);
+        assert_eq!(reclaim_goal(room, card, target - 100 * MIB, None), target - 100 * MIB);
+        assert_eq!(reclaim_goal(room, card, 1, None), target - EARLIEST);
+        assert_eq!(reclaim_goal(room, card, u64::MAX, Some(2_000 * MIB)), room - 2_000 * MIB);
+        assert_eq!(reclaim_goal(room, card, u64::MAX, Some(MIB)), target);
     }
 
     #[test]

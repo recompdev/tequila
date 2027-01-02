@@ -143,7 +143,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -274,6 +274,23 @@ impl Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Whole-texture enhanced barrier helper for layer-internal compute passes.
+pub(crate) fn whole_transition(
+    resource: &ID3D12Resource,
+    sync: [u32; 2],
+    access: [u32; 2],
+    layout: [u32; 2],
+) -> Texture {
+    Texture {
+        sync,
+        access,
+        layout,
+        resource: resource.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, including
 /// queue-specific variants): a list whose entry takes a texture to one names it
@@ -288,9 +305,11 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // ALL already covers copies, NONE has no access, and SPLIT must stand
+    // alone even when both halves need the same layout and access widening.
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || matches!(sync, SYNC_NONE | SYNC_SPLIT) { sync } else { sync | SYNC_COPY }
+    };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         // Queue-specific unordered access (20: direct, 26: compute) is the
@@ -7582,6 +7601,53 @@ mod copy_source_layout_tests {
         assert_eq!(compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 19), (SYNC_COMPUTE_SHADING | SYNC_COPY, read, 25));
         assert_eq!(compute_global_side(SYNC_ALL, 0x30_c000), (SYNC_ALL, 0xc000));
         assert_eq!(compute_sync(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32), 0x8000);
+    }
+
+    fn check_split_texture_widening(compute: bool) {
+        let shader = SYNC_COMPUTE_SHADING;
+        let widened = shader | SYNC_COPY;
+        for depth_unordered in [false, true] {
+            let prepare = |sync| {
+                let record = TextureRecord {
+                    sync,
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+                    resource: 1,
+                    sub: WHOLE,
+                    flags: 0,
+                    _pad: 0,
+                };
+                let mut read = Read::default();
+                read.push_texture(0, std::ptr::null_mut(), &record, depth_unordered);
+                read.prepare_for_list(compute);
+                read.textures[0]
+            };
+            let begin = prepare([shader, SYNC_SPLIT]);
+            let end = prepare([SYNC_SPLIT, shader]);
+            let control = prepare([shader; 2]);
+            let (layout, access, before) = if depth_unordered {
+                (LAYOUT_COMMON, ACCESS_COMMON, widened)
+            } else {
+                (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, shader)
+            };
+            for t in [begin, end, control] {
+                assert_eq!(t.layout, [layout, LAYOUT_GENERIC_READ]);
+                assert_eq!(t.access, [access, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
+            }
+            assert_eq!(begin.sync, [before, SYNC_SPLIT]);
+            assert_eq!(end.sync, [SYNC_SPLIT, widened]);
+            assert_eq!(control.sync, [before, widened]);
+        }
+    }
+
+    #[test]
+    fn split_texture_widening_on_direct_lists() {
+        check_split_texture_widening(false);
+    }
+
+    #[test]
+    fn split_texture_widening_on_compute_lists() {
+        check_split_texture_widening(true);
     }
 
     #[test]

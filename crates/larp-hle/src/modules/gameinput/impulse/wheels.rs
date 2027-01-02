@@ -34,6 +34,8 @@ struct Wheel {
     side: f32,
     /// The title's slip is what the two speeds give: not a stale or odd reading.
     consistent: bool,
+    /// The title's number of the ground under it.
+    ground: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,14 @@ pub(super) struct Slip {
     pub brake: f32,
     /// How far the driven wheels slide sideways.
     pub side: f32,
+    /// The first wheel on the ground on the left and on the right: the title's number of that ground, and the speed over it (m/s).
+    pub rolls: [Option<(u32, f32)>; 2],
+}
+
+/// The wheels come front left, front right, rear left, rear right; on two or three wheels both sides have the front one.
+fn rolls(wheels: &[Wheel]) -> [Option<(u32, f32)>; 2] {
+    let apart = if wheels.len() > 3 { 2 } else { 1 };
+    std::array::from_fn(|side| wheels.iter().skip(side % apart).step_by(apart).find(|w| w.touches).map(|w| (w.ground, w.road)))
 }
 
 fn f32_at(b: &[u8], at: usize) -> f32 {
@@ -95,6 +105,7 @@ fn decode(address: u64, omega: f32, slip: &[u8; 0x40], flags: u32, radius: f32, 
         slip: along * way,
         side,
         consistent: (along - expected).abs() <= 0.08 + 0.15 * along.abs(),
+        ground: 0,
     })
 }
 
@@ -184,6 +195,7 @@ impl Detector {
             out.drive = if spins { drive / driven as f32 } else { 0.0 };
             out.side = side / driven as f32;
         }
+        out.rolls = rolls(wheels);
         out
     }
 
@@ -244,6 +256,7 @@ unsafe fn wheels_of(base: usize, entity: u64, handle: u32, out: &mut [Wheel; MOS
             f32::from_le_bytes(bytes(address + 0x1290)?),
             u32::from_le_bytes(bytes(address + 0xa0)?),
         )?;
+        wheel.ground = u32::from_le_bytes(bytes(address + 0x128)?);
     }
     Some(count)
 }
@@ -313,6 +326,18 @@ mod tests {
         assert_eq!(decode(1, f32::NAN, &[0; 0x40], 0, 0.35, 1), None);
         assert_eq!(decode(1, 1.0, &[0; 0x40], 0, 50.0, 1), None);
         assert_eq!(decode(1, 1.0, &[0; 0x40], 0, 0.35, 99), None);
+    }
+
+    #[test]
+    fn each_side_has_the_ground_under_its_first_wheel_that_touches_it() {
+        let on = |ground| Wheel { ground, ..wheel(u64::from(ground), false, 20.0, 20.0, 0.0) };
+        let mut four = [on(1), on(2), on(3), on(4)];
+        assert_eq!(rolls(&four), [Some((1, 20.0)), Some((2, 20.0))]);
+        four[0].touches = false;
+        assert_eq!(rolls(&four), [Some((3, 20.0)), Some((2, 20.0))]);
+        assert_eq!(rolls(&four.map(|w| Wheel { touches: false, ..w })), [None; 2]);
+        // A motorcycle: one front wheel for both hands.
+        assert_eq!(rolls(&[on(7), on(8)]), [Some((7, 20.0)); 2]);
     }
 
     #[test]

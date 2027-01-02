@@ -38,6 +38,8 @@ export interface TrophiesHost {
 }
 
 export interface TrophiesPage {
+  summary(): string
+  refresh(): Promise<void>
   render(): string
   opened(): void
   reset(): void
@@ -211,6 +213,8 @@ export function createTrophiesPage(host: TrophiesHost): TrophiesPage {
 
   return {
     render,
+    summary(){return state ? state.trophies.filter(t=>t.percent>=100).length+" of "+worth.length+" unlocked" : "View progress"},
+    refresh,
     opened() {
       void refresh()
     },

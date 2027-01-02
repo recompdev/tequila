@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::alias;
 use super::decode::Part;
 use super::fast::Map;
 use super::textures::{Tex, Twins};
@@ -253,6 +254,17 @@ struct State {
     /// For [`super::overlap`]: the list being recorded had it in a layout for writing, and in the one for a test against it.
     drawn: bool,
     tested: bool,
+    /// What the segment did with it first ([`alias`]).
+    first: First,
+}
+
+/// How a segment began with a texture: what it holds counts where it was read before it was written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum First {
+    #[default]
+    Nothing,
+    Read,
+    Wrote,
 }
 
 impl State {
@@ -260,7 +272,24 @@ impl State {
     fn new(tex: &Arc<Tex>, in_place: InPlace) -> Self {
         let n = shape(tex).iter().product::<u32>() as usize;
         let home = || Layouts::home(n, in_place.0);
-        State { tex: tex.clone(), twins: None, now: home(), want: home(), wrote: false, drawn: false, tested: false }
+        State { tex: tex.clone(), twins: None, now: home(), want: home(), wrote: false, drawn: false, tested: false, first: First::Nothing }
+    }
+
+    /// The first change of it away from home in a segment reaches the list. Whether it begins its turn in memory it shares ([`alias::activation`]).
+    /// `elsewhere`: on another queue than the graphics queue.
+    fn begins(&mut self, to: Layout, elsewhere: bool) -> bool {
+        if !matches!(to, Layout::Target | Layout::Depth | Layout::Written) {
+            self.first = First::Read;
+            return false;
+        }
+        let blank = std::mem::replace(&mut self.first, First::Wrote) == First::Nothing && !elsewhere;
+        let now = alias::now();
+        self.tex.watch.begins(now);
+        let turn = self.tex.shares.as_ref().map(|shares| shares.slot.turn(self.tex.id, now));
+        if !blank {
+            self.tex.stays_alone();
+        }
+        blank && turn == Some(alias::Turn::Discards)
     }
 
     fn marks(&mut self, layout: Layout) {
@@ -272,6 +301,9 @@ impl State {
     fn track(&mut self, layout: Layout, in_place_wrote: &mut bool) {
         let wrote = !matches!(layout, Layout::Home | Layout::Open);
         self.wrote |= wrote;
+        if wrote {
+            self.tex.watch.writes();
+        }
         *in_place_wrote |= wrote && self.tex.in_place.is_some();
         self.marks(layout);
     }
@@ -289,6 +321,12 @@ impl Bound {
     /// For people.
     pub(crate) fn says(&self) -> String {
         format!("tex{}:{:?}", self.tex.id, self.layout)
+    }
+
+    /// What is the same of it in every session: width, height, format, and what is done with it.
+    pub(crate) fn shape(&self) -> (u64, u32, u32, Layout) {
+        let title = &self.tex.title;
+        (title.width, title.height, title.format, self.layout)
     }
 }
 
@@ -772,6 +810,11 @@ pub(crate) struct Tracker {
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
     globals: Vec<D3D12_GLOBAL_BARRIER>,
+    /// Textures whose turn begins in memory they share.
+    turns: Vec<D3D12_TEXTURE_BARRIER>,
+    /// [`alias::enabled`], and the lists are not for the graphics queue.
+    shares: bool,
+    elsewhere: bool,
     delayed: Vec<Change>,
     last: Vec<Layout>,
     /// Ordinary UAVs still at Home. A list of clears/copies need never enter
@@ -800,6 +843,8 @@ impl Tracker {
             in_place: InPlace::default(),
             scope_home: !compute_queue && super::waits::home_scope() && super::waits::exact(),
             defer_uavs: elide && !compute_queue && super::dlss_inputs::says("LARP_PC_RENDER_DEFER_UAVS"),
+            shares: alias::enabled(),
+            elsewhere: compute_queue,
             ..Self::default()
         }
     }
@@ -1047,6 +1092,8 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        // (Which way it is copied is not said here.)
+        tex.watch.writes();
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.waits, &mut self.in_place_wrote, state, range, |_, _| Layout::Home);
         }
@@ -1054,6 +1101,9 @@ impl Tracker {
 
     /// Work that says itself what it does with a texture finds all of it in `COMMON`; [`Self::after_visit`] says that it is over.
     pub(crate) fn open(&mut self, tex: &Arc<Tex>) {
+        tex.watch.writes();
+        // (Nobody knows for how long others read it.)
+        tex.stays_alone();
         let whole = Range::whole(tex);
         if !tex.near {
             return self.visit(tex, whole);
@@ -1078,6 +1128,10 @@ impl Tracker {
 
     /// The list being recorded copies something into the texture.
     pub(crate) fn wrote(&mut self, tex: &Arc<Tex>) {
+        if self.shares && self.states.get(&tex.id).is_none_or(|state| state.first != First::Wrote) {
+            // (At home no turn begins.)
+            tex.stays_alone();
+        }
         if tex.in_place.is_some() {
             self.entry(tex).wrote = true;
             self.in_place_wrote = true;
@@ -1200,9 +1254,13 @@ impl Tracker {
     /// an intervening user on another queue without a preceding graphics
     /// signal (which ends the chain). Never carry pending handovers or
     /// shared/read-only depth across this ExecuteCommandLists boundary.
+    /// A texture with twins, or one the title's processor reads in place,
+    /// may be carried only while all of it is at home: then its texels are
+    /// in the texture itself and nothing is left to hand back.
     pub(super) fn can_wait(&self) -> bool {
         self.pending.changes.is_empty() && self.behind.is_empty() && self.states.values().all(|s| {
-            s.twins.is_none() && s.tex.in_place.is_none() && !s.now.contains(&Layout::DepthRead)
+            let held = s.twins.is_some() || s.tex.in_place.is_some();
+            !(held && s.now.iter().any(|&l| l != Layout::Home)) && !s.now.contains(&Layout::DepthRead)
         })
     }
 
@@ -1397,6 +1455,15 @@ impl Tracker {
             let mut hands = 0;
             for c in of {
                 if !c.hands_over() {
+                    if self.shares && c.from == Layout::Home
+                        && let Some(state) = self.states.get_mut(&c.id)
+                        && state.first != First::Wrote
+                        && state.begins(c.to, self.elsewhere)
+                    {
+                        let (sync, access) = c.to.uses();
+                        self.turns.push(alias::activation(c.resource, (c.to.api(c.near), sync, access)).1);
+                        continue;
+                    }
                     before.push(c.ordinary(self.scope_home));
                     continue;
                 }
@@ -1423,6 +1490,11 @@ impl Tracker {
             }
             self.counts.emitted += u64::from(put(list, &self.waits, &mut self.globals, before, self.in_place));
             before.clear();
+            if !self.turns.is_empty() {
+                alias::put(list, &alias::everything(), &self.turns);
+                self.turns.clear();
+                self.counts.emitted += 1;
+            }
             self.waits.clear();
             if hands != 0 {
                 of.iter().filter(|c| c.copies()).for_each(|c| hand_over(list, c));
@@ -2508,6 +2580,126 @@ mod tests {
     }
 
     /// Goes through what a frame does to textures; the debug layer checks every barrier against the ones before it.
+    /// Two targets in one heap, written one after the other in each frame: each is what its segment wrote, the last one's texels stay until somebody else's
+    /// turn, and when one is written by two segments both keep what is theirs.
+    #[test]
+    fn targets_that_share_memory_begin_their_turn_once_a_segment() {
+        let Some(gpu) = checked_gpu() else { return };
+        alias::TEST_ON.set(true);
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let shape = [3, 0, 0, 0, 1024, 0, 1024, 1 | 1 << 16, 28, 1, 0, 0, TARGET, 0];
+        let objects = [0x2000usize, 0x3000];
+        let get = || objects.map(|object| textures.of(object, &shape).expect("a target"));
+        for (n, t) in get().iter().enumerate() {
+            textures.lay_on_pages(objects[n], &[7, 8 + n as u64]);
+            assert!(t.shares.is_none(), "memory of its own at first");
+            t.watch.is_calm();
+            t.watch.begins(alias::now());
+        }
+        textures.gather_now();
+        let both = get();
+        let slots = both.each_ref().map(|t| t.shares.as_ref().map(|s| s.slot.clone()));
+        let [Some(slot), Some(other)] = slots else {
+            // (Resource heap tier 1.)
+            return alias::TEST_ON.set(false);
+        };
+        assert!(Arc::ptr_eq(&slot, &other) && both[0].bytes() >= 4 << 20 && both[1].bytes() == 0, "the heap counts once");
+
+        // SAFETY: a plain creation, and views of live targets in a heap with room for two.
+        let (_heap, at) = unsafe {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 2, ..Default::default() };
+            let heap: ID3D12DescriptorHeap = gpu.device.CreateDescriptorHeap(&desc).expect("a heap");
+            let first = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let at = [0, 1].map(|n| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + n * step });
+            both.iter().zip(at).for_each(|(t, at)| gpu.device.CreateRenderTargetView(&t.resource, None, at));
+            (heap, at)
+        };
+        let rows = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096 * 1024, D3D12_RESOURCE_FLAG_NONE);
+        let colour_of = |n: usize| {
+            gpu.copy_rows(&both[n].resource, &rows, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, [1024, 1024], 4096, false);
+            let texels = gpu.read_buffer(&rows, 0, 4096 * 1024);
+            let first: [u8; 4] = texels[..4].try_into().unwrap();
+            assert!(texels.as_chunks::<4>().0.iter().all(|t| *t == first), "one colour all over");
+            first
+        };
+        // A segment that draws into one; `red`: it clears it first.
+        let mut t = Tracker::recording(false);
+        let mut segment = |n: usize, red: Option<u8>| {
+            gpu.run(|list| {
+                t.enter(false);
+                t.bind(&[Bound { tex: both[n].clone(), range: Range::whole(&both[n]), layout: Layout::Target }]);
+                t.emit_said(list);
+                if let Some(red) = red {
+                    // SAFETY: a view of a live target in its layout.
+                    unsafe { list.ClearRenderTargetView(at[n], &[f32::from(red) / 255.0, 0.0, 0.0, 1.0], None) };
+                }
+                t.leave();
+                t.emit_said(list);
+            });
+            t.segment();
+        };
+        for frame in 0..3u8 {
+            for n in [0, 1] {
+                let red = 10 * frame + n as u8 + 1;
+                segment(n, Some(red));
+                assert_eq!(colour_of(n), [red, 0, 0, 255]);
+            }
+            textures.frame();
+        }
+        assert!(!slot.is_broken() && slot.owner().is_none(), "both were there in the last frame");
+        // Alone in it, it finds what it wrote a frame ago.
+        segment(1, Some(77));
+        textures.frame();
+        segment(1, None);
+        assert_eq!(colour_of(1), [77, 0, 0, 255]);
+        // ... and what another segment of the same frame wrote. But now they part: the one whose texels are there stays.
+        segment(1, None);
+        assert_eq!(colour_of(1), [77, 0, 0, 255]);
+        assert!(slot.is_broken() && slot.owner() == Some(both[1].id));
+        textures.part_now();
+        assert!(!textures.still(objects[0], both[0].id) && textures.still(objects[1], both[1].id));
+        assert_eq!(colour_of(1), [77, 0, 0, 255]);
+        let again = textures.of(objects[0], &shape).expect("a target");
+        assert!(again.shares.is_none() && again.bytes() >= 4 << 20, "memory of its own again");
+        alias::TEST_ON.set(false);
+        assert_eq!(alias::tests::but_hints(gpu.complaints()), Vec::<String>::new());
+    }
+
+    /// What was read before it was written, copied into, or used by work that says its own barriers, shares no memory.
+    #[test]
+    fn targets_used_in_other_ways_stay_alone() {
+        let Some(gpu) = checked_gpu() else { return };
+        alias::TEST_ON.set(true);
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let depth = [0x2000usize, 0x3000, 0x4000, 0x5000]
+            .map(|object| textures.of(object, &[3, 0, 0, 0, 1024, 0, 1024, 1 | 1 << 16, 40, 1, 0, 0, DEPTH, 0]).expect("depth"));
+        let calm = |t: &Tex| {
+            t.watch.is_calm();
+            t.watch.may_share(alias::now())
+        };
+        let mut t = Tracker::recording(false);
+        let bound = |tex: &Arc<Tex>, layout| [Bound { tex: tex.clone(), range: Range::whole(tex), layout }];
+        gpu.run(|list| {
+            t.enter(false);
+            t.bind(&bound(&depth[0], Layout::Depth));
+            t.emit_said(list);
+            t.bind(&bound(&depth[1], Layout::DepthRead));
+            t.emit_said(list);
+            t.bind(&bound(&depth[1], Layout::Depth));
+            t.emit_said(list);
+            t.visit(&depth[2], Range::whole(&depth[2]));
+            t.wrote(&depth[2]);
+            t.open(&depth[3]);
+            t.leave();
+            t.emit_said(list);
+        });
+        assert_eq!(depth.each_ref().map(|t| calm(t)), [true, false, false, false]);
+        assert!(depth.iter().all(|t| t.watch.written() != 0), "each may have been written");
+        alias::TEST_ON.set(false);
+        assert_eq!(alias::tests::but_hints(gpu.complaints()), Vec::<String>::new());
+    }
+
     #[test]
     fn textures_leave_home_and_come_back_with_barriers_the_card_takes() {
         let Some(gpu) = checked_gpu() else { return };
@@ -2620,6 +2812,50 @@ mod tests {
         assert!((0..4).all(|i| t.layout(&colour, i) == Layout::Home));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn a_wait_carries_twinned_and_in_place_textures_only_at_home() {
+        let Some(gpu) = checked_gpu() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let depth = texture(&textures, 1, 1, 53, DEPTH | UNORDERED);
+        let memory = vec![0u64; 4096];
+        let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0x100, TARGET, 0];
+        let object = crate::render::resources::tests::plain(shape, memory.as_ptr() as u64);
+        let read = textures.of(object, &shape).expect("a texture");
+        assert!(read.in_place.is_some());
+        let target = [Bound { tex: read.clone(), range: Range::whole(&read), layout: Layout::Target }];
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: a buffer of ours that outlives the run.
+        let write = |l: &ID3D12GraphicsCommandList7| unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+        let mut t = Tracker::recording(false);
+        t.enter(true);
+        gpu.run(|l| {
+            write(l);
+            t.state(&depth, Range::whole(&depth), true, true);
+            assert!(!t.can_wait(), "a handover is pending");
+            t.emit(l);
+            assert!(t.states[&depth.id].twins.is_some());
+            assert!(!t.can_wait(), "the twin has the texels");
+            t.state(&depth, Range::whole(&depth), false, true);
+            assert!(!t.can_wait(), "the way back is pending");
+            t.emit(l);
+            assert!(t.can_wait(), "a texture with twins at home");
+
+            t.bind(&target);
+            t.emit(l);
+            assert!(!t.can_wait(), "read in place and drawn into");
+            t.unbind();
+            t.emit(l);
+            assert!(t.can_wait(), "read in place and at home");
+        });
+        t.carry();
+        assert_eq!(t.written().iter().map(|t| t.id).collect::<Vec<_>>(), [read.id]);
+        gpu.run(|l| {
+            write(l);
+            t.split().finish(l);
+        });
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// The card has no depth texture that shaders write: the texels go to another one, and come back when something else is next.

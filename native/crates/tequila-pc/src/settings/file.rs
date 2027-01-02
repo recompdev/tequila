@@ -37,6 +37,8 @@ type Alias = (&'static str, &'static str, fn(&str) -> Option<&'static str>);
 const ALIASES: &[Alias] = &[
     ("color_filter", "yellow_filter", tint_left),
     ("overlay_opacity", "panel_opacity", panel_opacity),
+    // (Our own until v1.1.0, with the two upper corners.)
+    ("panel_side", "panel_corner", panel_side),
     ("dlss_rr", "ray_reconstruction", ray_reconstruction),
 ];
 
@@ -84,6 +86,14 @@ fn tint_left(theirs: &str) -> Option<&'static str> {
 
 fn panel_opacity(theirs: &str) -> Option<&'static str> {
     nearest("panel_opacity", percent(theirs)?)
+}
+
+fn panel_side(theirs: &str) -> Option<&'static str> {
+    match theirs.to_ascii_lowercase().as_str() {
+        "left" => Some("top-left"),
+        "right" => Some("top-right"),
+        _ => None,
+    }
 }
 
 /// The option's choice nearest to so many percent; of two the higher one.
@@ -283,7 +293,7 @@ pub(super) fn default_text() -> String {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let timing = match s.key {
-                "path_tracing" | "standalone_rtao" => "Off by default.".to_owned(),
+                "path_tracing" | "standalone_rtao" | "vipt" | "vipt_split" => "Off by default.".to_owned(),
                 _ => when(s.when),
             };
             let mut tail = format!("Values: {}. {timing}", values(s));
@@ -322,6 +332,9 @@ mod tests {
             ("overlay_opacity = 40%", ("panel_opacity", "50%")),
             ("overlay_opacity = 85%", ("panel_opacity", "90%")),
             ("overlay_opacity = 80%", ("panel_opacity", "80%")),
+            ("panel_side = right", ("panel_corner", "top-right")),
+            ("panel_side = Left", ("panel_corner", "top-left")),
+            ("panel_side = default", ("panel_corner", "default")),
             ("dlss_rr = on", ("ray_reconstruction", "on")),
             ("dlss_rr = 0", ("ray_reconstruction", "off")),
             // Nothing they have: named in the log as it stands.

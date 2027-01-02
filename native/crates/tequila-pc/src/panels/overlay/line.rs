@@ -35,7 +35,7 @@ impl Line {
     /// The box for a picture of this size. None: there is no frame yet, or it cannot be painted.
     pub(in super::super) fn pane(&mut self, frame: Option<f32>, shown: Option<u32>, picture: [u32; 2]) -> Option<Arc<Pane>> {
         let (text, look) = (said(frame?, shown), look::now());
-        let corner = look.corner.unwrap_or([!settings::panel_left(), false]);
+        let corner = look.corner.unwrap_or_else(settings::panel_corner);
         if let Some((said, over, at, large, pane)) = &self.before
             && (said, over, at, large) == (&text, &picture, &corner, &look.percent)
         {

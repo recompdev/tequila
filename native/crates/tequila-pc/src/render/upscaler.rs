@@ -7,7 +7,7 @@
 //! holds what the reset let go of. The upscaler itself is told anew by every reset, so a change of it is only a context of another kind
 //! ([`super::dlss`]). All from Darner's `dlss.rs` (GPL-3.0-or-later).
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 use larp_game::hooks::Hooks;
@@ -15,12 +15,14 @@ use larp_game::hooks::Hooks;
 /// Who does it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Who {
-    /// The engine's own; [`crate::scale`] has it draw as large as is wished.
+    /// The engine's own temporal resolve. Explicit Off draws at output size.
     Own,
     Dlss,
     Fsr,
     /// Never chosen for the player: Intel's library is loaded only for somebody who asks for it.
     Xess,
+    /// Apex Neural Rendering, experimental and never chosen for the player, who puts the library there ([`super::anr`]).
+    Anr,
 }
 
 impl Who {
@@ -31,6 +33,7 @@ impl Who {
             Who::Dlss => super::dlss::there(),
             Who::Fsr => super::fsr::there(),
             Who::Xess => super::xess::there(),
+            Who::Anr => super::anr::there(),
         }
     }
 
@@ -40,6 +43,7 @@ impl Who {
             Who::Dlss => "DLSS",
             Who::Fsr => "FSR",
             Who::Xess => "XeSS",
+            Who::Anr => "ANR",
         }
     }
 }
@@ -49,7 +53,22 @@ const OURS: [Who; 2] = [Who::Dlss, Who::Fsr];
 
 /// Whether there is one of ours at all.
 pub(super) fn any() -> bool {
-    OURS.into_iter().any(Who::there) || asked().who != Who::Own
+    OURS.into_iter().any(Who::there) || asked().who != Who::Own || wants_anr() && super::anr::may_come()
+}
+
+/// The player chose ANR, which may not be ready yet.
+pub(crate) fn wants_anr() -> bool {
+    ASKED.load(Relaxed) == ANR
+}
+
+/// Whether the player has put ANR where it is looked for, and it did not fail in this run.
+pub(crate) fn anr_may_come() -> bool {
+    super::anr::may_come()
+}
+
+/// How ANR stands, for the menu.
+pub(crate) fn anr_stands() -> String {
+    super::anr::stands()
 }
 
 /// An upscaler and how much of the output's width and height is drawn for it (bits of a float).
@@ -57,36 +76,44 @@ pub(super) fn any() -> bool {
 struct Choice {
     who: Who,
     part: u32,
+    /// FSR 3.1 in the place of the version AMD's library picks. Only ever with FSR.
+    three: bool,
 }
 
 /// How much is drawn if nothing is said.
 const PART: f32 = 2.0 / 3.0;
 const NOTHING: u32 = u32::MAX;
+const ANR: u32 = 4;
 /// The number of the choice in the settings.
 static ASKED: AtomicU32 = AtomicU32::new(NOTHING);
 static ASKED_PART: AtomicU32 = AtomicU32::new(PART.to_bits());
 /// What the engine was told; nothing before it asks.
 static TAKEN: Mutex<Option<Choice>> = Mutex::new(None);
 
-/// Whether what the engine was told leaves DLSS out. Ray Reconstruction asks for every draw, so this is beside [`TAKEN`], without its lock.
-struct LeftOut(AtomicBool);
+/// Whether what the engine was told leaves DLSS out, and whether it is ANR that does. Ray Reconstruction asks for every draw, so this is beside
+/// [`TAKEN`], without its lock.
+struct LeftOut(AtomicU8);
 
 impl LeftOut {
     /// Before the engine has asked, nobody is left out.
     const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(AtomicU8::new(0))
     }
 
     fn told(&self, who: Who) {
-        self.0.store(who != Who::Dlss, Relaxed);
+        self.0.store(match who { Who::Dlss => 0, Who::Anr => 2, _ => 1 }, Relaxed);
     }
 
     fn dlss_stands_in(&self) {
-        self.0.store(false, Relaxed);
+        self.0.store(0, Relaxed);
     }
 
     fn may_be_dlss(&self) -> bool {
-        !self.0.load(Relaxed)
+        self.0.load(Relaxed) == 0
+    }
+
+    fn by_anr(&self) -> bool {
+        self.0.load(Relaxed) == 2
     }
 }
 
@@ -96,6 +123,12 @@ static DLSS_LEFT_OUT: LeftOut = LeftOut::new();
 #[inline]
 pub(super) fn may_be_dlss() -> bool {
     DLSS_LEFT_OUT.may_be_dlss()
+}
+
+/// Whether ANR makes the picture.
+#[inline]
+pub(super) fn by_anr() -> bool {
+    DLSS_LEFT_OUT.by_anr()
 }
 
 /// DLSS makes the picture after all: the context of the chosen one could not be made.
@@ -112,21 +145,43 @@ pub(crate) fn ask_part(part: Option<f64>) {
     ASKED_PART.store((part.unwrap_or(f64::from(PART)).clamp(0.2, 1.0) as f32).to_bits(), Relaxed);
 }
 
-/// Who that number means: one that is not to be had leaves the engine's own.
+/// Who that number means: one that is not to be had leaves the engine's own. Only ANR takes a while to get ready, and until then the best of the others
+/// does it.
 fn meant(which: u32, there: impl Fn(Who) -> bool) -> Who {
     let one = match which {
         NOTHING => OURS.into_iter().find(|&w| there(w)),
         1 => Some(Who::Dlss),
         2 => Some(Who::Fsr),
         3 => Some(Who::Xess),
+        ANR => std::iter::once(Who::Anr).chain(OURS).find(|&w| there(w)),
         _ => None,
     };
     one.filter(|&w| there(w)).unwrap_or(Who::Own)
 }
 
+/// FSR or XeSS as the one the engine was told last (0: another), beside [`TAKEN`], which is locked while some ask.
+static STAYS: AtomicU8 = AtomicU8::new(0);
+
+fn told_engine(who: Who) {
+    DLSS_LEFT_OUT.told(who);
+    STAYS.store(match who { Who::Fsr => 2, Who::Xess => 3, _ => 0 }, Relaxed);
+}
+
+/// While ANR gets ready the one that makes the pictures goes on, rather than a third for a second.
+fn until_ready(which: u32, who: Who, stays: u8, comes: bool) -> Who {
+    match stays {
+        2 if which == ANR && who != Who::Anr && comes => Who::Fsr,
+        3 if which == ANR && who != Who::Anr && comes => Who::Xess,
+        _ => who,
+    }
+}
+
 fn asked() -> Choice {
-    let who = super::raw::held_by(meant(ASKED.load(Relaxed), Who::there));
-    Choice { who, part: if who == Who::Own { crate::scale::wished() } else { ASKED_PART.load(Relaxed) } }
+    let which = ASKED.load(Relaxed);
+    let who = until_ready(which, meant(which, Who::there), STAYS.load(Relaxed), which == ANR && super::anr::may_come());
+    let who = super::raw::held_by(who);
+    let part = if who == Who::Own { super::true_native::part(which) } else { ASKED_PART.load(Relaxed) };
+    Choice { who, part, three: who == Who::Fsr && super::fsr::asked_3_1() }
 }
 
 /// Who does it if it goes as the player wishes.
@@ -160,7 +215,7 @@ static DRAWN: AtomicU32 = AtomicU32::new(0);
 
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}, the engine draws {:.3} of the output's width and height", self.who.name(), f32::from_bits(self.part))
+        write!(f, "{}{}, the engine draws {:.3} of the output's width and height", self.who.name(), if self.three { " 3.1" } else { "" }, f32::from_bits(self.part))
     }
 }
 
@@ -171,7 +226,7 @@ fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 fn taken() -> Choice {
     *held(&TAKEN).get_or_insert_with(|| {
         let choice = asked();
-        DLSS_LEFT_OUT.told(choice.who);
+        told_engine(choice.who);
         choice
     })
 }
@@ -182,6 +237,22 @@ pub(crate) fn own_part() -> u32 {
     if taken.who == Who::Own { taken.part } else { crate::scale::wished() }
 }
 
+/// Whether FSR is to be 3.1 now.
+pub(super) fn fsr_3_1() -> bool {
+    taken().three
+}
+
+/// For the menu: which version of FSR works, and whether that is the one that was asked for.
+pub(crate) fn fsr_status() -> String {
+    let Some(now) = (*held(&TAKEN)).filter(|now| now.who == Who::Fsr) else { return String::new() };
+    super::fsr::version().map(|version| said_of_fsr(&version, now.three)).unwrap_or_default()
+}
+
+fn said_of_fsr(version: &str, three: bool) -> String {
+    let not = if three && !version.starts_with("3.1") { " FSR 3.1 is not to be had here." } else { "" };
+    format!("Runs now: FSR {version}.{not}")
+}
+
 /// Who does it now.
 pub(crate) fn who() -> Who {
     taken().who
@@ -189,7 +260,7 @@ pub(crate) fn who() -> Who {
 
 /// Which one in the place of the engine's own it has, and the size it draws in for a picture so large (none: its own, or nobody has asked yet).
 pub(super) fn draws_for([width, height]: [u32; 2]) -> Option<(&'static str, [u32; 2])> {
-    let Choice { who, part } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
+    let Choice { who, part, .. } = (*held(&TAKEN)).filter(|taken| taken.who != Who::Own)?;
     Some((who.name(), drawn(who, [width, height].map(|n| n as i32), f32::from_bits(part)).map(|n| n as u32)))
 }
 
@@ -215,11 +286,12 @@ static REQUEST: AtomicUsize = AtomicUsize::new(0);
 
 /// The engine's thread for drawing begins a frame. (Called by [`super::reflex`], which takes the place of the function for that.)
 pub(crate) fn frame_begins() {
+    super::flush::frame();
     static SINCE: Mutex<Option<(Choice, Instant)>> = Mutex::new(None);
     let request = REQUEST.load(Relaxed);
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));
-    let pt_reset = super::pt::needs_reset();
+    let pt_reset = super::pt::needs_reset() || super::flush::wants_reset();
     if (wish == taken && !pt_reset) || request == 0 {
         *since = None;
         return;
@@ -260,9 +332,10 @@ extern "system" fn pick() -> u32 {
 const GRID: i32 = 16;
 /// It counts so many of them in a row. Beyond pixel 4096 nothing is lit: at 5120 the right side had no lamps.
 const SQUARES: i32 = 256;
+pub(super) const LIT_LIMIT: i32 = SQUARES * GRID;
 
-/// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, for DLAA and FSR Native AA at full scale,
-/// and only for these outputs; else two thirds.
+/// With the settings of the smaller console (`LARP_CONSOLE=series-s`) the engine draws as much as is shown, or nearly, for DLAA, FSR Native AA and ANR at full
+/// scale, and only for these outputs; else two thirds.
 const WHOLE: [[i32; 2]; 7] = [[1280, 720], [1280, 800], [1664, 936], [1680, 1050], [1920, 1080], [1920, 1200], [2560, 1440]];
 
 fn small() -> bool {
@@ -270,8 +343,13 @@ fn small() -> bool {
     *SMALL.get_or_init(|| std::env::var("LARP_CONSOLE").is_ok_and(|which| which.trim().eq_ignore_ascii_case("series-s")))
 }
 
+/// Those that smooth the edges of a picture drawn as large as it is shown, whatever that is.
+fn at_full_size(who: Who) -> bool {
+    matches!(who, Who::Dlss | Who::Anr | Who::Fsr)
+}
+
 fn for_console(small: bool, who: Who, output: [i32; 2], part: f32) -> f32 {
-    let whole = part == 1.0 && matches!(who, Who::Dlss | Who::Fsr) && WHOLE.contains(&output);
+    let whole = part == 1.0 && at_full_size(who) && WHOLE.contains(&output);
     if small && part >= 0.98 && !whole { PART } else { part }
 }
 
@@ -283,9 +361,9 @@ fn drawn(who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
 fn drawn_for_console(series_s: bool, who: Who, output: [i32; 2], part: f32) -> [i32; 2] {
     let part = for_console(series_s, who, output, part);
     // One part for both sides, so that the picture keeps its shape.
-    let part = part.min((SQUARES * GRID) as f32 / output[0].max(output[1]).max(1) as f32);
+    let part = part.min(LIT_LIMIT as f32 / output[0].max(output[1]).max(1) as f32);
     // Native AA takes the output as it is, including 1080 lines.
-    let unit = if matches!(who, Who::Dlss | Who::Fsr) && part == 1.0 { 1 } else { GRID };
+    let unit = if at_full_size(who) && part == 1.0 { 1 } else { GRID };
     output.map(|n| ((f64::from(n) * f64::from(part) / f64::from(unit)).round() as i32).min(n / unit).max(1) * unit)
 }
 
@@ -293,7 +371,7 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
     // SAFETY: the function whose place this took, called as it was.
     let engine: extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 = unsafe { std::mem::transmute(SIZE.load(Acquire)) };
     let said = engine(fsr, width, height, of_width, of_height);
-    let Choice { who, part } = taken();
+    let Choice { who, part, .. } = taken();
     if who == Who::Own {
         return said;
     }
@@ -312,13 +390,20 @@ extern "system" fn size(fsr: usize, width: *mut i32, height: *mut i32, of_width:
 
 /// The engine's reset is about to set its sizes: what is wished counts from here on.
 extern "system" fn resetting() {
+    super::flush::resets();
     let wish = asked();
     let was = held(&TAKEN).replace(wish);
-    DLSS_LEFT_OUT.told(wish.who);
+    told_engine(wish.who);
     super::rr::sync_glass_rays();
     if was != Some(wish) {
         DRAWN.store(0, Relaxed);
         tracing::info!("upscaler: from now on {wish}");
+        if wish.who == Who::Anr || was.is_some_and(|was| was.who == Who::Anr) || super::generate::wants_anr() {
+            super::limit::remakes();
+        }
+        if wish.who != Who::Anr {
+            super::anr::rests();
+        }
     }
     if super::pt::watching() {
         super::pt::on_frame_reset(wish.who == Who::Dlss && super::rr::on());
@@ -339,6 +424,10 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         super::streamline::init(&card.device);
         super::dlss::install(&card.device);
         super::fsr::install(&card.device);
+        // (On a thread of its own, behind the others. It is chosen by now, or by [`ask`] later.)
+        if wants_anr() || super::generate::wants_anr() {
+            super::anr::begin();
+        }
     }
     super::generate::camera_is(base, hooks);
     ABLE.store(base + mode.caps, Relaxed);
@@ -349,6 +438,8 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         // SAFETY: by contract; the bytes are compared.
         unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))?;
     }
+    // SAFETY: scale::install has run, and no title thread has started.
+    unsafe { super::true_native::install(base) };
     tracing::info!("upscaler: {}", asked());
     // SAFETY: by contract.
     unsafe { super::rr::filters_off(base) };
@@ -369,11 +460,12 @@ mod tests {
     fn dlss_is_left_out_only_while_another_makes_the_picture() {
         let left = LeftOut::new();
         assert!(left.may_be_dlss(), "nothing was told yet");
-        for who in [Who::Own, Who::Fsr, Who::Xess] {
+        for who in [Who::Own, Who::Fsr, Who::Xess, Who::Anr] {
             left.told(who);
             assert!(!left.may_be_dlss(), "{who:?}");
+            assert_eq!(left.by_anr(), who == Who::Anr);
             left.told(Who::Dlss);
-            assert!(left.may_be_dlss(), "back from {who:?}");
+            assert!(left.may_be_dlss() && !left.by_anr(), "back from {who:?}");
         }
         // FSR's context could not be made: DLSS does it until the next reset tells otherwise.
         left.told(Who::Fsr);
@@ -386,7 +478,7 @@ mod tests {
     #[test]
     fn sizes_are_in_full_squares_and_never_more_than_the_output_or_what_can_be_lit() {
         let two_thirds = 2.0 / 3.0;
-        assert_eq!([Who::Dlss, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080], [1920, 1080]]);
+        assert_eq!([Who::Dlss, Who::Anr, Who::Fsr].map(|who| drawn(who, [1920, 1080], 1.0)), [[1920, 1080]; 3]);
         assert_eq!(drawn(Who::Dlss, [3840, 2160], two_thirds), [2560, 1440]);
         assert_eq!(drawn(Who::Dlss, [3840, 2160], 0.77), [2960, 1664]);
         assert_eq!(drawn(Who::Dlss, [3440, 1440], 0.58), [2000, 832]);
@@ -431,8 +523,34 @@ mod tests {
     }
 
     #[test]
+    fn the_version_of_fsr_is_a_wish_of_its_own() {
+        let fsr = |three| Choice { who: Who::Fsr, part: PART.to_bits(), three };
+        // (Another choice than the one taken is what a reset is asked for.)
+        assert_ne!(fsr(true), fsr(false));
+        assert!(fsr(true).to_string().starts_with("FSR 3.1, the engine draws 0.667"));
+        assert!(fsr(false).to_string().starts_with("FSR, the engine draws 0.667"));
+        assert_eq!(said_of_fsr("3.1.5", true), "Runs now: FSR 3.1.5.");
+        assert_eq!(said_of_fsr("4.1.0", false), "Runs now: FSR 4.1.0.");
+        assert_eq!(said_of_fsr("4.1.0", true), "Runs now: FSR 4.1.0. FSR 3.1 is not to be had here.");
+    }
+
+    #[test]
+    fn until_anr_is_ready_the_best_of_the_others_does_it() {
+        assert_eq!(meant(ANR, |_| true), Who::Anr);
+        assert_eq!(meant(ANR, |w| w != Who::Anr), Who::Dlss);
+        assert_eq!(meant(ANR, |w| matches!(w, Who::Fsr | Who::Xess)), Who::Fsr);
+        assert_eq!(meant(ANR, |w| w == Who::Xess), Who::Own);
+        // The one at work goes on until it is ready, and no longer; nor if it does not come.
+        assert_eq!([0, 2, 3].map(|stays| until_ready(ANR, Who::Dlss, stays, true)), [Who::Dlss, Who::Fsr, Who::Xess]);
+        assert_eq!([0, 2, 3].map(|stays| until_ready(ANR, Who::Anr, stays, true)), [Who::Anr; 3]);
+        assert_eq!([until_ready(ANR, Who::Dlss, 3, false), until_ready(1, Who::Dlss, 3, true)], [Who::Dlss; 2]);
+        // (Nobody gets it who did not choose it.)
+        assert_eq!([NOTHING, 0, 1, 2, 3].map(|n| meant(n, |w| w == Who::Anr)), [Who::Own; 5]);
+    }
+
+    #[test]
     fn a_wish_has_to_stand_for_a_while() {
-        let [one, other] = [1.0f32, 0.5].map(|part| Choice { who: Who::Dlss, part: part.to_bits() });
+        let [one, other] = [1.0f32, 0.5].map(|part| Choice { who: Who::Dlss, part: part.to_bits(), three: false });
         let (mut since, start) = (None, Instant::now());
         let at = |ms| start + Duration::from_millis(ms);
         let steps = [(one, 0), (one, 1199), (other, 1200), (other, 2300), (other, 2400), (one, 2500)];

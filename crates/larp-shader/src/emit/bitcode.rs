@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) mod d2;
+pub(crate) mod edits;
 pub(crate) mod lds_preload;
 pub(crate) mod load_vec;
 pub mod loops;

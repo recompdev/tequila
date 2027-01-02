@@ -13,7 +13,7 @@
 //! Ported from LarpCity's `apps/larp/src/mods.rs` (deferred loading adapted
 //! from `larp-more-better`). The folder is managed with `larp-modman`
 //! (`tequila-mods`, the launcher): `load-order.txt` in a mods folder sets the
-//! order, the mods in `disabled\` are reported and never loaded, and
+//! order, the mods in `disabled\` or `.disabled\` are reported and never loaded, and
 //! `all-off.txt` turns mods off.
 //!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
@@ -26,6 +26,7 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 
+use larp_modman::win_errors::error_meaning;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -252,6 +253,21 @@ fn is_early_proxy(path: &Path) -> bool {
         .is_some_and(|name| EARLY_PROXIES.contains(&name.as_str()))
 }
 
+/// The file names TrueKeys goes by.
+const TRUEKEYS_NAMES: &[&str] = &[
+    "truekeys.dll",
+    "truekey.dll",
+    "truekeys.asi",
+    "truekey.asi",
+    "native-truekeys.dll",
+    "native_truekeys.dll",
+];
+
+fn is_truekeys(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| TRUEKEYS_NAMES.iter().any(|name| n.eq_ignore_ascii_case(name)))
+}
+
 /// Splits `folders` (each one's load order and its `.dll` and `.asi` files, in
 /// search order) into early proxy libraries and deferred native mods/plugin hosts.
 /// Deduplicates filenames case-insensitively across folders, preserving load
@@ -304,14 +320,29 @@ fn plan_from(dirs: &[PathBuf]) -> ModPlan {
             ..ModPlan::default()
         };
     }
-    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_default();
+    let skip_truekeys = larp_modman::truekeys::asked() == Some(false);
+    let files_in = |dir: &Path| {
+        let mut files = larp_modman::mod_files(dir).unwrap_or_default();
+        if skip_truekeys {
+            files.retain(|path| {
+                let skip = is_truekeys(path);
+                if skip {
+                    tracing::info!(path = %path.display(), "TrueKeys: skipped in mods folder (LARP_TRUEKEYS=0)");
+                }
+                !skip
+            });
+        }
+        files
+    };
     let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
     let (early, deferred) = plan_folders(folders);
     let mut disabled = Vec::new();
     for dir in dirs {
-        let mut files = files_in(&dir.join(larp_modman::DISABLED_DIR));
-        files.sort();
-        disabled.extend(files);
+        for sub in [larp_modman::DISABLED_DIR, larp_modman::DOT_DISABLED_DIR] {
+            let mut files = files_in(&dir.join(sub));
+            files.sort();
+            disabled.extend(files);
+        }
     }
     ModPlan {
         off: None,
@@ -392,14 +423,12 @@ fn load_deferred_with(
     }
 }
 
-/// What the usual `LoadLibraryW` errors mean for a mod.
-fn error_meaning(code: u32) -> Option<&'static str> {
-    match code {
-        126 => Some("a DLL it depends on was not found"),
-        127 => Some("a function it needs is missing from a DLL it depends on"),
-        193 => Some("not a valid 64-bit Windows DLL"),
-        _ => None,
-    }
+/// `dir` as a full path: a mod library is loaded by one.
+fn absolute_dir(dir: PathBuf) -> PathBuf {
+    std::path::absolute(&dir)
+        .or_else(|_| dir.canonicalize())
+        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&dir)))
+        .unwrap_or(dir)
 }
 
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
@@ -407,7 +436,7 @@ fn error_meaning(code: u32) -> Option<&'static str> {
 fn mod_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(dir));
+        dirs.push(absolute_dir(PathBuf::from(dir)));
     }
     if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("mods"))) {
         if !dirs.contains(&dir) {
@@ -939,11 +968,15 @@ mod tests {
     }
 
     #[test]
-    fn names_the_usual_load_errors() {
-        for code in [126, 127, 193] {
-            assert!(error_meaning(code).is_some());
+    fn truekeys_copies_are_known_by_name_and_the_mods_dir_is_made_whole() {
+        use super::{absolute_dir, is_truekeys};
+        for name in ["TrueKeys.dll", "truekey.ASI", "Native-TrueKeys.dll", "native_truekeys.dll"] {
+            assert!(is_truekeys(Path::new(name)), "{name}");
         }
-        assert_eq!(error_meaning(5), None);
+        for name in ["native_input.dll", "truekeys.ini", "other.dll"] {
+            assert!(!is_truekeys(Path::new(name)), "{name}");
+        }
+        assert!(absolute_dir(PathBuf::from("mine")).is_absolute());
     }
 
     #[test]

@@ -476,6 +476,20 @@ pub(crate) struct Counts {
     waited: AtomicU64,
 }
 
+/// `queues`: the last signal each was given, and the last the card has reached.
+fn behind(queues: [[u64; 2]; CARDS]) -> String {
+    const NAMES: [&str; CARDS] = ["graphics", "compute 1", "compute 2", "compute 3", "compute 4", "builds", "Ray Reconstruction", "end of a frame"];
+    let waits = |[given, reached]: [u64; 2]| given != 0 && reached < given;
+    let told: Vec<_> = NAMES.iter().zip(queues).filter(|(_, queue)| waits(*queue)).map(|(name, [given, reached])| format!("{name} {reached} of {given}")).collect();
+    if queues.iter().any(|[_, reached]| *reached == u64::MAX) {
+        return "the card's queues are gone with its device".into();
+    }
+    if told.is_empty() {
+        return "the card is through with all its queues were given".into();
+    }
+    format!("the card is not through with its queues: {}", told.join(", "))
+}
+
 /// See the module.
 pub(crate) struct Submission {
     device: ID3D12Device1,
@@ -639,6 +653,7 @@ impl Submission {
                             }
                             g.led = open.leads.map(|s| (open.name, s));
                             super::listing::ran(open.name, which);
+                            super::lives::ran(open.name, which);
                             super::rays::ran(open.name);
                             super::neural::ran(open.name);
                             super::generate::ran(open.name);
@@ -691,7 +706,7 @@ impl Submission {
                             // (The card's fence for the word must not fall: the end's queue says this too, behind both.)
                             g.signalled += 1;
                             let last = &self.cards[LAST].queue;
-                            card.signal(g.signalled, self.options.idle_fences);
+                            card.signal(g.signalled);
                             // SAFETY: a fence that lives as long as `self`.
                             let _ = unsafe { last.Wait(&card.done, g.signalled) };
                             self.signals.write(last, address, value, 0);
@@ -730,6 +745,7 @@ impl Submission {
             }
             self.keeps_apart(which, g, &mut open);
             labels::went("late", which, open.name, 0);
+            super::lives::ran(open.name, which);
             g.group.push(Some(list.take(open.list)));
             g.batch.ran.push((open.number, open.marks));
             self.counts.ran[which].fetch_add(1, Relaxed);
@@ -770,12 +786,13 @@ impl Submission {
         }
         drop(end);
         labels::went("beside", BESIDE, open.name, n);
+        super::lives::ran(open.name, BESIDE);
         b.group.push(Some(list.take(open.list)));
         self.flush(BESIDE, &mut b);
         self.counts.ran[BESIDE].fetch_add(1, Relaxed);
         b.batch.ran.push((open.number, open.marks));
         card.enqueue(&mut b.batch, Landing { n, ..Default::default() }, self.options.reuse);
-        card.signal(n, self.options.idle_fences);
+        card.signal(n);
         g.beside = n;
     }
 
@@ -817,7 +834,7 @@ impl Submission {
         let mut a = lock(&card.going);
         a.signalled += 1;
         let n = a.signalled;
-        ours.signal(g.signalled, self.options.idle_fences);
+        ours.signal(g.signalled);
         // SAFETY: as above.
         let _ = unsafe { card.queue.Wait(&ours.done, g.signalled) };
         super::tickhold::sent(&ours.queue, at);
@@ -841,12 +858,13 @@ impl Submission {
             }
         }
         labels::went("alone", ALONE, open.name, n);
+        super::lives::ran(open.name, ALONE);
         a.group.push(Some(list.take(open.list)));
         self.flush(ALONE, &mut a);
         self.counts.ran[ALONE].fetch_add(1, Relaxed);
         a.batch.ran.push((open.number, open.marks));
         card.enqueue(&mut a.batch, Landing { n, ..Default::default() }, self.options.reuse);
-        card.signal(n, self.options.idle_fences);
+        card.signal(n);
         // SAFETY: as above.
         let _ = unsafe { self.cards[if g.end { LAST } else { 0 }].queue.Wait(&card.done, n) };
     }
@@ -895,12 +913,14 @@ impl Submission {
                 touched.extend(open.touch.take());
             }
             super::listing::ran(open.name, 0);
+            super::lives::ran(open.name, 0);
             super::rays::ran(open.name);
             labels::went("ahead", 0, open.name, n);
             g.group.push(Some(list.take(open.list)));
             g.ahead.ran.push((open.number, open.marks));
         }
         let held = self.watch.on().then(slow::Held::now);
+        clock::record_submit(&card.queue, g.ahead.ran.iter().map(|r| r.0));
         // SAFETY: closed graphics lists kept until this signal lands.
         let took = self.watch.call(0, g.group.len(), || drop(self.mapper.before(&card.queue)), || unsafe { card.queue.ExecuteCommandLists(&g.group) });
         if held.is_some() {
@@ -909,7 +929,7 @@ impl Submission {
         }
         drop(held);
         card.enqueue(&mut g.ahead, Landing { n, ..Default::default() }, self.options.reuse);
-        card.signal(n, self.options.idle_fences);
+        card.signal(n);
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { self.cards[LAST].queue.Wait(&card.done, n) };
         self.counts.ran[0].fetch_add(g.group.len() as u64, Relaxed);
@@ -943,7 +963,7 @@ impl Submission {
     /// The next signal of the queue for the end of a frame, on its way.
     fn signals_last(&self, end: &mut End) -> u64 {
         end.signalled += 1;
-        self.cards[LAST].signal(end.signalled, self.options.idle_fences);
+        self.cards[LAST].signal(end.signalled);
         end.signalled
     }
 
@@ -1169,6 +1189,7 @@ impl Submission {
         }
         let queue = &self.cards[if which == 0 && g.end { LAST } else { which }].queue;
         let _held = slow::Held::now();
+        clock::record_submit(queue, g.batch.ran.iter().map(|r| r.0));
         // (If the wait for the mapper fails the device is gone, and the next call says it.)
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         let took = self.watch.call(which, g.group.len(), || drop(self.mapper.before(queue)), || unsafe { queue.ExecuteCommandLists(&g.group) });
@@ -1234,7 +1255,7 @@ impl Submission {
                 super::tickhold::sent(&card.queue, at);
             }
             card.enqueue(&mut g.batch, landing, self.options.reuse);
-            card.signal(n, self.options.idle_fences);
+            card.signal(n);
         }
         self.counts.signals.fetch_add(1, Relaxed);
     }
@@ -1367,7 +1388,7 @@ impl Submission {
                     super::crash::ended(&self.device, "nothing that was sent to the card comes back");
                 }
                 gone = true;
-                tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back{}", super::trail::stopped());
+                tracing::error!("PC renderer: the card's device is gone: nothing that was sent to it comes back{}{}", super::trail::stopped(), super::gdeflate_loader::stopped());
                 std::thread::sleep(ANOTHER);
                 continue;
             }
@@ -1531,6 +1552,11 @@ impl Submission {
                 self.lost(open, &self.counts.stale);
             }
         }
+    }
+
+    /// Which of the card's queues have work the card is not through with, while the game stands still. Takes no lock.
+    pub(crate) fn standing(&self) -> String {
+        behind(self.cards.each_ref().map(Card::standing))
     }
 
     pub(crate) fn line(&self) -> String {
@@ -2075,6 +2101,18 @@ use super::rays;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queues_a_card_stands_still_with_are_told_by_name() {
+        let mut queues = [[0; 2]; CARDS];
+        assert_eq!(behind(queues), "the card is through with all its queues were given");
+        queues[0] = [212, 208];
+        queues[1] = [9, 9];
+        queues[LAST] = [6, 5];
+        assert_eq!(behind(queues), "the card is not through with its queues: graphics 208 of 212, end of a frame 5 of 6");
+        queues[2] = [3, u64::MAX];
+        assert_eq!(behind(queues), "the card's queues are gone with its device");
+    }
 
     // Resolve the suite's super::super::testgpu through the exclusive fixture above.
     mod queues {

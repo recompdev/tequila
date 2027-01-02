@@ -2684,6 +2684,61 @@ fn manual_stick_held(b: &Bindings, unlocked: bool, held: impl Fn(u8) -> bool) ->
     !unlocked && b.right_stick_mouse != 0 && held(b.right_stick_mouse) && !held(0x0D) && !held(0x09)
 }
 
+/// Ends the on-foot keys (F5) after the ride they were for. They used to stay on until
+/// pressed again, so W and S did nothing in the next vehicle (issue 555).
+#[derive(Default)]
+struct OnFootKeys {
+    /// The player sat in a vehicle while they were on.
+    rode: bool,
+    /// On foot in the world since then.
+    out: Option<Instant>,
+}
+
+impl OnFootKeys {
+    /// Out of the vehicle this long: a change of seats or a short gap in what the
+    /// game says is not the end of the ride.
+    const SETTLED: Duration = Duration::from_millis(500);
+
+    /// Whether they end now. `seated`: none while paused, in a menu or loading.
+    fn ends(&mut self, on: bool, seated: Option<bool>, now: Instant) -> bool {
+        if !on {
+            *self = Self::default();
+            return false;
+        }
+        match seated {
+            None => self.out = None,
+            Some(true) => *self = Self { rode: true, out: None },
+            Some(false) if self.rode => {
+                let since = *self.out.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Self::SETTLED {
+                    *self = Self::default();
+                    return true;
+                }
+            }
+            Some(false) => {}
+        }
+        false
+    }
+}
+
+/// `LARP_ON_FOOT_KEYS_STAY=1`: F5 stays on until it is pressed again, as before.
+fn on_foot_keys_stay() -> bool {
+    static STAY: OnceLock<bool> = OnceLock::new();
+    *STAY.get_or_init(|| std::env::var("LARP_ON_FOOT_KEYS_STAY").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn end_on_foot_keys(seated: Option<bool>, now: Instant) {
+    static RIDE: Mutex<OnFootKeys> = Mutex::new(OnFootKeys { rode: false, out: None });
+    if on_foot_keys_stay() {
+        return;
+    }
+    let mut ride = RIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if ride.ends(force_on_foot_mode(), seated, now) {
+        FORCE_ON_FOOT_MODE.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!("mouse and keyboard: on-foot keys off, as that ride is over");
+    }
+}
+
 fn control_seat(actual: Seat, keyboard_driving: bool, force_foot: bool, context: StickContext) -> Seat {
     if keyboard_driving && !force_foot && context != StickContext::Minigame {
         actual
@@ -2845,6 +2900,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     // driving ended. Only a known minigame or an explicit override takes WASD.
     let any_cinematic = crate::vehicle::is_cinematic_camera_active();
     let minigame_override = rs_mouse_held || context == StickContext::Minigame;
+    end_on_foot_keys((in_world && crate::vehicle::in_world()).then_some(actual_seat != Seat::None), now);
     let seat = control_seat(
         actual_seat, crate::vehicle::keyboard_driving(), force_on_foot_mode() || rs_mouse_held, context,
     );
@@ -5524,6 +5580,31 @@ mod tests {
         let said = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && said.contains("1 passed;"), "{said}{}", String::from_utf8_lossy(&output.stderr));
         None
+    }
+
+    #[test]
+    fn on_foot_keys_end_with_the_ride_they_were_for() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut keys = OnFootKeys::default();
+        // Chosen on foot: kept until a ride is over.
+        assert!(!keys.ends(true, Some(false), at(0)) && !keys.ends(true, Some(false), at(60_000)));
+        assert!(!keys.ends(true, Some(true), at(61_000)));
+        // One frame without a seat, then a pause longer than the wait: still the same ride.
+        assert!(!keys.ends(true, Some(false), at(61_010)) && !keys.ends(true, Some(true), at(61_020)));
+        assert!(!keys.ends(true, Some(false), at(62_000)) && !keys.ends(true, None, at(62_100)));
+        assert!(!keys.ends(true, None, at(90_000)) && !keys.ends(true, Some(false), at(90_010)));
+        assert!(!keys.ends(true, Some(false), at(90_509)));
+        // Out for good: once, and the next ride starts anew.
+        assert!(keys.ends(true, Some(false), at(90_510)));
+        assert!(!keys.ends(false, Some(false), at(90_520)));
+        assert!(!keys.ends(true, Some(false), at(99_000)) && !keys.ends(true, Some(false), at(199_000)));
+        // Switched off by hand in the vehicle: nothing is left for later.
+        assert!(!keys.ends(true, Some(true), at(200_000)) && !keys.ends(false, Some(true), at(200_010)));
+        assert!(!keys.ends(true, Some(false), at(201_000)) && !keys.ends(true, Some(false), at(205_000)));
+        // A clock that goes back does not end it.
+        let mut keys = OnFootKeys { rode: true, out: Some(at(5_000)) };
+        assert!(!keys.ends(true, Some(false), at(1_000)));
     }
 
     #[test]

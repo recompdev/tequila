@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessId, INFINITE, SetEvent, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessId, INFINITE, TerminateProcess, WaitForSingleObject};
 
 use super::imports::Ours;
 use super::tasks::lock;
@@ -71,6 +71,7 @@ fn crashed(at: usize) {
         larp_loader::dump_stacks();
     }
     crate::render::crashed(&larp_loader::locate(at));
+    within(REST, log_display_resets);
     within(Duration::from_secs(4), last_things);
 }
 
@@ -149,6 +150,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         }
         in_good_order();
         last_things();
+        crate::settings::trial_clean_exit();
         then();
         gone(0);
     };
@@ -163,15 +165,31 @@ fn in_good_order() {
     }
 }
 
+fn log_display_resets() {
+    for line in super::event_log::recent_display_resets() {
+        tracing::error!("display driver: {line}");
+        larp_loader::log_crash(&format!("larp: display driver: {line}"));
+    }
+}
+
 fn last_things() {
+    if !within(REST, crate::render::flush_gdeflate_cache) {
+        tracing::warn!("Fast-Stream Cache: not flushed in time before exit");
+    }
+    if !within(REST, crate::render::write_missed_pipelines) {
+        tracing::warn!("PC renderer: what the driver shader cache dropped was not written down in time before exit");
+    }
     if !saves::settle(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }
+    crate::journal::ends();
     if let Some(&stop) = STOPS.get()
         && !within(REST, stop)
     {
         tracing::warn!("the gamepads did not stop in time, and the game ends");
     }
+    // Windows' HDR goes off again if the start switched it on.
+    larp_hdr::end();
 }
 
 /// The process ends at once. (In good order the drivers in it would clean up first: that takes seconds, is of no use to anybody, and may fail.)
@@ -191,6 +209,7 @@ extern "system" fn leave(code: i32) -> ! {
     tracing::info!("the game ends itself ({code}), asked at {}", from());
     if code == 0 {
         in_good_order();
+        crate::settings::trial_clean_exit();
     }
     last_things();
     gone(code as u32)
@@ -219,6 +238,7 @@ extern "system" fn given_up() -> ! {
 pub(crate) fn lost(what: &str, code: u32) -> ! {
     tracing::error!("{}: {what}", crate::session::LOST);
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
+    within(REST, log_display_resets);
     last_things();
     gone(code)
 }
@@ -315,22 +335,18 @@ impl Drop for Bound {
 /// For the new process: a handle of the one before it, which has to be gone first.
 const AFTER: &str = "TEQUILA_AFTER";
 
-/// Handles of the `tequila.exe` that started this program and stays until the game is over, and of an event it looks at then (apps/larp/src/native/follow.rs).
-/// A game begun anew inherits them.
+/// A handle of the `tequila.exe` that started this program and stays until the game is over (apps/larp/src/native/follow.rs). A game begun anew
+/// inherits it.
 const STARTER: &str = "TEQUILA_STARTER";
-/// For a `tequila.exe` started from here: the player wants the classic version.
-const CLASSIC: &str = "TEQUILA_CLASSIC";
 
-fn starter() -> Option<[usize; 2]> {
-    let handles = std::env::var(STARTER).ok()?;
-    let (process, event) = handles.split_once(',')?;
-    Some([process.parse().ok()?, event.parse().ok()?])
+fn starter() -> Option<usize> {
+    std::env::var(STARTER).ok()?.parse().ok()
 }
 
 /// The launcher knows only the `tequila.exe` that started this program, and ends that one to stop the game: the game then ends too, and what was handed in
 /// to be saved is saved.
 pub(crate) fn ends_with_its_start() {
-    let Some([process, _]) = starter() else { return };
+    let Some(process) = starter() else { return };
     let waits = move || {
         // SAFETY: a handle this process inherited to wait for; if it is none, the call says so.
         if unsafe { WaitForSingleObject(process as HANDLE, INFINITE) } == WAIT_OBJECT_0 {
@@ -340,19 +356,6 @@ pub(crate) fn ends_with_its_start() {
     if let Err(e) = std::thread::Builder::new().name("pc-starter".into()).spawn(waits) {
         tracing::warn!("the game would go on after its launcher stops it: {e}");
     }
-}
-
-/// `new` is a `tequila.exe`, for the classic version. The one that started this program takes that over, if it is still there; `new` finds that
-/// out for itself. What was only meant for this program is not handed on.
-fn goes_classic(new: &mut std::process::Command) {
-    if let Some([_, event]) = starter() {
-        // SAFETY: an event this process inherited; if it is none, the call says so.
-        unsafe { SetEvent(event as HANDLE) };
-    }
-    for name in ["LARP_LOG_FILE", "LARP_PC_RENDER_PREPARE", AFTER] {
-        new.env_remove(name);
-    }
-    new.env(CLASSIC, "1").env("LARP_ENGINE", "classic");
 }
 
 /// The first name after this one's that no log has: `x.log`, `x-again2.log`, `x-again3.log`.
@@ -374,13 +377,8 @@ pub(crate) fn waits_for_us(new: &mut std::process::Command) {
     if let Some(log) = std::env::var_os("LARP_LOG_FILE").and_then(|log| next_log(std::path::Path::new(&log))) {
         new.env("LARP_LOG_FILE", log);
     }
-    let own = std::env::current_exe().is_ok_and(|own| own == std::path::Path::new(new.get_program()));
-    if !own {
-        goes_classic(new);
-    }
     if handed {
-        // (The classic version has another name for it, and would hand ours on to a process that has no such handle.)
-        new.env_remove(AFTER).env(if own { AFTER } else { "LARP_RELAUNCHED_FROM" }, (this as usize).to_string());
+        new.env(AFTER, (this as usize).to_string());
     }
 }
 
@@ -526,16 +524,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tequila_started_for_the_classic_version_is_told_so() {
-        let of = |new: &std::process::Command, name: &str| new.get_envs().find(|(k, _)| *k == name).map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
-        let mut classic = std::process::Command::new("tequila.exe");
-        waits_for_us(&mut classic);
-        assert_eq!((of(&classic, CLASSIC), of(&classic, "LARP_ENGINE")), (Some(Some("1".into())), Some(Some("classic".into()))));
-        assert!(of(&classic, "LARP_RELAUNCHED_FROM").flatten().is_some());
-        assert_eq!((of(&classic, AFTER), of(&classic, "LARP_LOG_FILE")), (Some(None), Some(None)));
+    fn a_game_begun_anew_waits_for_this_one() {
+        let of = |new: &std::process::Command, name: &str| new.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
         let mut own = std::process::Command::new(std::env::current_exe().unwrap());
         waits_for_us(&mut own);
-        assert!(of(&own, AFTER).flatten().is_some() && of(&own, CLASSIC).is_none() && of(&own, "LARP_RELAUNCHED_FROM").is_none());
+        assert!(of(&own, AFTER).is_some_and(|handle| handle.parse::<usize>().is_ok()));
     }
 
     #[test]

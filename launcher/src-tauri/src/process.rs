@@ -30,6 +30,12 @@ pub enum Kind {
     Play,
     Shaders,
     Profile,
+    /// Looks how much the Fast-Stream Cache holds ([`Runner::fast_stream`]). Starts no program.
+    FastStreamSize,
+    /// Deletes the Fast-Stream Cache. Starts no program.
+    ClearFastStream,
+    /// Fills the Fast-Stream Cache, up to its size, from the game's files and without the game.
+    PrebuildFastStream,
 }
 
 impl Kind {
@@ -38,6 +44,9 @@ impl Kind {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
             Self::Profile => "NVIDIA Shader Profile",
+            Self::FastStreamSize => "Fast-Stream Cache Size",
+            Self::ClearFastStream => "Clear Fast-Stream Cache",
+            Self::PrebuildFastStream => "Pre-build Fast-Stream Cache",
         }
     }
 }
@@ -46,6 +55,7 @@ impl Kind {
 #[serde(rename_all = "camelCase")]
 struct Status {
     kind: Kind,
+    game_running: bool,
     active: bool,
     message: String,
     done: Option<u64>,
@@ -125,6 +135,9 @@ struct Active {
     child: Option<Child>,
     /// The native game, which goes on after `tequila.exe` has started it.
     native: Option<native::Game>,
+    /// Since when either of them has ended and is still there.
+    child_leaves: native::Leaves,
+    native_leaves: native::Leaves,
     /// Folder used for embedded native preparation progress and Play-now/Cancel commands.
     embed_dir: Option<PathBuf>,
     cancelled: bool,
@@ -285,35 +298,6 @@ pub(crate) fn run_nvprofile_elevated(_exe: &Path, _root: &Path) -> bool {
     false
 }
 
-/// Warns in the launcher console before Play / Prepare Shaders when foreign
-/// files (such as Victory/ReVictory or LarpCity shader packs) are mixed into
-/// VK's `shader-replace/` folder.
-fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Output) {
-    let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
-        return;
-    };
-    if config.paths.shader_replace.as_os_str().is_empty() && dir == root.join("shader-replace") {
-        match crate::pcsetup::repair_bundled_sidecars(config, &dir) {
-            Ok(0) => {}
-            Ok(count) => output.note(format!("Restored {count} missing shader declarations.")),
-            Err(reason) => output.note(format!("Shader replacements: {reason}")),
-        }
-    }
-    let audit = crate::pcsetup::audit_shader_replace(&dir);
-    if audit.foreign_files.is_empty() {
-        return;
-    }
-    let marker = if audit.has_victory_marker {
-        " (Victory / ReVictory shader pack detected)"
-    } else {
-        ""
-    };
-    output.note(&format!(
-        "Warning: found {} foreign file(s) in shader-replace{marker} — foreign shader packs can cause missing pipelines or a black 3D world. Open PC Setup -> Remove foreign shaders to clean it.",
-        audit.foreign_files.len(),
-    ));
-}
-
 /// Silently ensures the NVIDIA driver shader-heap profile is registered for
 /// `VK` before launching Play; prompts UAC once only when exit code 2
 /// indicates the profile needs administrator privileges to be created/updated.
@@ -447,18 +431,75 @@ pub fn renew_xemfg_pair(root: &Path, config: &Config) {
     }
 }
 
-/// Synchronizes OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS files and `OptiScaler.ini` for the current engine.
-/// When enabled, installs/updates the active engine directory (Classic `root` or Native `native/`), cleans the
-/// inactive directory, and cleans any Tequila-marked MFG-Unlocker XeMFG files. When disabled, removes all
-/// Tequila-marked OptiScaler files from both directories. Returns a human-readable warning on failure.
+/// What goes into OptiScaler and what makes the frames in a start: the chosen two, or XeSS where they do not work.
+fn optiscaler_pair(config: &Config, route: optiscaler_xefg::Route) -> optiscaler_xefg::Pair {
+    let launch = &config.launch;
+    optiscaler_xefg::Pair::of(&launch.optiscaler_fg_input, &launch.optiscaler_fg_output, route, crate::hardware::detect().gpu.as_deref())
+}
+
+/// Its multiplier: the chosen one, as far as those two go.
+fn optiscaler_times(config: &Config, route: optiscaler_xefg::Route) -> u32 {
+    let most = optiscaler_pair(config, route).most(route, crate::hardware::detect().gpu.as_deref(), config.launch.optiscaler_f5);
+    config.launch.optiscaler_xefg_multiplier.clamp(optiscaler_xefg::MIN_MULTIPLIER, most)
+}
+
+/// The files of the OptiScaler mode: v10's, or OptiScaler-F5's where that is chosen. None: something is missing.
+fn optiscaler_sources(root: &Path, config: &Config, route: optiscaler_xefg::Route) -> Option<optiscaler_xefg::Sources> {
+    let game_dir = &config.paths.game_dir;
+    let pair = optiscaler_pair(config, route);
+    if !config.launch.optiscaler_f5 {
+        return optiscaler_xefg::find_sources(root, game_dir, route, pair);
+    }
+    let rtx50 = crate::hardware::detect().gpu.is_some_and(|gpu| gpu.contains("RTX 50"));
+    optiscaler_xefg::find_f5_sources(root, game_dir, route, rtx50, pair)
+}
+
+/// The runtimes a start with OptiScaler needs, as the page names them.
+fn optiscaler_needs(config: &Config, route: optiscaler_xefg::Route) -> String {
+    let pair = optiscaler_pair(config, route);
+    let maker = match pair.output {
+        optiscaler_xefg::Output::Xess if pair.direct_xess(route) => ", Intel XeSS",
+        optiscaler_xefg::Output::Xess => ", dlssg-to-xefg, Intel XeSS",
+        optiscaler_xefg::Output::Dlss => "",
+        optiscaler_xefg::Output::Fsr => ", AMD FSR",
+    };
+    let streamline = if pair.input == optiscaler_xefg::Input::Streamline { ", the complete Streamline runtime" } else { "" };
+    if config.launch.optiscaler_f5 {
+        format!("OptiScaler-F5{maker}{streamline} and the DLSS 5 Neural Rendering runtime for your card")
+    } else {
+        format!("OptiScaler{maker}{streamline}, and for AMD/Intel the complete Streamline runtime")
+    }
+}
+
+/// ANR's own frame generation makes the frames of a start.
+fn anr_generates(settings: &Values) -> bool {
+    settings.get("frame_generator").map(String::as_str) == Some("anr")
+        && matches!(settings.get("frame_generation").map(String::as_str), Some("2x" | "3x" | "4x" | "5x" | "6x"))
+}
+
+/// Whether a start leaves OptiScaler out because of ANR: the same question as `anrWithoutOptiscaler` in launcher/src/anr.js.
+/// On a GeForce card OptiScaler takes DLSS's generated frames, on others (and on a GeForce if that is chosen) the upscaler's
+/// input, and ANR gives it neither.
+fn anr_without_optiscaler(config: &Config, settings: &Values, vendor_id: Option<u32>) -> bool {
+    let upscales = settings.get("upscaler").map(String::as_str) == Some("anr");
+    anr_generates(settings)
+        || upscales && optiscaler_xefg::route_for_vendor(vendor_id).is_some_and(|route| !optiscaler_pair(config, route).takes_the_games_frames(route))
+}
+
+/// The same with what is saved now.
+fn optiscaler_left_out(config: &Config, vendor_id: Option<u32>) -> bool {
+    let dir = &config.paths.data_dir;
+    dir.is_absolute() && anr_without_optiscaler(config, &crate::settings::load(dir).unwrap_or_default(), vendor_id)
+}
+
+/// Synchronizes OptiScaler v10 + `dlssg-to-xefg` + Intel XeSS files and `OptiScaler.ini`.
+/// When enabled, installs/updates them in `native/`, cleans the folder above it (where they lay for the classic version, up to 2.0.0-legacy),
+/// and cleans any Tequila-marked MFG-Unlocker XeMFG files. When disabled, removes all
+/// Tequila-marked OptiScaler files from both directories, and so while ANR leaves it nothing to do. Returns a human-readable warning on failure.
 pub fn sync_optiscaler_xefg(root: &Path, config: &Config, vendor_id: Option<u32>) -> Option<String> {
     let native_dir = native::folder(&config.paths.larp_exe).filter(|dir| dir.is_dir());
-    let (active_dir, inactive_dir) = if native::chosen(config) {
-        (native_dir.as_deref().unwrap_or(root), native_dir.as_ref().map(|_| root))
-    } else {
-        (root, native_dir.as_deref())
-    };
-    if !config.launch.optiscaler_xefg {
+    let (active_dir, inactive_dir) = (native_dir.as_deref().unwrap_or(root), native_dir.as_ref().map(|_| root));
+    if !config.launch.optiscaler_xefg || optiscaler_left_out(config, vendor_id) {
         let mut warnings = Vec::new();
         for dir in [Some(root), native_dir.as_deref()].into_iter().flatten() {
             if let Err(error) = optiscaler_xefg::cleanup(dir) {
@@ -475,14 +516,20 @@ pub fn sync_optiscaler_xefg(root: &Path, config: &Config, vendor_id: Option<u32>
     let Some(route) = optiscaler_xefg::route_for_vendor(vendor_id) else {
         return Some("OptiScaler XeFG was not activated because the GPU vendor is unsupported or unknown; the launcher will start without its override.".to_owned());
     };
-    let Some(sources) = optiscaler_xefg::find_sources(root, &config.paths.game_dir, route) else {
-        return Some(
-            "OptiScaler + dlssg-to-xefg MFG is enabled, but one or more runtimes are missing (install OptiScaler, dlssg-to-xefg, Intel XeSS, and for AMD/Intel the complete Streamline runtime)."
-                .to_owned(),
-        );
+    let Some(sources) = optiscaler_sources(root, config, route) else {
+        if let Err(error) = optiscaler_xefg::refresh_ini(active_dir, optiscaler_times(config, route), route) {
+            eprintln!("OptiScaler XeFG settings: {error:#}");
+        }
+        let (output, needs) = (optiscaler_pair(config, route).output.label(), optiscaler_needs(config, route));
+        if config.launch.optiscaler_f5 {
+            return Some(format!(
+                "OptiScaler-F5 with {output} is enabled, but one or more runtimes are missing (install {needs}), or the card is not a GeForce RTX."
+            ));
+        }
+        return Some(format!("OptiScaler with {output} is enabled, but one or more runtimes are missing (install {needs})."));
     };
-    if let Err(error) = optiscaler_xefg::install(active_dir, &sources, config.launch.optiscaler_xefg_multiplier) {
-        return Some(format!("OptiScaler + dlssg-to-xefg could not be installed: {error:#}"));
+    if let Err(error) = optiscaler_xefg::install(active_dir, &sources, optiscaler_times(config, route)) {
+        return Some(format!("OptiScaler with {} could not be installed: {error:#}", sources.maker.output().label()));
     }
     None
 }
@@ -648,6 +695,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
+    "LARP_ANR_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_MNK",
     "LARP_MNK_BINDINGS",
@@ -657,6 +705,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XEMFG",
     "LARP_OPTISCALER_XEFG",
     "LARP_OPTISCALER_XEFG_MULT",
+    "LARP_OPTISCALER_FG",
     "LARP_FG_CAMERA",
     "LARP_FRAME_CAP",
     "LARP_DISPLAY",
@@ -695,9 +744,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_SPEAKER",
     "LARP_DS_SPEAKER_GAIN_DB",
     "LARP_DS_PHONE_CALLS",
+    "LARP_DS_CAR_FEEL",
     "LARP_DS_POLICE_RADIO",
     "LARP_DS_PS5_FEEL",
     "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_TRIGGER_STYLE",
+    "LARP_DS_ROAD_FEEL",
+    "LARP_DS_KNOCKS",
+    "LARP_TRIGGER_FULL_AT",
     "LARP_DS_LIGHTBAR",
     "LARP_XBOX_LED",
     "LARP_IMPULSE_TRIGGERS",
@@ -711,12 +765,22 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_RDNA2_BENT_CONES",
     "LARP_RDNA2_NIGHT_SHADOWS",
     "LARP_DSTORAGE_CACHE_GB",
+    "TEQUILA_JOURNAL",
+    "TEQUILA_JOURNAL_EVERY",
+    "TEQUILA_JOURNAL_AREAS",
 ];
+
+/// The variable of `panel_corner`. Until there was that setting it was the only way to move the overlay, so players have
+/// it in Windows or in the Debug tab: it still reaches the game, where it goes before the setting.
+const STILL_THE_PLAYERS: &str = "LARP_PANEL_CORNER";
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
 /// so a value from an earlier run or the launcher's own environment cannot leak into this one.
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
 fn is_managed_larp_env(upper_name: &str) -> bool {
+    if upper_name == STILL_THE_PLAYERS {
+        return false;
+    }
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
         || SETTINGS
             .iter()
@@ -731,13 +795,125 @@ pub fn debug_vars(text: &str) -> crate::debug_vars::Read {
 
 /// Variables with a row of their own that yield to the Debug tab ([`unless_given`]), so they are not among [`MANAGED_LARP_ENV_KEYS`]:
 /// a line a player has there already goes on to count.
-const YIELDING: &[&str] = &["LARP_PC_RENDER_HAIR", "LARP_RR_WATER", "LARP_PC_TURN_SMOOTH", "LARP_PC_FG_FILL_GAPS", "LARP_MEMORY_GOVERNOR"];
+const YIELDING: &[&str] = &[
+    "LARP_PC_RENDER_HAIR",
+    "LARP_RR_WATER",
+    "LARP_PC_TURN_SMOOTH",
+    "LARP_PC_FG_FILL_GAPS",
+    "LARP_MEMORY_GOVERNOR",
+    "LARP_PC_GDEFLATE_CACHE",
+    "LARP_PC_GDEFLATE_ENCODE",
+    "LARP_PC_GDEFLATE_GB",
+    "LARP_PC_GDEFLATE_DIR",
+    "LARP_PC_SCRIPT_FIXES",
+    "LARP_PC_SCRIPT_TIME_FIX",
+    "LARP_PC_PREINPUT_PACE",
+    "LARP_PC_AMD_AGS",
+];
 
 /// Sets an option's variable, for preparation and play alike, unless the player gave it a value in the Debug tab or before the launcher's start.
 fn unless_given(child: &mut Command, debug: &[(String, String)], name: &str, value: &str) {
     debug_assert!(YIELDING.contains(&name));
     if crate::debug_vars::given(debug, name).is_none() {
         child.env(name, value);
+    }
+}
+
+/// The options after EngineHook, for a native Play alone. Each is said both ways: without its variable the native version may turn one on by itself,
+/// and here they are off until chosen. `amd`: the card is AMD's. On another one the switch shows as off, and is.
+fn enginehook_options(launch: &config::LaunchOptions, amd: bool) -> Vec<(&'static str, &'static str)> {
+    let said = |on: bool| if on { "1" } else { "0" };
+    let cache = config::gdeflate_cache_gb(&launch.gdeflate_cache_mode);
+    let mut all = vec![
+        ("LARP_PC_GDEFLATE_CACHE", said(cache.is_some())),
+        ("LARP_PC_GDEFLATE_ENCODE", said(cache.is_some())),
+        ("LARP_PC_SCRIPT_FIXES", said(launch.script_fixes)),
+        ("LARP_PC_SCRIPT_TIME_FIX", said(launch.script_fixes)),
+        ("LARP_PC_PREINPUT_PACE", said(launch.preinput_pacing)),
+        ("LARP_PC_AMD_AGS", said(launch.amd_ags && amd)),
+    ];
+    all.extend(cache.map(|gb| ("LARP_PC_GDEFLATE_GB", gb)));
+    all
+}
+
+/// Those of [`enginehook_options`] that are the Fast-Stream Cache's.
+fn fast_stream_options(launch: &config::LaunchOptions) -> impl Iterator<Item = (&'static str, &'static str)> {
+    enginehook_options(launch, false).into_iter().filter(|(name, _)| name.starts_with("LARP_PC_GDEFLATE_"))
+}
+
+/// The folder the player chose for the Fast-Stream Cache, while that is on.
+fn fast_stream_folder_env(child: &mut Command, debug: &[(String, String)], config: &Config) -> Result<()> {
+    let dir = &config.paths.fast_stream_dir;
+    if config::gdeflate_cache_gb(&config.launch.gdeflate_cache_mode).is_some() && !dir.as_os_str().is_empty() {
+        config::validate_path("fastStreamDir", dir)?;
+        unless_given(child, debug, "LARP_PC_GDEFLATE_DIR", &dir.to_string_lossy());
+    }
+    Ok(())
+}
+
+/// The Fast-Stream Cache's own folder in the cache folder.
+const FAST_STREAM_DIR: &str = "gdeflate";
+const FAST_STREAM_OFF: &str = "Turn on Native Mode and the Fast-Stream Cache to pre-build it.";
+const FAST_STREAM_CANCELLED: &str = "Pre-build canceled. What was made is kept, and the next one resumes there.";
+/// The exit code of a pre-build that was asked to stop (`STOPPED` in `native/`'s `render/gdeflate_prebuild.rs`).
+const FAST_STREAM_STOPPED: i32 = 3;
+const FAST_STREAM_RUNNING: &str = "TEQUILA is still running. Close it before clearing the Fast-Stream Cache.";
+
+/// What the Fast-Stream Cache holds, and what was deleted of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FastStream {
+    files: u64,
+    bytes: u64,
+    /// Whether this is the answer to a clearing.
+    cleared: bool,
+    removed_files: u64,
+    freed_bytes: u64,
+    /// Files another program holds, which stay.
+    failed_files: u64,
+    /// Where it lies, and what is free on that drive.
+    folder: PathBuf,
+    free_disk_bytes: Option<u64>,
+}
+
+/// What the store names its files: `gdeflate-v1.journal`, `gdeflate-v1-000000.data`. Only those are counted and deleted.
+const FAST_STREAM_FILE: &str = "gdeflate-v";
+
+impl FastStream {
+    /// Counts what the cache keeps in `folder`, after deleting it if asked to. Links stay: what they lead to is not ours.
+    fn of(folder: &Path, clear: bool) -> Self {
+        let mut found = Self { cleared: clear, ..Self::default() };
+        if !fs::symlink_metadata(folder).is_ok_and(|about| about.is_dir()) {
+            return found;
+        }
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(about) = fs::symlink_metadata(&path) else { continue };
+            if !about.is_file() || !entry.file_name().to_string_lossy().starts_with(FAST_STREAM_FILE) {
+                continue;
+            }
+            if clear {
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        found.removed_files += 1;
+                        found.freed_bytes += about.len();
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        eprintln!("launcher: {} could not be deleted: {error}", path.display());
+                        found.failed_files += 1;
+                    }
+                }
+            }
+            found.files += 1;
+            found.bytes += about.len();
+        }
+        if clear {
+            // (Stays where something else lies in it.)
+            let _ = fs::remove_dir(folder);
+        }
+        found
     }
 }
 
@@ -793,25 +969,6 @@ fn apply_console_detail(child: &mut Command, user_value: impl Fn(&str) -> Option
     }
 }
 
-// Older runtimes accept these Full and Fast spellings too. Balanced needs
-// a newer runtime and must never silently run a different preparation mode.
-fn prepare_args(mode: &str) -> &'static [&'static str] {
-    match mode {
-        "fast" => &[],
-        "balanced" => &["--prepare-mode", "balanced"],
-        _ => &["--pipelines"],
-    }
-}
-
-fn shader_args(config: &Config) -> &'static [&'static str] {
-    if native::chosen(config) { &["--native"] } else { prepare_args(&config.launch.prepare_mode) }
-}
-
-// This diagnostic override is inherited, never written by the launcher.
-fn software_preparation(debug: &[(String, String)]) -> bool {
-    crate::debug_vars::given(debug, "LARP_WARP").is_some_and(|v| v == "1")
-}
-
 /// Leaves out, for this start, a stream budget that a card of less than 10 GiB has no room for: the
 /// engine takes the number as it is, in the place of its own limit for such cards, and the pool of the
 /// world's textures then crowds out what the picture is drawn with. An imported VODKA
@@ -843,12 +1000,6 @@ fn configure_amd_foliage(child: &mut Command, enabled: bool) {
     } else {
         child.env_remove("LARP_KILLS_GO_ON");
     }
-}
-
-#[cfg(test)]
-fn shader_fixture(root: &Path) {
-    fs::create_dir_all(root.join("shader-replace")).unwrap();
-    fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
 }
 
 thread_local! {
@@ -934,13 +1085,9 @@ pub fn preview_launch_command(config: &Config, base: &Path) -> Result<LaunchComm
     let root = runtime_dir(&config.paths.larp_exe)?;
     let _dry_run = DryRunGuard::enter();
     let mut cmd = prepare_command(config, &root, Kind::Play)?;
-    if native::chosen(config) {
-        let debug = debug_vars(&config.launch.debug_vars).active;
-        let inherited = crate::debug_vars::given(&debug, "LARP_LOG_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        cmd.envs(native::environment(config, &base.join("logs"), inherited));
-    }
+    let debug = debug_vars(&config.launch.debug_vars).active;
+    let inherited = crate::debug_vars::given(&debug, "LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+    cmd.envs(native::environment(config, &base.join("logs"), inherited));
     let executable = cmd.get_program().to_string_lossy().into_owned();
     let args: Vec<String> = cmd
         .get_args()
@@ -986,6 +1133,13 @@ pub fn preview_launch_command(config: &Config, base: &Path) -> Result<LaunchComm
     })
 }
 
+/// (The game starts without it as well, with what it can read.)
+fn as_utf8(file: &Path) {
+    if let Err(error) = crate::settings::keep_as_utf8(file) {
+        eprintln!("launcher: {} stays in its encoding: {error:#}", file.display());
+    }
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let dry_run = is_dry_run();
     let paths = &config.paths;
@@ -1018,7 +1172,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
 
     // Off is not "0": that would no longer find memory that Windows keeps off the card either.
-    if native::chosen(config) && !config.launch.memory_governor {
+    if !config.launch.memory_governor {
         unless_given(&mut child, &debug, "LARP_MEMORY_GOVERNOR", "watch");
     }
 
@@ -1027,15 +1181,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     if !dry_run {
         fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+        if paths.data_dir.is_absolute() {
+            as_utf8(&crate::settings::path(&paths.data_dir));
+        }
     }
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
     // Off is not "0": unset is the pacing with an end to waiting, "0" the older one without.
-    if native::chosen(config) && config.launch.smooth_turns {
+    if config.launch.smooth_turns {
         unless_given(&mut child, &debug, "LARP_PC_TURN_SMOOTH", "1");
     }
-    if kind == Kind::Play && native::chosen(config) && config.launch.fg_fill_gaps {
+    if kind == Kind::Play && config.launch.fg_fill_gaps {
         unless_given(&mut child, &debug, "LARP_PC_FG_FILL_GAPS", "1");
     }
 
@@ -1048,16 +1205,26 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         unless_given(&mut child, &debug, "LARP_RR_WATER", "1");
     }
 
-    // Native and Classic use the same pixel translator. Both pack preparation
-    // and Play must see the same translation settings for cache invalidation.
+    // Both pack preparation and Play must see the same translation settings for cache invalidation.
     configure_amd_foliage(&mut child, launch.amd_foliage_fix);
     // On by itself. The pack holds two more programs for it, so preparation has to hear of "off" as well.
-    if native::chosen(config) && !launch.fine_hair {
+    if !launch.fine_hair {
         unless_given(&mut child, &debug, "LARP_PC_RENDER_HAIR", "0");
     }
-    if kind == Kind::Shaders && native::chosen(config) {
+    if kind == Kind::PrebuildFastStream {
+        ensure!(config::gdeflate_cache_gb(&launch.gdeflate_cache_mode).is_some(), FAST_STREAM_OFF);
+        // The size and the folder are those Play has, where the Debug tab has others too.
+        for (name, value) in fast_stream_options(launch) {
+            unless_given(&mut child, &debug, name, value);
+        }
+        fast_stream_folder_env(&mut child, &debug, config)?;
+        // (It refuses where mods change the textures, and so has to know of those Play leaves out.)
+        crate::mods::library::leave_out(&mut child, root);
+        return Ok(child);
+    }
+    if kind == Kind::Shaders {
         child
-            .env("LARP_ENGINE", &launch.engine)
+            .env("LARP_ENGINE", config::ENGINE_NATIVE)
             .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme))
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" });
         if launch.water_sparkles {
@@ -1070,60 +1237,44 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         return Ok(child);
     }
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
-    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
-    let Some(dir) = shader_replace else {
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to tequila.exe ({}). Extract the full tequila-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
-    if kind == Kind::Shaders {
-        if launch.prepare_mode != "balanced" || software_preparation(&debug) {
-            return Ok(child);
-        }
+    if dry_run {
+        config::validate_path("dataDir", &paths.data_dir)?;
     } else {
-        if dry_run {
-            config::validate_path("dataDir", &paths.data_dir)?;
-        } else {
-            config::data_dir(&paths.data_dir)?;
-        }
-        config::validate_path("bindings", &paths.bindings)?;
-        let bindings_file = if !paths.bindings.as_os_str().is_empty() {
-            Some(paths.bindings.clone())
-        } else {
-            let candidate = paths.game_dir.join("bindings.ini");
-            if candidate.is_file() {
-                Some(candidate)
-            } else if !dry_run
-                && crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok()
-            {
-                Some(candidate)
-            } else {
-                let fallback = paths.data_dir.join("bindings.ini");
-                if fallback.is_file()
-                    || (!dry_run
-                        && crate::bindings::save(&fallback, crate::bindings::Bindings::default())
-                            .is_ok())
-                {
-                    Some(fallback)
-                } else {
-                    None
-                }
-            }
-        };
-        // (Without a file each version looks beside its own program: both are to have the same one.)
-        let bindings_file = bindings_file.or_else(|| native::chosen(config).then(|| root.join("bindings.ini")));
-        if let Some(bindings) = bindings_file {
-            child.env("LARP_MNK_BINDINGS", bindings);
-        }
-        child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
-        pass_language(&mut child, &config.language, crate::debug_vars::given(&debug, LANGUAGE).as_deref());
+        config::data_dir(&paths.data_dir)?;
     }
+    config::validate_path("bindings", &paths.bindings)?;
+    let bindings_file = if !paths.bindings.as_os_str().is_empty() {
+        Some(paths.bindings.clone())
+    } else {
+        let candidate = paths.game_dir.join("bindings.ini");
+        if candidate.is_file() {
+            Some(candidate)
+        } else if !dry_run
+            && crate::bindings::save(&candidate, crate::bindings::Bindings::default()).is_ok()
+        {
+            Some(candidate)
+        } else {
+            let fallback = paths.data_dir.join("bindings.ini");
+            if fallback.is_file()
+                || (!dry_run
+                    && crate::bindings::save(&fallback, crate::bindings::Bindings::default())
+                        .is_ok())
+            {
+                Some(fallback)
+            } else {
+                None
+            }
+        }
+    };
+    // (Without a file the game would look beside its own program, in `native`.)
+    let bindings = bindings_file.unwrap_or_else(|| root.join("bindings.ini"));
+    if !dry_run {
+        as_utf8(&bindings);
+    }
+    child.env("LARP_MNK_BINDINGS", bindings);
+    child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+    pass_language(&mut child, &config.language, crate::debug_vars::given(&debug, LANGUAGE).as_deref());
 
-    // Balanced looks up the warm manifest using the same runtime paths and
-    // rendering options as Play. It must not write bindings or plugin files.
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
     let fsr_dir = resolve_runtime_dir(
@@ -1140,7 +1291,8 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child
         .env("LARP_DLSS_PATH", dlss_dir)
         .env("LARP_FSR_PATH", fsr_dir)
-        .env("LARP_XESS_PATH", &xess_dir);
+        .env("LARP_XESS_PATH", &xess_dir)
+        .env("LARP_ANR_PATH", root.join("anr"));
     if let Some(ref dir) = streamline_dir {
         child.env("LARP_STREAMLINE_DIR", dir);
     }
@@ -1163,27 +1315,29 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     } else {
         None
     };
-    // (Native looks for itself, also among what its mods brought: `render/unlock.rs`.)
-    let own_int8 = !native::chosen(config) && own_int8(&[root.to_owned(), root.join("mods")]).is_some();
+    // ANR's own frame generation: no unlocker and no XeMFG beside it, as with XeSS's.
+    let anr_fg = anr_generates(&saved_settings);
     let dirs_for_mfg = || {
         let mut dirs = vec![root.to_owned()];
-        dirs.extend(native::folder(&paths.larp_exe).filter(|f| native::chosen(config) && f.is_dir()));
+        dirs.extend(native::folder(&paths.larp_exe).filter(|f| f.is_dir()));
         dirs
     };
     let clean_xemfg = || {
         let unlocker = find_mfg_unlocker(root, &paths.game_dir, launch).ok().flatten();
         xemfg::cleanup(&dirs_for_mfg(), unlocker.as_deref());
     };
-    if launch.optiscaler_xefg {
+    if launch.optiscaler_xefg && !anr_without_optiscaler(config, &saved_settings, crate::hardware::detect().vendor_id) {
         // Strict mutual exclusion: OptiScaler + dlssg-to-xefg completely suppresses MFG-Unlocker and XeMFG standalone.
         if kind == Kind::Play {
+            let vendor_id = crate::hardware::detect().vendor_id;
+            let route = optiscaler_xefg::route_for_vendor(vendor_id);
             let optiscaler_ready = if dry_run {
-                optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id)
-                    .and_then(|route| optiscaler_xefg::find_sources(root, &paths.game_dir, route))
+                route
+                    .and_then(|route| optiscaler_sources(root, config, route))
                     .is_some()
             } else {
                 clean_xemfg();
-                match sync_optiscaler_xefg(root, config, crate::hardware::detect().vendor_id) {
+                match sync_optiscaler_xefg(root, config, vendor_id) {
                     Some(warning) => {
                         eprintln!("OptiScaler XeFG: {warning}");
                         false
@@ -1191,22 +1345,30 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                     None => true,
                 }
             };
-            if optiscaler_ready {
-                child.env("LARP_OPTISCALER_XEFG", "1").env(
-                    "LARP_OPTISCALER_XEFG_MULT",
-                    launch
-                        .optiscaler_xefg_multiplier
-                        .clamp(optiscaler_xefg::MIN_MULTIPLIER, optiscaler_xefg::MAX_MULTIPLIER)
-                        .to_string(),
-                );
-                if native::chosen(config) {
+            if let Some(route) = route.filter(|_| optiscaler_ready) {
+                let pair = optiscaler_pair(config, route);
+                // (An engine from before `LARP_OPTISCALER_FG` does not read it: it only names the maker.)
+                child
+                    .env("LARP_OPTISCALER_XEFG", "1")
+                    .env("LARP_OPTISCALER_XEFG_MULT", optiscaler_times(config, route).to_string())
+                    .env("LARP_OPTISCALER_FG", pair.output.name());
+                if launch.optiscaler_f5 {
+                    // (One Neural Rendering at a time: the engine's own stays off for this start, whatever its setting says.)
+                    child.env("LARP_NEURAL_RENDERING", "0");
+                }
+                let games_frames = pair.takes_the_games_frames(route);
+                if !route.engine_streamline() || !games_frames {
                     child.env("LARP_NATIVE_STREAMLINE", "0");
+                }
+                if route == optiscaler_xefg::Route::NvidiaNative && !games_frames {
+                    // (OptiScaler makes them from what the upscaler gets. The game's own, still on in its settings, would be a second time.)
+                    child.env("LARP_FRAME_GENERATION", "off");
                 }
             }
         }
     } else {
         // Off means off: nothing inherited may turn it on again.
-        child.env_remove("LARP_OPTISCALER_XEFG");
+        child.env_remove("LARP_OPTISCALER_XEFG").env_remove("LARP_OPTISCALER_FG");
         if kind == Kind::Play
             && !dry_run
             && let Some(warning) = sync_optiscaler_xefg(root, config, crate::hardware::detect().vendor_id)
@@ -1220,7 +1382,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 }
                 child.env("LARP_XESS_FG", mult);
             }
-        } else if !own_int8 {
+        } else if anr_fg {
+            if kind == Kind::Play && !dry_run {
+                clean_xemfg();
+            }
+        } else {
             // (XeMFG does without Streamline: an AMD or Intel card has no use for it.)
             let xemfg_parts = xemfg_parts(root, &paths.game_dir, launch, &saved_settings);
             match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some() || xemfg_parts.is_some()) {
@@ -1251,8 +1417,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
                 Err(error) if kind == Kind::Play => return Err(error),
                 _ => {}
             }
-        } else if kind == Kind::Play && !dry_run {
-            clean_xemfg();
         }
     }
     // (The variable would win over a Resolution chosen in the game's menu, which settings.ini keeps: Auto leaves that one alone.)
@@ -1263,7 +1427,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env(resolution.env.unwrap(), size);
     }
     if let Some(size) = &auto {
-        eprintln!("launcher: Resolution Auto: {size}, the largest of the game's own sizes that fits the screen");
+        eprintln!("launcher: Resolution Auto: {size}, by the screen");
     }
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
@@ -1271,14 +1435,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.rr_preset != DEFAULT {
         child.env("LARP_DLSS_RR_PRESET", &launch.rr_preset).env("LARP_RR_PRESET", &launch.rr_preset);
     }
-    if launch.dlss_int8 != "off" && !own_int8 && !launch.optiscaler_xefg {
+    if launch.dlss_int8 != "off" && !launch.optiscaler_xefg {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
             .env("LARP_DLSS_INT8", &launch.dlss_int8)
             .env("LARP_DLSS_INT8_DIR", dir);
         // (With XeSS's own frame generation chosen the package makes none.)
-        if launch.dlss_int8_fg_engine != config::FG_ENGINE_DLSS && xess_fg_mult.is_none() {
+        if launch.dlss_int8_fg_engine != config::FG_ENGINE_DLSS && xess_fg_mult.is_none() && !anr_fg {
             child.env("LARP_DLSS_INT8_FG_ENGINE", &launch.dlss_int8_fg_engine);
         }
     }
@@ -1288,34 +1452,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.rr_force {
         child.env("LARP_RR_FORCE", "1");
     }
-    // The classic engine reads only the named upscaler modes from settings.ini: a render scale between them is its variable's.
-    // (The native one reads it from the file, where its menu can still pick another.)
-    if !native::chosen(config)
-        && let Some(scale) = saved_settings.get("upscaler_mode").filter(|mode| crate::settings::custom_scale(mode).is_some())
-    {
-        child.env("LARP_UPSCALER_SCALE", scale);
-    }
-    // Off is not "0": the native engine leaves out what a Resolution the game does not list (3440x1440) needs then, which
-    // the classic one has whatever this says.
+    // Off is not "0": the game leaves out what a Resolution it does not list (3440x1440) needs then.
     if launch.ultrawide {
         child.env("LARP_ULTRAWIDE", "1");
     }
-    if kind == Kind::Shaders {
-        return Ok(child);
-    }
-    child.env("LARP_ENGINE", &launch.engine);
-    // Only native has it. Off is "0", over an older choice in its F1 menu; never switched here, that menu decides.
-    if native::chosen(config) && launch.fog_filter != DEFAULT {
+    child.env("LARP_ENGINE", config::ENGINE_NATIVE);
+    // Off is "0", over an older choice in its F1 menu; never switched here, that menu decides.
+    if launch.fog_filter != DEFAULT {
         child.env("LARP_FOG_FILTER", if launch.fog_filter == "on" { "1" } else { "0" });
     }
-    // Unset, both engines take the game's own camera.
+    // Unset, the game's own camera.
     if launch.fg_camera == config::FG_CAMERA_PROJECTION {
         child.env("LARP_FG_CAMERA", &launch.fg_camera);
     }
-    // Unset, both engines cap the game's own frames alone.
+    // Unset, only the game's own frames are capped.
     if launch.frame_cap != config::FRAME_CAP_OFF {
         child.env("LARP_FRAME_CAP", &launch.frame_cap);
     }
+    launch.journal.sets(&mut child, &debug);
     if launch.display != DEFAULT {
         child.env("LARP_DISPLAY", &launch.display);
     }
@@ -1335,6 +1489,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     let (workers, async_compute) =
         match crate::cpu_profile::resolve(&launch.cpu_profile, &crate::cpu_profile::detect()) {
             Some(values) => {
+                let values = crate::cpu_profile::for_card(values, crate::settings::amd_gpu());
                 if !dry_run {
                     eprintln!(
                         "launcher: CPU profile {}: {}",
@@ -1355,10 +1510,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             },
         )
         .env(
-            "LARP_LAZY_PIPELINES",
-            if launch.lazy_pipelines { "1" } else { "0" },
-        )
-        .env(
             "LARP_PERF_OVERLAY",
             if launch.perf_overlay { "1" } else { "0" },
         );
@@ -1368,10 +1519,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.sharp_shadows {
         child.env("LARP_SHADOW_FIX", "1");
     }
-    // Both engines read it. Off is not "0": the native menu's own switch keeps its say.
+    // Off is not "0": the menu's own switch keeps its say.
     if launch.trophies {
         child.env("LARP_ACHIEVEMENTS", "1");
-        // Unset, both engines take the first of each.
+        // Unset, the first of each.
         if launch.trophy_size != config::TROPHY_SIZES[0] {
             child.env("LARP_ACHIEVEMENT_SIZE", &launch.trophy_size);
         }
@@ -1382,7 +1533,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env("LARP_ACHIEVEMENT_VOLUME", volume.to_string());
         }
     }
-    // Both engines read it. On is not "1": bindings.ini and the native F1 menu keep their say.
+    // On is not "1": bindings.ini and the F1 menu keep their say.
     if !launch.keyboard_mouse {
         child.env("LARP_MNK", "0");
     }
@@ -1398,29 +1549,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_VSYNC", "1");
     }
     // Apply after resolving the CPU profile. Keep the saved async preference intact.
-    let async_compute = async_compute && !(native::chosen(config) && launch.water_sparkles);
+    let async_compute = async_compute && !launch.water_sparkles;
     if !async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
-    }
-    if async_compute && workers > 5 && !dry_run {
-        // Never silent: the engine log says it too (`subrender.rs`).
-        eprintln!(
-            "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots) \
-             unless async_compute_enabled is already off in settings.ini; choose Auto or 5 to keep it",
-            workers, workers
-        );
     }
     // Set both ways: the engine's weather fix is on when the variable is unset,
     // so turning it off in the launcher must reach the engine as `0`.
     child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
-    // For the native version alone: the classic one would take a variable it does not know for another set of pipelines.
-    if native::chosen(config) {
+    {
         child
             .env("LARP_STEADY_INDIRECT_LIGHT", if launch.steady_light { "1" } else { "0" })
             .env("LARP_RT_FAR_OBJECTS", if launch.rt_far_objects { "1" } else { "0" });
         if launch.console_detail {
             apply_console_detail(&mut child, |name| crate::debug_vars::given(&debug, name));
         }
+        for (name, value) in enginehook_options(launch, settings::amd_gpu()) {
+            unless_given(&mut child, &debug, name, value);
+        }
+        fast_stream_folder_env(&mut child, &debug, config)?;
         if launch.fsr_fg_motion {
             child.env("LARP_FSR_FG_MOTION", "1");
         }
@@ -1446,9 +1592,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             _ => "0",
         },
     );
-    // (Native alone knows it; without it the voices stay on the main output.)
-    if launch.ds_phone_calls && launch.ds_speaker == "all" && native::chosen(config) {
+    // (Without it the voices stay on the main output.)
+    if launch.ds_phone_calls && launch.ds_speaker == "all" {
         child.env("LARP_DS_PHONE_CALLS", "1");
+    }
+    // (It goes by the adaptive triggers.)
+    if launch.ds_car_feel && launch.ds_triggers {
+        child.env("LARP_DS_CAR_FEEL", "1");
     }
     if matches!(launch.ds_ps5_feel.as_str(), "on" | "off") {
         child.env("LARP_DS_PS5_FEEL", &launch.ds_ps5_feel);
@@ -1465,6 +1615,20 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
     }
+    // (Both are on in the engine unless it is told otherwise.)
+    if matches!(launch.ds_road_feel.as_str(), "off" | "strong") {
+        child.env("LARP_DS_ROAD_FEEL", &launch.ds_road_feel);
+    }
+    if !launch.ds_knocks {
+        child.env("LARP_DS_KNOCKS", "0");
+    }
+    if launch.ds_trigger_style == "ps5" {
+        child.env("LARP_DS_TRIGGER_STYLE", "ps5");
+    }
+    let full_at = [&launch.trigger_full_left, &launch.trigger_full_right].map(|at| at.parse::<u8>().map_or(100, |at| at.clamp(20, 100)));
+    if full_at != [100; 2] {
+        child.env("LARP_TRIGGER_FULL_AT", format!("{},{}", full_at[0], full_at[1]));
+    }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
     }
@@ -1476,16 +1640,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
-    }
-    if let Some(policy) = &launch.texture_policy {
-        child.env("LARP_TEXTURE_POLICY", policy);
-    }
-    child.env(
-        "LARP_QUAD_PREWARM",
-        if launch.quad_prewarm { "1" } else { "0" },
-    );
-    if launch.rain_barriers.as_deref() == Some("off") {
-        child.env("LARP_RAIN_BARRIERS", "off");
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
@@ -1554,8 +1708,9 @@ fn read_lines(stream: impl Read, source: &'static str, output: mpsc::Sender<Line
 
 struct RunReport {
     exit: ExitStatus,
+    /// The process has ended and Windows cannot remove it ([`native::Leaves`]).
+    stuck: bool,
     unknown_prepare: bool,
-    compatibility_mode: bool,
     /// The first Rust panic VK printed (`panicked at <file>:<line>`), if any.
     panic: Option<String>,
     /// VK's own crash report lines (`larp: unhandled exception …` and the
@@ -1599,10 +1754,14 @@ impl Findings {
         {
             self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
         }
+        // `tequila.exe` says why it did not start the game.
+        if let Some(why) = text.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
+            self.cannot = Some(why.trim().to_owned());
+        }
         if let Some(why) = text.strip_prefix("Error: ").map(str::trim).filter(|why| !why.is_empty()) {
             self.error = Some(why.to_owned());
         }
-        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode") || lower.contains("--native"))
+        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("prebuild-fast-stream") || lower.contains("--prepare-mode") || lower.contains("--native"))
             && (lower.contains("unrecognized subcommand")
                 || lower.contains("unknown command")
                 || lower.contains("unexpected argument")
@@ -1621,8 +1780,8 @@ impl Findings {
     fn report(self, exit: ExitStatus) -> RunReport {
         RunReport {
             exit,
+            stuck: false,
             unknown_prepare: self.unknown_prepare,
-            compatibility_mode: false,
             panic: self.panic,
             fault: self.fault,
             removal_reason: self.removal_reason,
@@ -1700,55 +1859,22 @@ struct Follow {
     tail: Tail,
     findings: Findings,
     looked: Option<Instant>,
-    /// The classic version runs after all.
-    classic: bool,
-    /// The player asked for that.
-    chosen: bool,
-    /// Why, in `tequila.exe`'s words.
-    why: Option<String>,
     /// How the last native game ended, while `tequila.exe` was still there.
     ended: Option<ExitStatus>,
-    /// Another player than the first plays. The classic version has no profiles: it would play with the first one's saves.
-    own_saves: bool,
-    /// A flicker test, which the classic version cannot run.
-    scene: bool,
+    /// How it ended, when Windows cannot remove it.
+    stuck: Option<ExitStatus>,
 }
 
 impl Follow {
     fn of(config: &Config, first: &Command) -> Option<Self> {
-        let folder = native::chosen(config).then(|| native::folder(&config.paths.larp_exe))??;
+        let folder = native::folder(&config.paths.larp_exe)?;
         let log = first
             .get_envs()
             .find(|(key, _)| *key == "LARP_LOG_FILE")
             .and_then(|(_, value)| value.map(Into::into))
             .or_else(|| std::env::var_os("LARP_LOG_FILE"))?;
         let log = native::log_beside(Path::new(&log));
-        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, classic: false, chosen: false, why: None, ended: None, own_saves: own_saves(first), scene: first.get_envs().any(|(key, value)| key == "LARP_SCENE_END" && value.is_some()) })
-    }
-
-    /// The classic version is there, or about to be, with the saves of somebody else.
-    fn wrong_saves(&self) -> bool {
-        (self.own_saves || self.scene) && self.classic
-    }
-
-    /// A line of `tequila.exe`'s own.
-    fn read_starter(&mut self, line: &str) {
-        self.chosen |= line.trim() == native::CLASSIC_CHOSEN;
-        // (Said before the classic version starts; for the first player `Runner::look` finds it once it runs.)
-        self.classic |= (self.own_saves || self.scene) && line.split_whitespace().eq(["engine", "classic"]);
-        if let Some(why) = line.trim().strip_prefix("engine").and_then(|rest| rest.trim_start().strip_prefix(native::NOT_USED)) {
-            self.why = Some(why.trim().to_owned());
-        }
-    }
-
-    /// What the page shows once a game is there.
-    fn message(&self) -> String {
-        const FAILED: &str = "The native version did not start: playing the classic one";
-        match &self.why {
-            _ if !self.classic || self.chosen => "Game running".to_owned(),
-            Some(why) => format!("{FAILED}. Reason: {why}"),
-            None => FAILED.to_owned(),
-        }
+        Some(Self { folder, tail: Tail::of(&log), findings: Findings::default(), looked: None, ended: None, stuck: None })
     }
 
     /// New lines of the native game's log.
@@ -1760,15 +1886,6 @@ impl Follow {
         }
         lines
     }
-}
-
-/// Whether the player profile this start names has saves apart from the first one's.
-fn own_saves(first: &Command) -> bool {
-    let named = match first.get_envs().find(|(key, _)| *key == players::VARIABLE) {
-        Some((_, value)) => value.map(Into::into),
-        None => std::env::var_os(players::VARIABLE),
-    };
-    named.is_some_and(|id| !matches!(id.to_string_lossy().trim(), "" | players::FIRST))
 }
 
 /// `lines` as `launcher.log` has them.
@@ -1793,6 +1910,7 @@ struct Output {
 
 impl Output {
     fn message(&mut self, message: impl Into<String>) {
+        self.status.game_running = self.status.active && self.game_pid.is_some();
         self.status.message = message.into();
         let _ = self.app.emit("process-status", &self.status);
     }
@@ -1870,22 +1988,32 @@ impl Runner {
     }
 
     pub fn stop(&self) -> Result<()> {
+        self.end(false)
+    }
+
+    fn end(&self, at_once: bool) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
             active.stopped.get_or_insert_with(Instant::now);
-            if let Some(dir) = &active.embed_dir {
-                let _ = write_embed_action(dir, "quit");
+            let told = active.embed_dir.as_deref().is_some_and(|dir| write_embed_action(dir, "quit").is_ok());
+            // It writes down what it has made so far, and ends ([`Runner::stop_overdue`] if it does not).
+            if told && !at_once && active.kind == Some(Kind::PrebuildFastStream) {
+                return Ok(());
             }
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
+                && native::left(child).is_none()
             {
                 let helpers = native::helpers_of(child.id());
                 let killed = child.kill();
                 for helper in helpers {
                     let _ = helper.stop();
                 }
-                killed.context("Stopping tequila.exe")?;
+                // (It may have ended by itself in between.)
+                if native::left(child).is_none() {
+                    killed.context("Stopping tequila.exe")?;
+                }
             }
             // (The native game sees that `tequila.exe` is gone, saves and ends: `Runner::follow` waits for that.)
         }
@@ -1895,13 +2023,15 @@ impl Runner {
     /// Stops a `tequila.exe` that was asked to end and is still there after [`native::ENDS_WITHIN`]. Whether it was.
     fn stop_overdue(&self) -> Result<bool> {
         let mut active = self.active.lock().unwrap();
-        if active.child.is_none() || active.stopped.is_none_or(|at| at.elapsed() <= native::ENDS_WITHIN) {
+        // (What a pre-build has waiting to be written, a slow drive takes minutes for.)
+        let patience = if active.kind == Some(Kind::PrebuildFastStream) { 6 * native::ENDS_WITHIN } else { native::ENDS_WITHIN };
+        if active.child.is_none() || active.stopped.is_none_or(|at| at.elapsed() <= patience) {
             return Ok(false);
         }
         // (The native game has its time to save from here on.)
         active.stopped = None;
         drop(active);
-        self.stop().map(|()| true)
+        self.end(true).map(|()| true)
     }
 
     /// Sends "play" (Play now) or "quit" (Cancel) to an active embedded native preparation stage.
@@ -1925,6 +2055,39 @@ impl Runner {
         self.last_env.lock().unwrap().clone()
     }
 
+    /// Measures or clears the Fast-Stream Cache beside the page, which gets the answer as `fast-stream-cache`.
+    fn fast_stream(&self, app: AppHandle, config: &Config, kind: Kind) -> Result<()> {
+        if !config.paths.fast_stream_dir.as_os_str().is_empty() {
+            config::validate_path("fastStreamDir", &config.paths.fast_stream_dir)?;
+        } else {
+            config::validate_path("cacheDir", &config.paths.cache_dir)?;
+        }
+        let folder = config::fast_stream_folder(&config.paths);
+        let clear = kind == Kind::ClearFastStream;
+        if clear {
+            let mut active = self.active.lock().unwrap();
+            ensure!(active.kind.is_none(), "An operation is already running");
+            native::none_runs()?;
+            // (Also a game that this launcher did not start.)
+            ensure!(crate::game_state::sample(None, None).is_none(), FAST_STREAM_RUNNING);
+            // Nothing is started until it is done.
+            *active = Active { kind: Some(kind), ..Active::default() };
+        }
+        let runner = self.clone();
+        let started = thread::Builder::new().name("fast-stream-cache".into()).spawn(move || {
+            let found = FastStream { free_disk_bytes: native::free(&folder), ..FastStream::of(&folder, clear) };
+            let found = FastStream { folder, ..found };
+            if clear {
+                *runner.active.lock().unwrap() = Active::default();
+            }
+            let _ = app.emit("fast-stream-cache", found);
+        });
+        if started.is_err() && clear {
+            *self.active.lock().unwrap() = Active::default();
+        }
+        started.map(|_| ()).context("Looking at the Fast-Stream Cache")
+    }
+
     pub fn start(
         &self,
         app: AppHandle,
@@ -1935,9 +2098,16 @@ impl Runner {
         benchmark: bool,
         flicker: Option<&crate::flicker_test::Request>,
     ) -> Result<()> {
+        if matches!(kind, Kind::FastStreamSize | Kind::ClearFastStream) {
+            return self.fast_stream(app, &config, kind);
+        }
+        // (Here every start of the game comes by: Play, `--play`, and both benchmarks.)
+        if kind == Kind::Play {
+            crate::test_lock::ensure_open(base)?;
+        }
         let mut active = self.active.lock().unwrap();
         ensure!(active.kind.is_none(), "An operation is already running");
-        ensure!(!native::running(), native::RUNNING);
+        native::none_runs()?;
         // A flicker test is a native start on a copy of the player's data: nothing below sees the real one.
         let flicker = match flicker {
             Some(request) => {
@@ -1945,7 +2115,6 @@ impl Runner {
                 config.validate()?;
                 let run = crate::flicker_test::prepare(request, &config.paths.data_dir)?;
                 config.paths.data_dir = run.data.clone();
-                config.launch.engine = config::ENGINE_NATIVE.into();
                 Some(run)
             }
             None => None,
@@ -1965,10 +2134,15 @@ impl Runner {
         if kind == Kind::Play && !changes.is_empty() {
             settings::save(&config.paths.data_dir, &changes)?;
         }
+        if kind == Kind::PrebuildFastStream {
+            native::none_runs()?;
+            // (Also a game that this launcher did not start: it has the store open.)
+            ensure!(crate::game_state::sample(None, None).is_none(), native::RUNNING);
+        }
         let mut first = prepare_command(&config, &root, kind)?;
         if benchmark {
             ensure!(kind == Kind::Play, "Only a start of the game can be a benchmark");
-            crate::benchmark::prepare(&mut first, &root, native::chosen(&config))?;
+            crate::benchmark::prepare(&mut first, &root)?;
         }
         if let Some(run) = &flicker {
             crate::flicker_test::apply(&mut first, run);
@@ -1984,7 +2158,7 @@ impl Runner {
             let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
             details = crash_details(&mut first, lost, off, chosen);
         }
-        if matches!(kind, Kind::Play | Kind::Shaders) && native::chosen(&config) {
+        if matches!(kind, Kind::Play | Kind::Shaders | Kind::PrebuildFastStream) {
             let inherited = given("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
             first.envs(native::environment(&config, &logs, inherited));
             let dir = logs.join("native-embed");
@@ -2003,13 +2177,18 @@ impl Runner {
             }
         }
         let no_xemfg = kind == Kind::Play && !config.launch.optiscaler_xefg && config.launch.xemfg_standalone && !first.get_envs().any(|(key, value)| key == "LARP_XEMFG" && value.is_some());
+        let optiscaler_out = kind == Kind::Play && config.launch.optiscaler_xefg && optiscaler_left_out(&config, crate::hardware::detect().vendor_id);
         let optiscaler_missing = kind == Kind::Play
             && config.launch.optiscaler_xefg
+            && !optiscaler_out
             && optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id)
-                .is_none_or(|route| optiscaler_xefg::find_sources(&root, &config.paths.game_dir, route).is_none());
+                .is_none_or(|route| optiscaler_sources(&root, &config, route).is_none());
+        let optiscaler_with = optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id)
+            .filter(|_| kind == Kind::Play && config.launch.optiscaler_xefg && !optiscaler_out)
+            .map(|route| (optiscaler_pair(&config, route), optiscaler_times(&config, route), optiscaler_needs(&config, route)));
         let own_int8 = (kind == Kind::Play)
             .then(|| {
-                let native = native::folder(&config.paths.larp_exe).filter(|_| native::chosen(&config));
+                let native = native::folder(&config.paths.larp_exe);
                 own_int8(&native.into_iter().chain([root.clone(), root.join("mods")]).collect::<Vec<_>>())
             })
             .flatten();
@@ -2034,6 +2213,7 @@ impl Runner {
             log,
             status: Status {
                 kind,
+                game_running: false,
                 active: true,
                 message: String::new(),
                 done: None,
@@ -2049,6 +2229,8 @@ impl Runner {
             kind: Some(kind),
             child: None,
             native: None,
+            child_leaves: native::Leaves::default(),
+            native_leaves: native::Leaves::default(),
             embed_dir: embed_dir.clone(),
             cancelled: false,
             stopped: None,
@@ -2093,12 +2275,23 @@ impl Runner {
                 output.note(note);
             }
             if no_xemfg {
-                output.note("XeMFG is on but not used in this start. It needs Built-in MFG-Unlocker turned on, the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR or XeSS Frame Generation off.");
+                output.note("XeMFG is on but not used in this start. It needs Built-in MFG-Unlocker turned on, the MFG-Unlocker and Intel XeSS runtimes, DLSS INT8 off, and FSR, XeSS or ANR Frame Generation off.");
+            }
+            if optiscaler_out {
+                output.note("OptiScaler + dlssg-to-xefg MFG is on but not used in this start: it has no part in ANR's Frame Generation, and on AMD and Intel cards none in ANR's upscaling.");
+            }
+            if let Some((with, times, _)) = &optiscaler_with {
+                output.note(format!("OptiScaler FG Input: {}, FG Output: {} at {times}x", with.input.label(), with.output.label()));
+                if with.output.name() != config.launch.optiscaler_fg_output {
+                    let chosen = optiscaler_xefg::Output::named(&config.launch.optiscaler_fg_output).unwrap_or_default();
+                    output.note(format!("{} was chosen, but it does not work with this card and FG Input.", chosen.label()));
+                }
             }
             if optiscaler_missing {
-                output.note("OptiScaler + dlssg-to-xefg MFG is enabled, but OptiScaler, dlssg-to-xefg, or Intel XeSS runtime files are missing. Install them in Settings -> Upscaling or Runtimes. MFG-Unlocker stays disabled while this mode is on.");
+                let needs = optiscaler_with.as_ref().map_or("a GeForce, Radeon or Arc card", |(.., needs)| needs);
+                output.note(format!("OptiScaler is enabled, but something it needs is missing: {needs}. Install runtimes in Settings -> Upscaling or Runtimes. MFG-Unlocker stays disabled while this mode is on."));
             }
-            let named = if kind == Kind::Play && !benchmark && !testing && native::chosen(&config) {
+            let named = if kind == Kind::Play && !benchmark && !testing {
                 runner.choose_player(&mut first, &config, &mut output)
             } else {
                 Ok(())
@@ -2125,23 +2318,39 @@ impl Runner {
             output.note(format!("Ended {}{}", sessions::stamp_now(), code.map(|code| format!(" with {:#010x}", code as u32)).unwrap_or_default()));
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
-            if kind==Kind::Play && !benchmark && !testing && !active.cancelled {
+            let stuck = result.as_ref().is_ok_and(|report| report.stuck);
+            if kind==Kind::Play && !benchmark && !testing && !active.cancelled && !stuck {
                 if let Err(e)=crate::mods::library::session(&root,result.as_ref().is_ok_and(|r| r.exit.success() && !r.lost)){output.note(format!("Mod Manager: {e}"))}
             }
-            let message = if active.cancelled {
+            let message = if stuck {
+                // (Also for who pressed Stop: nothing starts until this is known.)
+                output.status.failed = true;
+                if let Ok(report) = &result
+                    && !active.cancelled
+                    && !report.exit.success()
+                {
+                    // (Why it ended is in the log all the same.)
+                    output.note(diagnose_exit(kind, report, &root, &config.paths.data_dir, unlocker));
+                }
+                native::STUCK.into()
+            } else if active.cancelled {
                 if kind == Kind::Play {
                     "Game stopped".into()
+                } else if kind == Kind::PrebuildFastStream {
+                    FAST_STREAM_CANCELLED.into()
                 } else {
                     "Operation canceled".into()
                 }
             } else {
                 match result {
-                    Ok(report) if report.exit.success() && report.compatibility_mode => {
-                        "Shader translation finished in compatibility mode".into()
-                    }
                     Ok(report) if report.exit.success() && benchmark => "Benchmark finished".into(),
                     Ok(report) if report.exit.success() && testing => "Benchmark v2 finished".into(),
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
+                    Ok(report) if kind == Kind::PrebuildFastStream && report.exit.code() == Some(FAST_STREAM_STOPPED) => FAST_STREAM_CANCELLED.into(),
+                    Ok(report) if kind == Kind::PrebuildFastStream && report.unknown_prepare => {
+                        output.status.failed = true;
+                        "Pre-building the Fast-Stream Cache requires a newer TEQUILA core (tequila.exe). Update or rebuild tequila.exe.".into()
+                    }
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
                     }
@@ -2218,18 +2427,19 @@ impl Runner {
         }
         match kind {
             Kind::Play => {
-                warn_foreign_shaders(config, root, output);
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
             Kind::Shaders => {
-                if !native::chosen(config) {
-                    warn_foreign_shaders(config, root, output);
-                }
-                first.arg("prepare-shaders").arg(&config.paths.game_dir).args(shader_args(config));
+                first.arg("prepare-shaders").arg(&config.paths.game_dir);
             }
             Kind::Profile => {
                 first.arg("nvprofile");
             }
+            Kind::PrebuildFastStream => {
+                first.arg("prebuild-fast-stream").arg(&config.paths.game_dir);
+            }
+            // (Answered by `Runner::fast_stream`, before there is a command.)
+            Kind::FastStreamSize | Kind::ClearFastStream => anyhow::bail!("{} starts no program", kind.label()),
         };
         let report = self.execute(first, follow, output)?;
         if kind == Kind::Profile
@@ -2243,46 +2453,23 @@ impl Runner {
                 return self.execute(recheck, None, output);
             }
         }
-        if kind == Kind::Shaders
-            && !report.exit.success()
-            && report.unknown_prepare
-            && !self.active.lock().unwrap().cancelled
-        {
-            ensure!(
-                !native::chosen(config),
-                "Preparing native shaders requires a newer TEQUILA core (tequila.exe). Update or rebuild tequila.exe."
-            );
-            ensure!(
-                config.launch.prepare_mode != "balanced",
-                "Balanced requires a newer TEQUILA core. Update or choose Fast or Full."
-            );
-            output.status.done = None;
-            output.status.total = None;
-            output.message("Translating shaders in compatibility mode");
-            output.note("This core uses translate. Compatibility mode may leave the gameplay cache unchanged.");
-            let mut fallback = prepare_command(config, root, kind)?;
-            fallback
-                .arg("translate")
-                .arg(&config.paths.game_dir)
-                .args(prepare_args(&config.launch.prepare_mode));
-            let mut report = self.execute(fallback, None, output)?;
-            report.compatibility_mode = true;
-            return Ok(report);
-        }
         Ok(report)
     }
 
     /// Looks for the native game, once a second, and notes it as what runs.
-    fn look(&self, follow: &mut Follow, starter: u32, output: &mut Output) {
-        if follow.classic || follow.looked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+    fn look(&self, follow: &mut Follow, output: &mut Output) {
+        if follow.looked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return;
         }
         follow.looked = Some(Instant::now());
-        let mut active = self.active.lock().unwrap();
+        let mut guard = self.active.lock().unwrap();
+        let active = &mut *guard;
         if let Some(game) = &active.native {
-            let Ok(Some(ended)) = game.ended() else { return };
-            // `tequila.exe` ends now too, or goes on without it: with the classic version, or with the game that this
-            // one began anew as.
+            follow.stuck = active.native_leaves.stuck(game.pid, game.left(), Instant::now());
+            let anew = follow.stuck.filter(|_| native::lives(&follow.folder));
+            let Some(ended) = anew.or_else(|| game.ended().ok().flatten()) else { return };
+            follow.stuck = None;
+            // `tequila.exe` ends now too, or goes on with the game that this one began anew as.
             follow.ended = Some(ended);
             active.native = None;
             output.game_pid = None;
@@ -2300,23 +2487,19 @@ impl Runner {
                 }
                 pid
             }
-            None if crate::game_state::runs_classic(starter) => {
-                follow.classic = true;
-                starter
-            }
             None => return,
         };
-        drop(active);
+        drop(guard);
         output
             .app
             .state::<crate::Launcher>()
             .discord
             .set_process_state(Some(Kind::Play), Some(pid));
-        output.game_runs(pid, &follow.message());
+        output.game_runs(pid, "Game running");
     }
 
     /// Goes on with the native game once `tequila.exe` (which ended with `exit`) is gone, until that ends too.
-    fn follow(&self, mut follow: Follow, starter: u32, exit: ExitStatus, output: &mut Output) -> Result<Option<RunReport>> {
+    fn follow(&self, mut follow: Follow, exit: ExitStatus, output: &mut Output) -> Result<Option<RunReport>> {
         let mut last = follow.ended.map(|_| exit);
         loop {
             follow.looked = None;
@@ -2329,15 +2512,24 @@ impl Runner {
                 output.lines(lines);
             }
             if self.active.lock().unwrap().native.is_none() {
-                self.look(&mut follow, starter, output);
+                self.look(&mut follow, output);
             }
             loop {
                 let ended = {
-                    let active = self.active.lock().unwrap();
+                    let mut guard = self.active.lock().unwrap();
+                    let active = &mut *guard;
                     let Some(game) = &active.native else {
                         return Ok(last.map(|last| follow.findings.report(last)));
                     };
-                    let ended = game.ended().context("Watching the native game")?;
+                    let stuck = active.native_leaves.stuck(game.pid, game.left(), Instant::now());
+                    let anew = stuck.is_some() && native::lives(&follow.folder);
+                    if let Some(exit) = stuck.filter(|_| !anew) {
+                        active.native = None;
+                        drop(guard);
+                        output.lines(follow.read());
+                        return Ok(Some(RunReport { stuck: true, ..follow.findings.report(exit) }));
+                    }
+                    let ended = if anew { stuck } else { game.ended().context("Watching the native game")? };
                     if ended.is_none() && active.stopped.is_some_and(|at| at.elapsed() > native::ENDS_WITHIN) {
                         output.note("The native game did not end by itself and was stopped.");
                         game.stop().context("Stopping the native game")?;
@@ -2380,6 +2572,8 @@ impl Runner {
             output.game_runs(child_pid, "Game running");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
+        } else if output.status.kind == Kind::PrebuildFastStream {
+            output.message("Pre-building the Fast-Stream Cache");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
@@ -2391,7 +2585,7 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
-        let mut refused = false;
+        let mut stuck = false;
         let play = output.status.kind == Kind::Play;
         let (pace, most) = if play { (PLAY_PACE, 4096) } else { (JOB_PACE, 256) };
         while exit.is_none() || !disconnected {
@@ -2420,10 +2614,7 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 findings.read(&line.text);
-                if let Some(follow) = &mut follow {
-                    follow.read_starter(&line.text);
-                }
-                if output.status.kind == Kind::Shaders {
+                if matches!(output.status.kind, Kind::Shaders | Kind::PrebuildFastStream) {
                     let lower = line.text.to_ascii_lowercase();
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
@@ -2438,31 +2629,31 @@ impl Runner {
             if let Some(message) = update {
                 output.message(message);
             }
-            if exit.is_none() && !refused && follow.as_ref().is_some_and(Follow::wrong_saves) {
-                refused = true;
-                if let Some(child) = self.active.lock().unwrap().child.as_mut() {
-                    child.kill().context("Stopping the classic version, which would use another player's saves")?;
-                }
-            }
             if let Some(follow) = &mut follow
                 && exit.is_none()
             {
-                self.look(follow, child_pid, output);
+                self.look(follow, output);
                 // (Both write to one console: the game's lines come as they are written.)
-                if !follow.classic {
-                    output.lines(follow.read());
+                output.lines(follow.read());
+                // (`tequila.exe` would wait for the game for good.)
+                if follow.stuck.is_some()
+                    && let Some(child) = self.active.lock().unwrap().child.as_mut()
+                {
+                    let _ = child.kill();
                 }
             }
             if exit.is_none() {
                 output.hand_off_to_game();
-                exit = self
-                    .active
-                    .lock()
-                    .unwrap()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()?;
+                {
+                    let mut guard = self.active.lock().unwrap();
+                    let active = &mut *guard;
+                    let child = active.child.as_mut().unwrap();
+                    exit = child.try_wait()?;
+                    if exit.is_none() {
+                        exit = active.child_leaves.stuck(child_pid, native::left(child), Instant::now());
+                        stuck = exit.is_some();
+                    }
+                }
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
                 } else {
@@ -2482,13 +2673,11 @@ impl Runner {
         }
         self.active.lock().unwrap().child = None;
         let exit = exit.unwrap();
-        if refused {
-            let why = follow.and_then(|follow| follow.why).map(|why| format!(" Reason: {why}")).unwrap_or_default();
-            anyhow::bail!("The classic version has no player profiles and would use the first player's saves, so it was stopped. To play it, choose the first player.{why}");
+        if stuck {
+            return Ok(RunReport { stuck, ..findings.report(exit) });
         }
         if let Some(follow) = follow
-            && !follow.classic
-            && let Some(report) = self.follow(follow, child_pid, exit, output)?
+            && let Some(report) = self.follow(follow, exit, output)?
         {
             return Ok(report);
         }
@@ -2623,6 +2812,11 @@ fn removal_message(reason: u32, exit: Option<i32>) -> String {
 }
 
 fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker: bool) -> String {
+    diagnose_exit_code_on(crate::pcinfo::wine().is_some(), kind, code, crash_tail, unlocker)
+}
+
+/// `wine`: under Wine or Proton there is no pagefile to set; memory is the PC's and its swap (issue 660).
+fn diagnose_exit_code_on(wine: bool, kind: Kind, code: Option<i32>, crash_tail: &str, unlocker: bool) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -2635,9 +2829,15 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
         || lower.contains("paging file is too small")
         || lower.contains("llvm error: out of memory")
     {
+        if wine {
+            return "The PC ran out of memory (RAM and swap). Close other programs, or add a larger swap file in Linux, and start again.".into();
+        }
         return "Windows ran out of virtual memory / pagefile (os error 1455): Your Windows commit limit was exhausted. Set Windows pagefile to System Managed in PC Setup (with 20+ GB free on your Windows drive), close heavy background apps, and restart Windows.".into();
     }
     match hex {
+        0xC000_0005 if kind == Kind::Shaders && wine => {
+            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, try another Proton version, update your GPU driver, and close other heavy apps.".into()
+        }
         0xC000_0005 if kind == Kind::Shaders => {
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
@@ -2651,11 +2851,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 let off = if unlocker { "Built-in MFG-Unlocker or Frame Generation" } else { "Frame Generation" };
                 format!("Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off {off}, and update your NVIDIA driver.")
+            } else if lower.contains("larp-image-") && wine {
+                "Crash (0xC0000005 inside game code): Check that there is enough free RAM and swap, and verify your game .rpf files are not corrupted.".into()
             } else if lower.contains("larp-image-") {
                 "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
             } else {
                 let first = if unlocker { "Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure" } else { "Ensure" };
-                format!("Crash (0xC0000005 access violation): {first} Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.")
+                let memory = if wine { "there is enough free RAM and swap" } else { "Windows pagefile is System Managed" };
+                format!("Crash (0xC0000005 access violation): {first} {memory}, and check crashes.log in Open Logs Folder.")
             }
         }
         0xC000_0409 => {
@@ -2667,7 +2870,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
-                "Game Assertion (0x80000003): the game could not get a block of memory it needed. Lower texture quality or resolution, close other programs, and keep the Windows pagefile System Managed.".into()
+                let keep = if wine { "make sure there is enough swap" } else { "keep the Windows pagefile System Managed" };
+                format!("Game Assertion (0x80000003): the game could not get a block of memory it needed. Lower texture quality or resolution, close other programs, and {keep}.")
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x56abfa5") {
@@ -2678,12 +2882,12 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, unlocker),
+        0xE06D_7363 => diagnose_cpp_exception(wine, kind, crash_tail, unlocker),
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which this title requires (RTX 20-series / RX 6000-series or newer).".into()
         }
         1 if kind == Kind::Shaders => {
-            "Prepare Shaders ended with exit code 1 (0x00000001). Install runtimes in Runtimes → Install Standard Runtimes, exclude the Tequila folder in Windows Defender, and verify your game path in Setup. With Native mode ON, you can also click Play directly (check Open Logs Folder for details).".into()
+            "Prepare Shaders ended with exit code 1 (0x00000001). Install runtimes in Runtimes → Install Standard Runtimes, exclude the Tequila folder in Windows Defender, and verify your game path in Setup. You can also click Play directly (check Open Logs Folder for details).".into()
         }
         1 if kind == Kind::Play => {
             "Play ended with exit code 1 (0x00000001). Install runtimes in Runtimes → Install Standard Runtimes, exclude the Tequila folder in Windows Defender, and check Open Logs Folder for the exact error.".into()
@@ -2695,7 +2899,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, unlocker:
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). VK's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, unlocker: bool) -> String {
+fn diagnose_cpp_exception(wine: bool, kind: Kind, crash_tail: &str, unlocker: bool) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -2723,7 +2927,11 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, unlocker: bool) -> Strin
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set tequila.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
-        "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        if wine {
+            "The PC ran out of memory: add swap in Linux and close other heavy apps."
+        } else {
+            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        }
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         if unlocker {
             "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
@@ -2843,6 +3051,28 @@ mod tests {
         assert!(active.stopped.unwrap() > long_ago);
     }
 
+    /// As a game whose threads wait in the graphics driver: Windows refuses to end it once more, and says it still runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_ended_and_is_still_there_can_be_asked_to_stop_again_and_again() {
+        let runner = Runner::default();
+        let mut child = command("cmd.exe").arg("/k").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let held = native::tests_held::Held::new(child.id());
+        child.kill().unwrap();
+        held.ended(&child);
+        assert!(child.try_wait().unwrap().is_none());
+        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), ..Active::default() };
+        for _ in 0..3 {
+            runner.stop().unwrap();
+        }
+        let mut active = runner.active.lock().unwrap();
+        assert!(active.cancelled);
+        let child = active.child.as_mut().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(held);
+        child.wait().unwrap();
+    }
+
     #[test]
     fn the_preparation_is_looked_for_seldom_once_the_game_is_played() {
         let (short, long) = (Duration::from_secs(1), EMBED_QUIET);
@@ -2862,12 +3092,11 @@ mod tests {
     }
 
     #[test]
-    fn native_preparation_and_play_select_the_engine_and_keep_classic_arguments() {
+    fn preparation_and_play_name_the_native_version() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
-        fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+        fs::create_dir_all(&root).unwrap();
         let mut cfg = Config::default();
         cfg.paths.game_dir = root.into();
         cfg.paths.larp_exe = root.join("tequila.exe");
@@ -2877,82 +3106,35 @@ mod tests {
             let cmd = prepare_command(cfg, root, kind).unwrap();
             cmd.get_envs().find(|(k, _)| *k == "LARP_ENGINE").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
-        assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(config::DEFAULT_ENGINE));
-        let classic = prepare_command(&cfg, root, Kind::Play).unwrap();
-        assert!(Follow::of(&cfg, &classic).is_none());
-        for name in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
-            cfg.launch.engine = name.into();
-            assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(name));
-            let expected_shaders = (name == config::ENGINE_NATIVE).then_some(name);
-            assert_eq!(engine(&cfg, Kind::Shaders).as_deref(), expected_shaders);
-        }
-        cfg.launch.engine = config::ENGINE_NATIVE.into();
+        // (A release that has both would choose by it. The classic version's shaders are not asked for, wherever a profile has them.)
         cfg.paths.shader_replace = root.join("absent-classic-pack");
-        assert_eq!(engine(&cfg, Kind::Shaders).as_deref(), Some(config::ENGINE_NATIVE));
-        cfg.paths.shader_replace.clear();
-        for mode in ["fast", "balanced", "full"] {
-            cfg.launch.prepare_mode = mode.into();
-            assert_eq!(shader_args(&cfg), ["--native"]);
+        for kind in [Kind::Play, Kind::Shaders] {
+            assert_eq!(engine(&cfg, kind).as_deref(), Some("native"), "{kind:?}");
         }
         let mut native = prepare_command(&cfg, root, Kind::Play).unwrap();
-        assert!(native.get_args().eq(classic.get_args()));
         native.env("LARP_LOG_FILE", root.join("tequila.log"));
         let follow = Follow::of(&cfg, &native).unwrap();
         assert_eq!(follow.folder, root.join("native"));
         assert_eq!(follow.tail.first, root.join("tequila-native.log"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn a_classic_start_the_player_chose_is_no_failed_native_one() {
-        let new = |starter: &[&str], classic| {
-            let mut follow = Follow {
-                folder: PathBuf::new(),
-                tail: Tail::of(Path::new("none.log")),
-                findings: Findings::default(),
-                looked: None,
-                classic,
-                chosen: false,
-                why: None,
-                ended: None,
-                own_saves: false,
-                scene: false,
-            };
-            starter.iter().for_each(|line| follow.read_starter(line));
-            follow.message()
+    fn a_start_that_is_refused_says_why() {
+        let told = |lines: &[&str]| {
+            let mut findings = Findings::default();
+            lines.iter().for_each(|line| findings.read(line));
+            let report = findings.report(command("cmd.exe").args(["/c", "exit 1"]).status().unwrap());
+            diagnose_exit(Kind::Play, &report, Path::new("none"), Path::new(""), false)
         };
-        const FAILED: &str = "The native version did not start: playing the classic one";
-        assert_eq!(new(&["engine         native", "native: classic chosen by the player", "engine         classic"], true), "Game running");
-        assert_eq!(new(&["engine         native: not used: no room", "engine         classic"], true), format!("{FAILED}. Reason: no room"));
-        assert_eq!(new(&["x native: classic chosen by the player"], true), FAILED);
-        assert_eq!(new(&[], false), "Game running");
+        let said = told(&["engine         native", "engine         native: not used: no room on drive C:\r"]);
+        assert_eq!(said, "The native version cannot start: no room on drive C:");
+        assert!(told(&["engine         native"]).contains("exit code 1"), "{}", told(&["engine         native"]));
     }
 
+    /// The controls shown in the launcher should match the variables Native reads.
     #[test]
-    fn the_classic_version_never_plays_with_another_players_saves() {
-        let follow = |player: Option<&str>, lines: &[&str]| {
-            let mut config = Config::default();
-            config.launch.engine = "native".into();
-            config.paths.larp_exe = std::env::temp_dir().join("tequila.exe");
-            let mut first = Command::new("x");
-            first.env("LARP_LOG_FILE", std::env::temp_dir().join("no-such-tequila.log"));
-            // (Set, so that no variable of whoever runs the tests counts.)
-            first.env(players::VARIABLE, player.unwrap_or_default());
-            let mut follow = Follow::of(&config, &first).unwrap();
-            lines.iter().for_each(|line| follow.read_starter(line));
-            follow.wrong_saves()
-        };
-        const FELL_BACK: &[&str] = &["engine         native", "engine         native: not used: no room", "engine         classic"];
-        assert!(follow(Some("p2"), FELL_BACK));
-        assert!(!follow(Some("p2"), &FELL_BACK[..2]), "the native version plays, or nothing does yet");
-        assert!(!follow(Some(players::FIRST), FELL_BACK), "their saves are the same in both");
-        assert!(!follow(None, FELL_BACK));
-    }
-
-    /// The launcher says "No effect with the native engine" at these (`nativeNotes` in launcher/src/controls.ts). When
-    /// this fails, the native version has learned one: its row there has to go, and the table in
-    /// docs/notes/native-launcher-options.md to change.
-    #[test]
-    fn options_noted_as_classic_only_are_not_read_by_native() {
+    fn launch_controls_match_the_variables_native_reads() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
         let crates = repo.join("native/crates");
@@ -2981,24 +3163,9 @@ mod tests {
             ("dlssInt8", "LARP_DLSS_INT8"),
             // (Not `shaderReplace`: the launcher names a folder, which native has no use for; it knows the name for `0` alone.)
         ] {
-            let noted = controls.contains(&format!("  {option}: noNativeEffect,"));
+            let shown = controls.contains(&format!("key: '{option}'"));
             let read = sources.contains(&format!("\"{variable}\""));
-            assert_eq!(noted, !read, "{option} ({variable}): noted in controls.ts {noted}, read by native {read}");
-        }
-    }
-
-    /// The same for the rows of settings.ini, which both engines have in a table of the same shape.
-    #[test]
-    fn settings_noted_as_classic_only_are_missing_in_natives_table() {
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let Ok(controls) = fs::read_to_string(repo.join("launcher/src/controls.ts")) else { return };
-        let Ok(native) = fs::read_to_string(repo.join("native/crates/larp-game/src/settings.rs")) else { return };
-        let reno4 = fs::read_to_string(repo.join("crates/larp-game/src/reno4_rows.rs")).unwrap_or_default();
-        for def in SETTINGS {
-            let noted = controls.contains(&format!("  {}: noNativeEffect,", def.key));
-            let key = format!("\"{}\"", def.key);
-            let there = native.contains(&key) || (native.contains("reno4_rows.rs") && reno4.contains(&key));
-            assert_eq!(noted, !there, "{}: noted in controls.ts {noted}, in native's table {there}", def.key);
+            assert_eq!(shown, read, "{option} ({variable}): shown {shown}, read by native {read}");
         }
     }
 
@@ -3146,6 +3313,23 @@ mod tests {
     }
 
     #[test]
+    fn nobody_under_wine_is_sent_to_the_windows_pagefile() {
+        let tails = ["", "os error 1455", "The paging file is too small", "LLVM ERROR: out of memory", "larp-image-7952987A", "+0x2219650", "bad_alloc", "8007000e"];
+        let codes = [Some(0xC000_0005_u32 as i32), Some(0x8000_0003_u32 as i32), Some(0xE06D_7363_u32 as i32), Some(0xC000_0409_u32 as i32), Some(1), Some(78), None];
+        let mut told = 0;
+        for (tail, code) in tails.iter().flat_map(|&tail| codes.map(|code| (tail, code))) {
+            for (kind, unlocker) in [(Kind::Play, false), (Kind::Play, true), (Kind::Shaders, false)] {
+                let say = |wine| diagnose_exit_code_on(wine, kind, code, tail, unlocker);
+                let (wine, windows) = (say(true), say(false));
+                assert!(!wine.to_lowercase().contains("pagefile") && !wine.contains("1455"), "{wine}");
+                assert_eq!(wine != windows, windows.contains("pagefile"), "{windows}\n{wine}");
+                told += usize::from(windows.contains("pagefile"));
+            }
+        }
+        assert!(told > 20, "{told}");
+    }
+
+    #[test]
     fn exit_code_one_explains_runtimes_and_defender() {
         let shaders = diagnose_exit_code(Kind::Shaders, Some(1), "", true);
         assert!(shaders.contains("Install Standard Runtimes"), "{shaders}");
@@ -3180,35 +3364,23 @@ mod tests {
     }
 
     #[test]
-    fn shader_modes_read_profile_without_creating_bindings() {
+    fn preparation_reads_the_profile_without_creating_bindings() {
         use std::ffi::OsStr;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        shader_fixture(root);
         let mut cfg = Config::default();
         cfg.paths.game_dir = root.into();
         cfg.paths.larp_exe = root.join("tequila.exe");
         cfg.paths.cache_dir = root.join("cache");
         cfg.paths.data_dir = root.join("custom profile");
         cfg.paths.bindings = root.join("stale.ini");
-        for (mode, args) in [
-            ("fast", &[][..]),
-            ("balanced", &["--prepare-mode", "balanced"]),
-            ("full", &["--pipelines"]),
-        ] {
-            cfg.launch.prepare_mode = mode.into();
-            assert_eq!(shader_args(&cfg), args);
-            let child = prepare_command(&cfg, root, Kind::Shaders).unwrap();
-            let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
-            assert_eq!(
-                vars[OsStr::new("LARP_DATA_DIR")],
-                Some(cfg.paths.data_dir.as_os_str())
-            );
-            assert!(!root.join("bindings.ini").exists());
-            assert!(!cfg.paths.data_dir.exists());
-            assert!(child.get_args().next().is_none());
-        }
+        let child = prepare_command(&cfg, root, Kind::Shaders).unwrap();
+        let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(vars[OsStr::new("LARP_DATA_DIR")], Some(cfg.paths.data_dir.as_os_str()));
+        assert!(!root.join("bindings.ini").exists());
+        assert!(!cfg.paths.data_dir.exists());
+        assert!(child.get_args().next().is_none());
         cfg.paths.bindings.clear();
         for (mode, enabled) in [("stable", true), ("off", false), ("auto-soft", true)] {
             cfg.launch.mip_bias_mode = mode.into();
@@ -3216,10 +3388,7 @@ mod tests {
             let child = prepare_command(&cfg, root, Kind::Play).unwrap();
             let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
             assert_eq!(vars[OsStr::new("LARP_MIP_BIAS")], Some(OsStr::new(mode)));
-            assert_eq!(
-                vars[OsStr::new("LARP_QUAD_PREWARM")],
-                Some(OsStr::new(if enabled { "1" } else { "0" }))
-            );
+            assert!(!vars.get(OsStr::new("LARP_QUAD_PREWARM")).is_some_and(Option::is_some));
         }
     }
 
@@ -3229,7 +3398,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.to_owned(),
@@ -3259,7 +3427,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.to_owned(),
@@ -3273,12 +3440,26 @@ mod tests {
         // Manual values that differ from every profile.
         config.launch.subrender_workers = 6;
         config.launch.async_compute = false;
-        // This one follows the threads of the machine that runs the test.
-        let hybrid = crate::cpu_profile::resolve("hybrid", &crate::cpu_profile::detect()).unwrap();
+        // These follow the threads of the machine that runs the test.
+        let resolve = |profile: &str| {
+            crate::cpu_profile::for_card(crate::cpu_profile::resolve(profile, &crate::cpu_profile::detect()).unwrap(), crate::settings::amd_gpu())
+        };
+        let hybrid = resolve("hybrid");
         let hybrid = (hybrid.workers.to_string(), !hybrid.async_compute);
-        for (profile, workers, async_off) in
-            [("custom", "6", true), ("safe", "5", false), ("hybrid", hybrid.0.as_str(), hybrid.1), ("x3d", "8", true)]
-        {
+        let x3d = resolve("x3d");
+        let x3d = (
+            match x3d.workers {
+                0 => "auto".to_owned(),
+                n => n.to_string(),
+            },
+            !x3d.async_compute,
+        );
+        for (profile, workers, async_off) in [
+            ("custom", "6", true),
+            ("safe", "5", false),
+            ("hybrid", hybrid.0.as_str(), hybrid.1),
+            ("x3d", x3d.0.as_str(), x3d.1),
+        ] {
             config.launch.cpu_profile = profile.into();
             let child = prepare_command(&config, root, Kind::Play).unwrap();
             let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
@@ -3296,7 +3477,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        shader_fixture(root);
         let mut config = Config {
             paths: config::Paths {
                 game_dir: root.into(),
@@ -3308,17 +3488,14 @@ mod tests {
             ..Default::default()
         };
         config.launch.dlss_preset = "K".into();
-        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
-            config.launch.engine = engine.into();
-            for preset in [DEFAULT, "F", "E", "D"] {
-                config.launch.rr_preset = preset.into();
-                let child = prepare_command(&config, root, Kind::Play).unwrap();
-                let value = |name: &str| child.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v?.to_str());
-                assert_eq!(value("LARP_DLSS_PRESET"), Some("K"));
-                for key in ["LARP_DLSS_RR_PRESET", "LARP_RR_PRESET"] {
-                    assert!(is_managed_larp_env(key));
-                    assert_eq!(value(key), (preset != DEFAULT).then_some(preset), "{engine} {key}");
-                }
+        for preset in [DEFAULT, "F", "E", "D"] {
+            config.launch.rr_preset = preset.into();
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            let value = |name: &str| child.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v?.to_str());
+            assert_eq!(value("LARP_DLSS_PRESET"), Some("K"));
+            for key in ["LARP_DLSS_RR_PRESET", "LARP_RR_PRESET"] {
+                assert!(is_managed_larp_env(key));
+                assert_eq!(value(key), (preset != DEFAULT).then_some(preset), "{key}");
             }
         }
     }
@@ -3331,7 +3508,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dlss_int8_installed_by_hand_keeps_the_mfg_unlocker_out() {
+    fn a_dlss_int8_installed_by_hand_is_found() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
@@ -3352,12 +3529,12 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_CLASSIC.into();
         config.launch.dlss_int8 = "m-int8".into();
         let keys = || {
             let child = prepare_command(&config, &root, Kind::Play).unwrap();
             ["LARP_MFG_UNLOCKER", "LARP_DLSS_INT8"].map(|name| child.get_envs().any(|(key, value)| key == name && value.is_some()))
         };
+        // (Both are told to the game in any case: it looks for such a one itself, also among what its mods brought, `render/unlock.rs`.)
         // Another mod's file by that name is none.
         fs::write(root.join("version.dll"), b"MZ another mod").unwrap();
         assert_eq!(keys(), [true; 2]);
@@ -3366,14 +3543,13 @@ mod tests {
             let file = dir.join(name);
             fs::write(&file, b"MZ DlssgProxy_Name\0").unwrap();
             assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()));
-            assert_eq!(keys(), [false; 2], "{name}");
+            assert_eq!(keys(), [true; 2], "{name}");
             // It leaves the frames to others only when [General] disables it.
             let ini = dir.join("dlssg_sm86.ini");
             fs::write(&ini, "[Other]\r\nEnabled=0\r\n").unwrap();
             assert_eq!(own_int8(&[root.clone(), root.join("mods")]), Some(file.clone()), "{name}");
-            assert_eq!(keys(), [false; 2], "{name}");
             fs::write(&ini, "\u{feff}[general]\r\n enabled = 0 ; off\r\n").unwrap();
-            assert_eq!(keys(), [true; 2], "{name}");
+            assert_eq!(own_int8(&[root.clone(), root.join("mods")]), None, "{name}");
             fs::remove_file(ini).unwrap();
             fs::remove_file(file).unwrap();
         }
@@ -3383,7 +3559,7 @@ mod tests {
     fn play_sets_dlss_int8_environment_only_when_enabled() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
@@ -3451,7 +3627,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_CLASSIC.into();
         let env = |config: &Config, kind, name: &str| {
             let child = prepare_command(config, &root, kind).unwrap();
             child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
@@ -3514,6 +3689,113 @@ mod tests {
         assert!(is_managed_larp_env("LARP_XEMFG"));
     }
 
+    /// ANR's folder is named to the game, and with its frame generation chosen the unlocker stays out.
+    #[test]
+    fn anr_frame_generation_loads_no_unlocker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [("mfg", "MFGUnlocker.dll"), ("streamline", "sl.interposer.dll")] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), b"dll").unwrap();
+        }
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let env = |name: &str| {
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
+        };
+        let choose = |generator: &str, times: &str| {
+            let values = Values::from([
+                ("upscaler".into(), "anr".into()),
+                ("frame_generator".into(), generator.into()),
+                ("frame_generation".into(), times.into()),
+            ]);
+            crate::settings::save(&config.paths.data_dir, &values).unwrap();
+        };
+        choose("dlss", "4x");
+        assert_eq!(env("LARP_ANR_PATH"), Some(root.join("anr").into_os_string()));
+        assert!(env("LARP_MFG_UNLOCKER").is_some());
+        for times in ["2x", "5x", "6x"] {
+            choose("anr", times);
+            assert_eq!(env("LARP_MFG_UNLOCKER"), None, "{times}");
+            assert_eq!(env("LARP_XESS_FG"), None);
+        }
+        assert!(is_managed_larp_env("LARP_ANR_PATH"));
+    }
+
+    /// With ANR's frames, or with its upscaling on another card than NVIDIA's, OptiScaler's files go, and are back afterwards.
+    #[test]
+    fn anr_leaves_optiscaler_out_and_it_comes_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [
+            ("xess", "libxess_fg.dll"),
+            ("xess", "libxell.dll"),
+            (optiscaler_xefg::OPTI_RUNTIME_FOLDER, optiscaler_xefg::OPTI_DLL_NAME),
+            ("dlssg-to-xefg", optiscaler_xefg::PLUGIN_DLL_NAME),
+        ] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.optiscaler_xefg = true;
+        let choose = |upscaler: &str, generator: &str, times: &str| {
+            let values = Values::from([
+                ("upscaler".into(), upscaler.into()),
+                ("frame_generator".into(), generator.into()),
+                ("frame_generation".into(), times.into()),
+            ]);
+            crate::settings::save(&config.paths.data_dir, &values).unwrap();
+        };
+        let proxy = root.join(optiscaler_xefg::PROXY_DLL);
+        let (nvidia, amd) = (Some(0x10de), Some(0x1002));
+
+        choose("anr", "dlss", "3x");
+        assert!(sync_optiscaler_xefg(&root, &config, nvidia).is_none() && proxy.is_file(), "DLSS's frames are its to take");
+        assert!(!optiscaler_left_out(&config, nvidia) && optiscaler_left_out(&config, amd));
+
+        choose("dlss", "anr", "6x");
+        assert!(sync_optiscaler_xefg(&root, &config, nvidia).is_none() && !proxy.exists());
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        for name in ["LARP_OPTISCALER_XEFG", "LARP_NATIVE_STREAMLINE"] {
+            assert!(!child.get_envs().any(|(key, value)| key == name && value.is_some()), "{name}");
+        }
+        assert!(!proxy.exists());
+
+        choose("dlss", "anr", "off");
+        assert!(sync_optiscaler_xefg(&root, &config, nvidia).is_none() && proxy.is_file(), "no frames are ANR's");
+        // With the upscaler as the input a GeForce is as the others: ANR's upscaler gives it nothing.
+        config.launch.optiscaler_fg_input = "upscaler".into();
+        assert!(!optiscaler_left_out(&config, nvidia));
+        choose("anr", "dlss", "off");
+        assert!(optiscaler_left_out(&config, nvidia) && optiscaler_left_out(&config, amd));
+        config.launch.optiscaler_fg_input = "streamline".into();
+        assert!(!optiscaler_left_out(&config, nvidia));
+    }
+
     #[test]
     fn optiscaler_xefg_missing_cross_vendor_stack_does_not_install_an_override() {
         let temp = tempfile::tempdir().unwrap();
@@ -3532,7 +3814,6 @@ mod tests {
             ..Default::default()
         };
         config.launch.optiscaler_xefg = true;
-        config.launch.engine = config::ENGINE_CLASSIC.into();
 
         let warning = sync_optiscaler_xefg(&root, &config, Some(0x1002)).unwrap();
         assert!(warning.contains("complete Streamline runtime"));
@@ -3560,6 +3841,10 @@ mod tests {
             fs::create_dir_all(root.join(folder)).unwrap();
             fs::write(root.join(folder).join(name), name).unwrap();
         }
+        // AMD and Intel exercise the complete Streamline route in this test.
+        for name in optiscaler_xefg::STREAMLINE_FILES {
+            fs::write(root.join("streamline").join(name), name).unwrap();
+        }
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -3570,7 +3855,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_CLASSIC.into();
         let env = |config: &Config, name: &str| {
             let child = prepare_command(config, &root, Kind::Play).unwrap();
             child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
@@ -3616,6 +3900,151 @@ mod tests {
     }
 
     #[test]
+    fn optiscaler_xefg_turns_natives_streamline_off_only_where_it_brings_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(root.join(native::FOLDER)).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        for (folder, name) in [
+            ("xess", "libxess_fg.dll"),
+            ("xess", "libxell.dll"),
+            (optiscaler_xefg::OPTI_RUNTIME_FOLDER, optiscaler_xefg::OPTI_DLL_NAME),
+            ("dlssg-to-xefg", optiscaler_xefg::PLUGIN_DLL_NAME),
+        ]
+        .into_iter()
+        .chain(optiscaler_xefg::STREAMLINE_FILES.map(|name| ("streamline", name)))
+        {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), name).unwrap();
+        }
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.optiscaler_xefg = true;
+        config.launch.optiscaler_xefg_multiplier = 3;
+        let env = |config: &Config, name: &str| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
+        };
+
+        // (The card is that of the PC the test runs on.)
+        let route = optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id);
+        assert_eq!(env(&config, "LARP_OPTISCALER_XEFG").is_some(), route.is_some());
+        let off = route.is_some_and(|route| !route.engine_streamline());
+        assert_eq!(env(&config, "LARP_NATIVE_STREAMLINE"), off.then(|| "0".into()));
+        assert_eq!(env(&config, "LARP_FRAME_GENERATION"), None);
+
+        // From the upscaler's input OptiScaler makes the frames by itself: nothing of the game's own is on.
+        let nvidia = route == Some(optiscaler_xefg::Route::NvidiaNative);
+        config.launch.optiscaler_fg_input = "streamline".into();
+        assert_eq!(env(&config, "LARP_FRAME_GENERATION"), None);
+        config.launch.optiscaler_fg_input = "upscaler".into();
+        assert_eq!(env(&config, "LARP_NATIVE_STREAMLINE"), route.map(|_| "0".into()));
+        assert_eq!(env(&config, "LARP_FRAME_GENERATION"), nvidia.then(|| "off".into()));
+
+        config.launch.optiscaler_xefg = false;
+        for name in ["LARP_NATIVE_STREAMLINE", "LARP_FRAME_GENERATION"] {
+            assert_eq!(env(&config, name), None, "{name}");
+        }
+    }
+
+    /// Every input with every output, with OptiScaler v10 and with F5: the files, the settings and what the engine is told are of the same one.
+    #[test]
+    fn the_chosen_optiscaler_input_and_output_are_what_a_start_gets() {
+        use optiscaler_xefg::{FSR_FILES, Input, Output, Pair, Route};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let put = |folder: &str, name: &str| {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join(name), format!("{folder}/{name}")).unwrap();
+        };
+        put(optiscaler_xefg::OPTI_RUNTIME_FOLDER, optiscaler_xefg::OPTI_DLL_NAME);
+        put(optiscaler_xefg::F5_RUNTIME_FOLDER, optiscaler_xefg::OPTI_DLL_NAME);
+        put(optiscaler_xefg::F5_RUNTIME_FOLDER, optiscaler_xefg::F5_FORWARDER);
+        put("dlss-nr-compat", optiscaler_xefg::F5_MODEL);
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.launch.optiscaler_xefg = true;
+        config.launch.optiscaler_xefg_multiplier = 4;
+        let nvidia = Some(0x10de);
+        // (Which outputs there are is the card's of the PC the test runs on: `Pair::works` has the others.)
+        let gpu = crate::hardware::detect().gpu;
+
+        // What is missing is named, and only that output's.
+        config.launch.optiscaler_fg_output = "fsr".into();
+        let warning = sync_optiscaler_xefg(&root, &config, nvidia).unwrap();
+        assert!(warning.contains("AMD FSR") && !warning.contains("dlssg-to-xefg"), "{warning}");
+        assert!(!root.join(optiscaler_xefg::PROXY_DLL).exists());
+
+        for name in FSR_FILES {
+            put("fsr", name);
+        }
+        for name in optiscaler_xefg::XESS_FILES {
+            put("xess", name);
+        }
+        for name in optiscaler_xefg::STREAMLINE_FILES {
+            put("streamline", name);
+        }
+        put("dlssg-to-xefg", optiscaler_xefg::PLUGIN_DLL_NAME);
+        for f5 in [false, true] {
+            config.launch.optiscaler_f5 = f5;
+            for (input, chosen) in Input::ALL.into_iter().flat_map(|input| Output::ALL.map(|output| (input, output))) {
+                config.launch.optiscaler_fg_input = input.name().into();
+                config.launch.optiscaler_fg_output = chosen.name().into();
+                let pair = Pair::of(input.name(), chosen.name(), Route::NvidiaNative, gpu.as_deref());
+                assert_eq!(pair.input, input, "on a GeForce every input is to be had");
+                assert_eq!(sync_optiscaler_xefg(&root, &config, nvidia), None, "{input:?} {chosen:?} {f5}");
+                let ini = fs::read_to_string(root.join(optiscaler_xefg::CONFIG_FILE)).unwrap();
+                let times = optiscaler_times(&config, Route::NvidiaNative);
+                assert_eq!(times, 4.min(pair.most(Route::NvidiaNative, gpu.as_deref(), f5)));
+                assert!(ini.contains(&format!("OverrideInterpolationCount={}\r\n", times - 1)), "{ini}");
+                assert!(ini.contains("Dx12Upscaler=dlss\r\n"), "DLSS upscales with each: {ini}");
+                let word = match input { Input::Nvngx => "nvngxfg", Input::Streamline => "dlssg", Input::Upscaler => "upscaler" };
+                assert!(ini.contains(&format!("FGInput={word}\r\n")), "{ini}");
+                let direct = pair.output == Output::Xess && input != Input::Nvngx;
+                assert_eq!(ini.contains("FGOutput=xefg\r\n"), direct, "{ini}");
+                assert_eq!(root.join(optiscaler_xefg::PLUGIN_REL).exists(), pair.output == Output::Xess && !direct);
+                assert_eq!(root.join("OptiScaler").join(FSR_FILES[1]).exists(), pair.output == Output::Fsr);
+            }
+        }
+
+        // The engine gets the same, on a PC whose card OptiScaler takes.
+        let env = |config: &Config, name: &str| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_owned()))
+        };
+        config.launch.optiscaler_f5 = false;
+        config.launch.optiscaler_fg_output = "fsr".into();
+        if let Some(route) = optiscaler_xefg::route_for_vendor(crate::hardware::detect().vendor_id) {
+            assert_eq!(env(&config, "LARP_OPTISCALER_FG"), Some(optiscaler_pair(&config, route).output.name().into()));
+            assert_eq!(env(&config, "LARP_OPTISCALER_XEFG_MULT"), Some(optiscaler_times(&config, route).to_string().into()));
+        }
+        config.launch.optiscaler_xefg = false;
+        assert_eq!(env(&config, "LARP_OPTISCALER_FG"), None);
+        assert!(is_managed_larp_env("LARP_OPTISCALER_FG"));
+    }
+
+    #[test]
     fn optiscaler_xefg_suppresses_dlss_int8_env_vars() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
@@ -3632,7 +4061,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_NATIVE.into();
         config.launch.dlss_int8 = "auto-precision".into();
         config.launch.dlss_int8_fg_engine = config::FG_ENGINE_XESS.into();
         config.launch.optiscaler_xefg = true;
@@ -3672,7 +4100,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_NATIVE.into();
         config.launch.xemfg_standalone = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert!(child.get_envs().any(|(k, v)| k == "LARP_XEMFG" && v == Some(std::ffi::OsStr::new("1"))));
@@ -3715,7 +4142,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_NATIVE.into();
         config.launch.xemfg_standalone = true;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert!(child.get_envs().any(|(key, value)| key == "LARP_XEMFG" && value == Some(std::ffi::OsStr::new("1"))));
@@ -3729,7 +4155,7 @@ mod tests {
     fn play_sets_weather_fix_environment_both_ways() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3758,7 +4184,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_light_is_told_to_the_native_version_alone() {
+    fn steady_light_is_told_either_way() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
@@ -3780,10 +4206,6 @@ mod tests {
             child.get_envs().find(|(k, _)| *k == name).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
 
-        config.launch.engine = "classic".into();
-        assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT"), None);
-        assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS"), None);
-        config.launch.engine = "native".into();
         assert_eq!(told(&config, "LARP_STEADY_INDIRECT_LIGHT").as_deref(), Some("0"));
         assert_eq!(told(&config, "LARP_RT_FAR_OBJECTS").as_deref(), Some("0"));
         config.launch.steady_light = true;
@@ -3799,13 +4221,13 @@ mod tests {
     }
 
     #[test]
-    fn amd_foliage_fix_sets_kills_go_on_for_both_engines_and_prepare_without_forcing_no_live_quads() {
+    fn amd_foliage_fix_sets_kills_go_on_for_play_and_prepare_without_forcing_no_live_quads() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -3834,32 +4256,20 @@ mod tests {
         assert_eq!(env_val(&stale, "LARP_KILLS_GO_ON").as_deref(), Some("all"));
         assert_eq!(env_val(&stale, "LARP_NO_LIVE_QUADS"), None);
 
-        // Classic Play and Prepare Shaders (all modes) follow the toggle; off leaves it unset.
+        // Off leaves it unset.
         for enabled in [false, true] {
-            config.launch.engine = config::ENGINE_CLASSIC.into();
             config.launch.amd_foliage_fix = enabled;
             let expected = enabled.then_some("all");
-            for mode in ["fast", "balanced", "full"] {
-                config.launch.prepare_mode = mode.into();
-                let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
-                assert_eq!(env_val(&shaders, "LARP_KILLS_GO_ON").as_deref(), expected, "classic shaders {mode} enabled={enabled}");
-                assert_eq!(env_val(&shaders, "LARP_NO_LIVE_QUADS"), None, "classic shaders {mode}");
-            }
-            let play = prepare_command(&config, &root, Kind::Play).unwrap();
-            assert_eq!(env_val(&play, "LARP_KILLS_GO_ON").as_deref(), expected, "classic play enabled={enabled}");
-            assert_eq!(env_val(&play, "LARP_NO_LIVE_QUADS"), None, "classic play");
-
             // Profile never sets it.
             let profile = prepare_command(&config, &root, Kind::Profile).unwrap();
             assert_eq!(env_val(&profile, "LARP_KILLS_GO_ON"), None);
             assert_eq!(env_val(&profile, "LARP_NO_LIVE_QUADS"), None);
 
-            // Native prepares the pack using the shared translator, including on first Play.
-            config.launch.engine = config::ENGINE_NATIVE.into();
+            // The pack is made with the shared translator, on the first Play as well.
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
-                assert_eq!(env_val(&cmd, "LARP_KILLS_GO_ON").as_deref(), expected, "native {kind:?} enabled={enabled}");
-                assert_eq!(env_val(&cmd, "LARP_NO_LIVE_QUADS"), None, "native {kind:?}");
+                assert_eq!(env_val(&cmd, "LARP_KILLS_GO_ON").as_deref(), expected, "{kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_NO_LIVE_QUADS"), None, "{kind:?}");
             }
         }
     }
@@ -3871,7 +4281,7 @@ mod tests {
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -3898,22 +4308,12 @@ mod tests {
             config.launch.fsr_fg_motion = enabled;
             config.launch.water_sparkles = enabled;
             let expected = (!enabled).then_some("0");
-            config.launch.engine = config::ENGINE_NATIVE.into();
             for kind in [Kind::Play, Kind::Shaders] {
                 let cmd = prepare_command(&config, &root, kind).unwrap();
                 assert_eq!(env_val(&cmd, "LARP_FSR_FG_MOTION").as_deref(), (enabled && kind == Kind::Play).then_some("1"));
                 assert_eq!(env_val(&cmd, "LARP_ASYNC_COMPUTE").as_deref(), enabled.then_some("0"));
-                assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES").as_deref(), expected, "native {kind:?} enabled={enabled}");
-                assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS").as_deref(), expected, "native {kind:?} enabled={enabled}");
-            }
-            config.launch.engine = config::ENGINE_CLASSIC.into();
-            for kind in [Kind::Play, Kind::Shaders] {
-                let cmd = prepare_command(&config, &root, kind).unwrap();
-                for key in ["LARP_FSR_FG_MOTION", "LARP_ASYNC_COMPUTE"] {
-                    assert_eq!(env_val(&cmd, key), None);
-                }
-                assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES"), None, "classic {kind:?} enabled={enabled}");
-                assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS"), None, "classic {kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_BENT_CONES").as_deref(), expected, "{kind:?} enabled={enabled}");
+                assert_eq!(env_val(&cmd, "LARP_RDNA2_NIGHT_SHADOWS").as_deref(), expected, "{kind:?} enabled={enabled}");
             }
         }
     }
@@ -3922,7 +4322,7 @@ mod tests {
     fn the_governor_turned_off_still_watches() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -3941,22 +4341,17 @@ mod tests {
             child.get_envs().find(|(key, _)| *key == "LARP_MEMORY_GOVERNOR").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
         assert_eq!(config.launch.memory_governor, false);
-        assert_eq!(value(&config, Kind::Play), None, "Classic has none");
-        config.launch.engine = config::ENGINE_NATIVE.into();
         for kind in [Kind::Play, Kind::Shaders] {
             assert_eq!(value(&config, kind).as_deref(), Some("watch"), "nobody chose: {kind:?}");
         }
-        for (engine, on, sent) in [
-            (config::ENGINE_NATIVE, false, Some("watch")),
-            (config::ENGINE_NATIVE, true, None),
-            (config::ENGINE_CLASSIC, false, None),
-            (config::ENGINE_CLASSIC, true, None),
+        for (on, sent) in [
+            (false, Some("watch")),
+            (true, None),
         ] {
-            config.launch.engine = engine.into();
             config.launch.memory_governor = on;
             for kind in [Kind::Play, Kind::Shaders] {
                 config.launch.debug_vars.clear();
-                assert_eq!(value(&config, kind).as_deref(), sent, "{engine} {kind:?} {on}");
+                assert_eq!(value(&config, kind).as_deref(), sent, "{kind:?} {on}");
                 config.launch.debug_vars = "LARP_MEMORY_GOVERNOR=0".into();
                 assert_eq!(value(&config, kind).as_deref(), Some("0"), "the Debug tab has the last word");
                 config.launch.debug_vars = "LARP_MEMORY_GOVERNOR=1".into();
@@ -3972,7 +4367,7 @@ mod tests {
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let mut config = Config {
             paths: config::Paths {
                 game_dir: game,
@@ -3989,14 +4384,11 @@ mod tests {
                 .find(|(key, _)| *key == std::ffi::OsStr::new(name))
                 .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
-        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
-            config.launch.engine = engine.into();
-            for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
-                let cmd = prepare_command(&config, &root, kind).unwrap();
-                assert_eq!(value(&cmd, "LARP_RR_WATER").as_deref(), Some("0"), "{engine} {kind:?}");
-                assert_eq!(value(&cmd, "LARP_LOG").as_deref(), Some("info"), "{engine} {kind:?}");
-                assert_ne!(value(&cmd, "LARP_RT").as_deref(), Some("off"), "{engine} {kind:?}");
-            }
+        for kind in [Kind::Play, Kind::Shaders, Kind::Profile] {
+            let cmd = prepare_command(&config, &root, kind).unwrap();
+            assert_eq!(value(&cmd, "LARP_RR_WATER").as_deref(), Some("0"), "{kind:?}");
+            assert_eq!(value(&cmd, "LARP_LOG").as_deref(), Some("info"), "{kind:?}");
+            assert_ne!(value(&cmd, "LARP_RT").as_deref(), Some("off"), "{kind:?}");
         }
         let read = debug_vars(&config.launch.debug_vars);
         assert_eq!(read.problems.iter().map(|p| p.line).collect::<Vec<_>>(), [3, 4, 5]);
@@ -4006,7 +4398,7 @@ mod tests {
     fn gaps_at_camera_cuts_are_filled_only_when_asked() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4027,16 +4419,13 @@ mod tests {
             let child = prepare_command(config, &root, kind).unwrap();
             child.get_envs().find(|(key, _)| *key == "LARP_PC_FG_FILL_GAPS").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
-        for (engine, on, sent) in [
-            (config::ENGINE_NATIVE, false, None),
-            (config::ENGINE_NATIVE, true, Some("1")),
-            (config::ENGINE_CLASSIC, false, None),
-            (config::ENGINE_CLASSIC, true, None),
+        for (on, sent) in [
+            (false, None),
+            (true, Some("1")),
         ] {
-            config.launch.engine = engine.into();
             config.launch.fg_fill_gaps = on;
             config.launch.debug_vars.clear();
-            assert_eq!(value(&config, Kind::Play).as_deref(), sent, "{engine} {on}");
+            assert_eq!(value(&config, Kind::Play).as_deref(), sent, "{on}");
             assert_eq!(value(&config, Kind::Shaders), None, "nothing to prepare for it");
             for said in ["0", "1"] {
                 config.launch.debug_vars = format!("LARP_PC_FG_FILL_GAPS={said}");
@@ -4046,10 +4435,221 @@ mod tests {
     }
 
     #[test]
+    fn enginehook_options_reach_native_play_alone_and_say_off_too() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        fs::create_dir_all(&root).unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        const NAMES: [&str; 7] = [
+            "LARP_PC_GDEFLATE_CACHE",
+            "LARP_PC_GDEFLATE_ENCODE",
+            "LARP_PC_GDEFLATE_GB",
+            "LARP_PC_SCRIPT_FIXES",
+            "LARP_PC_SCRIPT_TIME_FIX",
+            "LARP_PC_PREINPUT_PACE",
+            "LARP_PC_AMD_AGS",
+        ];
+        let values = |config: &Config, kind| {
+            let child = prepare_command(config, &root, kind).unwrap();
+            NAMES.map(|name| child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned())))
+        };
+        let same = |got: [Option<String>; 7], wanted: [Option<&str>; 7]| assert_eq!(got, wanted.map(|v| v.map(str::to_owned)));
+        let ags = if settings::amd_gpu() { "1" } else { "0" };
+
+        same(values(&config, Kind::Play), [Some("0"), Some("0"), None, Some("0"), Some("0"), Some("0"), Some("0")]);
+        (config.launch.script_fixes, config.launch.preinput_pacing, config.launch.amd_ags) = (true, true, true);
+        for (mode, gb) in [("8gb", "8"), ("16gb", "16"), ("32gb", "32"), ("full", "full")] {
+            config.launch.gdeflate_cache_mode = mode.into();
+            same(values(&config, Kind::Play), [Some("1"), Some("1"), Some(gb), Some("1"), Some("1"), Some("1"), Some(ags)]);
+            same(values(&config, Kind::Shaders), [None; 7]);
+        }
+        // The Debug tab has the last word.
+        config.launch.debug_vars = NAMES.map(|name| format!("{name}=0")).join("\n");
+        same(values(&config, Kind::Play), [Some("0"); 7]);
+        config.launch.debug_vars.clear();
+        // Custom Fast-Stream Cache folder passes LARP_PC_GDEFLATE_DIR when enabled, and yields to Debug tab.
+        let custom_dir = temp.path().join("other-ssd").join("fast-stream");
+        fs::create_dir_all(&custom_dir).unwrap();
+        config.paths.fast_stream_dir = custom_dir.clone();
+        config.launch.gdeflate_cache_mode = "32gb".into();
+        let dir_of = |cfg: &Config| {
+            let child = prepare_command(cfg, &root, Kind::Play).unwrap();
+            child.get_envs().find(|(k, _)| *k == "LARP_PC_GDEFLATE_DIR").and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+        assert_eq!(dir_of(&config), Some(custom_dir.to_string_lossy().into_owned()));
+        assert_eq!(config::fast_stream_folder(&config.paths), custom_dir);
+        config.launch.gdeflate_cache_mode = config::GDEFLATE_CACHE_OFF.into();
+        assert_eq!(dir_of(&config), None);
+        config.paths.fast_stream_dir.clear();
+        assert_eq!(config::fast_stream_folder(&config.paths), config.paths.cache_dir.join(FAST_STREAM_DIR));
+    }
+
+    #[test]
+    fn every_size_of_natives_fast_stream_cache_is_prebuilt_and_none_while_it_is_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        fs::create_dir_all(&root).unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let drive = temp.path().join("other-ssd");
+        fs::create_dir_all(&drive).unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game.clone(),
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                fast_stream_dir: drive.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let asked = |config: &Config| prepare_command(config, &root, Kind::PrebuildFastStream);
+        for mode in config::GDEFLATE_CACHE_MODES {
+            config.launch.gdeflate_cache_mode = mode.into();
+            assert_eq!(asked(&config).is_ok(), mode != config::GDEFLATE_CACHE_OFF, "{mode}");
+            if let Ok(child) = asked(&config) {
+                let size = child.get_envs().find(|(key, _)| *key == "LARP_PC_GDEFLATE_GB").and_then(|(_, value)| value?.to_str());
+                assert_eq!(size, config::gdeflate_cache_gb(mode));
+            }
+        }
+        let child = asked(&config).unwrap();
+        let of = |name: &str| child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+        // The store Play opens: the same size, in the same folder.
+        let play = prepare_command(&config, &root, Kind::Play).unwrap();
+        for name in ["LARP_PC_GDEFLATE_CACHE", "LARP_PC_GDEFLATE_ENCODE", "LARP_PC_GDEFLATE_GB", "LARP_PC_GDEFLATE_DIR", "LARP_GAME_DIR", "LARP_CACHE_DIR"] {
+            let played = play.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+            assert!(played.is_some() && of(name) == played, "{name}");
+        }
+        assert_eq!((of("LARP_PC_GDEFLATE_GB").as_deref(), of("LARP_PC_GDEFLATE_DIR")), (Some("full"), Some(drive.to_string_lossy().into_owned())));
+        assert!(child.get_args().next().is_none(), "nothing that would start the game");
+        // The name the page starts it by, and the progress it reads.
+        assert_eq!(serde_json::to_value(Kind::PrebuildFastStream).unwrap(), "prebuildFastStream");
+        assert_eq!(progress("PROGRESS 250/1000 Pre-building the Fast-Stream Cache, 25 %, 40.2 GB written"), Some((250, 1000)));
+    }
+
+    /// Cancel and Stop leave it the time to write down what it has made; only one that does not end is stopped.
+    #[cfg(windows)]
+    #[test]
+    fn a_prebuild_is_asked_to_stop_and_not_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::default();
+        let child = command("cmd.exe").arg("/k").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        *runner.active.lock().unwrap() = Active {
+            kind: Some(Kind::PrebuildFastStream),
+            child: Some(child),
+            embed_dir: Some(dir.path().into()),
+            ..Active::default()
+        };
+        let runs = || runner.active.lock().unwrap().child.as_mut().unwrap().try_wait().unwrap().is_none();
+        assert!(runner.native_progress_action("play").is_err());
+        runner.stop().unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("action.txt")).unwrap(), "quit");
+        assert!(runner.active.lock().unwrap().cancelled && runs());
+        // (Longer than another program has: a slow drive may have much to write.)
+        let back = |by: Duration| runner.active.lock().unwrap().stopped = Instant::now().checked_sub(by);
+        back(2 * native::ENDS_WITHIN);
+        assert!(!runner.stop_overdue().unwrap() && runs());
+        back(7 * native::ENDS_WITHIN);
+        assert!(runner.stop_overdue().unwrap());
+        assert!(!runner.active.lock().unwrap().child.as_mut().unwrap().wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_core_that_cannot_prebuild_yet_is_recognized() {
+        let mut findings = Findings::default();
+        findings.read("error: unrecognized subcommand 'prebuild-fast-stream'");
+        assert!(findings.unknown_prepare);
+    }
+
+    #[test]
+    fn amd_ags_is_asked_for_only_on_an_amd_card() {
+        let ags = |on, amd| {
+            let launch = config::LaunchOptions { amd_ags: on, ..Default::default() };
+            enginehook_options(&launch, amd).into_iter().find(|(name, _)| *name == "LARP_PC_AMD_AGS").map(|(_, value)| value)
+        };
+        assert_eq!([ags(false, false), ags(false, true), ags(true, false), ags(true, true)], [Some("0"), Some("0"), Some("0"), Some("1")]);
+    }
+
+    #[test]
+    fn the_fast_stream_cache_is_measured_and_cleared_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let folder = cache.join(FAST_STREAM_DIR);
+        assert_eq!(FastStream::of(&folder, false), FastStream::default(), "no folder is an empty cache");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("gdeflate-v1-000000.data"), [0; 100]).unwrap();
+        fs::write(folder.join("gdeflate-v1.journal"), [0; 20]).unwrap();
+        for other in ["dstorage/ab/data.bin", "pipelines/pc/drawn.bin", "gdeflate.txt"] {
+            let path = cache.join(other);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"12345").unwrap();
+        }
+
+        let found = FastStream::of(&folder, false);
+        assert_eq!(found, FastStream { files: 2, bytes: 120, ..Default::default() });
+        let cleared = FastStream::of(&folder, true);
+        assert_eq!(cleared, FastStream { cleared: true, removed_files: 2, freed_bytes: 120, ..Default::default() });
+        assert!(!folder.exists());
+        for other in ["dstorage/ab/data.bin", "pipelines/pc/drawn.bin", "gdeflate.txt"] {
+            assert!(cache.join(other).is_file(), "{other}");
+        }
+        assert_eq!(FastStream::of(&folder, true), FastStream { cleared: true, ..Default::default() });
+
+        // What a player put into the folder is neither counted nor deleted.
+        fs::create_dir_all(folder.join("gdeflate-v1-mine")).unwrap();
+        fs::write(folder.join("notes.txt"), b"12345").unwrap();
+        fs::write(folder.join("gdeflate-v1.lock"), b"").unwrap();
+        assert_eq!(FastStream::of(&folder, true).removed_files, 1);
+        assert!(folder.join("notes.txt").is_file() && folder.join("gdeflate-v1-mine").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clearing_the_fast_stream_cache_leaves_links_and_files_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (folder, saves) = (temp.path().join("cache").join(FAST_STREAM_DIR), temp.path().join("saves"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&saves).unwrap();
+        fs::write(saves.join("gdeflate-v1.journal"), b"12345").unwrap();
+        fs::write(folder.join("gdeflate-v1-000000.data"), b"12345").unwrap();
+        fs::write(folder.join("gdeflate-v1-000001.data"), b"123").unwrap();
+        let made = command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(folder.join("gdeflate-v1-link")).arg(&saves).output().unwrap();
+        assert!(made.status.success());
+        let held = File::options().read(true).share_mode(0).open(folder.join("gdeflate-v1-000001.data")).unwrap();
+        let cleared = FastStream::of(&folder, true);
+        assert_eq!(cleared, FastStream { files: 1, bytes: 3, cleared: true, removed_files: 1, freed_bytes: 5, failed_files: 1, ..Default::default() });
+        assert!(saves.join("gdeflate-v1.journal").is_file());
+        drop(held);
+        assert_eq!(FastStream::of(&folder, true).removed_files, 1);
+        assert!(saves.join("gdeflate-v1.journal").is_file());
+        // The whole folder may be a link too.
+        let moved = temp.path().join("moved");
+        let made = command("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(&moved).arg(&saves).output().unwrap();
+        assert!(made.status.success());
+        assert_eq!(FastStream::of(&moved, true).removed_files, 0);
+        assert!(saves.join("gdeflate-v1.journal").is_file());
+    }
+
+    #[test]
     fn smoother_turns_never_send_a_zero() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4068,17 +4668,14 @@ mod tests {
             child.get_envs().find(|(key, _)| *key == "LARP_PC_TURN_SMOOTH").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
         assert_eq!(config.launch.smooth_turns, false);
-        for (engine, on, sent) in [
-            (config::ENGINE_NATIVE, false, None),
-            (config::ENGINE_NATIVE, true, Some("1")),
-            (config::ENGINE_CLASSIC, false, None),
-            (config::ENGINE_CLASSIC, true, None),
+        for (on, sent) in [
+            (false, None),
+            (true, Some("1")),
         ] {
-            config.launch.engine = engine.into();
             config.launch.smooth_turns = on;
             for kind in [Kind::Play, Kind::Shaders] {
                 config.launch.debug_vars.clear();
-                assert_eq!(value(&config, kind).as_deref(), sent, "{engine} {kind:?} {on}");
+                assert_eq!(value(&config, kind).as_deref(), sent, "{kind:?} {on}");
                 config.launch.debug_vars = "LARP_PC_TURN_SMOOTH=0".into();
                 assert_eq!(value(&config, kind).as_deref(), Some("0"), "the Debug tab has the last word");
                 config.launch.debug_vars = "LARP_PC_TURN_SMOOTH=1".into();
@@ -4091,7 +4688,7 @@ mod tests {
     fn the_launchers_language_reaches_the_game_and_the_debug_tab_has_the_last_word() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4109,24 +4706,21 @@ mod tests {
             let child = prepare_command(config, &root, Kind::Play).unwrap();
             child.get_envs().find(|(key, _)| *key == "LARP_LANGUAGE").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
-        for engine in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
-            config.launch.engine = engine.into();
-            // Follow system language: the game asks Windows itself.
-            config.language.clear();
-            config.launch.debug_vars.clear();
-            assert_eq!(language(&config), None, "{engine}");
-            config.language = "de".into();
-            assert_eq!(language(&config).as_deref(), Some("de"), "{engine}");
-            config.launch.debug_vars = "LARP_LANGUAGE=fr".into();
-            assert_eq!(language(&config).as_deref(), Some("fr"), "{engine}");
-        }
+        // Follow system language: the game asks Windows itself.
+        config.language.clear();
+        config.launch.debug_vars.clear();
+        assert_eq!(language(&config), None);
+        config.language = "de".into();
+        assert_eq!(language(&config).as_deref(), Some("de"));
+        config.launch.debug_vars = "LARP_LANGUAGE=fr".into();
+        assert_eq!(language(&config).as_deref(), Some("fr"));
     }
 
     #[test]
     fn console_detail_reaches_native_play_alone_and_leaves_the_players_values() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(temp.path().join("game")).unwrap();
         fs::write(temp.path().join("game").join(GAME_EXE), b"exe").unwrap();
         let mut config = Config {
@@ -4147,7 +4741,6 @@ mod tests {
             })
         };
         let none = [const { None }; CONSOLE_DETAIL.len()];
-        config.launch.engine = "native".into();
         assert_eq!(told(&config, Kind::Play), none, "off: the engine's own defaults");
         config.launch.console_detail = true;
         assert_eq!(told(&config, Kind::Play), CONSOLE_DETAIL.map(|(_, value)| Some(value.to_owned())));
@@ -4157,9 +4750,6 @@ mod tests {
         let mixed = told(&config, Kind::Play);
         assert_eq!(mixed[0].as_deref(), Some("1.5"));
         assert!(mixed[1..].iter().all(|value| value.as_deref() == Some("0")));
-        config.launch.engine = "classic".into();
-        config.launch.debug_vars.clear();
-        assert_eq!(told(&config, Kind::Play), none, "classic knows none of them");
         // So the Debug tab may name them, and what the launcher was started with comes through.
         assert!(CONSOLE_DETAIL.iter().all(|(name, _)| !is_managed_larp_env(name)));
         let mut child = Command::new("x");
@@ -4184,7 +4774,7 @@ mod tests {
     fn water_in_ray_reconstruction_is_asked_for() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4203,17 +4793,14 @@ mod tests {
             child.get_envs().find(|(key, _)| *key == "LARP_RR_WATER").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
         assert_eq!(config.launch.rr_water, false);
-        for (engine, on, sent) in [
-            (config::ENGINE_NATIVE, false, None),
-            (config::ENGINE_NATIVE, true, Some("1")),
-            (config::ENGINE_CLASSIC, false, None),
-            (config::ENGINE_CLASSIC, true, Some("1")),
+        for (on, sent) in [
+            (false, None),
+            (true, Some("1")),
         ] {
-            config.launch.engine = engine.into();
             config.launch.rr_water = on;
             for kind in [Kind::Play, Kind::Shaders] {
                 config.launch.debug_vars.clear();
-                assert_eq!(value(&config, kind).as_deref(), sent, "{engine} {kind:?} {on}");
+                assert_eq!(value(&config, kind).as_deref(), sent, "{kind:?} {on}");
                 config.launch.debug_vars = "LARP_RR_WATER=0".into();
                 assert_eq!(value(&config, kind).as_deref(), Some("0"), "the Debug tab has the last word");
                 config.launch.debug_vars = "LARP_RR_WATER=1".into();
@@ -4237,7 +4824,7 @@ mod tests {
     fn finer_hair_is_the_same_for_preparation_and_play() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4256,17 +4843,14 @@ mod tests {
             child.get_envs().find(|(key, _)| *key == "LARP_PC_RENDER_HAIR").and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
         assert_eq!(config.launch.fine_hair, true);
-        for (engine, on, sent) in [
-            (config::ENGINE_NATIVE, false, Some("0")),
-            (config::ENGINE_NATIVE, true, None),
-            (config::ENGINE_CLASSIC, false, None),
-            (config::ENGINE_CLASSIC, true, None),
+        for (on, sent) in [
+            (false, Some("0")),
+            (true, None),
         ] {
-            config.launch.engine = engine.into();
             config.launch.fine_hair = on;
             for kind in [Kind::Play, Kind::Shaders] {
                 config.launch.debug_vars.clear();
-                assert_eq!(value(&config, kind).as_deref(), sent, "{engine} {kind:?} {on}");
+                assert_eq!(value(&config, kind).as_deref(), sent, "{kind:?} {on}");
                 config.launch.debug_vars = "LARP_PC_RENDER_HAIR=0".into();
                 assert_eq!(value(&config, kind).as_deref(), Some("0"), "the Debug tab has the last word");
                 config.launch.debug_vars = "LARP_PC_RENDER_HAIR=1".into();
@@ -4407,8 +4991,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
-        fs::create_dir_all(root.join("shader-replace")).unwrap();
-        fs::write(root.join("shader-replace/0123456789abcdef.compute.dxil"), b"x").unwrap();
+        fs::create_dir_all(&root).unwrap();
         let mut cfg = Config::default();
         cfg.paths.game_dir = root.into();
         cfg.paths.larp_exe = root.join("tequila.exe");
@@ -4421,15 +5004,12 @@ mod tests {
             cmd.get_envs().find(|(k, _)| *k == "LARP_FG_CAMERA").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
         assert_eq!(cfg.launch.fg_camera, config::FG_CAMERA_REAL);
-        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
-            cfg.launch.engine = engine.into();
-            cfg.launch.fg_camera = config::FG_CAMERA_REAL.into();
-            assert_eq!(camera(&cfg, Kind::Play), None);
-            cfg.launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
-            assert_eq!(camera(&cfg, Kind::Play).as_deref(), Some("projection"));
-            for kind in [Kind::Shaders, Kind::Profile] {
-                assert_eq!(camera(&cfg, kind), None);
-            }
+        cfg.launch.fg_camera = config::FG_CAMERA_REAL.into();
+        assert_eq!(camera(&cfg, Kind::Play), None);
+        cfg.launch.fg_camera = config::FG_CAMERA_PROJECTION.into();
+        assert_eq!(camera(&cfg, Kind::Play).as_deref(), Some("projection"));
+        for kind in [Kind::Shaders, Kind::Profile] {
+            assert_eq!(camera(&cfg, kind), None);
         }
         assert!(is_managed_larp_env("LARP_FG_CAMERA"));
 
@@ -4437,16 +5017,13 @@ mod tests {
             let cmd = prepare_command(cfg, root, kind).unwrap();
             cmd.get_envs().find(|(k, _)| *k == "LARP_FRAME_CAP").and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
-        for engine in [config::ENGINE_CLASSIC, config::ENGINE_NATIVE] {
-            cfg.launch.engine = engine.into();
-            cfg.launch.frame_cap = config::FRAME_CAP_OFF.into();
-            assert_eq!(cap(&cfg, Kind::Play), None);
-            for chosen in ["auto", "120"] {
-                cfg.launch.frame_cap = chosen.into();
-                assert_eq!(cap(&cfg, Kind::Play).as_deref(), Some(chosen));
-                for kind in [Kind::Shaders, Kind::Profile] {
-                    assert_eq!(cap(&cfg, kind), None);
-                }
+        cfg.launch.frame_cap = config::FRAME_CAP_OFF.into();
+        assert_eq!(cap(&cfg, Kind::Play), None);
+        for chosen in ["auto", "120"] {
+            cfg.launch.frame_cap = chosen.into();
+            assert_eq!(cap(&cfg, Kind::Play).as_deref(), Some(chosen));
+            for kind in [Kind::Shaders, Kind::Profile] {
+                assert_eq!(cap(&cfg, kind), None);
             }
         }
     }
@@ -4484,14 +5061,14 @@ mod tests {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
-            // (A switch of the Debug tab too: only OptiScaler's frame generation needs it off, and says so itself.)
+            // (A switch of the Debug tab too: only OptiScaler's frame generation on AMD and Intel needs it off, and says so itself.)
             if key == "LARP_NATIVE_STREAMLINE" || YIELDING.contains(&key.as_str()) {
                 continue;
             }
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
         for def in SETTINGS {
-            if let Some(key) = def.env {
+            if let Some(key) = def.env.filter(|key| *key != STILL_THE_PLAYERS) {
                 assert!(is_managed_larp_env(&key.to_ascii_uppercase()), "SETTINGS env key {key} not managed");
             }
         }
@@ -4499,7 +5076,7 @@ mod tests {
         // And what a launch with every optional key turned on really sets.
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         let runtime = game.join("bin").join("dlss-int8");
         fs::create_dir_all(&runtime).unwrap();
@@ -4530,6 +5107,9 @@ mod tests {
         launch.ds_triggers = false;
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
+        launch.ds_trigger_style = "ps5".into();
+        launch.trigger_full_right = "70".into();
+        launch.ds_road_feel = "strong".into();
         launch.ds_lightbar = "off".into();
         launch.xbox_led = "dynamic".into();
         launch.xbox_triggers = false;
@@ -4547,20 +5127,34 @@ mod tests {
         launch.frame_cap = "120".into();
         launch.display = "2".into();
         launch.rr_force = true;
+        launch.journal.level = 1;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
             .get_envs()
             .filter(|(_, value)| value.is_some())
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
-            .filter(|key| key.starts_with("LARP_"))
+            .filter(|key| key.starts_with("LARP_") || key.starts_with("TEQUILA_JOURNAL"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_DISPLAY", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_FRAME_CAP", "LARP_RR_FORCE", "LARP_DLSS_INT8_FG_ENGINE", "LARP_IMPULSE_TRIGGERS"] {
+        for key in crate::journal::VARIABLES {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
-        for key in &set {
-            assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        for key in ["LARP_RESOLUTION", "LARP_DISPLAY", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_SHADOW_FIX", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_DS_SPEAKER", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA", "LARP_FRAME_CAP", "LARP_RR_FORCE", "LARP_DLSS_INT8_FG_ENGINE", "LARP_IMPULSE_TRIGGERS"] {
+            assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
+        }
+        for key in ["LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_LAZY_PIPELINES"] {
+            assert!(!set.iter().any(|k| k == key), "{key} is retired");
+        }
+        // One that is not managed may be in the Debug tab, and that counts then.
+        for key in set.iter().filter(|key| !is_managed_larp_env(key)) {
+            config.launch.debug_vars = format!("{key}=7");
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let said = child.get_envs().find(|(name, _)| name.eq_ignore_ascii_case(key)).and_then(|(_, value)| value);
+            assert_eq!(said, Some(std::ffi::OsStr::new("7")), "{key} is set by prepare_command but not managed");
         }
     }
+
+    #[path = "journal_tests.rs"]
+    mod of_the_journal;
 
     #[test]
     fn a_profile_from_0_7_2_leaves_the_controllers_on() {
@@ -4582,6 +5176,40 @@ mod tests {
         ] {
             assert!(!child.get_envs().any(|(name, value)| name == key && value.is_some()), "{key}");
         }
+    }
+
+    #[test]
+    fn the_trigger_style_and_the_road_feel_are_on_unless_switched_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config::default();
+        config.paths.game_dir = root.to_path_buf();
+        config.paths.larp_exe = root.join("tequila.exe");
+        config.paths.cache_dir = root.join("cache");
+        config.paths.data_dir = root.join("data");
+        let sets = |config: &Config, name: &str| {
+            let child = prepare_command(config, root, Kind::Play).unwrap();
+            child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value).map(|value| value.to_string_lossy().into_owned())
+        };
+        assert!(config.launch.ds_triggers && config.launch.ds_haptics);
+        assert_eq!((config.launch.ds_trigger_style.as_str(), config.launch.ds_road_feel.as_str()), ("enhanced", "normal"));
+        for (style, expected) in [("enhanced", None), ("", None), ("ps5", Some("ps5"))] {
+            config.launch.ds_trigger_style = style.into();
+            assert_eq!(sets(&config, "LARP_DS_TRIGGER_STYLE").as_deref(), expected, "{style}");
+        }
+        for (feel, expected) in [("normal", None), ("", None), ("off", Some("off")), ("strong", Some("strong"))] {
+            config.launch.ds_road_feel = feel.into();
+            assert_eq!(sets(&config, "LARP_DS_ROAD_FEEL").as_deref(), expected, "{feel}");
+        }
+        assert_eq!(sets(&config, "LARP_DS_KNOCKS"), None, "on in the engine by itself");
+        config.launch.ds_knocks = false;
+        assert_eq!(sets(&config, "LARP_DS_KNOCKS").as_deref(), Some("0"));
+        assert_eq!(sets(&config, "LARP_TRIGGER_FULL_AT"), None, "as the pad says");
+        config.launch.trigger_full_right = "70".into();
+        assert_eq!(sets(&config, "LARP_TRIGGER_FULL_AT").as_deref(), Some("100,70"));
+        config.launch.trigger_full_right = "x".into();
+        assert_eq!(sets(&config, "LARP_TRIGGER_FULL_AT"), None);
     }
 
     #[test]
@@ -4617,6 +5245,8 @@ mod tests {
 
     #[test]
     fn unmanaged_larp_overrides_pass_through() {
+        let read = debug_vars("LARP_PANEL_CORNER=top-right");
+        assert_eq!((read.active.len(), read.problems.len()), (1, 0), "as v1.0.0 took it");
         for key in [
             "LARP_PIPELINE_WORKERS",
             "LARP_SL_BUFFERS",
@@ -4624,6 +5254,7 @@ mod tests {
             "LARP_SLFG_NO_CAMERA",
             "LARP_SHADER_OPT",
             "LARP_NO_MODS",
+            "LARP_PANEL_CORNER",
         ] {
             assert!(!is_managed_larp_env(key), "{key} is a user override and must not be cleared");
         }
@@ -4636,7 +5267,7 @@ mod tests {
     fn ds_speaker_sets_explicit_env_on_launch() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4672,7 +5303,7 @@ mod tests {
     fn phone_calls_go_to_the_controller_only_when_switched_on() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4687,23 +5318,56 @@ mod tests {
             ..Default::default()
         };
         assert!(is_managed_larp_env("LARP_DS_PHONE_CALLS"));
-        for (engine, speaker, calls, says) in [
-            (config::ENGINE_NATIVE, "all", false, None),
-            (config::ENGINE_NATIVE, "all", true, Some("1")),
-            (config::ENGINE_NATIVE, "police", true, None),
-            (config::ENGINE_NATIVE, "off", true, None),
-            ("classic", "all", true, None),
+        for (speaker, calls, says) in [
+            ("all", false, None),
+            ("all", true, Some("1")),
+            ("police", true, None),
+            ("off", true, None),
         ] {
-            config.launch.engine = engine.into();
             config.launch.ds_speaker = speaker.into();
             config.launch.ds_phone_calls = calls;
             let child = prepare_command(&config, &root, Kind::Play).unwrap();
             let value = |name: &str| {
                 child.get_envs().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
             };
-            assert_eq!(value("LARP_DS_PHONE_CALLS").as_deref(), says, "{engine} {speaker} {calls}");
+            assert_eq!(value("LARP_DS_PHONE_CALLS").as_deref(), says, "{speaker} {calls}");
             // The speaker's own choice is the same with and without the calls.
             assert_eq!(value("LARP_DS_SPEAKER").as_deref(), Some(match speaker { "all" => "1", "police" => "police", _ => "0" }));
+        }
+    }
+
+    #[test]
+    fn better_car_feeling_reaches_native_with_the_adaptive_triggers_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        fs::create_dir_all(&root).unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_DS_CAR_FEEL"));
+        for (triggers, feel, says) in [
+            (true, false, None),
+            (true, true, Some("1")),
+            (false, true, None),
+        ] {
+            config.launch.ds_triggers = triggers;
+            config.launch.ds_car_feel = feel;
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let value = child
+                .get_envs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("LARP_DS_CAR_FEEL"))
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+            assert_eq!(value.as_deref(), says, "{triggers} {feel}");
         }
     }
 
@@ -4711,7 +5375,7 @@ mod tests {
     fn fog_filter_reaches_native_once_switched() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4726,8 +5390,7 @@ mod tests {
             ..Default::default()
         };
         assert!(is_managed_larp_env("LARP_FOG_FILTER"));
-        let mut fog = |engine: &str, value: &str| {
-            config.launch.engine = engine.into();
+        let mut fog = |value: &str| {
             config.launch.fog_filter = value.into();
             let child = prepare_command(&config, &root, Kind::Play).unwrap();
             child
@@ -4735,10 +5398,9 @@ mod tests {
                 .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_FOG_FILTER"))
                 .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
         };
-        assert_eq!(fog(config::ENGINE_NATIVE, DEFAULT), None, "the F1 menu's own choice counts");
-        assert_eq!(fog(config::ENGINE_NATIVE, "on").as_deref(), Some("1"));
-        assert_eq!(fog(config::ENGINE_NATIVE, "off").as_deref(), Some("0"));
-        assert_eq!(fog(config::ENGINE_CLASSIC, "on"), None);
+        assert_eq!(fog(DEFAULT), None, "the F1 menu's own choice counts");
+        assert_eq!(fog("on").as_deref(), Some("1"));
+        assert_eq!(fog("off").as_deref(), Some("0"));
     }
 
     /// The Sound page is lines of settings.ini, which the game's menu changes too: a variable would hold them fast there. Whoever sets one of the
@@ -4747,11 +5409,11 @@ mod tests {
     fn the_sound_reaches_native_in_its_settings_file_and_by_no_variable() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
+        let config = Config {
             paths: config::Paths {
                 game_dir: game,
                 larp_exe: root.join("tequila.exe"),
@@ -4761,7 +5423,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.engine = config::ENGINE_NATIVE.into();
         let chosen = Values::from([("audio_volume".into(), "45%".into()), ("audio_realtime".into(), "on".into())]);
         crate::settings::save(&config.paths.data_dir, &chosen).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
@@ -4778,7 +5439,7 @@ mod tests {
     fn a_saved_upscaler_mode_reaches_the_game_as_it_is() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4795,28 +5456,27 @@ mod tests {
         assert!(is_managed_larp_env("LARP_UPSCALER_SCALE"), "one left from outside would win over the file");
         let modes = SETTINGS.iter().find(|def| def.key == "upscaler_mode").unwrap().choices;
         for mode in modes.iter().map(|choice| choice.text) {
-            for (engine, console) in [(config::ENGINE_NATIVE, "series-s"), (config::ENGINE_NATIVE, "series-x"), (config::ENGINE_CLASSIC, "series-s")] {
-                config.launch.engine = engine.into();
+            for console in ["series-s", "series-x"] {
                 config.launch.console = console.into();
                 crate::settings::save(&config.paths.data_dir, &Values::from([("upscaler_mode".into(), mode.into())])).unwrap();
                 let child = prepare_command(&config, &root, Kind::Play).unwrap();
                 let set = |name: &str| child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case(name)).and_then(|(_, value)| value);
                 assert_eq!(set("LARP_UPSCALER_SCALE"), None);
                 let text = fs::read_to_string(PathBuf::from(set("LARP_DATA_DIR").unwrap()).join("7952987A").join("settings.ini")).unwrap();
-                assert!(text.lines().any(|line| line == format!("upscaler_mode = {mode}")), "{engine} {console}: {text}");
+                assert!(text.lines().any(|line| line == format!("upscaler_mode = {mode}")), "{console}: {text}");
             }
         }
     }
 
     #[test]
-    fn a_custom_render_scale_reaches_both_engines() {
+    fn a_custom_render_scale_stays_in_the_settings_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
-        let mut config = Config {
+        let config = Config {
             paths: config::Paths {
                 game_dir: game,
                 larp_exe: root.join("tequila.exe"),
@@ -4827,20 +5487,48 @@ mod tests {
             ..Default::default()
         };
         crate::settings::save(&config.paths.data_dir, &Values::from([("upscaler_mode".into(), "0.75".into())])).unwrap();
-        for (engine, variable) in [(config::ENGINE_NATIVE, None), (config::ENGINE_CLASSIC, Some("0.75"))] {
-            config.launch.engine = engine.into();
-            let child = prepare_command(&config, &root, Kind::Play).unwrap();
-            let set = child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("LARP_UPSCALER_SCALE")).and_then(|(_, value)| value);
-            assert_eq!(set.and_then(|value| value.to_str()), variable, "{engine}");
-        }
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let set = child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("LARP_UPSCALER_SCALE")).and_then(|(_, value)| value);
+        assert_eq!(set, None, "the game's menu can still pick another");
         assert_eq!(crate::settings::load(&config.paths.data_dir).unwrap()["upscaler_mode"], "0.75");
+    }
+
+    #[test]
+    fn a_custom_frame_rate_stays_in_the_settings_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        fs::create_dir_all(&root).unwrap();
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("tequila.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(is_managed_larp_env("LARP_FRAME_RATE"), "one left from outside would win over the file");
+        for rate in ["117", "45", "60", "240"] {
+            crate::settings::save(&config.paths.data_dir, &Values::from([("frame_rate".into(), rate.into())])).unwrap();
+            assert_eq!(crate::settings::load(&config.paths.data_dir).unwrap()["frame_rate"], rate);
+            let child = prepare_command(&config, &root, Kind::Play).unwrap();
+            let set = child.get_envs().find(|(key, _)| key.eq_ignore_ascii_case("LARP_FRAME_RATE")).and_then(|(_, value)| value);
+            assert_eq!(set, None, "{rate}: the game's menu can still pick another");
+        }
+        for bad in ["9", "1001", "45.5", "+45", "045", "fast", ""] {
+            assert!(!crate::settings::valid_choice("frame_rate", bad), "{bad:?}");
+        }
     }
 
     #[test]
     fn rr_force_sets_env_only_when_enabled_and_manages_alias() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
         fs::write(game.join(GAME_EXE), b"exe").unwrap();
@@ -4873,7 +5561,7 @@ mod tests {
     fn display_env_and_preview_launch_command_are_sorted_and_side_effect_free() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         fs::write(root.join("tequila.exe"), b"exe").unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();
@@ -4904,7 +5592,6 @@ mod tests {
         assert_eq!(keys, sorted);
 
         config.launch.display = "2".into();
-        config.launch.engine = config::ENGINE_NATIVE.into();
         let multi = preview_launch_command(&config, temp.path()).unwrap();
         assert!(!data.exists(), "native preview must not create data_dir");
         assert!(multi.env.iter().any(|(k, v)| k == "LARP_DISPLAY" && v == "2"));
@@ -4938,7 +5625,7 @@ mod tests {
     fn preview_launch_command_deduplicates_larp_env_case_insensitively() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("launcher");
-        shader_fixture(&root);
+        fs::create_dir_all(&root).unwrap();
         fs::write(root.join("tequila.exe"), b"exe").unwrap();
         let game = temp.path().join("game");
         fs::create_dir_all(&game).unwrap();

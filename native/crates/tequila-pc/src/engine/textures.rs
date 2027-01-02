@@ -248,6 +248,13 @@ impl At {
     /// file record's +36) and its index in the file's texinfos, as
     /// `tex_mip_texinfo_name_hash` 0x1450E2130 computes it. None with no
     /// record, or a texinfo before the record's texinfos.
+    ///
+    /// The index is also that of the entry in the file's directory: the
+    /// registration (0x143BDD340) sorts its texinfos by name hash, and every
+    /// shipped file has them in that order. The path hashed (0x144FC21D0) is
+    /// the engine's own name of the file before its mounts are resolved,
+    /// which nothing outside the engine knows; so the record's file (+8, the
+    /// object `tex_mip_file_object_q` hands the reads) is told with it.
     fn content(&self, texinfo: usize) -> Option<layer::Content> {
         // SAFETY: the title's texinfo and its array of file records.
         unsafe {
@@ -257,7 +264,9 @@ impl At {
             }
             let first = get::<usize>(file);
             let index = texinfo.checked_sub(first)? & 0x7_FFFF_FFF8;
-            Some(layer::Content { path: get::<u32>(file + 36), index: (index / 8) as u32 })
+            let path = get::<u32>(file + 36);
+            crate::render::note_texture_pool(path, get::<usize>(file + 8));
+            Some(layer::Content { path, index: (index / 8) as u32 })
         }
     }
     fn slot(&self, texinfo: usize) -> Slot {
@@ -573,6 +582,7 @@ fn set_levels(handle: u64, first: u32) {
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
 extern "system" fn residency_update(job: u64) -> u64 {
+    let began = std::time::Instant::now();
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -690,6 +700,8 @@ extern "system" fn residency_update(job: u64) -> u64 {
         put::<usize>(tail, job);
         let seq = t.call0(t.m.calls.issued_seq);
         put::<u64>(job + 0x58, seq);
+        // (The job is off the pending list: what is first there now is the next.)
+        crate::render::tex_frame_budget::ran(began, get::<usize>(pending));
         seq
     }
 }
@@ -2660,6 +2672,8 @@ pub(super) fn install(base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    // SAFETY: as above.
+    unsafe { crate::render::tex_frame_budget::install(base) };
     Ok(())
 }
 

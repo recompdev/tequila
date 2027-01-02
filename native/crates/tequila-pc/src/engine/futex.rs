@@ -920,105 +920,134 @@ mod tests {
         assert!(s.iter().all(|a| a.load(Ordering::SeqCst) == 0));
     }
 
+    /// Nobody is judged by the clock. A worker that sleeps while there is work says nothing: those that are awake may not have had their turn yet.
+    /// And `park` may return for nothing, on Windows also when somebody wakes another address that falls into the same of its 128 groups.
+    /// A wake is lost when there is work and each worker sleeps after a last look that found none. Only the waker ends that, so it stays to be seen.
     #[test]
     fn exact_wake_with_dekker_fence_never_loses_a_wake_under_contention() {
         const WORKERS: usize = 12;
-        const BATCHES: usize = 4000;
-        let awake = Arc::new((0..WORKERS).map(|_| AtomicU32::new(1)).collect::<Vec<_>>());
-        let signaled = Arc::new((0..WORKERS).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>());
-        let pushed = Arc::new(AtomicUsize::new(0));
-        let taken = Arc::new(AtomicUsize::new(0));
-        let lost = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let take = |pushed: &AtomicUsize, taken: &AtomicUsize| loop {
-            let t = taken.load(Ordering::SeqCst);
-            if t >= pushed.load(Ordering::SeqCst) {
-                return false;
+        #[derive(Default)]
+        struct Worker {
+            awake: AtomicU32,
+            signaled: AtomicBool,
+            /// Its last look, after it said that it sleeps, found nothing.
+            asleep: AtomicBool,
+        }
+        #[derive(Default)]
+        struct Shared {
+            workers: [Worker; WORKERS],
+            pushed: AtomicUsize,
+            taken: AtomicUsize,
+            unsignaled: AtomicUsize,
+            done: AtomicBool,
+        }
+        impl Shared {
+            fn take(&self) -> bool {
+                let more = |t| (t < self.pushed.load(Ordering::SeqCst)).then_some(t + 1);
+                self.taken.try_update(Ordering::SeqCst, Ordering::SeqCst, more).is_ok()
             }
-            if taken.compare_exchange(t, t + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                return true;
+
+            fn work(&self, worker: &Worker) {
+                while !self.done.load(Ordering::SeqCst) {
+                    if self.take() {
+                        continue;
+                    }
+                    worker.signaled.store(false, Ordering::SeqCst);
+                    worker.awake.swap(0, Ordering::SeqCst);
+                    if self.take() {
+                        worker.awake.store(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    worker.asleep.store(true, Ordering::SeqCst);
+                    while worker.awake.load(Ordering::SeqCst) == 0 && !self.done.load(Ordering::SeqCst) {
+                        std::thread::park();
+                    }
+                    // (`park` may have returned for nothing: whoever is claimed has to be signaled too.)
+                    while worker.awake.load(Ordering::SeqCst) != 0 && !worker.signaled.load(Ordering::SeqCst) {
+                        if self.done.load(Ordering::SeqCst) {
+                            self.unsignaled.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    worker.asleep.store(false, Ordering::SeqCst);
+                }
             }
-        };
-        let signaled_before_done = |flag: &std::sync::atomic::AtomicBool, done: &std::sync::atomic::AtomicBool| {
-            while !flag.load(Ordering::SeqCst) && !done.load(Ordering::SeqCst) {
-                std::thread::yield_now();
+
+            /// Waits until all work is taken, with `rest` also until all sleep again. An error if a wake was lost.
+            fn settles(&self, rest: bool) -> Result<(), String> {
+                let since = std::time::Instant::now();
+                loop {
+                    // The word first: a worker takes `asleep` back before it clears the word for its next sleep.
+                    let asleep = |w: &Worker| w.awake.load(Ordering::SeqCst) == 0 && w.asleep.load(Ordering::SeqCst);
+                    let all_asleep = self.workers.iter().all(asleep);
+                    let left = self.pushed.load(Ordering::SeqCst) - self.taken.load(Ordering::SeqCst);
+                    if left == 0 && (all_asleep || !rest) {
+                        return Ok(());
+                    }
+                    if all_asleep {
+                        return Err(format!("every worker sleeps, and {left} jobs are left"));
+                    }
+                    // Only for one that never comes, so that the test ends then too.
+                    if since.elapsed() > Duration::from_secs(60) {
+                        return Err(format!("a worker that was claimed did not come, {left} jobs are left"));
+                    }
+                    std::thread::yield_now();
+                }
             }
-            flag.load(Ordering::SeqCst)
-        };
+        }
+
+        let shared = Arc::new(Shared::default());
+        shared.workers.iter().for_each(|w| w.awake.store(1, Ordering::SeqCst));
         let handles: Vec<_> = (0..WORKERS)
             .map(|i| {
-                let (awake, signaled, pushed, taken, lost, done) = (
-                    Arc::clone(&awake),
-                    Arc::clone(&signaled),
-                    Arc::clone(&pushed),
-                    Arc::clone(&taken),
-                    Arc::clone(&lost),
-                    Arc::clone(&done),
-                );
-                std::thread::spawn(move || {
-                    while !done.load(Ordering::SeqCst) {
-                        if take(&pushed, &taken) {
-                            continue;
-                        }
-                        signaled[i].store(false, Ordering::SeqCst);
-                        awake[i].swap(0, Ordering::SeqCst);
-                        if take(&pushed, &taken) {
-                            awake[i].store(1, Ordering::SeqCst);
-                            continue;
-                        }
-                        let mut pushed_before = None;
-                        let mut gave_up = false;
-                        while awake[i].load(Ordering::SeqCst) == 0 && !done.load(Ordering::SeqCst) {
-                            std::thread::park_timeout(Duration::from_millis(200));
-                            if awake[i].load(Ordering::SeqCst) != 0 {
-                                break;
-                            }
-                            if pushed_before.is_some_and(|p| taken.load(Ordering::SeqCst) < p) {
-                                lost.fetch_add(1, Ordering::SeqCst);
-                                awake[i].store(1, Ordering::SeqCst);
-                                gave_up = true;
-                                break;
-                            }
-                            pushed_before = Some(pushed.load(Ordering::SeqCst));
-                        }
-                        if !gave_up && awake[i].load(Ordering::SeqCst) != 0 && !signaled_before_done(&signaled[i], &done) {
-                            lost.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                })
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || shared.work(&shared.workers[i]))
             })
             .collect();
-        let threads: Vec<_> = handles.iter().map(|h| h.thread().clone()).collect();
-        let mut woken_total = 0u64;
-        for batch in 0..BATCHES {
-            let k = 1 + batch % 5;
-            let p = pushed.load(Ordering::Relaxed);
-            pushed.store(p + k, Ordering::Relaxed);
-            let woken = wake_exact(WORKERS, k as i32, true, |i| &awake[i], |i| {
-                signaled[i].store(true, Ordering::SeqCst);
-                threads[i].unpark();
-            })
-            .unwrap();
-            assert!(woken as usize <= k);
-            woken_total += u64::from(woken);
-            if batch % 64 == 0 {
-                std::thread::yield_now();
+        // First several jobs at a time, which overlap. Then one at a time, as the workers that took the last one go to sleep: there
+        // the fence counts. (Without it an optimized build fails here in about half of the runs, a debug build seldom.)
+        let stress = || {
+            let mut woken_total = 0;
+            for (batches, most, settle_every, pauses) in [(4_000, 5, 8, 400), (20_000, 1, 1, 32)] {
+                let since = std::time::Instant::now();
+                for batch in 0..batches {
+                    // (A busy PC gets fewer of them, not another verdict.)
+                    if batch % 64 == 0 && since.elapsed() > Duration::from_secs(2) {
+                        break;
+                    }
+                    let from_rest = batch % 64 == 0;
+                    if from_rest {
+                        shared.settles(true)?;
+                    }
+                    let k = 1 + batch % most;
+                    shared.pushed.store(shared.pushed.load(Ordering::Relaxed) + k, Ordering::Relaxed);
+                    let woken = wake_exact(WORKERS, k as i32, true, |i| &shared.workers[i].awake, |i| {
+                        shared.workers[i].signaled.store(true, Ordering::SeqCst);
+                        handles[i].thread().unpark();
+                    })
+                    .unwrap() as usize;
+                    if woken > k || from_rest && woken != k {
+                        return Err(format!("{woken} woken for {k} jobs, all asleep before: {from_rest}"));
+                    }
+                    woken_total += woken;
+                    for _ in 0..(batch * 37) % pauses {
+                        std::hint::spin_loop();
+                    }
+                    if batch % settle_every == 0 {
+                        shared.settles(false)?;
+                    }
+                }
             }
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while taken.load(Ordering::SeqCst) < pushed.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        done.store(true, Ordering::SeqCst);
-        for t in &threads {
-            t.unpark();
-        }
-        for h in handles {
-            h.join().unwrap();
-        }
-        println!("exact wake stress: pushed={} woken={woken_total} lost={}", pushed.load(Ordering::SeqCst), lost.load(Ordering::SeqCst));
-        assert_eq!(taken.load(Ordering::SeqCst), pushed.load(Ordering::SeqCst));
-        assert_eq!(lost.load(Ordering::SeqCst), 0, "a sleeping worker missed queued work");
+            shared.settles(true).map(|()| woken_total)
+        };
+        let result = stress();
+        shared.done.store(true, Ordering::SeqCst);
+        handles.iter().for_each(|h| h.thread().unpark());
+        handles.into_iter().for_each(|h| h.join().unwrap());
+        println!("exact wake stress: pushed={} woken={result:?}", shared.pushed.load(Ordering::SeqCst));
+        assert!(result.is_ok(), "a wake was lost: {result:?}");
+        assert_eq!(shared.unsignaled.load(Ordering::SeqCst), 0, "a claimed worker was not signaled");
     }
 
     #[test]

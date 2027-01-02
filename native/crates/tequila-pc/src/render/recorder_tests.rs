@@ -821,6 +821,9 @@ fn a_long_dispatch_runs_in_parts() {
     d.quiet();
 }
 
+#[path = "../journal/taps/desk_tests.rs"]
+mod of_the_journal;
+
 fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     let data = Data {
         stage: COMPUTE,
@@ -990,6 +993,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         assert_eq!(d.results(want.len()), want);
         assert_eq!((d.r.kept.numbers(), d.count(|c| &c.beside)), ((1, n as u64 + 1, 0), 0));
     }
+    of_the_journal::the_ear_has(&mut d, between);
     // Constants in the title's own memory, which has no short address: a draw's own (one copy for the list), and those a record keeps.
     let own = d.m.take(3 << 16).next_multiple_of(1 << 16);
     put(own + 0x50, [700u32, 701, 702, 703, 704, 705]);
@@ -2820,6 +2824,9 @@ mod gbuffer_fast;
 
 #[path = "hooks_tests.rs"]
 mod hooks;
+
+#[path = "anr_recorder_tests.rs"]
+mod anr;
 
 #[path = "sheet_tests.rs"]
 mod sheet;

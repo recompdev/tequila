@@ -3,12 +3,12 @@
 //! It reads what the launcher writes down (`ModLibrary/state.json`, `marketplace-installed.json`) and looks for loose files that neither of them has.
 //! The rules for what counts as enabled are the launcher's (`launcher/src-tauri/src/mods/library.rs`, `marketplace/installer.rs`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use larp_modman::{DISABLED_DIR, mod_kind};
+use larp_modman::{DISABLED_DIR, DOT_DISABLED_DIR, mod_kind};
 use serde_json::Value;
 
 const STATE: &str = "ModLibrary/state.json";
@@ -44,6 +44,8 @@ pub(crate) struct Snapshot {
     pub(crate) marketplace_damaged: bool,
     /// A VISE plugin is enabled and `vise_core.dll` is nowhere.
     pub(crate) vise_missing: bool,
+    /// Mods that get in each other's way ([`conflicts`]).
+    pub(crate) problems: Vec<String>,
 }
 
 /// The snapshot of the game this program belongs to.
@@ -79,8 +81,80 @@ pub(crate) fn scan(program: &Path, launcher: Option<&Path>) -> Snapshot {
     }
     loose(root, program, &mut snapshot, &owned, &mut vise);
     snapshot.vise_missing = vise && ![root, &root.join("native"), program].iter().any(|dir| dir.join("vise_core.dll").is_file());
+    // Nothing is loaded then, whatever is written down or lies where.
+    if mods_off(root, program) {
+        snapshot.mods.iter_mut().for_each(|m| m.enabled = false);
+        snapshot.vise_missing = false;
+    }
     snapshot.mods.sort_by_cached_key(|m| (m.source, m.name.to_lowercase()));
+    snapshot.problems = conflicts(root);
     snapshot
+}
+
+/// `LARP_NO_MODS=1`, or an `all-off.txt` in any mods folder.
+fn mods_off(root: &Path, program: &Path) -> bool {
+    let named = std::env::var_os("LARP_MODS_DIR").filter(|dir| !dir.is_empty()).map(|dir| super::absolute_dir(dir.into()));
+    let mut dirs = super::dirs_of(named, Some(program));
+    dirs.extend([root.join("mods"), root.join("native/mods")]);
+    larp_modman::env_off() || dirs.iter().any(|dir| larp_modman::is_all_off(dir))
+}
+
+/// What of the files in Tequila's folder `root` gets in each other's way. Said only: nothing is kept from loading.
+pub(crate) fn conflicts(root: &Path) -> Vec<String> {
+    let intimacy = std::env::var("BBC_MOD_INTIMACY").map_or(true, |value| value.trim() != "0");
+    conflicts_with(root, intimacy)
+}
+
+fn conflicts_with(root: &Path, intimacy: bool) -> Vec<String> {
+    let native = root.join("native");
+    let mods = [root.join("mods"), native.join("mods")];
+    let mut problems = Vec::new();
+    if larp_modman::env_off() || mods.iter().any(|dir| larp_modman::is_all_off(dir)) {
+        return problems;
+    }
+    let libraries = |dir: &Path| -> Vec<(String, PathBuf, u64)> {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        let files = entries.filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_lowercase();
+            let path = entry.path();
+            let meta = fs::metadata(&path).ok()?;
+            (mod_kind(&path).is_some() && meta.is_file()).then(|| (name, path, meta.len()))
+        });
+        files.collect()
+    };
+    let in_mods: Vec<_> = mods.iter().flat_map(|dir| libraries(dir)).collect();
+    let plugins: Vec<_> = [root.join("plugins"), native.join("plugins")].iter().flat_map(|dir| libraries(dir)).collect();
+
+    let enabled = |wanted: &str| in_mods.iter().chain(&plugins).any(|(name, ..)| name == wanted);
+    if intimacy && enabled("homesweethome.dll") && enabled("bbc_visf.asi") {
+        problems.push("HomeSweetHome.dll and BBC_ViSF.asi both handle intimacy: set BBC_MOD_INTIMACY=0 or disable one".to_owned());
+    }
+
+    // Only files of one size can be the same: the others are not read.
+    let mut same: BTreeMap<[u8; 32], BTreeSet<&str>> = BTreeMap::new();
+    for (name, path, size) in &in_mods {
+        if *size == 0 || !in_mods.iter().any(|(other, _, bytes)| other != name && bytes == size) {
+            continue;
+        }
+        if let Ok(data) = fs::read(path) {
+            same.entry(super::overlays::sha256(&data)).or_default().insert(name);
+        }
+    }
+    for names in same.values().filter(|names| names.len() > 1) {
+        let names: Vec<&str> = names.iter().copied().collect();
+        problems.push(format!("The same mod is installed under different names: {}", names.join(", ")));
+    }
+
+    // Root against `native`, `mods` against `native\mods`: one in the root and one in `mods` may differ (a bridge and a standalone one).
+    for (first, second, place) in [(root, native.as_path(), ""), (mods[0].as_path(), mods[1].as_path(), "mods\\")] {
+        let hash = |dir: &Path| fs::read(dir.join("ViceHook.dll")).ok().map(|data| super::overlays::sha256(&data));
+        if let (Some(a), Some(b)) = (hash(first), hash(second))
+            && a != b
+        {
+            problems.push(format!("{place}ViceHook.dll and native\\{place}ViceHook.dll are different versions"));
+        }
+    }
+    problems
 }
 
 /// A relative path that stays where it starts.
@@ -199,20 +273,21 @@ fn marketplace(manifest: &Path, ours: &[&Path], snapshot: &mut Snapshot, owned: 
         let (mut found, mut switches, mut enabled, mut missing) = (0, false, false, 0);
         for &path in &paths {
             // Where it waits while the mod is disabled; none: it stays where it is.
-            let waiting = match listed(path) {
-                Some(name) => Some(format!("mods/{DISABLED_DIR}/{name}")),
-                None if path.starts_with("mods/") && with_listed => None,
-                None => Some(format!("mods/{DISABLED_DIR}/{room}/{path}")),
-            };
+            let waiting: Vec<String> = [DISABLED_DIR, DOT_DISABLED_DIR]
+                .iter()
+                .filter_map(|disabled| match listed(path) {
+                    Some(name) => Some(format!("mods/{disabled}/{name}")),
+                    None if path.starts_with("mods/") && with_listed => None,
+                    None => Some(format!("mods/{disabled}/{room}/{path}")),
+                })
+                .collect();
             owned.insert(key(path));
-            if let Some(waiting) = &waiting {
-                owned.insert(key(waiting));
-            }
+            owned.extend(waiting.iter().map(|w| key(w)));
             let on = root.join(path).is_file();
-            let off = !on && waiting.as_ref().is_some_and(|w| safe(w) && root.join(w).is_file());
+            let off = !on && waiting.iter().any(|w| safe(w) && root.join(w).is_file());
             if on || off {
                 found += 1;
-                if waiting.is_some() {
+                if !waiting.is_empty() {
                     switches = true;
                     enabled |= on;
                 }
@@ -257,7 +332,9 @@ fn loose(root: &Path, program: &Path, snapshot: &mut Snapshot, owned: &HashSet<S
     // By the place from its base, so that a copy in `native/` is the same mod.
     let mut found: BTreeMap<String, Mod> = BTreeMap::new();
     for base in &bases {
-        for (folder, enabled) in [("mods".to_owned(), true), ("plugins".to_owned(), true), (format!("mods/{DISABLED_DIR}"), false)] {
+        let on = ["mods", "plugins"].map(|folder| (folder.to_owned(), true));
+        let off = ["mods", "plugins"].iter().flat_map(|folder| [DISABLED_DIR, DOT_DISABLED_DIR].map(|off| (format!("{folder}/{off}"), false)));
+        for (folder, enabled) in on.into_iter().chain(off) {
             for entry in fs::read_dir(base.join(&folder)).into_iter().flatten().flatten() {
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
                 if mod_kind(Path::new(&name)).is_none() || !entry.file_type().is_ok_and(|t| t.is_file()) {
@@ -401,6 +478,51 @@ mod tests {
         assert!(snapshot.vise_missing, "a VISE plugin without its core");
         folder.put("native/vise_core.dll", "");
         assert!(!scan(&folder.0, None).vise_missing);
+    }
+
+    #[test]
+    fn disabled_plugins_are_shown() {
+        let folder = Folder::new("disabled-plugins");
+        folder.put("plugins/disabled/a.asi", "");
+        folder.put("native/plugins/.disabled/vise-b.asi", "");
+        let snapshot = scan(&folder.0, None);
+        let seen: Vec<_> = snapshot.mods.iter().map(|m| (m.name.as_str(), m.enabled)).collect();
+        assert_eq!(seen, [("a.asi", false), ("vise-b.asi", false)]);
+        assert!(!snapshot.vise_missing);
+    }
+
+    #[test]
+    fn all_off_shows_nothing_as_enabled() {
+        let folder = Folder::new("all-off");
+        folder.put(STATE, LIBRARY);
+        folder.put("mods/loose.asi", "");
+        folder.put("plugins/vise-x.asi", "");
+        folder.put("native/mods/all-off.txt", "");
+        let snapshot = scan(&folder.0, None);
+        assert_eq!(snapshot.mods.len(), 4, "{:?}", snapshot.mods);
+        assert!(snapshot.mods.iter().all(|m| !m.enabled) && !snapshot.vise_missing);
+    }
+
+    #[test]
+    fn conflicts_are_said_and_a_bridge_beside_a_standalone_one_is_none() {
+        let folder = Folder::new("conflicts");
+        folder.put("ViceHook.dll", "bridge");
+        folder.put("mods/ViceHook.dll", "standalone");
+        folder.put("mods/disabled/copy.asi", "standalone");
+        assert!(conflicts_with(&folder.0, true).is_empty());
+
+        folder.put("mods/HomeSweetHome.dll", "home");
+        folder.put("mods/BBC_ViSF.asi", "visf");
+        folder.put("native/mods/other.asi", "home");
+        folder.put("native/ViceHook.dll", "newer");
+        folder.put("native/mods/ViceHook.dll", "newer");
+        let said = conflicts_with(&folder.0, true);
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said[1].ends_with("homesweethome.dll, other.asi"), "{said:?}");
+        assert_eq!(conflicts_with(&folder.0, false).len(), 3);
+
+        folder.put("mods/all-off.txt", "");
+        assert!(conflicts_with(&folder.0, true).is_empty());
     }
 
     #[test]

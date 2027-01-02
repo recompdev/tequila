@@ -38,7 +38,7 @@ impl Spent {
 
 /// What was last asked for, and what came of it.
 #[derive(Default)]
-pub(super) struct Load {
+pub(crate) struct Load {
     spent: Option<(Instant, Spent)>,
     processor: Option<[f32; 2]>,
 }
@@ -65,6 +65,13 @@ impl Load {
         figures.card_memory = render::card_memory_used();
         figures.waiting = render::pipelines_waiting();
     }
+}
+
+/// The same for the journal, which asks by itself: percent of the processor with the game and with everything, [`memory`], and percent of the card.
+pub(crate) fn of_this_moment(last: &mut Load) -> (Option<[f32; 2]>, Option<[u64; 2]>, Option<f32>) {
+    let mut figures = Figures::default();
+    last.fill(&mut figures, Instant::now());
+    (figures.processor, figures.memory, figures.card)
 }
 
 /// The game's memory (what is its alone, in the PC's memory or put away), and what is free.

@@ -1400,6 +1400,10 @@ struct AutoHid {
     hid_previous: Option<PadState>,
     /// Polls left in the [`OVERLAP_WINDOW`] since the HID pad's last press.
     hid_recent: u8,
+    /// The host slots that are the HID pad itself, as a remapper shows it.
+    twins: larp_triggers::twin::Twins<PADS>,
+    /// Haptics stream to a DualSense now.
+    streams: bool,
 }
 
 /// Whether `now` presses something `previous` did not: a button, or a
@@ -1502,6 +1506,8 @@ impl AutoHid {
             armed |= slot.armed;
         }
         self.host = pressed.or(moved).or(self.host);
+        let sticks = |pad: PadState| [pad.left_x, pad.left_y, pad.right_x, pad.right_y];
+        self.twins.see(pads.map(|pad| pad.map(sticks)), report.as_ref().map(|(_, pad)| sticks(*pad)));
         if let Some((_, hid)) = report {
             self.presses.sample(hid, armed, overlap);
             if pressed.is_none()
@@ -1514,7 +1520,14 @@ impl AutoHid {
     }
 }
 
+/// The one pad they make, with its triggers as far as the player asks for (`LARP_TRIGGER_FULL_AT`).
 fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
+    let pad = joined(mode, pads, hid);
+    let [left_trigger, right_trigger] = larp_triggers::range::pulled([pad.left_trigger, pad.right_trigger]);
+    PadState { left_trigger, right_trigger, ..pad }
+}
+
+fn joined(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
     match (mode, hid) {
         (_, None) => merged(pads),
         // A synthetic idle host would apply the multi-pad deadzone to a lone HID pad.
@@ -1574,7 +1587,10 @@ impl AutoHid {
         if mode == Mode::Auto {
             // The first HID report supplies input. Do not also vibrate
             // a second HID pad, an idle host or the virtual counterpart.
-            if let Some(slot) = self.host {
+            // A remapper's picture of the DualSense whose haptics play: the motors are played among them, where the
+            // remapper's own motor reports would end them.
+            let itself = |slot: usize| self.streams && self.twins.is(slot) && !reports.is_empty();
+            if let Some(slot) = self.host.filter(|slot| !itself(*slot)) {
                 targets.push(MotorTarget::Host(slot));
             } else if let Some(&(id, _)) = reports.first() {
                 targets.push(MotorTarget::Hid(id));
@@ -2205,6 +2221,57 @@ mod auto_hid_tests {
     }
 
     #[test]
+    fn a_worn_trigger_reaches_the_title_whole() {
+        if std::env::var("LARP_TRIGGER_FULL_AT").as_deref() != Ok("100,70") {
+            let this = concat!(module_path!(), "::a_worn_trigger_reaches_the_title_whole").split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([this, "--exact"])
+                .env("LARP_TRIGGER_FULL_AT", "100,70")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        let worn = PadState { left_trigger: 0.5, right_trigger: 0.7, ..Default::default() };
+        let joined = joined_input(playstation::Mode::Auto, &[None; PADS], Some(worn));
+        assert_eq!((joined.left_trigger, joined.right_trigger), (0.5, 1.0), "a PlayStation pad");
+        let pads = std::array::from_fn(|slot| (slot == 0).then_some(worn));
+        assert_eq!(joined_input(playstation::Mode::Auto, &pads, None).right_trigger, 1.0, "an Xbox pad");
+    }
+
+    /// A DualSense that DS4Windows also shows as an Xbox pad: its motors are its haptics then, or the remapper's own
+    /// motor reports would silence them.
+    #[test]
+    fn a_remapped_dualsense_keeps_its_own_motors_while_its_haptics_play() {
+        use playstation::Mode;
+        let mut auto = AutoHid::default();
+        for n in 0..200u32 {
+            let (left_y, left_x) = (n as f32 / 10.0).sin_cos();
+            let buttons = if n == 199 { A } else { 0 };
+            let real = PadState { buttons, left_x, left_y, right_trigger: 0.7, ..Default::default() };
+            let host = PadState { right_trigger: 1.0, ..real };
+            let pads = std::array::from_fn(|slot| (slot == 0).then_some(host));
+            let reports = auto.sample(Mode::Auto, &pads, &[false; PADS], |out| out.push((5, real)));
+            if n == 199 {
+                // (The remapper's trigger counts: it is the further one.)
+                assert_eq!(joined_input(Mode::Auto, &pads, reports.first().map(|r| r.1)).right_trigger, 1.0);
+                let mut targets = Vec::new();
+                auto.streams = false;
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Host(0)], "no haptics: as before");
+                auto.streams = true;
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Hid(5)]);
+                // Another pad that is played on, not the same one, keeps its motors.
+                auto.twins = Default::default();
+                auto.motor_targets(Mode::Auto, &pads, &reports, &mut targets);
+                assert_eq!(targets, [MotorTarget::Host(0)]);
+            }
+        }
+    }
+
+    #[test]
     fn explicit_modes_and_sdl_do_not_replay_auto_buttons() {
         let mut auto = armed();
         let pads = [Some(pad(0)); PADS];
@@ -2637,6 +2704,8 @@ impl Hub {
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+        auto.streams = haptics::streams();
+        playstation::beside_remapper(auto.twins.any());
         let lone_xbox = {
             let mut targets = lock(&self.motor_targets);
             if mode == playstation::Mode::Native {

@@ -26,6 +26,9 @@
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
 //! of its presenting side.
 
+mod car;
+mod passes;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -75,6 +78,19 @@ struct CreateVersion {
     header: Header,
     version: u32,
 }
+
+/// `FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_REGISTERDISTORTIONRESOURCE`.
+const DISTORTED_BETWEEN: u64 = 0x0002_0008;
+/// `FFX_API_RESOURCE_STATE_COMMON`.
+const STATE_COMMON: u32 = 1;
+
+/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
+#[repr(C)]
+struct DistortedBetween {
+    header: Header,
+    field: Resource,
+}
+const _: () = assert!(size_of::<DistortedBetween>() == 64);
 
 /// `ffxConfigureDescFrameGeneration`.
 #[repr(C)]
@@ -287,6 +303,9 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    flags: u32,
+    ours: passes::Ours,
+    car: Mutex<Option<car::Car>>,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -351,10 +370,12 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
+        let host = crate::host::host().ok_or("no host device")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
         // The runtime's pick first (FSR 4's frame generation where the card
         // has it), then each FSR 3.x it offers (`ffx::attempts`).
         let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        let mut ours = passes::Ours::default();
         let (result, mut handle, forced) = ffx::create_with_fallback(&offered, None, |over| {
             // The chain: frame generation -> version -> backend -> [override].
             backend.header.next = over.map_or(std::ptr::null_mut(), |o| &mut o.header);
@@ -372,12 +393,29 @@ impl Context {
             let mut handle: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            let (result, attempt_ours) = passes::making(
+                &host.device,
+                flags & car::INVERTED != 0,
+                passes::wanted(),
+                || unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) },
+            );
+            ours = attempt_ours;
             (result, handle)
         });
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
+        let car = if ours.car() {
+            match car::Car::new(&host.device) {
+                Ok(c) => Some(c),
+                Err(why) => {
+                    tracing::warn!("FSR FG car-fix mask disabled: {why}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Some(id) = forced {
             tracing::info!(
                 version = offered.iter().find(|(v, _)| *v == id).map_or("?", |(_, n)| n.as_str()),
@@ -397,6 +435,9 @@ impl Context {
             hudless_held: Mutex::new([None, None]),
             provider,
             memory,
+            flags,
+            ours,
+            car: Mutex::new(car),
         })
     }
 
@@ -443,8 +484,49 @@ impl Context {
             }
         }
         let outcome = (|| -> Result<(), String> {
+            let car_field = if self.ours.car() {
+                if let Some(host) = crate::host::host() {
+                    let mut guard = self.car.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(car) = guard.as_mut() {
+                        let of = car::Of {
+                            depth: f.depth,
+                            motion: f.vectors,
+                            render: f.render,
+                            motion_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+                            flags: self.flags,
+                            angle: f.fov,
+                            reset: f.reset,
+                        };
+                        // SAFETY: live device and open command list; textures stay alive until list completes.
+                        match unsafe { car.find(&host.device, list, &of) } {
+                            Ok(tex) => Some(tex),
+                            Err(why) => {
+                                tracing::debug!("fgcar skipped frame: {why}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut distortion = self.ours.car().then(|| DistortedBetween {
+                header: Header::new(DISTORTED_BETWEEN),
+                field: car_field
+                    .as_ref()
+                    .map_or(Resource::NONE, |tex| ffx::resource(tex, STATE_COMMON)),
+            });
             let configure = Configure {
-                header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+                header: Header {
+                    kind: ffx::CONFIGURE_FRAMEGENERATION,
+                    next: distortion
+                        .as_mut()
+                        .map_or(std::ptr::null_mut(), |d| (&raw mut d.header).cast()),
+                },
                 swap_chain: f.swap_chain,
                 present_callback: std::ptr::null(),
                 present_callback_context: std::ptr::null_mut(),
@@ -591,5 +673,228 @@ mod tests {
             [2560, 1440],
             DXGI_FORMAT_R8G8B8A8_UNORM,
         ));
+    }
+
+    /// Frames of a moving pattern generated on the graphics queue and on a
+    /// dedicated compute queue (`crate::fgqueue`, `LARP_FG_QUEUE`), alone and
+    /// beside work on the graphics queue: bit-exact output. Requires AMD's
+    /// FidelityFX runtime (`LARP_FSR_PATH`).
+    #[test]
+    #[ignore = "requires a D3D12 hardware device and AMD's FidelityFX runtime, run alone"]
+    fn a_compute_queue_generates_the_same_pictures() {
+        use super::{Context, Frame};
+        use crate::fgqueue::{Runner, WaitStatus};
+        use crate::host::transition;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const FRAMES: usize = 6;
+        let host = crate::host::host().expect("D3D12 device");
+        let device = &host.device;
+        println!("runtime: {}", crate::ffx::prepare().expect("AMD FidelityFX runtime"));
+        let (size, render) = ([1920u32, 1080u32], [1280u32, 720u32]);
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let texture = |[w, h]: [u32; 2], format, flags, state| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w.into(),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            crate::dlssfg::texture(&desc, state).unwrap()
+        };
+        let buffer = |bytes: u64, kind, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let pitch = |w: u32| (w * 4).next_multiple_of(256);
+        // SAFETY (all below): live objects owned by this test, synchronized via fences between queues.
+        let copy = |list: &ID3D12GraphicsCommandList, buf: &ID3D12Resource, tex: &ID3D12Resource, [w, h]: [u32; 2], format, up: bool| unsafe {
+            let mut place = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buf),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                ..Default::default()
+            };
+            place.Anonymous.PlacedFootprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: w, Height: h, Depth: 1, RowPitch: pitch(w) },
+            };
+            let mut image = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                ..Default::default()
+            };
+            image.Anonymous.SubresourceIndex = 0;
+            let (to, from) = if up { (&image, &place) } else { (&place, &image) };
+            list.CopyTextureRegion(to, 0, 0, 0, from, None);
+        };
+        let fill = |[w, h]: [u32; 2], texel: &dyn Fn(u32, u32) -> u32| {
+            let made = buffer(u64::from(pitch(w)) * u64::from(h), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut at = std::ptr::null_mut();
+            unsafe { made.Map(0, None, Some(&mut at)) }.unwrap();
+            for y in 0..h {
+                let row = unsafe { std::slice::from_raw_parts_mut(at.cast::<u32>().add((pitch(w) / 4 * y) as usize), w as usize) };
+                row.iter_mut().enumerate().for_each(|(x, t)| *t = texel(x as u32, y));
+            }
+            made
+        };
+        let graphics = &unsafe { device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let mut setup = Runner::new(device, graphics).unwrap();
+        let depth = texture(render, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COPY_DEST);
+        let vectors = texture(render, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let depth_from = fill(render, &|x, y| (0.05 + 0.4 * (x / 160 + y / 90) as f32 / 16.0).to_bits());
+        let vectors_from = fill(render, &|_, _| 0xC555);
+        let pictures: Vec<_> = (0..FRAMES as u32)
+            .map(|n| {
+                let from = fill(size, &|x, y| {
+                    let x = x.wrapping_sub(n * 8);
+                    0xFF00_0000 | (x / 32 ^ y / 32).wrapping_mul(0x0035_4B1D) & 0x00FF_FFFF
+                });
+                (texture(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST), from)
+            })
+            .collect();
+        assert!(setup.run(device, |list| unsafe {
+            copy(list, &depth_from, &depth, render, DXGI_FORMAT_R32_FLOAT, true);
+            copy(list, &vectors_from, &vectors, render, DXGI_FORMAT_R16G16_FLOAT, true);
+            let mut done = vec![
+                transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, read),
+                transition(&vectors, D3D12_RESOURCE_STATE_COPY_DEST, read),
+            ];
+            for (picture, from) in &pictures {
+                copy(list, from, picture, size, format, true);
+                done.push(transition(picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+            }
+            list.ResourceBarrier(&done);
+        }));
+        assert_eq!(setup.wait(), WaitStatus::Complete);
+        let context = || Context::make(size, format, render, super::flags(true, false, false, format)).unwrap();
+        let generate = |context: &Context, list: &ID3D12GraphicsCommandList, n: usize, output: &ID3D12Resource| {
+            let (common, picture) = (D3D12_RESOURCE_STATE_COMMON, &pictures[n].0);
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(picture, common, read),
+                    transition(output, common, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+            }
+            context
+                .generate(
+                    list,
+                    &Frame {
+                        swap_chain: std::ptr::null_mut(),
+                        depth: &depth,
+                        vectors: &vectors,
+                        picture,
+                        output,
+                        size,
+                        format,
+                        render,
+                        jitter: [0.0; 2],
+                        vectors_scale: [1.0; 2],
+                        planes: [1000.0, 0.1],
+                        fov: 1.0,
+                        frame_ms: 22.0,
+                        reset: n == 0,
+                        position: [0.0; 3],
+                        up: [0.0, 1.0, 0.0],
+                        right: [1.0, 0.0, 0.0],
+                        forward: [0.0, 0.0, 1.0],
+                    },
+                )
+                .unwrap();
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(picture, read, common),
+                    transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, common),
+                ]);
+            }
+        };
+        let output = || texture(size, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let bytes = u64::from(pitch(size[0])) * u64::from(size[1]);
+        let pass = |runner: &mut Runner, load: &mut dyn FnMut()| {
+            let mut back = Runner::new(device, graphics).unwrap();
+            let context = context();
+            let mut out = Vec::new();
+            for n in 0..FRAMES {
+                let output = output();
+                load();
+                let since = Instant::now();
+                assert!(runner.run(device, |list| generate(&context, list, n, &output)));
+                assert_eq!(runner.wait(), WaitStatus::Complete);
+                assert_eq!(runner.reap(), WaitStatus::Complete);
+                let ms = since.elapsed().as_secs_f64() * 1e3;
+                let to = buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                assert!(back.run(device, |list| copy(list, &to, &output, size, format, false)));
+                assert_eq!(back.wait(), WaitStatus::Complete);
+                assert_eq!(back.reap(), WaitStatus::Complete);
+                let mut at = std::ptr::null_mut();
+                unsafe { to.Map(0, None, Some(&mut at)) }.unwrap();
+                out.push((unsafe { std::slice::from_raw_parts(at.cast::<u8>(), bytes as usize) }.to_vec(), ms));
+            }
+            out
+        };
+        let mut direct = Runner::new(device, graphics).unwrap();
+        let mut beside = Runner::compute(device, false).unwrap();
+        let reference = pass(&mut direct, &mut || ());
+        let again = pass(&mut direct, &mut || ());
+        let compute = pass(&mut beside, &mut || ());
+        let (other, spare) = (context(), output());
+        let mut busy = Runner::new(device, graphics).unwrap();
+        let loaded = pass(&mut beside, &mut || {
+            assert!(busy.run(device, |list| {
+                for _ in 0..4 {
+                    generate(&other, list, 0, &spare);
+                }
+            }));
+        });
+        assert_eq!(busy.wait(), WaitStatus::Complete);
+        assert_eq!(busy.reap(), WaitStatus::Complete);
+        assert_eq!(direct.reap(), WaitStatus::Complete);
+        assert_eq!(beside.reap(), WaitStatus::Complete);
+        for (name, run) in [("graphics again", &again), ("compute", &compute), ("compute beside work", &loaded)] {
+            let times: Vec<String> = run.iter().map(|(_, ms)| format!("{ms:.1}")).collect();
+            let differ: Vec<usize> =
+                run.iter().zip(&reference).map(|(a, b)| a.0.iter().zip(&b.0).filter(|(a, b)| a != b).count()).collect();
+            println!("{name}: bytes that differ {differ:?}, ms {}", times.join(" "));
+        }
+        assert!(reference.iter().any(|(p, _)| p.iter().any(|&b| b != 0)), "nothing was generated");
+        for n in 0..FRAMES {
+            assert!(reference[n].0 == compute[n].0, "frame {n} on the compute queue");
+            assert!(reference[n].0 == loaded[n].0, "frame {n} beside work");
+        }
+        // SAFETY: plain device health query.
+        unsafe { device.GetDeviceRemovedReason() }.unwrap();
+    }
+
+    #[test]
+    fn fg_car_and_edge_passes_are_opt_in_by_default() {
+        assert!(!super::passes::Ours::default().car());
+        assert!(super::passes::Ours { hidden: true, mixed: true }.car());
+        assert!(!super::passes::Ours { hidden: true, mixed: false }.car());
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn car_pipelines_create_on_hardware() {
+        let host = crate::host::host().expect("host D3D12 device unavailable");
+        let _car = super::car::Car::new(&host.device).expect("Car::new failed on hardware");
     }
 }

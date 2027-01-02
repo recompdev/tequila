@@ -1,5 +1,5 @@
-//! VIrage, the benchmark of a development build: `benchmark\VIrage.asi` beside the launcher. Without that file nothing
-//! here does anything, and the Console page shows nothing of it.
+//! VIrage lives in `benchmark\VIrage.asi` beside the launcher, bundled for tests or installed via Runtimes.
+//! Only a benchmark launch adds this directory to the game's mod search path.
 
 use std::{
     fs,
@@ -63,11 +63,11 @@ fn make_results_dir(dir: &Path) -> Result<PathBuf> {
 
 /// Makes `child` a benchmark run. `root` is the folder of the game's `tequila.exe`, whose own `mods` folder can turn
 /// every mod off.
-pub fn prepare(child: &mut Command, root: &Path, native: bool) -> Result<()> {
-    prepare_in(child, &exe_dir()?, root, native)
+pub fn prepare(child: &mut Command, root: &Path) -> Result<()> {
+    prepare_in(child, &exe_dir()?, root)
 }
 
-fn prepare_in(child: &mut Command, dir: &Path, root: &Path, native: bool) -> Result<()> {
+fn prepare_in(child: &mut Command, dir: &Path, root: &Path) -> Result<()> {
     let folder = dir.join(FOLDER);
     ensure!(
         available(dir),
@@ -81,22 +81,16 @@ fn prepare_in(child: &mut Command, dir: &Path, root: &Path, native: bool) -> Res
             mods.display()
         );
     }
+    ensure!(!crate::mods::library::safe_mode(root), "Exit Safe mode before benchmarking");
     make_results_dir(dir)?;
-    // Both engines look in this folder before `mods`. Only this child gets it: a normal start never sees the benchmark.
+    // The game looks in this folder before `mods`. Only this child gets it: a normal start never sees the benchmark.
     // Keep job-system hooks active so VIrage measures real game performance rather than disabling our CPU hooks.
     child
         .env("LARP_MODS_DIR", &folder)
         .env("LARP_MODS_KEEP_JOB_HOOKS", "1")
         .env_remove("LARP_NO_MODS")
         .env("VIRAGE_OUTPUT", OUTPUT)
-        .env(
-            "VIRAGE_LABEL",
-            if native {
-                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-native")
-            } else {
-                concat!("tequila-", env!("CARGO_PKG_VERSION"), "-classic")
-            },
-        );
+        .env("VIRAGE_LABEL", concat!("tequila-", env!("CARGO_PKG_VERSION"), "-native"));
     Ok(())
 }
 
@@ -230,27 +224,25 @@ mod tests {
     }
 
     #[test]
-    fn a_benchmark_start_loads_the_plugin_in_both_engines() {
-        for (native, engine) in [(true, "native"), (false, "classic")] {
-            let dir = with_plugin();
-            let mut child = Command::new("tequila.exe");
-            child.env("LARP_NO_MODS", "1");
-            prepare_in(&mut child, dir.path(), dir.path(), native).unwrap();
-            assert_eq!(
-                env(&child, "LARP_MODS_DIR"),
-                Some(Some(dir.path().join(FOLDER).as_os_str()))
-            );
-            assert_eq!(env(&child, "LARP_MODS_KEEP_JOB_HOOKS"), Some(Some(OsStr::new("1"))));
-            assert_eq!(env(&child, "LARP_NO_MODS"), Some(None));
-            // VIrage ignores an absolute folder, and resolves a relative one against its own.
-            let output = Path::new(env(&child, "VIRAGE_OUTPUT").unwrap().unwrap());
-            assert!(output.is_relative());
-            #[cfg(windows)]
-            assert_eq!(dir.path().join(FOLDER).join(output), results_dir(dir.path()));
-            let label = format!("tequila-{}-{engine}", env!("CARGO_PKG_VERSION"));
-            assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(&label))));
-            assert!(results_dir(dir.path()).is_dir());
-        }
+    fn a_benchmark_start_loads_the_plugin() {
+        let dir = with_plugin();
+        let mut child = Command::new("tequila.exe");
+        child.env("LARP_NO_MODS", "1");
+        prepare_in(&mut child, dir.path(), dir.path()).unwrap();
+        assert_eq!(
+            env(&child, "LARP_MODS_DIR"),
+            Some(Some(dir.path().join(FOLDER).as_os_str()))
+        );
+        assert_eq!(env(&child, "LARP_MODS_KEEP_JOB_HOOKS"), Some(Some(OsStr::new("1"))));
+        assert_eq!(env(&child, "LARP_NO_MODS"), Some(None));
+        // VIrage ignores an absolute folder, and resolves a relative one against its own.
+        let output = Path::new(env(&child, "VIRAGE_OUTPUT").unwrap().unwrap());
+        assert!(output.is_relative());
+        #[cfg(windows)]
+        assert_eq!(dir.path().join(FOLDER).join(output), results_dir(dir.path()));
+        let label = format!("tequila-{}-native", env!("CARGO_PKG_VERSION"));
+        assert_eq!(env(&child, "VIRAGE_LABEL"), Some(Some(OsStr::new(&label))));
+        assert!(results_dir(dir.path()).is_dir());
     }
 
     #[test]
@@ -258,14 +250,14 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let mut child = Command::new("tequila.exe");
         assert!(!available(empty.path()));
-        let error = prepare_in(&mut child, empty.path(), empty.path(), true).unwrap_err();
+        let error = prepare_in(&mut child, empty.path(), empty.path()).unwrap_err();
         assert!(error.to_string().contains(PLUGIN));
         assert!(!empty.path().join(FOLDER).exists());
 
         let dir = with_plugin();
         fs::create_dir(dir.path().join("mods")).unwrap();
         fs::write(dir.path().join("mods").join(larp_modman::OFF_MARKER), "").unwrap();
-        let error = prepare_in(&mut child, dir.path(), dir.path(), true).unwrap_err();
+        let error = prepare_in(&mut child, dir.path(), dir.path()).unwrap_err();
         assert!(error.to_string().contains("all mods are off"));
         assert_eq!(child.get_envs().count(), 0);
     }

@@ -23,15 +23,20 @@ pub(super) enum Layout {
     Bridge,
 }
 
-/// How it is installed in the first of the mods folders `dirs`, for the program in the folder `program`. `None`: it is not there, or only part of VISE
+/// The first of the mods folders `dirs` that has its DLL: that copy is the one the loader takes.
+pub(super) fn home(dirs: &[PathBuf]) -> Option<&PathBuf> {
+    dirs.iter().find(|dir| dir.join(DLL).is_file())
+}
+
+/// How it is installed in the mods folders `dirs` ([`home`]), for the program in the folder `program`. `None`: it is not there, or only part of VISE
 /// is, and everything goes as without this.
 pub(super) fn layout(program: Option<&Path>, dirs: &[PathBuf]) -> Option<Layout> {
     const CORE: &str = "vise_core.dll";
-    let (program, dir) = (program?, dirs.first()?);
-    if !dir.join(DLL).is_file() || !dir.join("Homestead/natives.tsv").is_file() {
+    let (program, dir) = (program?, home(dirs)?);
+    if !dir.join("Homestead/natives.tsv").is_file() {
         return None;
     }
-    let bridge = [CORE, "ViceHook.dll", "xinput1_4.dll"].iter().all(|name| program.join(name).is_file()) && dir.join("xinput1_4.dll").is_file();
+    let bridge = [CORE, "ViceHook.dll", "xinput1_4.dll"].iter().all(|name| program.join(name).is_file()) && dirs.iter().any(|d| d.join("xinput1_4.dll").is_file());
     let mut places = [Some(program), program.parent()].into_iter().flatten().chain(dirs.iter().map(PathBuf::as_path));
     if bridge { Some(Layout::Bridge) } else { (!places.any(|p| p.join(CORE).exists())).then_some(Layout::Alone) }
 }
@@ -172,6 +177,17 @@ mod tests {
         assert_eq!(layout(), Some(Layout::Bridge));
         assert_eq!(super::layout(None, &dirs), None);
         assert_eq!(super::layout(Some(&native), &[]), None);
+    }
+
+    #[test]
+    fn it_is_found_in_a_later_folder() {
+        let temp = Temp::new("homestead-later-folder");
+        temp.write("named/other.dll", "");
+        temp.write("mods/homestead.dll", "");
+        temp.write("mods/Homestead/natives.tsv", "");
+        let (native, dirs) = (temp.0.join("native"), [temp.0.join("named"), temp.0.join("mods")]);
+        assert_eq!(home(&dirs), Some(&dirs[1]));
+        assert_eq!(layout(Some(&native), &dirs), Some(Layout::Alone));
     }
 
     #[test]

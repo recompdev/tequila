@@ -46,7 +46,7 @@ Earlier fixes for Auto recording workers, title async compute, opt-in guards and
 | `beer_rr` | F10 Picture · start · Pro on | C/larp-game/src/settings.rs:823, H/settings.rs:425 | N/larp-game/src/settings.rs:848, P/settings/mod.rs:448 | same — off by default. Launch hook for raw reflections. Requires DLSS RR and holds reflections at Ultra when armed |
 | `neural_rendering` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:833, H/settings.rs:426 | N/larp-game/src/settings.rs:858, P/settings/mod.rs:418 | same — default off, runtime request depends on package and hardware |
 | `neural_rendering_scale` | F10 Picture · live · Pro reset | C/larp-game/src/settings.rs:843, H/settings.rs:427 | N/larp-game/src/settings.rs:868, P/settings/mod.rs:419 | same — 25% to 100% in 5% steps, 70% default |
-| `frame_generation` | F10 Picture · live · Pro off if unset | C/larp-game/src/settings.rs:853, H/settings.rs:412, H/settings.rs:184 | N/larp-game/src/settings.rs:878, P/settings/mod.rs:420, P/render/generate.rs:223,232, P/render/xefg.rs:392 | differs — off or 2–4×, FSR 2×. Both can adjust an existing XeSS multiplier. Native can also create or remove the proxy during play |
+| `frame_generation` | F10 Picture · live · Pro off if unset | C/larp-game/src/settings.rs:853, H/settings.rs:412, H/settings.rs:184 | N/larp-game/src/settings.rs:878, P/settings/mod.rs:420, P/render/generate.rs:223,232, P/render/xefg.rs:392 | differs — off or 2–4×, FSR 2×. Native: 5× and 6× with ANR, and with DLSS by itself where the driver offers them (RTX 50). Both can adjust an existing XeSS multiplier. Native can also create or remove the proxy during play |
 | `frame_generator` | F10 Picture · live · Pro dlss if unset | C/larp-game/src/settings.rs:863, H/settings.rs:428, H/settings.rs:184 | N/larp-game/src/settings.rs:888, P/settings/mod.rs:421, P/render/screen.rs:272,691 | differs — DLSS then FSR by default. Native drains pending work and waits for both queues before a live XeSS ownership change. Classic defers it |
 | `reflex` | F10 Picture · live · Pro on if unset | C/larp-game/src/settings.rs:873, H/settings.rs:403, G/reflex.rs:437 | N/larp-game/src/settings.rs:898, P/settings/mod.rs:430, P/render/reflex.rs:190,201 | same — off, on (default), boost. While DLSS generates frames, Off acts as On without a save. Intel latency takes priority unless overridden |
 | `frame_warp` | F10 Picture · live | C/larp-game/src/settings.rs:883, H/settings.rs:408, G/framewarp.rs:230 | N/larp-game/src/settings.rs:908, P/settings/mod.rs:431, P/render/warp.rs:105 | same — off by default. When enabled uses Tequila’s programs unless LARP_FRAME_WARP_BACKEND=ngx requests NVIDIA’s library with fallback |
@@ -72,6 +72,7 @@ Earlier fixes for Auto recording workers, title async compute, opt-in guards and
 | `rain_fix` | F10 HDR & FX · live | C/larp-game/src/settings.rs:1116, H/settings.rs:453 | N/larp-game/src/settings.rs:1141, P/settings/mod.rs:429 | same — default follows LARP_RAIN_FIX, live on/off. Native weather override can also force rain |
 | `panel_scale` | F10 HDR & FX · live | C/larp-game/src/settings.rs:1126, H/settings.rs:454 | N/larp-game/src/settings.rs:1151, P/settings/mod.rs:447 | same — live 75–200%, 100% default before fitting |
 | `panel_opacity` | F10 Picture · live | C/larp-game/src/settings.rs:1136, H/settings.rs:455 | N/larp-game/src/settings.rs:1161, P/settings/mod.rs:447 | same — live 20–100%, 80% default |
+| `panel_corner` | F10 Interface · live | C/larp-game/src/settings.rs, H/settings.rs | N/larp-game/src/settings.rs, P/settings/mod.rs | same — top left by default, or one of the other corners |
 | `perf_alerts` | F10 HDR & FX · live | C/larp-game/src/settings.rs:1146, H/settings.rs:456 | N/larp-game/src/settings.rs:1171, P/settings/mod.rs:447 | same — auto by default, always or off. F11 dismisses or toggles the bar |
 | `desired_fps` | F10 Untested · live · Pro 60 | C/larp-game/src/settings.rs:1155, H/settings.rs:1486 | N/larp-game/src/settings.rs:1180, P/settings/mod.rs:759 | same — field written, no known title reader |
 | `directional_shadow_quality` | F10 Untested · reset · Pro high | C/larp-game/src/settings.rs:1156, H/settings.rs:1486 | N/larp-game/src/settings.rs:1181, P/settings/mod.rs:759 | same — title default, low/medium/high/ultra |
@@ -706,6 +707,7 @@ Unless marked otherwise these are process-start or first-use inputs, not live en
 | `LARP_XBOX_LED` | L/process.rs:621 | H/modules/gameinput/xbox_led.rs:70 | I/xbox_led.rs:70 | same — auto, dynamic, off or five colors, applied at startup |
 | `LARP_XESS_ALLOW_TEARING` | CHANGELOG.md:124 | G/host.rs:20937 | P/render/screen.rs:866 | same — explicit opt-in under XeSS subject to screen and VSync restrictions |
 | `LARP_XESS_FG` | L/process.rs:480 | G/xefg.rs:182 | P/settings/mod.rs:355, P/render/generate.rs:59,70,100,210 | same — startup multiplier 2–4 with optional x. Other nonempty values disable XeSS. A subsequent live choice supersedes the launch value |
+| `LARP_ANR_PATH` | L/process.rs | none | P/render/anr.rs | native only — ANR library search root, experimental |
 | `LARP_XESS_PATH` | L/process.rs:455 | G/xefg.rs:462 | P/render/xess.rs:90 | same — XeSS library search root |
 | `TEQUILA_BUILD_ID` | README.md:103 | A/main.rs:231 | A/native.rs:295 | same — build identifier compiled into both paths |
 | `TEQUILA_BUNDLE_SAMPLE` | L/support.rs:732 | L/support.rs:734 | L/support.rs:734 | does not apply natively — launcher test fixture, no player setting |
@@ -797,7 +799,7 @@ Classic does not install this menu. F1 is just a key name in C/larp-game/src/pro
 | `F1 / frame_generator` | F1 Frames | — | P/panels/f1/look.rs:309, N/larp-game/src/settings.rs:888 | differs — uses frame_generator (see main row) |
 | `F1 / fg_backend` | F1 Frames | — | P/panels/f1/look.rs:309, P/panels/f1/base/ready.rs:19 | differs — fixed or informational, no local change |
 | `F1 / fsr4_int8` | F10 Native · F1 Frames | — | P/panels/f1/look.rs:309, N/larp-game/src/settings.rs:1297 | differs — additional native setting, next start · LARP_FSR4_INT8 |
-| `F1 / cutscene_gate` | F1 Frames | — | P/panels/f1/look.rs:309, P/panels/f1/base/ready.rs:66 | differs — menu, input or preset action |
+| `F1 / cutscene_gate` | F10 Upscaling · F1 Frames | — | P/panels/f1/look.rs:310, P/panels/f1/base/begin.rs:112, N/larp-game/src/settings.rs:2363 | differs — additional native setting, live · LARP_CUTSCENE_GATE · an older choice moves here from the menu's file |
 | `F1 / movie_gate` | F1 Frames | — | P/panels/f1/look.rs:309, P/panels/f1/base/ready.rs:20 | differs — fixed or informational, no local change |
 | `F1 / mfg_unlocker` | F1 Frames | — | P/panels/f1/look.rs:310, P/panels/f1/base/ready.rs:21 | differs — fixed or informational, no local change |
 | `F1 / force_mfg_rtx40` | F1 Frames | — | P/panels/f1/look.rs:310, P/panels/f1/base/ready.rs:22 | differs — fixed or informational, no local change |
@@ -911,7 +913,7 @@ Classic does not install this menu. F1 is just a key name in C/larp-game/src/pro
 | `F1 / rain_range` | F1 Advanced | — | P/panels/f1/look.rs:441, P/panels/f1/base/ready.rs:24 | differs — fixed or informational, no local change |
 | `F1 / record_guard` | F1 Advanced | — | P/panels/f1/look.rs:441, P/panels/f1/base/begin.rs:15 | differs — next start via environment unless externally fixed |
 | `F1 / skip_title_asserts` | F1 Advanced | — | P/panels/f1/look.rs:441, P/rows.rs:46 | differs — live native option |
-| `panel_side` | settings.ini | — | N/larp-game/src/settings.rs:1553, P/settings/mod.rs:586 | differs — native descriptor is idle, Tequila figures stay left |
+| `panel_side` | settings.ini | — | P/settings/file.rs | old name — read as `panel_corner` (`left`, `right`: the upper corners) while the file has no line of that |
 | `Picture preset / ultra` | F1 Picture | — | P/panels/f1/picture.rs:34, P/panels/f1/picture.rs:209 | differs — Series S, performance, RT off, textures low |
 | `Picture preset / low` | F1 Picture | — | P/panels/f1/picture.rs:35, P/panels/f1/picture.rs:209 | differs — Series S, performance, RT off, textures half |
 | `Picture preset / medium` | F1 Picture | — | P/panels/f1/picture.rs:36, P/panels/f1/picture.rs:209 | differs — Series S, quality, RT off, textures half |

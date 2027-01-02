@@ -35,10 +35,11 @@ fn relative(name: &str) -> Option<&str> {
         return None;
     }
     if dirs.split('/').any(|d| {
-        matches!(
-            d.to_ascii_lowercase().as_str(),
-            "removed" | "disabled" | "compat-auto-off"
-        )
+        larp_modman::is_disabled_dir(d)
+            || matches!(
+                d.to_ascii_lowercase().as_str(),
+                "removed" | "compat-auto-off"
+            )
     }) {
         return None;
     }

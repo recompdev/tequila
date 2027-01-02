@@ -4725,6 +4725,30 @@ pub fn host_on_wine() -> bool {
     HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether a raw load through a slot the program computes is skipped where the slot shows no
+/// buffer (its `t255` word is 0). On Radeon reading an image descriptor as a buffer can fault.
+/// Under vkd3d-proton it is the likely reason of a lost NVIDIA card (RTX 3070, 620.73.04): with
+/// `VK_EXT_descriptor_heap` an image fills all 32 bytes of its slot, and bytes 16..32 of the one
+/// we read there are, taken as a buffer's address and size, an address no memory has and 48 MiB,
+/// which passes the bounds check. Wine does not tell whether that extension is in use; without
+/// it the check should only cost a read (not measured).
+fn picks_need_a_buffer() -> bool {
+    host_is_amd() || lane_picks_checked()
+}
+
+static LANE_PICKS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator to ask `t255` for the slots each lane picks for itself as well. Only for a
+/// host that always binds that table: larp-gpu goes on without it where no memory for it was to be had.
+pub fn set_lane_picks_checked(on: bool) {
+    LANE_PICKS_CHECKED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_lane_picks_checked`] asked for it.
+fn lane_picks_checked() -> bool {
+    LANE_PICKS_CHECKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
@@ -15571,6 +15595,25 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    /// [`Self::slot_stride`] of a view each lane picks for itself from the view heap (a ray's hit
+    /// names its mesh's buffers), for the check alone that its slot shows a buffer. A lane whose
+    /// result is dropped computes its slot from whatever its registers hold.
+    fn lane_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        if !matches!(src, Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. })
+            || self.through_tables(src, false)
+        {
+            return Ok(None);
+        }
+        let slot = self.lane_heap_index(src, false)?;
+        let c = self.cur;
+        let slot = self.s.bounded_index(c, slot, super::shader::SLOT_STRIDES_COUNT - 1);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let word = self.host_table_dword(super::shader::SLOT_STRIDES, byte);
+        let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+        Ok(Some(self.s.m.bin(c, Bin::And, word, bits)))
+    }
+
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one ([`super::shader::VIEW_INTEGER`]), as
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
@@ -20459,8 +20502,12 @@ impl<'a> Lower<'a> {
         // 16-bit read. A select after the load would still issue the read.
         // Known resources, typed views, stores and atomics keep their paths.
         let load_guard = if raw_handle && !uav && used.is_none()
-            && let Some(stride) = heap_stride
-            && host_is_amd()
+            && picks_need_a_buffer()
+            && let Some(stride) = match heap_stride {
+                // Only where it was measured: other hosts keep what they had.
+                None if lane_picks_checked() => self.lane_stride(src)?,
+                known => known,
+            }
         {
             Some(raw_heap_load_guard(&mut self.s, self.cur, stride, guard))
         } else {

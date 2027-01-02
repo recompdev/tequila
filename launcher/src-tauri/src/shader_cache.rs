@@ -1,7 +1,7 @@
-//! "Clear Shader Cache": deletes the shaders and pipelines both versions of the game keep on this PC. Every one of them
+//! "Clear Shader Cache": deletes the shaders and pipelines the native game keeps on this PC. Every one of them
 //! is made again, by "Prepare Shaders" or while playing.
 //!
-//! Only what the engines are known to write is taken, by name: the player chooses the cache folder, and other things may
+//! Only what the game is known to write is taken, by name: the player chooses the cache folder, and other things may
 //! lie in it. The driver's own caches (NVIDIA's, Windows' `D3DSCache`) belong to every program of the PC and stay.
 
 use std::{
@@ -15,18 +15,6 @@ use serde::Serialize;
 
 use crate::{config::Config, game_state, native};
 
-/// What the classic version keeps in `<cache>/pipelines` beside its folders `blobs*`
-/// (`crates/larp-gpu/src/pipeline/created.rs`).
-const LISTS: [&str; 6] = [
-    "created-shaders.bin",
-    "created-pipelines.bin",
-    "quad-pipelines.txt",
-    "drawn-pipelines.txt",
-    "drawn-runs.txt",
-    "drawn-runs.txt.new",
-];
-/// `crates/larp-gpu/src/pipeline/manifest.rs`
-const MANIFEST: &str = "warm-manifest-";
 /// Shaders of mods converted for the native version (`apps/larp/src/native/modpacks.rs`): not the mods themselves.
 const MOD_CACHE: &str = "mod-cache";
 
@@ -45,7 +33,7 @@ pub struct Cleared {
 
 /// The caller holds the lock no start gets past, and has seen that the launcher itself runs nothing.
 pub fn clear(config: &Config) -> Result<Cleared> {
-    ensure!(!native::running(), native::RUNNING);
+    native::none_runs()?;
     // (Also a classic game, or its shader preparation, that this launcher did not start.)
     ensure!(game_state::sample(None, None).is_none(), STILL_RUNNING);
     if let Some(folder) = native::folder(&config.paths.larp_exe) {
@@ -64,8 +52,7 @@ fn remove(config: &Config) -> Cleared {
     let mut cleared = Cleared::default();
     let cache = &config.paths.cache_dir;
     if cache.is_absolute() {
-        cleared.within(&cache.join("shaders"), Cleared::classic_shaders);
-        cleared.within(&cache.join("pipelines"), Cleared::pipelines);
+        cleared.within(&native::pipelines(cache), Cleared::tree);
     }
     if let Some(folder) = native::folder(&config.paths.larp_exe) {
         cleared.within(&folder, Cleared::native_pack);
@@ -90,39 +77,6 @@ impl Cleared {
         work(self, dir);
         if self.removed_files > before {
             self.locations.push(dir.to_owned());
-        }
-    }
-
-    /// `<two digits>/<the other 62>` of each key, and what a write that was cut short left
-    /// (`crates/larp-pipeline/src/cache.rs`).
-    fn classic_shaders(&mut self, dir: &Path) {
-        for (name, kind, bucket) in entries(dir) {
-            if !kind.is_dir() || !is_hex(&name, 2) {
-                continue;
-            }
-            for (name, kind, path) in entries(&bucket) {
-                if kind.is_file() && (is_hex(&name, 62) || name.starts_with(".tmp-")) {
-                    self.file(&path);
-                }
-            }
-            // (Stays where something else lies in it.)
-            let _ = fs::remove_dir(&bucket);
-        }
-    }
-
-    /// Those of the classic version, and the folder of the native one.
-    fn pipelines(&mut self, dir: &Path) {
-        for (name, kind, path) in entries(dir) {
-            if kind.is_dir() {
-                if name == "blobs" || name.starts_with("blobs-") {
-                    self.tree(&path);
-                }
-            } else if kind.is_file() && (LISTS.contains(&name.as_str()) || name.starts_with(MANIFEST)) {
-                self.file(&path);
-            }
-        }
-        if let Some(cache) = dir.parent() {
-            self.tree(&native::pipelines(cache));
         }
     }
 
@@ -201,11 +155,6 @@ mod tests {
 
     fn cached() -> Vec<String> {
         let mut all = owned(&[
-            "cache/shaders/ab/.tmp-12-0",
-            "cache/pipelines/blobs/10/0123456789abcdef0123456789abcd",
-            "cache/pipelines/blobs-10de-2684-00200010000f1000/blobs.data",
-            "cache/pipelines/blobs-10de-2684-00200010000f1000/blobs.index",
-            "cache/pipelines/warm-manifest-v2-00ff.bin",
             "cache/pipelines/pc/pipelines.bin",
             "cache/pipelines/pc/pipelines.list",
             "cache/pipelines/pc/created.bin",
@@ -219,16 +168,19 @@ mod tests {
             "native/prepared.txt",
             "native/making/render.pack-1-b9/0",
         ]);
-        all.extend(LISTS.map(|name| format!("cache/pipelines/{name}")));
-        all.push(format!("cache/shaders/ab/{}", "c".repeat(62)));
-        all.push(format!("cache/shaders/0f/{}", "1".repeat(62)));
         all.push(format!("native/mod-cache/gore/{}.pack", "a".repeat(64)));
         all.push(format!("native/mod-cache/gore/{}.sum", "a".repeat(64)));
         all
     }
 
     fn kept() -> Vec<String> {
-        owned(&[
+        let mut files = owned(&[
+            "cache/shaders/ab/.tmp-12-0",
+            "cache/pipelines/blobs/10/0123456789abcdef0123456789abcd",
+            "cache/pipelines/blobs-10de-2684-00200010000f1000/blobs.data",
+            "cache/pipelines/blobs-10de-2684-00200010000f1000/blobs.index",
+            "cache/pipelines/warm-manifest-v2-00ff.bin",
+            "cache/pipelines/created-shaders.bin",
             "tequila.exe",
             "bindings.ini",
             "launcher-config.json",
@@ -251,11 +203,13 @@ mod tests {
             "cache/shaders/readme.txt",
             "cache/pipelines/notes.txt",
             "cache/pipelines/other/created-pipelines.bin",
-        ])
+        ]);
+        files.push(format!("cache/shaders/ab/{}", "c".repeat(62)));
+        files
     }
 
     #[test]
-    fn both_versions_shaders_go_and_everything_else_stays() {
+    fn only_native_shaders_go_and_legacy_files_stay() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let (cached, kept) = (cached(), kept());
@@ -272,8 +226,8 @@ mod tests {
         assert_eq!(cleared.removed_files, cached.len() as u64);
         assert_eq!(cleared.freed_bytes, 5 * cached.len() as u64);
         assert_eq!(cleared.failed_files, 0);
-        assert_eq!(cleared.locations, [root.join("cache/shaders"), root.join("cache/pipelines"), root.join("native")]);
-        for gone in ["cache/shaders/0f", "cache/pipelines/blobs", "cache/pipelines/pc", "native/making"] {
+        assert_eq!(cleared.locations, [root.join("cache/pipelines/pc"), root.join("native")]);
+        for gone in ["cache/pipelines/pc", "native/making"] {
             assert!(!root.join(gone).exists(), "{gone}");
         }
 
@@ -292,7 +246,7 @@ mod tests {
         config.paths.larp_exe = PathBuf::new();
         put(temp.path(), &cached());
         let cleared = remove(&config);
-        assert_eq!(cleared.locations.len(), 2);
+        assert_eq!(cleared.locations.len(), 1);
         assert!(temp.path().join("native/render.pack").is_file());
         // A cache folder that is not chosen is not looked for beside the launcher.
         config.paths.cache_dir = PathBuf::new();
@@ -304,7 +258,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut config = config(temp.path());
         config.paths.cache_dir = temp.path().to_owned();
-        let shader = format!("shaders/ab/{}", "c".repeat(62));
+        let shader = "pipelines/pc/pipelines.bin".to_owned();
         put(temp.path(), &[shader.clone()]);
         put(temp.path(), &kept());
         assert_eq!(remove(&config).removed_files, 1);
@@ -334,8 +288,8 @@ mod tests {
     #[test]
     fn links_inside_the_cache_are_not_followed() {
         let temp = tempfile::tempdir().unwrap();
-        put(temp.path(), &owned(&["saves/save0", "cache/pipelines/blobs/x"]));
-        let (link, to) = (temp.path().join("cache/pipelines/blobs/link"), temp.path().join("saves"));
+        put(temp.path(), &owned(&["saves/save0", "cache/pipelines/pc/x"]));
+        let (link, to) = (temp.path().join("cache/pipelines/pc/link"), temp.path().join("saves"));
         // (`mklink` takes a `/` in a path for a switch.)
         let plain = |path: &Path| path.to_string_lossy().replace('/', "\\");
         let made = crate::process::command("cmd.exe").args(["/d", "/c", "mklink", "/J", &plain(&link), &plain(&to)]).output().unwrap();
@@ -344,9 +298,9 @@ mod tests {
         assert!(to.join("save0").is_file());
     }
 
-    /// The names the engines write, where this checkout has their sources.
+    /// The names the game writes, where this checkout has its sources.
     #[test]
-    fn the_engines_write_what_is_deleted() {
+    fn the_game_writes_what_is_deleted() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let has = |file: &str, texts: &[&str]| {
             let Ok(source) = fs::read_to_string(repo.join(file)) else { return };
@@ -354,11 +308,6 @@ mod tests {
                 assert!(source.contains(text), "{file}: {text}");
             }
         };
-        has("crates/larp-gpu/src/pipeline/created.rs", &LISTS[..5]);
-        has("crates/larp-gpu/src/pipeline/created.rs", &["with_extension(\"txt.new\")"]);
-        has("crates/larp-gpu/src/pipeline/manifest.rs", &[MANIFEST]);
-        has("crates/larp-gpu/src/pipeline/blobs.rs", &["join(\"blobs\")", "\"blobs-{"]);
-        has("crates/larp-pipeline/src/cache.rs", &["\".tmp-{}"]);
         has("apps/larp/src/native/modpacks.rs", &["join(\"mod-cache\")"]);
     }
 }

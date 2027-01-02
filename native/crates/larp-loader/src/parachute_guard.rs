@@ -1,5 +1,7 @@
 //! Recovery for the Series X 1.0.2.1 parachute stage, on unless `LARP_PARACHUTE_GUARD=0`.
 //! The stage can clear its optional object before one unchecked virtual call.
+//! And for a script that reads an entry of a list it has none of (`+0x3de39f1`), which goes on with nought, unless `LARP_SCRIPT_GUARD=0`: as in
+//! Classic, which has it from Darner (`e9f9f3601c`, trustno1-coder, GPL-3.0-or-later) by way of vodka-continued (`2bfc261`).
 //! Other exceptions continue through the ordinary crash diagnostics.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +19,13 @@ const DISPATCH_CODE: [u8; 12] = [
     0x4c, 0x8d, 0x25, 0xb2, 0xda, 0x76, 0x02, 0xe9, 0xd2, 0x37, 0, 0,
 ];
 
+/// `cmp edx, [rax + 8]; jae +0x11; imul edx, [rax + 16]`: list length read for an entry.
+const LIST_RVA: usize = 0x3de_39f1;
+const LIST_CODE: [u8; 9] = [0x3b, 0x50, 0x08, 0x73, 0x11, 0x0f, 0xaf, 0x50, 0x10];
+/// Where the interpreter goes on after an entry: `add qword ptr [r13], -8; jmp`.
+const AFTER_LIST_RVA: usize = 0x3de_82f7;
+const AFTER_LIST_CODE: [u8; 10] = [0x49, 0x83, 0x45, 0, 0xf8, 0xe9, 0x24, 0x13, 0, 0];
+
 const PROGRAM_ID: u32 = 0x3f825ed2;
 const NEXT_PC: usize = 0x1d31e;
 const NEXT_CODE: [u8; 8] = [0x20, 0xa6, 0xc7, 0x7a, 0x08, 0xb2, 0xc9, 0xbd];
@@ -27,6 +36,7 @@ const ARG_COUNT: usize = 3;
 const SLOT_BYTES: usize = size_of::<u64>();
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static LIST_BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// Enables the diagnostic recovery for one mapped Series X 1.0.2.1 image.
 /// Call before running title code, with the original title hash and mapped base.
@@ -36,10 +46,23 @@ pub fn enable_parachute_guard(hash: &str, base: usize) -> bool {
     enabled
 }
 
+/// Enables recovery for reads of entries from a missing (null) script list on Series X 1.0.2.1.
+pub fn enable_script_list_guard(hash: &str, base: usize) -> bool {
+    let enabled = hash == TITLE_HASH && matches_list_image(base);
+    LIST_BASE.store(if enabled { base } else { 0 }, Ordering::Relaxed);
+    enabled
+}
+
 fn matches_image(base: usize) -> bool {
     base != 0
         && base.checked_add(FAULT_RVA).and_then(read) == Some(FAULT_CODE)
         && base.checked_add(DISPATCH_RVA).and_then(read) == Some(DISPATCH_CODE)
+}
+
+fn matches_list_image(base: usize) -> bool {
+    base != 0
+        && base.checked_add(LIST_RVA).and_then(read) == Some(LIST_CODE)
+        && base.checked_add(AFTER_LIST_RVA).and_then(read) == Some(AFTER_LIST_CODE)
 }
 
 fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
@@ -92,11 +115,47 @@ fn matched_call(ctx: &CONTEXT) -> Option<(usize, usize)> {
 }
 
 pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let list_base = LIST_BASE.load(Ordering::Relaxed);
+    if list_base != 0 && recover_list(list_base, fault, ctx) {
+        return true;
+    }
     let base = TITLE_BASE.load(Ordering::Relaxed);
     if base == 0 {
         return false;
     }
     recover_for(base, fault, ctx)
+}
+
+fn recover_list(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    if fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+        || fault.ExceptionFlags != 0
+        || fault.NumberParameters != 2
+        || fault.ExceptionInformation[..2] != [0, 8]
+        || ctx.Rax != 0
+        || base.checked_add(LIST_RVA) != Some(ctx.Rip as usize)
+        || fault.ExceptionAddress as usize != ctx.Rip as usize
+        || !matches_list_image(base)
+    {
+        return false;
+    }
+    let place = ctx.Rcx as usize;
+    if word(ctx.R13 as usize, 0) != place.checked_add(2 * SLOT_BYTES) || word(place, 0) != Some(0) {
+        return false;
+    }
+    let program = word(ctx.Rsp as usize, 0x50);
+    let script = program.and_then(|p| read(p.checked_add(0x10)?)).map_or(0, u32::from_le_bytes);
+    let at = program.and_then(|p| (ctx.Rsi as usize).checked_sub(word(p, 0xe8)?)).unwrap_or(0);
+    ctx.Rip = (base + AFTER_LIST_RVA) as u64;
+    static SEEN: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&(script, at)) {
+        seen.push((script, at));
+        tracing::warn!(
+            "script {script:#010x}: entry {} read at {at:#x} of a missing list, answered 0 (LARP_SCRIPT_GUARD)",
+            ctx.Rdx as u32
+        );
+    }
+    true
 }
 
 fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
@@ -224,5 +283,65 @@ mod tests {
         assert_eq!(ctx.Rdi, (ARG_COUNT * SLOT_BYTES) as u64);
         assert_eq!(ctx.Rsi, pc as u64);
         assert_eq!(stack, [123, 0, SUBJECT, 1]);
+    }
+
+    #[test]
+    fn recovers_missing_script_list_entry_as_zero() {
+        let gap = AFTER_LIST_RVA - LIST_RVA;
+        let mut image = vec![0u8; gap + AFTER_LIST_CODE.len()];
+        image[..LIST_CODE.len()].copy_from_slice(&LIST_CODE);
+        image[gap..].copy_from_slice(&AFTER_LIST_CODE);
+        let base = image.as_ptr() as usize - LIST_RVA;
+
+        assert!(!enable_script_list_guard("other image", base));
+        assert!(!enable_script_list_guard(TITLE_HASH, usize::MAX));
+        assert!(matches_list_image(base));
+
+        let mut stack = [7usize, 0, 3, 9];
+        let top = [stack.as_ptr().wrapping_add(3) as usize];
+        let mut program = [0usize; 30];
+        program[0x10 / SLOT_BYTES] = 0x1234_5678;
+        let mut rsp = [0usize; 12];
+        rsp[0x50 / SLOT_BYTES] = program.as_ptr() as usize;
+
+        // SAFETY: plain numbers, pointers and byte arrays.
+        let (mut ctx, mut fault): (CONTEXT, EXCEPTION_RECORD) =
+            unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        ctx.Rip = (base + LIST_RVA) as u64;
+        ctx.Rsp = rsp.as_ptr() as u64;
+        ctx.R13 = top.as_ptr() as u64;
+        ctx.Rcx = stack.as_ptr().wrapping_add(1) as u64;
+        ctx.Rdx = 3;
+        fault.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        fault.ExceptionAddress = ctx.Rip as *mut _;
+        fault.NumberParameters = 2;
+
+        assert!(!recover_list(base, &fault, &mut ctx));
+        fault.ExceptionInformation[1] = 8;
+        fault.ExceptionFlags = 1;
+        assert!(!recover_list(base, &fault, &mut ctx));
+        fault.ExceptionFlags = 0;
+        ctx.Rax = 8;
+        assert!(!recover_list(base, &fault, &mut ctx));
+        ctx.Rax = 0;
+        stack[1] = 1;
+        std::hint::black_box(&mut stack);
+        assert!(!recover_list(base, &fault, &mut ctx));
+        stack[1] = 0;
+        std::hint::black_box(&mut stack);
+        image[gap] ^= 1;
+        assert!(!recover_list(base, &fault, &mut ctx));
+        image[gap] ^= 1;
+        assert_eq!(ctx.Rip as usize, base + LIST_RVA);
+
+        // When LIST_BASE is 0 (LARP_SCRIPT_GUARD=0), TITLE_BASE must not re-enable the script-list guard.
+        LIST_BASE.store(0, Ordering::Relaxed);
+        TITLE_BASE.store(base, Ordering::Relaxed);
+        assert!(!recover(&fault, &mut ctx));
+        TITLE_BASE.store(0, Ordering::Relaxed);
+        assert!(enable_script_list_guard(TITLE_HASH, base));
+        assert!(recover(&fault, &mut ctx));
+        assert!(!enable_script_list_guard(TITLE_HASH, 0));
+        assert_eq!((ctx.Rip as usize, stack), (base + AFTER_LIST_RVA, [7, 0, 3, 9]));
     }
 }

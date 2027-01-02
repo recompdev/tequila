@@ -788,6 +788,9 @@ mod place {
     pub const SHARES: usize = 0x98D_26E0;
 }
 
+mod less;
+pub(super) use less::part;
+
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
@@ -982,11 +985,18 @@ pub(super) fn larger_than(bytes: u64) -> bool {
     super::base() != 0 && unsafe { AtomicU64::from_ptr((super::base() + place::BUDGET) as *mut u64) }.load(Relaxed) > bytes
 }
 
+/// How much of the pool is in use, and how large it is, once there is one.
+pub(crate) fn stands() -> Option<[u64; 2]> {
+    // SAFETY: as above.
+    POOL.get().map(|_| [place::USED, place::BUDGET].map(|rva| unsafe { AtomicU64::from_ptr((super::base() + rva) as *mut u64) }.load(Relaxed)))
+}
+
 /// A frame is over. (If somebody is at the pool just now, the next one is early enough.)
 pub(super) fn frame() {
     let Some(pool) = POOL.get().and_then(|pool| pool.try_lock().ok()) else { return };
     let now = pool.figures.budget.load(Relaxed);
-    let next = super::pool_size::frame(now, pool.figures.used.load(Relaxed));
+    let used = pool.figures.used.load(Relaxed);
+    let next = less::frame(now, used).unwrap_or_else(|| super::pool_size::frame(now, used));
     if next != now {
         pool.figures.budget.store(next, Relaxed);
     }

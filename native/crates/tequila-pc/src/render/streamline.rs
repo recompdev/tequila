@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
 use super::dlss_inputs::{says, unless_off};
-use super::generate::{MOST, Said, View, single};
+use super::generate::{MOST_BY_DLSS, Said, View, single};
 
 // ---- The library's structures, by the headers of version 2.14.16 ----------------------------------------------------------------------------
 
@@ -404,6 +404,26 @@ pub(crate) fn picked() {
     tries(|t| *t = Tries::default());
 }
 
+/// It is not in this start because of how the ones before it ended ([`Tries`]), and for no other reason.
+static KEPT_OUT: AtomicBool = AtomicBool::new(false);
+
+/// For the menu, where [`KEPT_OUT`]: whether the next start has it again. (No start without it counts its ended pictures down: only [`picked`] does.)
+pub(crate) fn kept_out() -> Option<bool> {
+    let again = || TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|(_, t)| !t.too_many());
+    KEPT_OUT.load(Relaxed).then(again)
+}
+
+/// As after two ends at its first pictures, counted in `folder`; `None`: as before that.
+#[cfg(test)]
+pub(crate) fn keep_out(folder: Option<&Path>) {
+    *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    if let Some(folder) = folder {
+        remembers_in(folder);
+        tries(|t| *t = Tries { starts: 0, pictures: EARLY_PICTURES });
+    }
+    KEPT_OUT.store(folder.is_some(), Relaxed);
+}
+
 fn tries(change: impl FnOnce(&mut Tries)) {
     if let Some((file, tries)) = TRIES.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
         let before = *tries;
@@ -412,6 +432,8 @@ fn tries(change: impl FnOnce(&mut Tries)) {
             && let Err(e) = std::fs::write(&*file, format!("{} {}\n", tries.starts, tries.pictures))
         {
             tracing::warn!("Streamline: {}: {e}", file.display());
+            // (The next start reads what is there, and the menu must not say otherwise.)
+            *tries = before;
         }
     }
 }
@@ -562,7 +584,7 @@ fn by_name(backend: Option<&str>) -> bool {
 fn stays_out(backend: Option<&str>, unfinished: bool) -> Option<&'static str> {
     match backend.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "ngx" | "tequila" => Some("Tequila's own frame generation was selected"),
-        _ if unfinished => Some("the last start with Streamline ended early. Pick Streamline again in the menu to retry"),
+        _ if unfinished => Some("the last start with Streamline ended early. Turn NVIDIA Streamline on again in the F10 menu to retry"),
         _ => None,
     }
 }
@@ -597,6 +619,7 @@ pub(super) fn init(device: &ID3D12Device) {
         let backend = std::env::var("LARP_FG_BACKEND").ok();
         NAMED.store(by_name(backend.as_deref()), Relaxed);
         if let Some(why) = stays_out(backend.as_deref(), unfinished) {
+            KEPT_OUT.store(stays_out(backend.as_deref(), false).is_none(), Relaxed);
             return Err(why.into());
         }
         load(device).inspect_err(|_| tries(|t| t.starts = 0))
@@ -709,6 +732,47 @@ fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
+/// How many different warnings and errors of Streamline's are counted. Further ones are logged each time.
+const COUNTED_MESSAGES: usize = 64;
+
+/// Streamline's text without its leading `[time][streamline][error][tid:..][..us]`, which differs
+/// each time.
+fn message_body(text: &str) -> &str {
+    let mut body = text;
+    while let Some((_, rest)) = body.strip_prefix('[').and_then(|b| b.split_once(']')) {
+        body = rest;
+    }
+    body
+}
+
+/// Counts each warning and error, so that one Streamline gives at every present does not fill the
+/// log (under Proton, `setDynamicMFGParams failed with status 1` with DLSS frame generation).
+#[derive(Default)]
+struct Repeats(Vec<(String, u64)>);
+
+impl Repeats {
+    /// How often this message has come, where it is to be logged: the first time, then at 10, 100,
+    /// 1000 and so on.
+    fn count(&mut self, text: &str) -> Option<u64> {
+        let body = message_body(text);
+        let times = match self.0.iter_mut().find(|(seen, _)| seen == body) {
+            Some((_, times)) => {
+                *times += 1;
+                *times
+            }
+            None => {
+                if self.0.len() < COUNTED_MESSAGES {
+                    self.0.push((body.to_owned(), 1));
+                }
+                1
+            }
+        };
+        (times == 10u64.pow(times.ilog10())).then_some(times)
+    }
+}
+
+static REPEATS: Mutex<Repeats> = Mutex::new(Repeats(Vec::new()));
+
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     if message.is_null() {
         return;
@@ -721,9 +785,18 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         late.again(Instant::now());
         TOO_LATE.store(late.too_often(), Relaxed);
     }
+    // Warnings and errors only: the rest is not in the log by default.
+    let mut again = String::new();
+    if matches!(kind, 1 | 2) {
+        match REPEATS.lock().unwrap_or_else(PoisonError::into_inner).count(text) {
+            None => return,
+            Some(1) => {}
+            Some(times) => again = format!(" ({times} times so far)"),
+        }
+    }
     match kind {
-        2 => tracing::error!("Streamline: {text}"),
-        1 => tracing::warn!("Streamline: {text}"),
+        2 => tracing::error!("Streamline: {text}{again}"),
+        1 => tracing::warn!("Streamline: {text}{again}"),
         // (Whether the driver spaces the pictures itself. That it does not is a warning already.)
         _ if text.contains("flipMetering.cpp") => tracing::info!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
@@ -1338,7 +1411,7 @@ static GIVEN: Mutex<Options> = Mutex::new(Options { accepted: 0, sent: false, re
 
 impl Options {
     fn apply(&mut self, on: bool, requested: u32, recompose: bool, send: impl FnOnce(u32, bool) -> bool) -> Option<u32> {
-        let count = if on { requested.min(self.retry.unwrap_or(MOST)) } else { requested };
+        let count = if on { requested.min(self.retry.unwrap_or(MOST_BY_DLSS)) } else { requested };
         let key = options_key(on, count, recompose);
         if self.accepted != key {
             if self.sent {
@@ -1388,11 +1461,12 @@ pub(super) fn offers(ngx: Result<u32, String>) -> Result<u32, String> {
 
 /// How many pictures to a frame there are to ask it for, where so many were `offered` as all this began.
 pub(super) fn most(offered: u32) -> u32 {
-    if active() { most_of(offered, SAID_MOST.load(Relaxed), stepped_down_max()) } else { offered }
+    if active() { most_of(offered, SAID_MOST.load(Relaxed), stepped_down_max(), super::unlock::cap()) } else { offered }
 }
 
-fn most_of(offered: u32, said: u32, refused_above: Option<u32>) -> u32 {
-    offered.max(said).min(refused_above.unwrap_or(MOST)).clamp(1, MOST)
+/// `cap`: what it says of itself may be more than a player's library makes ([`super::unlock::cap`]).
+fn most_of(offered: u32, said: u32, refused_above: Option<u32>, cap: u32) -> u32 {
+    offered.max(said).min(refused_above.unwrap_or(cap)).clamp(1, cap)
 }
 
 /// From the next present on `count` pictures are made to each of the engine's frames, or none; what it needs for them stays while it rests, so that it
@@ -1404,7 +1478,7 @@ pub(super) fn dlssg(on: bool, count: u32, recompose: bool) -> Option<u32> {
 }
 
 fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
-    let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST)) } else { count.clamp(1, MOST) };
+    let first = if on { count.max(1).min(stepped_down_max().unwrap_or(MOST_BY_DLSS)) } else { count.clamp(1, MOST_BY_DLSS) };
     let apart = on && recompose && wants_coverage();
     let viewport = viewport();
     let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1464,7 +1538,7 @@ fn options(api: &Api, on: bool, count: u32, recompose: bool) -> Option<u32> {
 /// none: it refuses.
 pub(super) fn dlssg_rearm(count: u32) -> Option<u32> {
     dlssg(false, 1, false)?;
-    Some(count.max(1).min(stepped_down_max().unwrap_or(MOST)))
+    Some(count.max(1).min(stepped_down_max().unwrap_or(MOST_BY_DLSS)))
 }
 
 /// The window's buffers are about to be others, or to go: DLSS's pictures are off, for it to let go of those there are. That is what the next present is told,
@@ -1539,7 +1613,7 @@ pub(super) fn dlssg_state() -> Option<(u32, u32, u32)> {
             if super::refresh::interval() != 0 { ", which is asked for" } else { "" }
         );
     }
-    SAID_MOST.fetch_max(state.num_frames_to_generate_max.min(MOST), Relaxed);
+    SAID_MOST.fetch_max(state.num_frames_to_generate_max.min(MOST_BY_DLSS), Relaxed);
     Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
 }
 
@@ -1654,6 +1728,8 @@ mod tests {
 
     #[test]
     fn two_ends_at_its_first_pictures_or_before_them_are_enough() {
+        // (They are counted once in a program, and the menu's tests have them too.)
+        let _one = crate::settings::alone();
         assert_eq!(Tries::read("1 2\n"), Tries { starts: 1, pictures: 2 });
         assert_eq!([Tries::read(""), Tries::read("x")], [Tries::default(); 2]);
         assert!(!Tries { starts: 1, pictures: 1 }.too_many());
@@ -1688,14 +1764,24 @@ mod tests {
         assert!(kept().too_many());
         presented(true);
         assert_eq!(kept(), Tries::default());
-        *TRIES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        // What could not be written does not count: the next start reads the file.
+        keep_out(Some(&folder));
+        assert_eq!((kept(), kept_out()), (Tries { starts: 0, pictures: 2 }, Some(false)));
+        std::fs::remove_dir_all(&folder).unwrap();
+        picked();
+        assert_eq!(kept_out(), Some(false));
+        std::fs::create_dir_all(&folder).unwrap();
+        picked();
+        assert_eq!((kept(), kept_out()), (Tries::default(), Some(true)));
+        keep_out(None);
+        assert_eq!(kept_out(), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
     fn a_saved_backend_does_not_retry_an_unfinished_start() {
         for backend in [None, Some("auto"), Some("streamline"), Some("sl")] {
-            assert!(stays_out(backend, true).unwrap().contains("Pick Streamline again"));
+            assert!(stays_out(backend, true).unwrap().contains("in the F10 menu"));
             assert!(stays_out(backend, false).is_none());
         }
         assert!(stays_out(Some("tequila"), false).is_some() && stays_out(Some("ngx"), false).is_some());
@@ -1937,7 +2023,7 @@ mod tests {
         let off = options_key(false, 1, false);
         let mut keys = std::collections::HashSet::from([0, off]);
         assert_eq!(keys.len(), 2);
-        for count in 1..=MOST {
+        for count in 1..=MOST_BY_DLSS {
             for ui in [false, true] {
                 assert!(keys.insert(options_key(true, count, ui)));
                 assert_eq!(options_key(false, count, ui), off);
@@ -1948,8 +2034,11 @@ mod tests {
     #[test]
     fn as_many_as_it_says_and_no_more_than_it_took() {
         // An RTX 40 by itself; with the player's own library; one that says so only once it runs.
-        assert_eq!([most_of(1, 0, None), most_of(3, 1, None), most_of(1, 3, None)], [1, 3, 3]);
-        assert_eq!([most_of(3, 3, Some(1)), most_of(3, 5, Some(2)), most_of(0, 0, None), most_of(1, 5, None)], [1, 2, 1, MOST]);
+        assert_eq!([most_of(1, 0, None, 5), most_of(3, 1, None, 3), most_of(1, 3, None, 5)], [1, 3, 3]);
+        assert_eq!([most_of(3, 3, Some(1), 5), most_of(3, 5, Some(2), 5), most_of(0, 0, None, 5), most_of(1, 9, None, 5)], [1, 2, 1, 5]);
+        // An RTX 50 makes 6x, from the start or once it runs; an older driver or file says 4x. With a player's library there are never more than 4x.
+        assert_eq!([most_of(5, 0, None, 5), most_of(3, 5, None, 5), most_of(3, 3, None, 5), most_of(5, 5, Some(4), 5)], [5, 5, 3, 4]);
+        assert_eq!([most_of(3, 5, None, 3), most_of(5, 5, None, 3), most_of(5, 5, Some(4), 3)], [3; 3]);
     }
 
     #[test]
@@ -2021,5 +2110,35 @@ mod tests {
         for slot in [0, 0xff9, u32::MAX] {
             assert_eq!(find("kernel32.dll", "GetProcAddress", slot), None);
         }
+    }
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_at_powers_of_ten() {
+        let said = |us: u32| {
+            format!(
+                "[20-53-52][streamline][error][tid:812][62s:547ms:{us:03}us]rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+            )
+        };
+        assert_eq!(
+            message_body(&said(905)),
+            "rsync.cpp:660[setDynamicMFGParams] RSYNC: setDynamicMFGParams failed with status 1"
+        );
+        let mut repeats = Repeats::default();
+        let logged: Vec<u64> = (0..1000).filter_map(|us| repeats.count(&said(us))).collect();
+        assert_eq!(logged, [1, 10, 100, 1000]);
+        // Another message is counted for itself, also with the same time in front.
+        assert_eq!(repeats.count("[20-53-52][streamline][error]generic.cpp:1408[f] failed"), Some(1));
+    }
+
+    #[test]
+    fn a_streamline_message_past_the_counted_ones_is_always_logged() {
+        let mut repeats = Repeats::default();
+        for i in 0..COUNTED_MESSAGES {
+            assert_eq!(repeats.count(&format!("message {i}")), Some(1));
+        }
+        assert_eq!((repeats.count("one more"), repeats.count("one more")), (Some(1), Some(1)));
+        assert_eq!(repeats.0.len(), COUNTED_MESSAGES);
+        // Text without a prefix, or with a bracket left open.
+        assert_eq!((message_body("plain"), message_body("[open"), message_body("")), ("plain", "[open", ""));
     }
 }

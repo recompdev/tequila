@@ -41,6 +41,13 @@ pub(crate) fn start(game: &Path) {
     }
 }
 
+/// The texture files that patches would be laid over, without laying any.
+pub(crate) fn texture_files(root: &Path, game: &Path) -> Vec<String> {
+    let mut files: Vec<String> = load(root, game).into_keys().filter(|file| file.ends_with(".ttpf")).collect();
+    files.sort();
+    files
+}
+
 /// The patches of the file the engine calls `name` (`g:\levels.rpf`).
 pub(crate) fn of(name: &str) -> Option<Patches> {
     let table = ACTIVE.get()?;
@@ -85,7 +92,7 @@ pub(crate) fn mark(ranges: &[Range], at: u64, bytes: u64) -> u64 {
     })
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(super) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hash = [0; 32];
     // SAFETY: Windows' own handle for SHA-256, the data with its length, and room for the 32 bytes. (The data is a range or a patch file, far below 4 GiB.)
     let status = unsafe {

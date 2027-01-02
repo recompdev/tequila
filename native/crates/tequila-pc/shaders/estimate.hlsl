@@ -106,22 +106,37 @@ void keep(uint3 at : SV_GroupID, uint3 part : SV_GroupThreadID, uint one : SV_Gr
     float3 place = 0, whole = 0;
     // By the last frame's own mean where that is more: a dark picture that turns bright at once
     // is not held down until the slow mean has followed.
-    float room = max(dot(cells[CELLS].rgb, LUMA), cells[WHOLE].w);
-    float held = cells[CELLS].a > 0.0 ? clamp(LAMP_MOST * room, 1e-3, 20.0) : 20.0;
+    float4 room_cell = WaveReadLaneFirst(cells[CELLS]);
+    float room_whole = WaveReadLaneFirst(cells[WHOLE].w);
+    float room = max(dot(room_cell.rgb, LUMA), room_whole);
+    float held = room_cell.a > 0.0 ? clamp(LAMP_MOST * room, 1e-3, 20.0) : 20.0;
     for (uint ty = a.y; ty < b.y; ty++) {
         float down = (float(ty) + 0.5) * spots.y - first.y;
         float3 row = down < 1.0 ? away[0] : down < 2.0 ? away[1] : away[2];
-        for (uint tx = a.x; tx < b.x; tx++) {
+        uint tx = a.x;
+        for (; tx + 4u <= b.x; tx += 4u) {
+            float3 raw[4];
+            [unroll] for (uint k0 = 0; k0 < 4; k0++) raw[k0] = radiance[uint2(tx + k0, ty)];
+            [unroll] for (uint k1 = 0; k1 < 4; k1++) {
+                float3 t = max(raw[k1], 0.0);
+                t = any(isnan(t)) || any(isinf(t)) ? 0.0 : t;
+                t /= max(1.0, dot(t, LUMA) / 20.0);
+                whole += t;
+                t /= max(1.0, dot(t, LUMA) / held);
+                place += t;
+                uint cur_x = tx + k1;
+                float across = (float(cur_x) + 0.5) * spots.x - first.x;
+                float lit = dot(t, LUMA) + 1e-6;
+                place_sum += lit * float4(cur_x, ty, 1.0, across < 1.0 ? row.x : across < 2.0 ? row.y : row.z);
+            }
+        }
+        for (; tx < b.x; tx++) {
             float3 t = max(radiance[uint2(tx, ty)], 0.0);
             t = any(isnan(t)) || any(isinf(t)) ? 0.0 : t;
-            // Lamps and glints count, but not for everything.
             t /= max(1.0, dot(t, LUMA) / 20.0);
             whole += t;
             t /= max(1.0, dot(t, LUMA) / held);
             place += t;
-            // Where this light is: by the depth of its own texel and its own frame.
-            // Each texel counts by its light, and by 1/z, so that the sky behind a
-            // lamp does not pull it away. The small part is for a cell without light.
             float across = (float(tx) + 0.5) * spots.x - first.x;
             float lit = dot(t, LUMA) + 1e-6;
             place_sum += lit * float4(tx, ty, 1.0, across < 1.0 ? row.x : across < 2.0 ? row.y : row.z);
@@ -208,39 +223,44 @@ void place(uint3 at : SV_DispatchThreadID) {
     }
 }
 
-// So many cells are read before any is looked at: few threads walk many cells, and each waited for one cell after the other.
-// (On an RTX 4080, 24 take 11 to 20 in 100 less time than one at a time, 2 to 8 take more.)
-#define TOGETHER 24
-#if CELLS % TOGETHER != 0
-#error The walk would go past the last cell.
-#endif
-// The cells' light at a place, put at `at0`. (The sums keep the cells' order, so they round the same.)
-void light_at(float3 p, uint at0) {
+#define LIGHT_TILE 64u
+groupshared float4 gs_where[LIGHT_TILE];
+groupshared float3 gs_light[LIGHT_TILE];
+// Cooperative tile load across all 32 lanes keeps every cell read shared across the wave
+// and keeps the exact 0..CELLS-1 accumulation order for bit-exact parity.
+void light_at_shared(float3 p, uint at0, bool active, uint lid) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i += TOGETHER) {
-        float4 where[TOGETHER];
-        float3 lights[TOGETHER];
-        [unroll] for (uint k = 0; k < TOGETHER; k++) {
-            where[k] = cells[CELLS + 1 + i + k];
-            lights[k] = cells[i + k].rgb;
+    for (uint i = 0; i < CELLS; i += LIGHT_TILE) {
+        float4 w0 = cells[CELLS + 1 + i + lid];
+        float4 w1 = cells[CELLS + 1 + i + lid + 32u];
+        float3 l0 = cells[i + lid].rgb;
+        float3 l1 = cells[i + lid + 32u].rgb;
+        gs_where[lid] = w0;
+        gs_where[lid + 32u] = w1;
+        gs_light[lid] = l0;
+        gs_light[lid + 32u] = l1;
+        GroupMemoryBarrierWithGroupSync();
+        if (active) {
+            [unroll] for (uint j = 0; j < LIGHT_TILE; j++) {
+                float4 c = gs_where[j];
+                float3 L = gs_light[j];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d / sqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
         }
-        [unroll] for (uint j = 0; j < TOGETHER; j++) {
-            float4 c = where[j];
-            float3 L = lights[j];
-            float3 d = c.xyz - p;
-            float dd = dot(d, d);
-            float w = c.w / (dd + r2);
-            float3 dir = d / sqrt(dd + 0.25 * r2);
-            whole += w;
-            toward += w * dir;
-            light += w * L;
-            red += w * L.r * dir;
-            green += w * L.g * dir;
-            blue += w * L.b * dir;
-        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!active) return;
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -250,17 +270,13 @@ void light_at(float3 p, uint at0) {
 }
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
-    // The CPU can record a keep ahead of a gather that executes first.
-    if (cells[CELLS].a == 0.0) return;
+void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
+    // Uniform across the dispatch: safe before shared-memory barriers.
+    if (WaveReadLaneFirst(cells[CELLS].a) == 0.0) return;
     float2 size = float2(width, height);
     uint point_at = at.y * PX + at.x;
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
-    light_at(p, point_at * 3);
-    // A point shows one surface, its tile may hold more: the bar of a door or a trunk and
-    // what is behind. Seen by the point in one frame and missed in the next, a bar took the
-    // light of the room behind it, beside the lamps, and flashed as the camera moved. The
-    // nearest and the farthest surface of the tile get their light too.
+    light_at_shared(p, point_at * 3, true, lid);
     float3 nearest = p, farthest = p;
     float bend = 0.0;
     float before[18];
@@ -311,15 +327,22 @@ void gather(uint3 at : SV_DispatchThreadID) {
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (point_at == 0) put(POINTS_READY, float4(1, 0, 0, 0));
 }
-// The listed surfaces' light, shared out evenly: done in the gather by the thread that found
-// it, one bar made all the threads that run together wait for a second walk over the cells.
+
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
-void gather_more(uint3 at : SV_DispatchThreadID) {
-    uint count = raw_points.Load(MORE * 16);
-    for (uint i = at.x; i < count; i += PX * PY) {
-        uint4 one = raw_points.Load4((MORE + 1 + i) * 16);
-        light_at(asfloat(one.xyz), one.w);
+void gather_more(uint3 gid : SV_GroupID, uint lid : SV_GroupIndex) {
+    uint count = WaveReadLaneFirst(raw_points.Load(MORE * 16));
+    for (uint base = gid.x * 32u; base < count; base += PX * PY) {
+        uint i = base + lid;
+        bool active = i < count;
+        float3 p = 0;
+        uint dst = 0;
+        if (active) {
+            uint4 one = raw_points.Load4((MORE + 1 + i) * 16);
+            p = asfloat(one.xyz);
+            dst = one.w;
+        }
+        light_at_shared(p, dst, active, lid);
     }
 }
 

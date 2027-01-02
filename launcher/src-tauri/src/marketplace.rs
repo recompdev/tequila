@@ -36,6 +36,20 @@ use types::*;
 
 use crate::{Launcher, Reply, config::Config, mods, process, reply};
 
+/// Refuses a change while Tequila Mod Tool is bisecting: the mods it has moved
+/// aside would be taken for removed ones and dropped from `marketplace-installed.json`.
+fn ensure_no_bisect(root: &Path) -> Result<()> {
+    ensure!(
+        !mods::library::bisect_damaged(root),
+        "ModLibrary/bisect.json is damaged or unreadable. Repair or delete it before changing Marketplace mods."
+    );
+    ensure!(
+        !mods::library::bisect_active(root),
+        "A bisect is running in Tequila Mod Tool. Finish or stop it before changing Marketplace mods."
+    );
+    Ok(())
+}
+
 const PROGRESS: &str = "marketplace:download-progress";
 pub const PICTURES: &str = "market-img";
 const PER_PAGE: usize = 24;
@@ -404,6 +418,8 @@ fn install_mod(
     report(Stage::Installing);
     let mut done = {
         let _held = mods::hold_changes();
+        // (One may have started while the file arrived.)
+        ensure_no_bisect(&places.root)?;
         installer::install(places, &new, &unpacked, wish.overwrite)?
     };
     // After a question about conflicts the file is needed once more.
@@ -573,7 +589,7 @@ async fn off_thread<T: Send + 'static>(
         .map_err(|error| error.to_string())?
 }
 
-fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
+pub(crate) fn open_in_explorer(argument: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     let explorer = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .context("The Windows folder could not be located")?
@@ -755,9 +771,11 @@ pub async fn marketplace_install(
                 .path()
                 .download_dir()
                 .context("The Downloads folder could not be located")?;
+            let places = places?;
+            ensure_no_bisect(&places.root)?;
             install_mod(
                 &sources,
-                &places?,
+                &places,
                 &key,
                 &Wish {
                     file_id,
@@ -810,6 +828,7 @@ pub async fn marketplace_uninstall(
         // (Not while its new version arrives.)
         let _job = Job::start(&key)?;
         let _held = mods::hold_changes();
+        ensure_no_bisect(&places.root)?;
         installer::uninstall(&places, &key)?;
         installer::list(&places)
     })
@@ -827,6 +846,7 @@ pub async fn marketplace_toggle_mod(
     off_thread(move || {
         let places = places?;
         let _held = mods::hold_changes();
+        ensure_no_bisect(&places.root)?;
         installer::set_enabled(&places, &key, enabled)?;
         installer::list(&places)
     })

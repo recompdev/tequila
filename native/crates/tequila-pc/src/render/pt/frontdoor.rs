@@ -212,9 +212,9 @@ fn held_by(error: Option<&'static str>, no_room: bool) -> &'static str {
         why => why,
     }
 }
-/// Whether this card and driver have Ray Reconstruction at all.
+/// Whether this card and driver have DLSS Ray Reconstruction at all.
 pub fn rr_offered() -> bool {
-    rr::is_offered()
+    rr::offered_by_nvidia()
 }
 /// Why a profile chosen just now does not start with the next frame reset.
 pub fn why_not_now() -> Option<&'static str> {

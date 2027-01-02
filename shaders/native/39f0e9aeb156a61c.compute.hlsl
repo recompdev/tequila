@@ -1,5 +1,5 @@
 // 39f0e9aeb156a61c, compute. Wave32 sample selection and voxel visibility.
-// BINDS: 358419ff40c52b2e
+// BINDS: 5668cc843562046a
 // Scalar indices follow form 0 for the projection, packing and retry paths.
 // Build: dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo 39f0e9aeb156a61c.compute.dxil shaders/native/39f0e9aeb156a61c.compute.hlsl
 cbuffer CB0 : register(b0, space0) { uint4 roots[2]; }
@@ -14,28 +14,28 @@ ByteAddressBuffer t1_130 : register(t130, space1);
 ByteAddressBuffer t1_129 : register(t129, space1);
 ByteAddressBuffer descriptors : register(t252, space1);
 ByteAddressBuffer grid : register(t0, space2);
-Texture2D<float4> t2_20 : register(t20, space2);
-ByteAddressBuffer t2_4 : register(t4, space2);
-Buffer<float4> t2_18 : register(t18, space2);
-Buffer<float4> t2_17 : register(t17, space2);
-Texture2D<float4> t2_19 : register(t19, space2);
 Texture2D<float4> t2_21 : register(t21, space2);
+ByteAddressBuffer t2_4 : register(t4, space2);
+Buffer<float4> t2_19 : register(t19, space2);
+Buffer<float4> t2_18 : register(t18, space2);
+Texture2D<float4> t2_20 : register(t20, space2);
 Texture2D<float4> t2_22 : register(t22, space2);
 Texture2D<float4> t2_23 : register(t23, space2);
-Texture2D<float4> t2_12 : register(t12, space2);
-Texture2D<uint4> t2_8 : register(t8, space2);
-Texture2D<uint4> t2_7 : register(t7, space2);
-Texture2D<float4> t2_9 : register(t9, space2);
-Texture2D<float4> t2_14 : register(t14, space2);
-Texture2D<float4> t2_11 : register(t11, space2);
 Texture2D<float4> t2_13 : register(t13, space2);
+Texture2D<uint4> t2_9 : register(t9, space2);
+Texture2D<uint4> t2_8 : register(t8, space2);
+Texture2D<float4> t2_10 : register(t10, space2);
 Texture2D<float4> t2_15 : register(t15, space2);
+Texture2D<float4> t2_12 : register(t12, space2);
+Texture2D<float4> t2_14 : register(t14, space2);
+Texture2D<float4> t2_16 : register(t16, space2);
 ByteAddressBuffer t2_2 : register(t2, space2);
 ByteAddressBuffer t2_1 : register(t1, space2);
-Texture2D<float4> t2_16 : register(t16, space2);
-Texture2D<float4> t2_10 : register(t10, space2);
-Buffer<float4> t2_5 : register(t5, space2);
-Texture2D<float4> t2_6 : register(t6, space2);
+Texture2D<float4> t2_17 : register(t17, space2);
+Texture2D<float4> t2_11 : register(t11, space2);
+Buffer<float4> t2_6 : register(t6, space2);
+Buffer<float4> voxels : register(t5, space2);
+Texture2D<float4> t2_7 : register(t7, space2);
 ByteAddressBuffer t2_3 : register(t3, space2);
 RWByteAddressBuffer records : register(u0, space2);
 RWBuffer<float4> tiles : register(u3, space2);
@@ -115,14 +115,13 @@ static const uint materialFlags[32] = {
 // The two original decision trees visit the same 2x2x2 neighborhood, Z
 // fastest. Test each successor independently, including -1 wrapping to 0.
 // Unsigned bounds capped at 2^31 also enforce the signed nonnegative tests.
-bool occupiedCell(Buffer<float4> cells, uint address)
+bool occupiedCell(uint address)
 {
-    return (asuint(cells.Load(min(address, 0x07ffffffu)).x) & 0x20000000u) == 0u;
+    return (asuint(voxels.Load(min(address, 0x07ffffffu)).x) & 0x20000000u) == 0u;
 }
 
-bool probe(uint slot, uint level, uint width, uint depth, uint3 base)
+bool probe(uint level, uint width, uint depth, uint3 base)
 {
-    Buffer<float4> cells = ResourceDescriptorHeap[slot];
     uint w = min(width, 0x80000000u);
     uint d = min(depth, 0x80000000u);
     uint plane = width * depth;
@@ -137,8 +136,8 @@ bool probe(uint slot, uint level, uint width, uint depth, uint3 base)
             if (x < w && y < w)
             {
                 uint row = origin + x * plane + y * depth;
-                if (validZ.x && occupiedCell(cells, row + base.z)) return true;
-                if (validZ.y && occupiedCell(cells, row + (base.z + 1u))) return true;
+                if (validZ.x && occupiedCell(row + base.z)) return true;
+                if (validZ.y && occupiedCell(row + (base.z + 1u))) return true;
             }
         }
     }
@@ -179,13 +178,13 @@ bool projectGrid(GridInfo info, float3 position, out float3 coord, out uint leve
     return true;
 }
 
-bool probeGrid(uint slot, uint2 size, uint level, float3 coord)
+bool probeGrid(uint2 size, uint level, float3 coord)
 {
     // The vote uses >= on all axes, including a point exactly on a corner.
     if (!WaveActiveAllTrue(!all(abs(coord) >= 1.0f))) return false;
     float3 local = mad(coord, 0.5f, 0.5f);
     int3 base = int3(mad(float3(size.xxy), local, -0.5f));
-    return probe(slot, level, size.x, size.y, uint3(base));
+    return probe(level, size.x, size.y, uint3(base));
 }
 
 [WaveSize(32)]
@@ -294,7 +293,7 @@ void main(uint3 gid : SV_GroupID)
         uint v223 = v204 ^ v220;
         uint v224 = (packedNormal >> 24u) & 0x7u;
         uint v225 = (packedNormal >> 24u) & 0x3u;
-        float4 v226 = t2_20.Load(int3(pixelX, pixelY, 0u));
+        float4 v226 = t2_21.Load(int3(pixelX, pixelY, 0u));
         uint v232 = v203 ^ v219;
         float v233 = 0.5f + float(lane);
         float v234 = 0.03125f * v233;
@@ -421,8 +420,8 @@ void main(uint3 gid : SV_GroupID)
                         {
                             // Fetch the two records while decoding the normal.
                             uint v466 = min(v322, 0x7ffffffu);
-                            float4 v467 = t2_18.Load(v466);
-                            float4 v470 = t2_17.Load(v466);
+                            float4 v467 = t2_19.Load(v466);
+                            float4 v470 = t2_18.Load(v466);
                             uint v343 = (v340 >> 8u) & 0xffu;
                             uint v345 = v340 & 255u;
                             uint v347 = (v340 >> 16u) & 0xffu;
@@ -508,7 +507,7 @@ void main(uint3 gid : SV_GroupID)
                             float v483 = v482 ? v305 : 1.0f;
                             uint v485 = v367 | min(7u, uint(mad(v459, 4.0f, 4.0f)));
                             uint v486 = v452 | min(7u, uint(mad(v460, 4.0f, 4.0f)));
-                            float4 v489 = t2_19.Load(int3(v486, v485, 0u));
+                            float4 v489 = t2_20.Load(int3(v486, v485, 0u));
                             float v493 = min(v375, v373) * 4.0f;
                             precise float v495 = 1.0f / mad(0.25f, mad(v461, v461, v476), 1.0f);
                             float v496 = 1.0f - saturate(v493);
@@ -695,7 +694,7 @@ void main(uint3 gid : SV_GroupID)
         }
         else
         {
-            float4 v703 = t2_21.Load(int3(0u, 0u, 0u));
+            float4 v703 = t2_22.Load(int3(0u, 0u, 0u));
             uint v706 = groupDeviation;
             uint4 v707 = roots[1];
             uint v709 = v707.w >> 2u;
@@ -749,9 +748,10 @@ void main(uint3 gid : SV_GroupID)
         }
         else
         {
-            float4 v825 = t2_22.Load(int3(tile.x, tile.y, 0u));
+            uint blockerSlot = min(descriptors.Load(((dispatch.y >> 5u) << 2u) + 32u) & 0xfffffffu, 999999u);
+            float4 v825 = t2_23.Load(int3(tile.x, tile.y, 0u));
             uint v827 = v205 & 23u;
-            float4 v830 = t2_23.Load(int3(tile.x, tile.y, 0u));
+            float4 v830 = depthView(blockerSlot).Load(int3(tile.x, tile.y, 0u));
             float v833 = v825.x - v830.x;
             precise float v834 = 1.0f / max(asfloat(0x38d1b717u), v825.x);
             float v835 = v833 * v834;
@@ -868,10 +868,6 @@ void main(uint3 gid : SV_GroupID)
             uint4 v942 = uint4(descriptors.Load(v941), 0u, 0u, 0u);
             uint v944 = v942.x & 0xfffffffu;
             uint depthSlot = min(v944, 999999u);
-            uint v949 = v940 + 200u;
-            uint4 v950 = uint4(descriptors.Load(v949), 0u, 0u, 0u);
-            uint v952 = v950.x & 0xfffffffu;
-            uint voxelSlot = min(v952, 999999u);
             uint v956 = binGrid.y * binGrid.x;
             uint v957 = 32u + lane;
             uint4 v958 = frame[2];
@@ -979,7 +975,7 @@ void main(uint3 gid : SV_GroupID)
                     float v1091 = mad(v1089, viewport.z, -1.0f);
                     float v1093 = mad(mad(v1090, -2.0f, -0.0f), viewport.w, 1.0f);
                     float v1099 = mad(projection2.x, v1091, mad(projection2.y, v1093, projection2.z));
-                    float4 v1100 = t2_12.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1100 = t2_13.Load(int3(sampleX, sampleY, 0u));
                     uint v1102 = dispatch.w & 12u;
                     uint v1103 = 900u + v1102;
                     uint4 v1104 = uint4(t1_129.Load2(v1103), 0u, 0u);
@@ -987,18 +983,18 @@ void main(uint3 gid : SV_GroupID)
                     uint v1108 = v1104.x + 0xffffffffu;
                     uint v1110 = (v1107 < v1087) ? v1107 : v1087;
                     uint v1112 = (v1108 < sampleX) ? v1108 : sampleX;
-                    uint4 v1113 = t2_8.Load(int3(v1112, v1110, 0u));
+                    uint4 v1113 = t2_9.Load(int3(v1112, v1110, 0u));
                     uint v1115 = sampleY & 15u;
                     uint v1116 = 1u << v1115;
                     uint v1117 = v1113.x & v1116;
-                    uint4 v1119 = t2_7.Load(int3(sampleX, sampleY, 0u));
-                    float4 v1121 = t2_9.Load(int3(sampleX, sampleY, 0u));
-                    float4 v1123 = t2_14.Load(int3(sampleX, sampleY, 0u));
+                    uint4 v1119 = t2_8.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1121 = t2_10.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1123 = t2_15.Load(int3(sampleX, sampleY, 0u));
                     float v1127 = 255.0f * v1121.w;
-                    float4 v1128 = t2_11.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1128 = t2_12.Load(int3(sampleX, sampleY, 0u));
                     uint v1132 = uint(v1127);
-                    float4 v1133 = t2_13.Load(int3(sampleX, sampleY, 0u));
-                    float4 v1138 = t2_15.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1133 = t2_14.Load(int3(sampleX, sampleY, 0u));
+                    float4 v1138 = t2_16.Load(int3(sampleX, sampleY, 0u));
                     uint materialCode = v1132 & 31u;
                     float v1144 = 255.0f * v1123.y;
                     float v1145 = 255.0f * v1123.z;
@@ -1094,8 +1090,8 @@ void main(uint3 gid : SV_GroupID)
                     if (v1117 != 0u)
                     {
                         uint v1344 = v983 ? v969.x : v964.w;
-                        float4 v1345 = t2_16.Load(int3(sampleX, sampleY, 0u));
-                        float4 v1347 = t2_10.Load(int3(sampleX, sampleY, 0u));
+                        float4 v1345 = t2_17.Load(int3(sampleX, sampleY, 0u));
+                        float4 v1347 = t2_11.Load(int3(sampleX, sampleY, 0u));
                         bool v1351 = (!(0.0f < v1347.x)) && (!(0.0f < v1345.x));
                         uint v1374;
                         if (v1351)
@@ -1337,7 +1333,7 @@ void main(uint3 gid : SV_GroupID)
                             uint v1421 = v1420 >> 5u;
                             uint v1422 = v1420 & 31u;
                             uint v1423 = 1u << v1422;
-                            float4 v1424 = t2_5.Load(v1421);
+                            float4 v1424 = t2_6.Load(v1421);
                             uint v1427 = v1423 & asuint(v1424.x);
                             uint v1428 = material & 8192u;
                             uint v1557;
@@ -1389,7 +1385,7 @@ void main(uint3 gid : SV_GroupID)
                                         float v1463 = v974.w * v1128.z;
                                         float v1464 = v974.w * v1128.y;
                                         float v1465 = 1.0f - v1138.z;
-                                        float4 v1466 = t2_6.SampleLevel(smp0, float2(v1464, v1463), 0.0f);
+                                        float4 v1466 = t2_7.SampleLevel(smp0, float2(v1464, v1463), 0.0f);
                                         uint v1469 = v1459 << 5u;
                                         uint v1470 = v1469 | 12u;
                                         uint v1471 = dispatch.w >> 22u;
@@ -1938,7 +1934,7 @@ void main(uint3 gid : SV_GroupID)
                     uint level;
                     float3 coord;
                     if (!projectGrid(info, float3(positionX, positionY, positionZ), coord, level)) return;
-                    bool occupied = probeGrid(voxelSlot, info.size, level, coord);
+                    bool occupied = probeGrid(info.size, level, coord);
                     // The hit and miss paths vote separately, then successful lanes reconverge.
                     bool hitStable = WaveActiveAllTrue(!occupied || stable);
                     bool missStable = WaveActiveAllTrue(occupied || stable);
@@ -2030,18 +2026,18 @@ void main(uint3 gid : SV_GroupID)
                                 float v6242 = mad(v6238, viewport.z, -1.0f);
                                 uint v6244 = (v1108 < retryX) ? v1108 : retryX;
                                 float v6250 = mad(projection2.x, v6242, mad(projection2.y, v6240, projection2.z));
-                                float4 v6251 = t2_12.Load(int3(retryX, retryY, 0u));
+                                float4 v6251 = t2_13.Load(int3(retryX, retryY, 0u));
                                 uint v6254 = (v1107 < v6241) ? v1107 : v6241;
-                                uint4 v6255 = t2_8.Load(int3(v6244, v6254, 0u));
+                                uint4 v6255 = t2_9.Load(int3(v6244, v6254, 0u));
                                 uint v6257 = retryY & 15u;
                                 uint v6258 = 1u << v6257;
                                 uint v6259 = v6255.x & v6258;
-                                uint4 v6261 = t2_7.Load(int3(retryX, retryY, 0u));
-                                float4 v6263 = t2_9.Load(int3(retryX, retryY, 0u));
-                                float4 v6265 = t2_14.Load(int3(retryX, retryY, 0u));
-                                float4 v6269 = t2_11.Load(int3(retryX, retryY, 0u));
-                                float4 v6273 = t2_13.Load(int3(retryX, retryY, 0u));
-                                float4 v6278 = t2_15.Load(int3(retryX, retryY, 0u));
+                                uint4 v6261 = t2_8.Load(int3(retryX, retryY, 0u));
+                                float4 v6263 = t2_10.Load(int3(retryX, retryY, 0u));
+                                float4 v6265 = t2_15.Load(int3(retryX, retryY, 0u));
+                                float4 v6269 = t2_12.Load(int3(retryX, retryY, 0u));
+                                float4 v6273 = t2_14.Load(int3(retryX, retryY, 0u));
+                                float4 v6278 = t2_16.Load(int3(retryX, retryY, 0u));
                                 float v6283 = 255.0f * v6263.w;
                                 uint v6284 = uint(v6283);
                                 uint nextCode = v6284 & 31u;
@@ -2133,8 +2129,8 @@ void main(uint3 gid : SV_GroupID)
                                 if (v6259 != 0u)
                                 {
                                     uint v6478 = v983 ? v969.x : v964.w;
-                                    float4 v6479 = t2_16.Load(int3(retryX, retryY, 0u));
-                                    float4 v6481 = t2_10.Load(int3(retryX, retryY, 0u));
+                                    float4 v6479 = t2_17.Load(int3(retryX, retryY, 0u));
+                                    float4 v6481 = t2_11.Load(int3(retryX, retryY, 0u));
                                     bool v6485 = (!(0.0f < v6481.x)) && (!(0.0f < v6479.x));
                                     uint v6509;
                                     if (v6485)
@@ -2377,7 +2373,7 @@ void main(uint3 gid : SV_GroupID)
                                         uint v6556 = v6555 >> 5u;
                                         uint v6557 = v6555 & 31u;
                                         uint v6558 = 1u << v6557;
-                                        float4 v6559 = t2_5.Load(v6556);
+                                        float4 v6559 = t2_6.Load(v6556);
                                         uint v6562 = v6558 & asuint(v6559.x);
                                         uint v6563 = nextMaterial & 8192u;
                                         uint v6692;
@@ -2428,7 +2424,7 @@ void main(uint3 gid : SV_GroupID)
                                                 {
                                                     float v6598 = v974.w * v6269.z;
                                                     float v6599 = v974.w * v6269.y;
-                                                    float4 v6600 = t2_6.SampleLevel(smp0, float2(v6599, v6598), 0.0f);
+                                                    float4 v6600 = t2_7.SampleLevel(smp0, float2(v6599, v6598), 0.0f);
                                                     uint v6603 = v6594 << 5u;
                                                     uint v6604 = v6603 | 12u;
                                                     uint v6605 = dispatch.w >> 22u;
@@ -2931,7 +2927,7 @@ void main(uint3 gid : SV_GroupID)
                                 float3 nextCoord;
                                 float3 position = float3(retryPositionX, retryPositionY, retryPositionZ);
                                 if (!projectGrid(info, position, nextCoord, nextLevel)) return;
-                                bool nextOccupied = probeGrid(voxelSlot, info.size, nextLevel, nextCoord);
+                                bool nextOccupied = probeGrid(info.size, nextLevel, nextCoord);
                                 probeFlags = nextOccupied ? (candidateFlags | 8u) : candidateFlags;
 
                                 float v11228 = asfloat(v7085);

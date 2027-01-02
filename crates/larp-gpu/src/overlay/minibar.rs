@@ -1,13 +1,14 @@
 //! The F9 mini bar: one thin strip flush in a corner of the picture, as Steam's performance overlay has it, that leaves the game's own HUD (health,
 //! map, ammunition, subtitles) free. F9 goes Off -> mini bar -> full panel -> Off.
 //!
-//! Drawn on the same worker as the full panel, twice a second at most, and only when what it says has changed ([`Key`]): a strip that says the same
+//! Drawn on the same worker as the full panel, four times a second at most, and only when what it says has changed ([`Key`]): a strip that says the same
 //! keeps its upload.
 //!
 //! `LARP_PERF_MINI=0`: the small card of before in its place. `LARP_PANEL_CORNER` (`top-left`, `top-right`, `bottom-left`, `bottom-right`): the corner
-//! of F9's panels. `LARP_PANEL_SMALL_DETAIL=0`: without the frame time, the 1% low and the RAM.
+//! of F9's panels, in the place of the setting `panel_corner`. `LARP_PANEL_SMALL_DETAIL=0`: without the frame time, the 1% low and the RAM.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::tequila_perf::{DrawText, PerfSnapshot, PillRow, PillSize, Pills, compute_scale, draw_pills, draw_text, feature_pills, fit_pills};
@@ -47,19 +48,34 @@ fn detail() -> bool {
     *DETAIL.get_or_init(|| !set_off("LARP_PANEL_SMALL_DETAIL"))
 }
 
-fn corner_of(said: &str) -> [bool; 2] {
+/// The corner a text names, as the setting `panel_corner` numbers them: 1 is the right side, 2 the bottom. None: it names none.
+pub fn corner_named(said: &str) -> Option<u32> {
     match said.trim().to_ascii_lowercase().as_str() {
-        "top-right" | "right" => [true, false],
-        "bottom-left" => [false, true],
-        "bottom-right" => [true, true],
-        _ => [false, false],
+        "top-left" | "left" => Some(0),
+        "top-right" | "right" => Some(1),
+        "bottom-left" => Some(2),
+        "bottom-right" => Some(3),
+        _ => None,
     }
+}
+
+/// What was asked for last. Until then `LARP_PANEL_CORNER` counts by itself.
+static CORNER: AtomicU32 = AtomicU32::new(NOT_ASKED);
+const NOT_ASKED: u32 = u32::MAX;
+
+/// [`super::ask_panel_corner`].
+pub(super) fn ask_corner(corner: u32) {
+    CORNER.store(if corner < 4 { corner } else { 0 }, Ordering::Relaxed);
 }
 
 /// Whether F9's panels are at the right, and at the bottom. The upper left corner unless the player says another.
 pub(super) fn corner() -> [bool; 2] {
-    static CORNER: OnceLock<[bool; 2]> = OnceLock::new();
-    *CORNER.get_or_init(|| corner_of(&std::env::var("LARP_PANEL_CORNER").unwrap_or_default()))
+    static STARTS: OnceLock<u32> = OnceLock::new();
+    let at = match CORNER.load(Ordering::Relaxed) {
+        NOT_ASKED => *STARTS.get_or_init(|| std::env::var("LARP_PANEL_CORNER").ok().and_then(|said| corner_named(&said)).unwrap_or(0)),
+        asked => asked,
+    };
+    [at & 1 != 0, at & 2 != 0]
 }
 
 /// Where a panel of this size goes. `top`: how far down it is in an upper corner.
@@ -392,6 +408,8 @@ mod tests {
             PerfSnapshot { upscaler_preset: Some("K".to_owned()), ..featured() },
             PerfSnapshot { rt_active: false, ..featured() },
             PerfSnapshot { ray_reconstruction: false, ..featured() },
+            PerfSnapshot { path_tracing: true, ..featured() },
+            PerfSnapshot { max_ray_tracing: true, ..featured() },
             PerfSnapshot { neural_rendering: false, ..featured() },
             PerfSnapshot { hdr_active: false, ..featured() },
             PerfSnapshot { fg_multiplier: Some(3.0), ..featured() },
@@ -422,9 +440,16 @@ mod tests {
 
     #[test]
     fn it_lies_flush_in_the_corner_that_is_asked_for() {
-        let at = |said: &str| place(corner_of(said), [1920, 1080], [600, 28], 0, 0);
+        // (No other test of this program asks for a corner or needs one.)
+        let at = |said: &str| {
+            ask_corner(corner_named(said).unwrap_or(0));
+            place(corner(), [1920, 1080], [600, 28], 0, 0)
+        };
+        assert_eq!([at(" Top-Right "), at("bottom-left"), at("bottom-right"), at("right")], [(1320, 0), (0, 1052), (1320, 1052), (1320, 0)]);
         assert_eq!([at(""), at("top-left"), at("left"), at("nonsense")], [(0, 0); 4]);
-        assert_eq!([at(" Top-Right "), at("bottom-left"), at("bottom-right")], [(1320, 0), (0, 1052), (1320, 1052)]);
+        assert_eq!((corner_named(""), corner_named("nonsense")), (None, None), "what names no corner leaves the setting");
+        ask_corner(9);
+        assert_eq!(corner(), [false; 2]);
         // The full panel keeps its inset, and what an alert below it asks for.
         assert_eq!(place([false; 2], [1280, 720], [300, 600], 6, 2), (6, 2));
         assert_eq!(place([true; 2], [1280, 720], [300, 600], 6, 2), (974, 114));

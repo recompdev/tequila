@@ -354,6 +354,7 @@ fn the_walk_is_the_engines_call_by_call_and_byte_by_byte() {
     let from: u64 = std::env::var("TEQUILA_TEST_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     let mut room = Room::new(64 << 20);
     let mut seen = std::collections::BTreeMap::<&'static str, usize>::new();
+    let mut forms = std::collections::BTreeSet::new();
     as_the_engines(laid.base, RECORDS, || {
         for seed in from..scenes {
             let mut maker = Maker::new(&mut room, laid.base as u64, seed, 12);
@@ -362,14 +363,19 @@ fn the_walk_is_the_engines_call_by_call_and_byte_by_byte() {
             let before = Left::before(laid, &room);
             let engine = before.after(laid, &room, seed, Who::Engine, scene);
             engine.calls.iter().for_each(|call| *seen.entry(call.is()).or_default() += 1);
-            for who in [Who::Alone, Who::Helped] {
+            // (A limit the processor does not reach runs its widest form.)
+            for (who, limit) in [(Who::Alone, 1), (Who::Alone, 8), (Who::Alone, lanes::N), (Who::Helped, lanes::N)] {
+                lanes::limit(limit);
+                let form = lanes::form().0;
                 let ours = before.after(laid, &room, seed, who, scene);
-                assert!(ours == engine, "scene {seed}, {records} records, {who:?}: {}", difference(&engine, &ours, &room));
+                assert!(ours == engine, "scene {seed}, {records} records, {who:?}, {form}: {}", difference(&engine, &ours, &room));
+                forms.insert(form);
             }
         }
     });
     let helped = helpers::LOOKED.load(Relaxed);
-    println!("{scenes} scenes, {helped} blocks looked at by the helper; the same calls: {seen:?}");
+    println!("{scenes} scenes, {helped} blocks looked at by the helper; the strands by {forms:?}; the same calls: {seen:?}");
+    assert!(lanes::forms().iter().all(|(name, _)| scenes <= from || forms.contains(name)), "only {forms:?}");
     if from == 0 && scenes >= 1000 {
         let few: Vec<_> = stands::CALLS.iter().filter(|what| seen.get(*what).is_none_or(|&n| n < 20)).collect();
         assert!(few.is_empty() && helped > 100, "the scenes do not ask for enough of {few:?}");

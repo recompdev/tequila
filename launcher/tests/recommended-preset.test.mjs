@@ -35,7 +35,7 @@ test('Native is offered where the game draws it', () => {
     assert.ok(allowsNative('series-s', size, 'dlss', true), size)
     assert.ok(allowsNative('series-s', size, 'default', true), size)
     assert.ok(!allowsNative('series-s', size, 'default', false), size)
-    for (const other of ['fsr', 'xess', 'off']) assert.ok(!allowsNative('series-s', size, other, true), `${size} ${other}`)
+    for (const other of ['xess', 'off']) assert.ok(!allowsNative('series-s', size, other, true), `${size} ${other}`)
   }
   for (const size of ['3440x1440', '3840x2160']) assert.ok(!allowsNative('series-s', size, 'dlss', true), size)
   assert.ok(!allowsNative('series-s', 'default', 'dlss', true, true))
@@ -116,9 +116,9 @@ test('recommendedPresetFor has no restriction at or above 11 GB', () => {
 
 test('Series S offers FSR Native AA only on supported Native outputs', () => {
   for (const size of ['1920x1080', '2560x1440']) {
-    assert.ok(allowsNative('series-s', size, 'fsr', false, false, true))
-    assert.ok(allowsNative('series-s', size, 'default', false, false, true, true))
-    assert.ok(!allowsNative('series-s', size, 'fsr', false))
+    assert.ok(allowsNative('series-s', size, 'fsr', false))
+    assert.ok(allowsNative('series-s', size, 'default', false, false, true))
+    assert.ok(allowsNative('series-s', size, 'anr', false))
   }
-  assert.ok(!allowsNative('series-s', '3840x2160', 'fsr', false, false, true))
+  assert.ok(!allowsNative('series-s', '3840x2160', 'fsr', false))
 })

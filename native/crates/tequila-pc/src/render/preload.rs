@@ -32,6 +32,11 @@ const EACH: u64 = 512 << 10;
 /// Ordinary memory the game takes after its start, which is not given away; and of what the page file backs, more.
 const GAME: u64 = 14 << 30;
 const GAME_COMMIT: u64 = 18 << 30;
+/// A PC with less than 20 GB never has [`GAME`] free beside the states, so it has a rule of its own. From this much memory on something is made ahead
+/// there, too (a PC sold with 8 GB says a little less).
+const SMALL_FROM: u64 = 7 << 30;
+/// What such a PC keeps free, and of what the page file backs: half of what is free beyond this goes to states.
+const SMALL_SPARE: Headroom = Headroom { commit: 8 << 30, ram: 4 << 30 };
 /// With less than this left nothing more is made, whatever was counted at the start.
 const LEAST: Headroom = Headroom { commit: 6 << 30, ram: 4 << 30 };
 /// Free slots kept below `most` in `Auto` so active play does not trigger immediate eviction sweeps.
@@ -125,8 +130,13 @@ impl How {
         let room = free.map_or(0, |free| (free.ram.saturating_sub(GAME).min(free.commit.saturating_sub(GAME_COMMIT)) / EACH) as usize);
         match self {
             How::Names => 0,
-            // (The smallest kind of PC stays as it is: its few places are for what it draws with.)
-            How::Auto if kept_with(total) == KEPT => 0,
+            How::Auto if total < SMALL_FROM => 0,
+            // (The smallest kind of PC: only what memory is free for now, and a quarter of its few places stay for play. Compute pipelines come
+            // first, [`likely`].)
+            How::Auto if kept_with(total) == KEPT => {
+                let spare = free.map_or(0, |free| free.ram.saturating_sub(SMALL_SPARE.ram).min(free.commit.saturating_sub(SMALL_SPARE.commit)));
+                ((spare / 2 / EACH) as usize).min(most.saturating_sub(ROOM.min(most / 4)))
+            }
             How::Auto => room.min(most.saturating_sub(ROOM)),
             How::Most(n) => room.min(n),
         }
@@ -357,8 +367,7 @@ mod tests {
 
     #[test]
     fn there_is_always_memory_left_for_the_game() {
-        // 16 GB: as before, and not even whoever asks for all of them runs out of it.
-        assert_eq!(How::Auto.limit(16 * GIB, free(11, 20), 4096), 0);
+        // 16 GB: whoever asks for all of them does not run out of it.
         assert_eq!(How::Most(usize::MAX).limit(16 * GIB, free(11, 40), 4096), 0);
         // 32 GB with little free, with much, and without a page file.
         assert_eq!(How::Auto.limit(32 * GIB, free(15, 60), 8192), 2048);
@@ -373,6 +382,34 @@ mod tests {
         let of = |how, limit| Preload { how, limit, wait: false };
         assert_eq!((of(How::Most(usize::MAX), all).stays(16_384), of(How::Auto, 8000).stays(16_384)), (all, 16_384));
         assert_eq!([of(How::Auto, 8000).room(5000), of(How::Auto, 4000).room(5000)], [3000, 0]);
+    }
+
+    #[test]
+    fn a_small_pc_makes_ahead_only_what_memory_is_free_for() {
+        let auto = |total, ram, commit, most| How::Auto.limit(total, free(ram, commit), most);
+        // Three quarters of the places at the most.
+        assert_eq!(auto(16 * GIB, 11, 24, 8192), 6144);
+        assert_eq!(auto(8 * GIB, 7, 20, 4096), 3072);
+        assert_eq!(auto(20 * GIB - 1, 18, 40, 8192), 6144);
+        // Less with less free: half of what is beyond the spare, of memory or of the page file, whichever is less.
+        assert_eq!(auto(16 * GIB, 6, 24, 8192), 2048);
+        assert_eq!(auto(16 * GIB, 11, 9, 8192), 1024);
+        assert_eq!(auto(8 * GIB, 5, 20, 4096), 1024);
+        for (ram, commit) in [(4, 24), (3, 24), (11, 8), (11, 0)] {
+            assert_eq!(auto(16 * GIB, ram, commit, 8192), 0);
+        }
+        // Whatever comes, the spare is not counted on.
+        for ram in 0..16 {
+            assert!(auto(16 * GIB, ram, 64, 8192) as u64 * EACH <= (ram * GIB).saturating_sub(SMALL_SPARE.ram));
+        }
+        // A PC sold with 8 GB says a little less; one with 6 GB makes nothing ahead, nor one Windows says nothing of.
+        assert_eq!(auto(SMALL_FROM, 6, 20, 4096), 2048);
+        assert_eq!([0, 6 * GIB, SMALL_FROM - 1].map(|total| auto(total, 5, 20, 4096)), [0; 3]);
+        assert_eq!(How::Auto.limit(16 * GIB, None, 8192), 0);
+        // What the player says goes on as before.
+        assert_eq!(How::Names.limit(16 * GIB, free(11, 24), 8192), 0);
+        assert_eq!(How::Most(100).limit(16 * GIB, free(15, 40), 8192), 100);
+        assert_eq!(How::Most(100).limit(16 * GIB, free(11, 40), 8192), 0);
     }
 
     #[test]

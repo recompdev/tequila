@@ -183,3 +183,77 @@ fn an_object_is_counted_before_its_address_can_be_anothers() {
     assert_eq!(call!(one, 0x10) as u32, 0);
     assert!(seen.load(Relaxed));
 }
+
+/// The slot at 0x3f0, with the two combiners the engine gives or none.
+fn shade(list: &List, rate: u32, combiners: Option<[u32; 2]>) {
+    let combiners = combiners.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    assert_eq!(call!(&raw const *list as usize, 0x3f0, rate => u32, combiners => *const u32) as i32, DONE);
+}
+
+#[test]
+fn the_shading_rate_slot_does_nothing_unless_asked_for() {
+    let Some(gpu) = Gpu::get() else { return };
+    // (Asked for by whoever runs the tests: then this is not the default.)
+    if shading_rate::enabled() {
+        return;
+    }
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+    let list = List::new(0, s);
+    // What is there stays: nothing is written.
+    list.shading_rate.store(5, Relaxed);
+    for rate in [0, 4, 5] {
+        shade(&list, rate, None);
+        assert_eq!(list.shading_rate.load(Relaxed), 5);
+    }
+}
+
+#[test]
+fn lists_keep_the_shading_rate_when_asked_for() {
+    const NAME: &str = "render::objects::tests::lists_keep_the_shading_rate_when_asked_for";
+    const CHILD: &str = "TEQUILA_TEST_SHADING_RATE";
+    // What is asked for stays for the whole process: this runs in one of its own.
+    if std::env::var_os(CHILD).is_none() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .envs([(CHILD, "1"), ("LARP_VRS_ALLOW", "1")])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    shading_rate::probe(&gpu.device);
+    // (A card without Tier 1 has nothing to show here.)
+    if !shading_rate::enabled() {
+        return;
+    }
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+    let list = List::new(0, s.clone());
+    let at = &raw const list as usize;
+    let kept = || list.shading_rate.load(Relaxed);
+    for combiners in [None, Some([0, 0])] {
+        for rate in [5, 4, 0] {
+            shade(&list, rate, combiners);
+            assert_eq!(u32::from(kept()), rate);
+        }
+    }
+    for begins in [false, true] {
+        shade(&list, 5, None);
+        assert_eq!(kept(), 5);
+        let done = if begins { call!(at, 0x458) } else { call!(at, 0x50) };
+        assert_eq!((done as i32, kept()), (DONE, 0));
+    }
+    // Other combiners are not to be had: 1x1, not what was there before.
+    for combiners in [[1, 0], [0, 1]] {
+        shade(&list, 5, None);
+        shade(&list, 4, Some(combiners));
+        assert_eq!(kept(), 0, "{combiners:?}");
+    }
+    let compute = List::new(2, s);
+    shade(&compute, 5, None);
+    assert_eq!(compute.shading_rate.load(Relaxed), 0);
+    compute.shading_rate.store(4, Relaxed);
+    shade(&compute, 5, None);
+    assert_eq!(compute.shading_rate.load(Relaxed), 4);
+}

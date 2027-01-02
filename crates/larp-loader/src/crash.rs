@@ -593,7 +593,9 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     let fault = unsafe { &*(*info).ExceptionRecord };
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
-        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+        && (crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            || crate::script_null::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            || crate::kind_lookup_guard::recover(fault, unsafe { &mut *(*info).ContextRecord }))
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -705,6 +707,18 @@ fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> Firs
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if let Some(last) = LAST.get() {
+        last();
+    }
+}
+
+/// What is still to be done when the process ends in a crash, once that is
+/// written down. Whoever crashed may hold any lock, the heap's too.
+static LAST: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `last` runs when the process ends in a crash. The first one counts.
+pub fn before_a_crash_ends_it(last: fn()) {
+    let _ = LAST.set(last);
 }
 
 /// Diagnostic pointers may be stale. Let Windows check the source range and
@@ -1169,6 +1183,9 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(counts) = crate::script_null::counts() {
+        line(fixed!(256, "  {counts}").as_str());
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {
@@ -1980,6 +1997,26 @@ mod report_tests {
             unsafe { report_unhandled(&info) };
             assert_eq!(ALLOCS.replace(None), Some(0), "exception {code:#x}");
         }
+    }
+
+    #[test]
+    fn what_is_left_is_done_when_a_crash_ends_the_process() {
+        static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        before_a_crash_ends_it(|| {
+            TIMES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        // SAFETY: zero is valid for these structures; the zero stack pointer
+        // stops the walk at once.
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.ExceptionAddress = report_unhandled as *const () as *mut _;
+        context.Rip = record.ExceptionAddress as u64;
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+        // SAFETY: all pointers refer to live records and context above.
+        unsafe { report_unhandled(&info) };
+        assert!(TIMES.load(std::sync::atomic::Ordering::SeqCst) > 0);
     }
 
     #[test]

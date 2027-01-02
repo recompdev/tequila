@@ -61,6 +61,8 @@ const TIER_PREDICTED: u8 = 4;
 /// Six-target depth-tested geometry kept for camera cuts (`LARP_PRELOAD_GBUFFER`, [`geometry`]).
 /// Tequila; after VODKA 0.7.2's [`TIER_PREDICTED`].
 const TIER_RELATED: u8 = 5;
+/// One of the few guesses ([`super::kin`]) that are made while RAM is short ([`guess_room`]).
+const TIER_LOW_GUESS: u8 = 6;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -676,6 +678,10 @@ impl Pending {
             return false;
         }
         let tier = self.preload_tier();
+        if tier == TIER_LOW_GUESS {
+            // (It was counted when it was queued.)
+            return guess_room(avail_memory_headroom(), crate::cardmem::fresh_figures(), 0).is_some();
+        }
         if tier == TIER_PREDICTED {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
@@ -740,7 +746,7 @@ impl Pending {
         let keep_preload = self.should_preload_keep();
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
-        if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
+        if !keep_preload && matches!(self.preload_tier(), TIER_PREDICTED | TIER_LOW_GUESS) && lazy_pipelines()
             && self.release_unasked(false)
         {
             PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -1062,6 +1068,39 @@ pub(super) fn drew_before(p: &Pending) -> bool {
     prior_draws().contains(p.key())
 }
 
+/// A PC with 16 GB has about 1 GB free while it plays, of RAM and of commit, and never the 4 GiB that predictions ask for. A guess there takes a pipeline that is on disk, so a
+/// few are made all the same: this many in a run, with this much RAM and commit left.
+const LOW_RAM_GUESSES: u64 = 128;
+const LOW_GUESS_RAM: u64 = 768 << 20;
+const LOW_GUESS_COMMIT: u64 = CRITICAL_BYTES;
+static LOW_GUESSED: AtomicU64 = AtomicU64::new(0);
+static GUESSES_WITHOUT_ROOM: AtomicU64 = AtomicU64::new(0);
+
+/// Guesses made while RAM was short, and those there was no memory for.
+pub(super) fn guesses_short_of_ram() -> (u64, u64) {
+    (LOW_GUESSED.load(Ordering::Relaxed), GUESSES_WITHOUT_ROOM.load(Ordering::Relaxed))
+}
+
+/// Commit and RAM that are free, in MB, for the log.
+pub(super) fn free_mb() -> (u64, u64) {
+    avail_memory_headroom().map_or((0, 0), |(commit, ram)| (commit >> 20, ram >> 20))
+}
+
+/// `LARP_SHADER_KIN_LOW_RAM=0`: no guesses while RAM is short, as before.
+fn low_ram_guesses() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_SHADER_KIN_LOW_RAM").ok().as_deref()))
+}
+
+/// The tier a guess is made in, or none without the memory for it. `low`: how many were made while RAM was short.
+fn guess_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>, low: u64) -> Option<u8> {
+    if prediction_room(memory, card) {
+        return Some(TIER_PREDICTED);
+    }
+    let ram = memory.is_some_and(|(commit, ram)| commit >= LOW_GUESS_COMMIT && ram >= LOW_GUESS_RAM);
+    (low < LOW_RAM_GUESSES && ram && card_room(card)).then_some(TIER_LOW_GUESS)
+}
+
 /// Has a pipeline made that is only likely to be drawn with ([`super::kin`]): behind all that draws wait for, from its blob, never
 /// compiled, and only with memory to spare. Whether it was queued now.
 pub(super) fn guess(p: &Arc<Pending>) -> bool {
@@ -1071,11 +1110,18 @@ pub(super) fn guess(p: &Arc<Pending>) -> bool {
         || p.asked.load(Ordering::Relaxed) != u64::MAX
         || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
         || !p.blob_on_disk()
-        || !prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
     {
         return false;
     }
-    p.preload_tier.store(TIER_PREDICTED, Ordering::Relaxed);
+    let low = if low_ram_guesses() { LOW_GUESSED.load(Ordering::Relaxed) } else { LOW_RAM_GUESSES };
+    let Some(tier) = guess_room(avail_memory_headroom(), crate::cardmem::fresh_figures(), low) else {
+        GUESSES_WITHOUT_ROOM.fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    if tier == TIER_LOW_GUESS {
+        LOW_GUESSED.fetch_add(1, Ordering::Relaxed);
+    }
+    p.preload_tier.store(tier, Ordering::Relaxed);
     // (It was made for its blob and released at the start. Now it is to stay.)
     p.warmed.store(false, Ordering::Relaxed);
     queue(p);
@@ -2505,7 +2551,11 @@ static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
     memory.is_some_and(|(commit, ram)| commit.min(ram) >= PRELOAD_UNSEEN_FLOOR_BYTES)
-        && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+        && card_room(card)
+}
+
+fn card_room(card: Option<crate::cardmem::Figures>) -> bool {
+    card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
 }
 
 fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
@@ -3740,7 +3790,7 @@ impl Queue {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
                 TIER_NO_DEPTH_OTHER if p.screen_pass() => self.preload_other.push_front(p.clone()),
-                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_RELATED => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_RELATED | TIER_LOW_GUESS => self.preload_other.push_back(p.clone()),
                 _ => Self::enqueue_background(&mut self.queued, p, self.holding),
             }
         }
@@ -6675,6 +6725,32 @@ mod tests {
         p.mark_preload_drawn();
         mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
         assert_eq!(p.preload_tier(), TIER_DRAWN);
+    }
+
+    #[test]
+    fn a_few_guesses_are_made_on_a_pc_that_is_short_of_ram() {
+        let card = crate::cardmem::Figures { budget: 12 * GIB, system: 12 * GIB, used: 0 };
+        let room = |commit, ram, low| guess_room(Some((commit, ram)), Some(card), low);
+        assert_eq!(room(8 * GIB, PRELOAD_UNSEEN_FLOOR_BYTES, LOW_RAM_GUESSES), Some(TIER_PREDICTED), "room for all");
+        // As in the middle of a run on a PC with 16 GB.
+        assert_eq!(room(8 * GIB, GIB, 0), Some(TIER_LOW_GUESS));
+        assert_eq!(room(8 * GIB, GIB, LOW_RAM_GUESSES - 1), Some(TIER_LOW_GUESS));
+        assert_eq!(room(8 * GIB, GIB, LOW_RAM_GUESSES), None, "only so many");
+        // Never where the next megabytes would go to the page file, nor without room on the card.
+        assert_eq!(room(8 * GIB, LOW_GUESS_RAM - 1, 0), None);
+        assert_eq!(room(LOW_GUESS_COMMIT - 1, GIB, 0), None);
+        assert_eq!(guess_room(None, Some(card), 0), None);
+        assert_eq!(guess_room(Some((8 * GIB, GIB)), None, 0), None);
+        let full = crate::cardmem::Figures { used: card.target(), ..card };
+        assert_eq!(guess_room(Some((8 * GIB, GIB)), Some(full), 0), None);
+        // What a run on an RTX 3060 with 16 GB had free (2027-01-01): commit, RAM, and the card's use and budget, in MB.
+        for (commit, ram, used, budget) in [(1423, 962, 7565, 11350), (1269, 1110, 7655, 11350), (1212, 1175, 8268, 11350), (1671, 1557, 8358, 11350), (1054, 2148, 9568, 11078)] {
+            let card = crate::cardmem::Figures { budget: budget << 20, system: 12 * GIB, used: used << 20 };
+            assert_eq!(guess_room(Some((commit << 20, ram << 20)), Some(card), 0), Some(TIER_LOW_GUESS), "{commit} {ram} {used}");
+        }
+        // Nothing else is let in by it.
+        assert!(!prediction_room(Some((8 * GIB, GIB)), Some(card)));
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_LOW_GUESS), None);
     }
 
     #[test]

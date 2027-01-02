@@ -20,8 +20,6 @@ use serde::Serialize;
 
 use crate::{config::{Config, GAME_EXE}, process::command};
 
-include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
@@ -77,7 +75,7 @@ fn parse_resolution(resolution: &str) -> Option<(u32, u32)> {
 fn is_upscaler_name(upscaler: &str) -> bool {
     matches!(
         upscaler.trim().to_ascii_lowercase().as_str(),
-        "dlss" | "fsr" | "xess" | "dittosr" | "auto" | "default"
+        "dlss" | "fsr" | "xess" | "anr" | "dittosr" | "auto" | "default"
     )
 }
 
@@ -197,6 +195,76 @@ fn processes() -> Vec<String> {
         .lines()
         .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
         .collect()
+}
+
+/// The running programs that read or remap controllers, and whether Steam is one of them.
+pub(crate) fn controller_programs() -> (Vec<&'static str>, bool) {
+    controller_programs_in(&processes())
+}
+
+fn controller_programs_in(procs: &[String]) -> (Vec<&'static str>, bool) {
+    let mut found = running(REMAPPERS, procs);
+    let steam = procs.iter().any(|p| p == "steam.exe");
+    if steam {
+        found.push("Steam");
+    }
+    (found, steam)
+}
+
+/// The XInput slots (0 to 3) with a controller connected.
+#[cfg(windows)]
+pub(crate) fn xinput_slots() -> Vec<u8> {
+    use std::ffi::c_void;
+
+    /// `XINPUT_STATE`: a packet number and 12 bytes of buttons, triggers and sticks.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct XInputState {
+        packet: u32,
+        gamepad: [u16; 6],
+    }
+    type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+    }
+
+    for name in ["xinput1_4.dll", "xinput9_1_0.dll"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a zero-terminated name; the launcher searches System32 only for it (`dll_search`).
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            continue;
+        }
+        // SAFETY: a module just loaded and a zero-terminated name.
+        let address = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr().cast()) };
+        let slots = (!address.is_null()).then(|| {
+            // SAFETY: `XInputGetState` has this signature in both libraries.
+            let get_state: GetState = unsafe { std::mem::transmute(address) };
+            (0..4u8)
+                .filter_map(|slot| {
+                    let mut state = XInputState::default();
+                    // SAFETY: `state` is writable and has the size of `XINPUT_STATE`. 0 is ERROR_SUCCESS.
+                    (unsafe { get_state(u32::from(slot), &mut state) == 0 }).then_some(slot + 1)
+                })
+                .collect()
+        });
+        // SAFETY: loaded above, and `get_state` is no longer used.
+        unsafe { FreeLibrary(module) };
+        if let Some(slots) = slots {
+            return slots;
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn xinput_slots() -> Vec<u8> {
+    Vec::new()
 }
 
 fn elevated_powershell_command(script: &str) -> String {
@@ -394,6 +462,9 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
 
 fn check_pagefile(facts: &Facts) -> Check {
     let title = "Windows pagefile";
+    if crate::pcinfo::wine().is_some() {
+        return Check::new("pagefile", title, Status::Info, "Not used under Wine or Proton: the game's memory is the PC's RAM and Linux swap.");
+    }
     let raw = reg_value(MEMORY_KEY, "PagingFiles");
     let state = raw.as_deref().map(parse_pagefile);
     let ram_mb = (facts.ram_gb.max(0.0) * 1024.0) as u64;
@@ -546,21 +617,17 @@ fn gpu_pref_value(exe: &Path) -> Option<String> {
 fn gpu_programs(config: &Config) -> Vec<PathBuf> {
     let exe = &config.paths.larp_exe;
     let native = crate::native::folder(exe)
-        .map(|folder| folder.join(crate::native::PROGRAM))
-        .filter(|program| crate::native::chosen(config) || program.is_file());
+        .map(|folder| folder.join(crate::native::PROGRAM));
     [Some(exe.clone()), native].into_iter().flatten().collect()
 }
 
 /// Room for what the native version makes, and whether it was made. (`tequila.exe` writes the programs it needs itself.)
 fn check_native(config: &Config) -> Option<Check> {
-    if !crate::native::chosen(config) {
-        return None;
-    }
-    let title = "Native version";
+    let title = "Game's own files";
     let state = crate::native::state(config).ok()?;
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     Some(if let Some((free, needed)) = state.lacks_room() {
-        Check::new("native", title, Status::Warn, format!("Only {:.1} GB free: the native version needs {:.1} GB for the files it makes from your game.", gb(free), gb(needed)))
+        Check::new("native", title, Status::Warn, format!("Only {:.1} GB free: Tequila needs {:.1} GB for the files it makes from your game.", gb(free), gb(needed)))
     } else if state.made && state.missing.is_empty() {
         Check::new("native", title, Status::Ok, "Ready.")
     } else {
@@ -587,23 +654,24 @@ fn nvidia_rebar(vendor: u32) -> Option<bool> {
     Some(is_rebar(bar1(&said)?))
 }
 
-/// The native version does not start without Resizable BAR.
-fn check_rebar(facts: &Facts, native: bool) -> Option<Check> {
-    native.then(|| nvidia_rebar(facts.vendor)).flatten().map(told_rebar)
+/// The game does not start without Resizable BAR.
+fn check_rebar(facts: &Facts) -> Option<Check> {
+    nvidia_rebar(facts.vendor).map(told_rebar)
 }
 
 fn told_rebar(on: bool) -> Check {
     let title = "Resizable BAR";
     if on {
-        return Check::new("rebar", title, Status::Ok, "On (the Native version needs it).");
+        return Check::new("rebar", title, Status::Ok, "On (Tequila needs it).");
     }
     Check::new(
         "rebar",
         title,
         Status::Bad,
-        "Off: the Native version cannot start, the game runs in Classic. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
+        "Off: the game cannot start. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
          NVIDIA Control Panel, Help, System Information then says \"Resizable BAR: Yes\". If it is on in the BIOS and does not work, update the BIOS. \
-         RTX 30 cards may need NVIDIA's firmware update as well; RTX 20 cards and older do not have it.",
+         RTX 30 cards may need NVIDIA's firmware update as well; RTX 20 cards and older do not have it: \
+         Tequila 2.0.0-legacy is the last version that plays without it.",
     )
 }
 
@@ -760,22 +828,6 @@ pub fn check_game_files(game_dir: &Path) -> Check {
     check
 }
 
-include!("../../../crates/larp-gpu/src/retired_shaders.rs");
-
-fn release_shaders() -> &'static [&'static str] {
-    static RELEASE: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
-    RELEASE.get_or_init(|| {
-        SHIPPED_SHADERS
-            .iter()
-            .copied()
-            .filter(|name| {
-                name.rsplit_once('.')
-                    .is_some_and(|(stem, _)| !RETIRED.contains(&stem))
-            })
-            .collect()
-    })
-}
-
 /// Common filename grammar. Only the updater accepts future sidecar types.
 pub(crate) fn shader_extension(name: &str) -> Option<&str> {
     let mut parts = name.split('.');
@@ -790,710 +842,9 @@ pub(crate) fn shader_extension(name: &str) -> Option<&str> {
     parts.next().is_none().then_some(ext)
 }
 
-/// Match the shader filenames packaged by scripts/build-release.ps1.
-pub(crate) fn release_shader_name(name: &str) -> bool {
-    matches!(
-        shader_extension(name),
-        Some("dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs")
-    )
-}
-
-// #2623. Hash sorted (relative name, NUL, binary SHA-256) records from
-// TEQUILA's release pack. The flat release and the build with the guarded
-// NVIDIA variant have distinct manifests. Refresh both pins when shipping
-// changed replacements. A mismatch disables automatic repairs.
-const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-/// Packaged subfolders of shader-replace/: nvidia-od/, and raw/ for the raw
+/// Subfolders of shader-replace/ in a release up to 2.0.0-legacy, which the player may go back to: nvidia-od/, and raw/ for the raw
 /// shadow programs (LARP_RAW_SHADOWS).
 pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
-/// Opt-in variant builds of release shaders: none in this release (PR245 and
-/// the facing walk ship in the plain builds).
-const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "db6b3db20bbcb950305f95789307a71dc15f870e0e27614e25ccb0222c6a9850";
-const PACK_OD_SHA256: &str = "5ff8d98f49429632816860e8c7695d1ba640d8b1e6cfbf5a43508e28d8071e46";
-
-macro_rules! bundled_sidecars {
-    ($($name:literal),+ $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../../../shaders/replace/", $name)))),+]
-    };
-}
-
-const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
-    "002e93a6cc2aa355.compute.interface",
-    "002e93a6cc2aa355.compute.views",
-    "0184869d6e47e5fa.compute.cbvs",
-    "0184869d6e47e5fa.compute.srvs",
-    "0184869d6e47e5fa.compute.tsrvs",
-    "0184869d6e47e5fa.compute.tuavs",
-    "02737aba304c298a.compute.views",
-    "037ba4fa5aecbf89.compute.cbvs",
-    "037ba4fa5aecbf89.compute.srvs",
-    "037ba4fa5aecbf89.compute.tsrvs",
-    "037ba4fa5aecbf89.compute.tuavs",
-    "07c93bfb77fecebb.compute.interface",
-    "07c93bfb77fecebb.compute.views",
-    "0873f80dd84a3c5c.compute.views",
-    "08e50a381bf0a55d.compute.views",
-    "0a4eca09cad151c0.compute.cbvs",
-    "0a4eca09cad151c0.compute.srvs",
-    "0a4eca09cad151c0.compute.tsrvs",
-    "0a4eca09cad151c0.compute.tuavs",
-    "0e64f14fae060d04.compute.interface",
-    "0e64f14fae060d04.compute.views",
-    "0f9382de73901605.compute.views",
-    "0fa0a1fcb90a8d21.compute.views",
-    "117143a278e9a631.compute.cbvs",
-    "117143a278e9a631.compute.srvs",
-    "117143a278e9a631.compute.tsrvs",
-    "117143a278e9a631.compute.tuavs",
-    "11bbed94ee7a3243.compute.cbvs",
-    "11bbed94ee7a3243.compute.tsrvs",
-    "1250dc0656b3c091.compute.views",
-    "17829ac71aab4e8d.compute.views",
-    "19acd330dacc8f32.pixel.cbvs",
-    "19acd330dacc8f32.pixel.tsrvs",
-    "1cd9bc634417a981.pixel.cbvs",
-    "1cd9bc634417a981.pixel.srvs",
-    "1cd9bc634417a981.pixel.tsrvs",
-    "221925bf9ed4e06e.compute.views",
-    "22f3f0f74693bff9.compute.views",
-    "26cf79a814c4a7c8.compute.cbvs",
-    "26cf79a814c4a7c8.compute.srvs",
-    "26cf79a814c4a7c8.compute.tsrvs",
-    "26cf79a814c4a7c8.compute.tuavs",
-    "2862e80ae0bfbd1f.compute.cbvs",
-    "2862e80ae0bfbd1f.compute.srvs",
-    "2862e80ae0bfbd1f.compute.tsrvs",
-    "2862e80ae0bfbd1f.compute.tuavs",
-    "2af15279e972b948.pixel.cbvs",
-    "2af15279e972b948.pixel.srvs",
-    "2af15279e972b948.pixel.tsrvs",
-    "2da4beb386509b77.compute.cbvs",
-    "2da4beb386509b77.compute.srvs",
-    "2da4beb386509b77.compute.tsrvs",
-    "2da4beb386509b77.compute.tuavs",
-    "2dc364df5d3278b8.compute.cbvs",
-    "2dc364df5d3278b8.compute.srvs",
-    "2dc364df5d3278b8.compute.tsrvs",
-    "2dc364df5d3278b8.compute.tuavs",
-    "2f03a2df10503cef.compute.cbvs",
-    "2f03a2df10503cef.compute.srvs",
-    "2f03a2df10503cef.compute.tsrvs",
-    "2f03a2df10503cef.compute.tuavs",
-    "306e8053bb5c7b83.compute.views",
-    "32ed072b9f845048.compute.views",
-    "34992f2b65a789a5.compute.cbvs",
-    "34992f2b65a789a5.compute.srvs",
-    "34992f2b65a789a5.compute.tsrvs",
-    "34992f2b65a789a5.compute.tuavs",
-    "34fb51b8a0312e82.compute.cbvs",
-    "34fb51b8a0312e82.compute.srvs",
-    "34fb51b8a0312e82.compute.tsrvs",
-    "34fb51b8a0312e82.compute.tuavs",
-    "3592426e3e9142d8.compute.views",
-    "36f04a4ed0ad1d9b.compute.views",
-    "381ef16494cc782d.compute.views",
-    "3adb6fc86da11a5b.compute.views",
-    "3d121c93c7f9a057.compute.views",
-    "41d9434155880e8a.compute.views",
-    "43ce3255529b200a.compute.views",
-    "47c46db387f30d7e.compute.views",
-    "481d8caa494c661c.compute.cbvs",
-    "481d8caa494c661c.compute.srvs",
-    "481d8caa494c661c.compute.tsrvs",
-    "481d8caa494c661c.compute.tuavs",
-    "488b12f581b37bfc.compute.cbvs",
-    "488b12f581b37bfc.compute.srvs",
-    "488b12f581b37bfc.compute.tsrvs",
-    "488b12f581b37bfc.compute.tuavs",
-    "48e74d16cbfa45e3.pixel.cbvs",
-    "48e74d16cbfa45e3.pixel.srvs",
-    "48e74d16cbfa45e3.pixel.tsrvs",
-    "4e816e1ef600ddcf.compute.views",
-    "51ada146938b49a2.compute.views",
-    "534b3645dd344ab2.compute.views",
-    "559d9f0184e15fe3.compute.views",
-    "577248728544d74b.compute.cbvs",
-    "577248728544d74b.compute.srvs",
-    "577248728544d74b.compute.tsrvs",
-    "577248728544d74b.compute.tuavs",
-    "5d31643ffcd84085.compute.cbvs",
-    "5d31643ffcd84085.compute.srvs",
-    "5d31643ffcd84085.compute.tsrvs",
-    "5d31643ffcd84085.compute.tuavs",
-    "5e197ce95da2d6ad.compute.cbvs",
-    "5e197ce95da2d6ad.compute.srvs",
-    "5e197ce95da2d6ad.compute.tsrvs",
-    "5e197ce95da2d6ad.compute.tuavs",
-    "5f13c9550dc4ab39.compute.views",
-    "6318f669e4f17d65.pixel.cbvs",
-    "6318f669e4f17d65.pixel.srvs",
-    "6318f669e4f17d65.pixel.tsrvs",
-    "645f920002a6a43f.compute.views",
-    "65de113e23fa4fdd.compute.cbvs",
-    "65de113e23fa4fdd.compute.srvs",
-    "65de113e23fa4fdd.compute.tsrvs",
-    "65de113e23fa4fdd.compute.tuavs",
-    "693d1d787d4a22eb.compute.views",
-    "6d7fe7745ab9c6d8.compute.views",
-    "7168dd781ca7efb9.compute.cbvs",
-    "7168dd781ca7efb9.compute.srvs",
-    "7168dd781ca7efb9.compute.tsrvs",
-    "7168dd781ca7efb9.compute.tuavs",
-    "71883e40620a567a.compute.cbvs",
-    "71883e40620a567a.compute.srvs",
-    "71883e40620a567a.compute.tsrvs",
-    "71883e40620a567a.compute.tuavs",
-    "731a39171b568298.compute.cbvs",
-    "731a39171b568298.compute.srvs",
-    "731a39171b568298.compute.tsrvs",
-    "731a39171b568298.compute.tuavs",
-    "756fa3f4e4b4e935.compute.cbvs",
-    "756fa3f4e4b4e935.compute.srvs",
-    "756fa3f4e4b4e935.compute.tsrvs",
-    "756fa3f4e4b4e935.compute.tuavs",
-    "776d835da5ffa646.compute.cbvs",
-    "776d835da5ffa646.compute.srvs",
-    "776d835da5ffa646.compute.tsrvs",
-    "776d835da5ffa646.compute.tuavs",
-    "7c1419b5888b6d38.compute.cbvs",
-    "7c1419b5888b6d38.compute.srvs",
-    "7c1419b5888b6d38.compute.tsrvs",
-    "7c1419b5888b6d38.compute.tuavs",
-    "7c649c422f6208e4.pixel.cbvs",
-    "7c649c422f6208e4.pixel.srvs",
-    "7c649c422f6208e4.pixel.tsrvs",
-    "7e39ed4b99383eeb.pixel.cbvs",
-    "7e39ed4b99383eeb.pixel.srvs",
-    "7e39ed4b99383eeb.pixel.tsrvs",
-    "7ec122fc9eedf367.compute.views",
-    "804b342cb4b9d1e9.compute.cbvs",
-    "804b342cb4b9d1e9.compute.srvs",
-    "804b342cb4b9d1e9.compute.tsrvs",
-    "804b342cb4b9d1e9.compute.tuavs",
-    "813783478ebb80e6.compute.views",
-    "84eafa50504bc9ef.compute.cbvs",
-    "84eafa50504bc9ef.compute.srvs",
-    "84eafa50504bc9ef.compute.tsrvs",
-    "84eafa50504bc9ef.compute.tuavs",
-    "85f8e9aba7fde2a6.compute.cbvs",
-    "85f8e9aba7fde2a6.compute.srvs",
-    "85f8e9aba7fde2a6.compute.tsrvs",
-    "85f8e9aba7fde2a6.compute.tuavs",
-    "87df99711607dd60.compute.cbvs",
-    "87df99711607dd60.compute.srvs",
-    "87df99711607dd60.compute.tsrvs",
-    "87df99711607dd60.compute.tuavs",
-    "881646f629ed5b13.compute.views",
-    "8a7b68076089f7a8.compute.cbvs",
-    "8a7b68076089f7a8.compute.srvs",
-    "8a7b68076089f7a8.compute.tsrvs",
-    "8a7b68076089f7a8.compute.tuavs",
-    "8bbcbda6008eaa37.compute.cbvs",
-    "8bbcbda6008eaa37.compute.srvs",
-    "8bbcbda6008eaa37.compute.tsrvs",
-    "8bbcbda6008eaa37.compute.tuavs",
-    "8cb27ccf2d50c606.compute.cbvs",
-    "8cb27ccf2d50c606.compute.srvs",
-    "8cb27ccf2d50c606.compute.tsrvs",
-    "8cb27ccf2d50c606.compute.tuavs",
-    "8e5d070d8d4793ea.compute.views",
-    "90f66a7ce8cd6085.compute.cbvs",
-    "90f66a7ce8cd6085.compute.srvs",
-    "90f66a7ce8cd6085.compute.tsrvs",
-    "90f66a7ce8cd6085.compute.tuavs",
-    "915ed81ea580a276.compute.cbvs",
-    "915ed81ea580a276.compute.srvs",
-    "915ed81ea580a276.compute.tsrvs",
-    "915ed81ea580a276.compute.tuavs",
-    "919bafe017d59512.compute.cbvs",
-    "919bafe017d59512.compute.srvs",
-    "919bafe017d59512.compute.tsrvs",
-    "919bafe017d59512.compute.tuavs",
-    "922e1d0ee1e19a85.compute.cbvs",
-    "922e1d0ee1e19a85.compute.srvs",
-    "922e1d0ee1e19a85.compute.tsrvs",
-    "922e1d0ee1e19a85.compute.tuavs",
-    "940c2635dc1312f4.compute.cbvs",
-    "940c2635dc1312f4.compute.srvs",
-    "940c2635dc1312f4.compute.tsrvs",
-    "940c2635dc1312f4.compute.tuavs",
-    "96ccb14ef981fd85.compute.interface",
-    "96ccb14ef981fd85.compute.views",
-    "9701445db7a7e2f9.compute.views",
-    "982f3cccd5c04294.compute.cbvs",
-    "982f3cccd5c04294.compute.srvs",
-    "982f3cccd5c04294.compute.tsrvs",
-    "982f3cccd5c04294.compute.tuavs",
-    "9ac4b1d124bf5473.compute.views",
-    "9ad3577822ed8af2.compute.views",
-    "9c6637ef8c1f1d96.compute.cbvs",
-    "9c6637ef8c1f1d96.compute.srvs",
-    "9c6637ef8c1f1d96.compute.tsrvs",
-    "9c6637ef8c1f1d96.compute.tuavs",
-    "a1b20bc47e3c9597.compute.views",
-    "a41f0b553a07e79d.compute.views",
-    "a74a0746279f960d.compute.views",
-    "a76402b7158613cf.compute.cbvs",
-    "a76402b7158613cf.compute.srvs",
-    "a76402b7158613cf.compute.tsrvs",
-    "a76402b7158613cf.compute.tuavs",
-    "a96bb7e19625fc8d.compute.views",
-    "a9a0b814cd938ec0.pixel.cbvs",
-    "a9a0b814cd938ec0.pixel.srvs",
-    "a9a0b814cd938ec0.pixel.tsrvs",
-    "ab5455fc6abb804f.compute.cbvs",
-    "ab5455fc6abb804f.compute.srvs",
-    "ab5455fc6abb804f.compute.tsrvs",
-    "ab5455fc6abb804f.compute.tuavs",
-    "aeb93e0888250bd3.compute.views",
-    "afeea48bbb9913ad.compute.views",
-    "b0f711280e298008.compute.views",
-    "b1e1f8b58b12a8bb.compute.views",
-    "b2b1ea29bc3987db.compute.cbvs",
-    "b2b1ea29bc3987db.compute.srvs",
-    "b2b1ea29bc3987db.compute.tsrvs",
-    "b2b1ea29bc3987db.compute.tuavs",
-    "b3077d23eaff71b8.compute.cbvs",
-    "b3077d23eaff71b8.compute.srvs",
-    "b3077d23eaff71b8.compute.tsrvs",
-    "b3077d23eaff71b8.compute.tuavs",
-    "b4939788e50c1ed7.compute.cbvs",
-    "b4939788e50c1ed7.compute.srvs",
-    "b4939788e50c1ed7.compute.tsrvs",
-    "b4939788e50c1ed7.compute.tuavs",
-    "b58eb3ca6ee46427.compute.views",
-    "bba90b2f0ff2eada.compute.cbvs",
-    "bba90b2f0ff2eada.compute.srvs",
-    "bba90b2f0ff2eada.compute.tsrvs",
-    "bba90b2f0ff2eada.compute.tuavs",
-    "bc6ca78d5425c179.compute.cbvs",
-    "bc6ca78d5425c179.compute.srvs",
-    "bc6ca78d5425c179.compute.tsrvs",
-    "bc6ca78d5425c179.compute.tuavs",
-    "be1e7049f0bd75d0.compute.views",
-    "be59cd593738e557.compute.views",
-    "be6ce5d849d51127.compute.cbvs",
-    "be6ce5d849d51127.compute.srvs",
-    "be6ce5d849d51127.compute.tsrvs",
-    "be6ce5d849d51127.compute.tuavs",
-    "c2d3fdeffa839418.compute.views",
-    "c33149466b5352ed.compute.cbvs",
-    "c33149466b5352ed.compute.srvs",
-    "c33149466b5352ed.compute.tsrvs",
-    "c33149466b5352ed.compute.tuavs",
-    "c44697c4f620d86e.compute.views",
-    "c7feccae4e01e454.compute.cbvs",
-    "c7feccae4e01e454.compute.srvs",
-    "c7feccae4e01e454.compute.tsrvs",
-    "c7feccae4e01e454.compute.tuavs",
-    "ca91c1392fd098a4.compute.views",
-    "caf96a3229145fa6.compute.views",
-    "ce30cb330ef34306.compute.cbvs",
-    "ce30cb330ef34306.compute.srvs",
-    "ce30cb330ef34306.compute.tsrvs",
-    "ce30cb330ef34306.compute.tuavs",
-    "d50c03da6d935d87.compute.views",
-    "d5f6125b52723fc9.compute.views",
-    "d9978c76c746d809.compute.cbvs",
-    "d9978c76c746d809.compute.srvs",
-    "d9978c76c746d809.compute.tsrvs",
-    "d9978c76c746d809.compute.tuavs",
-    "d9fcb8a4425fc59b.pixel.cbvs",
-    "d9fcb8a4425fc59b.pixel.srvs",
-    "d9fcb8a4425fc59b.pixel.tsrvs",
-    "db18772fff8e2c62.compute.cbvs",
-    "db18772fff8e2c62.compute.srvs",
-    "db18772fff8e2c62.compute.tsrvs",
-    "db18772fff8e2c62.compute.tuavs",
-    "dbdbf36298727135.compute.interface",
-    "dbdbf36298727135.compute.views",
-    "dd1a1a8167ae636e.compute.cbvs",
-    "dd1a1a8167ae636e.compute.srvs",
-    "dd1a1a8167ae636e.compute.tsrvs",
-    "dd1a1a8167ae636e.compute.tuavs",
-    "df11dcd012cd7382.compute.cbvs",
-    "df11dcd012cd7382.compute.srvs",
-    "df11dcd012cd7382.compute.tsrvs",
-    "df11dcd012cd7382.compute.tuavs",
-    "df3aef23e6df0b24.compute.cbvs",
-    "df3aef23e6df0b24.compute.srvs",
-    "df3aef23e6df0b24.compute.tsrvs",
-    "df3aef23e6df0b24.compute.tuavs",
-    "e4a9f58e3acfcf7b.compute.interface",
-    "e5008781a83e9e6d.compute.cbvs",
-    "e5008781a83e9e6d.compute.srvs",
-    "e5008781a83e9e6d.compute.tsrvs",
-    "e5008781a83e9e6d.compute.tuavs",
-    "e8c962358d862e3f.compute.views",
-    "e9c39e7efe3c508d.compute.views",
-    "ede59e0c382bd4d9.compute.cbvs",
-    "ede59e0c382bd4d9.compute.srvs",
-    "ede59e0c382bd4d9.compute.tsrvs",
-    "ede59e0c382bd4d9.compute.tuavs",
-    "f0c91b4d2578f5bf.compute.cbvs",
-    "f0c91b4d2578f5bf.compute.srvs",
-    "f0c91b4d2578f5bf.compute.tsrvs",
-    "f0c91b4d2578f5bf.compute.tuavs",
-    "f22a76fcb967ee59.compute.views",
-    "f607780aa8e502d0.compute.views",
-    "f656e96a62bb116b.compute.views",
-    "f76abe011ea678b3.compute.views",
-    "fb515ca95d694c18.compute.views",
-    "fd46520032208bed.compute.cbvs",
-    "fd46520032208bed.compute.srvs",
-    "fd46520032208bed.compute.tsrvs",
-    "fd46520032208bed.compute.tuavs",
-    "ffd9788ba9fec033.compute.views",
-);
-
-fn unlinked_metadata(path: &Path) -> Option<fs::Metadata> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return None; // Includes directory junctions.
-        }
-    }
-    (!meta.is_symlink()).then_some(meta)
-}
-
-fn shader_fingerprint_with<'a>(
-    dir: &Path,
-    names: &[&str],
-    supplied: impl Fn(&str) -> Option<&'a [u8]>,
-) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{ErrorKind, Read};
-
-    let mut pack = Sha256::new();
-    for &name in names {
-        let path = dir.join(name);
-        let mut digest = Sha256::new();
-        match fs::File::open(&path) {
-            Ok(mut file) => {
-                let len = file.metadata()?.len();
-                anyhow::ensure!(
-                    (1..=16 * 1024 * 1024).contains(&len),
-                    "Invalid size for {name}"
-                );
-                let read = std::io::copy(&mut file.by_ref().take(len + 1), &mut digest)?;
-                anyhow::ensure!(read == len, "Incomplete read of {name}");
-            }
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    && fs::symlink_metadata(&path)
-                        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                    && let Some(bytes) = supplied(name) =>
-            {
-                anyhow::ensure!(
-                    (1..=16 * 1024 * 1024).contains(&bytes.len()),
-                    "Invalid size for {name}"
-                );
-                digest.update(bytes);
-            }
-            Err(error) => return Err(error).with_context(|| format!("Missing {name}")),
-        }
-        pack.update(name.as_bytes());
-        pack.update([0]);
-        pack.update(digest.finalize());
-    }
-    Ok(format!("{:x}", pack.finalize()))
-}
-
-/// The declarations an earlier updater could have skipped that are missing
-/// next to their shader, as plain files in a plain folder.
-fn missing_sidecars(dir: &Path) -> Vec<(&'static str, &'static [u8])> {
-    use std::io::ErrorKind;
-
-    if !unlinked_metadata(dir).is_some_and(|m| m.is_dir()) {
-        return Vec::new();
-    }
-    SIDECARS
-        .iter()
-        .copied()
-        .filter(|&(name, _)| {
-            let dest = dir.join(name);
-            release_shaders().binary_search(&name).is_ok()
-                && fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-                && unlinked_metadata(&dest.with_extension("dxil")).is_some_and(|m| m.is_file())
-        })
-        .collect()
-}
-
-/// The digest covers required members only. Refuse extra files (including
-/// retired shaders and foreign pack markers) and linked files or folders
-/// before supplying any missing declarations.
-fn only_bundled_members(dir: &Path) -> bool {
-    let Ok(mut entries) = fs::read_dir(dir) else {
-        return false;
-    };
-    entries.all(|entry| {
-        let Ok(entry) = entry else { return false };
-        let path = entry.path();
-        let Some(meta) = unlinked_metadata(&path) else {
-            return false;
-        };
-        if meta.is_dir() && entry.file_name() == "nvidia-od" {
-            let Ok(mut variants) = fs::read_dir(path) else {
-                return false;
-            };
-            return variants.all(|file| {
-                file.is_ok_and(|file| {
-                    file.path() == dir.join(SHADOW_OD)
-                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
-        }
-        if meta.is_dir()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| VARIANT_DIRS.contains(&name))
-        {
-            // Opt-in variants sit outside the digest. Accept only plain DXIL
-            // files whose base shader is part of this release.
-            let Ok(mut variants) = fs::read_dir(path) else {
-                return false;
-            };
-            return variants.all(|file| {
-                file.is_ok_and(|file| {
-                    file.file_name().to_str().is_some_and(|name| {
-                        name.ends_with(".dxil") && release_shaders().binary_search(&name).is_ok()
-                    }) && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
-        }
-        if meta.is_dir() && entry.file_name() == "raw" {
-            // Opt-in raw shadow programs, outside the digest: only the DXIL
-            // built from this release's shaders/replace/raw sources.
-            let Ok(mut raw) = fs::read_dir(path) else {
-                return false;
-            };
-            return raw.all(|file| {
-                file.is_ok_and(|file| {
-                    file.file_name()
-                        .to_str()
-                        .is_some_and(|name| RAW_SHADERS.binary_search(&name).is_ok())
-                        && unlinked_metadata(&file.path()).is_some_and(|m| m.is_file())
-                })
-            });
-        }
-        meta.is_file()
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| release_shaders().binary_search(&name).is_ok())
-    })
-}
-
-fn repair_bundled_sidecars_checked(
-    dir: &Path,
-    check_runtime: impl FnOnce() -> Result<()>,
-    expected: &str,
-) -> Result<usize> {
-    use std::io::Write;
-
-    let missing = missing_sidecars(dir);
-    if missing.is_empty() {
-        return Ok(0);
-    }
-    check_runtime()?;
-    anyhow::ensure!(
-        only_bundled_members(dir),
-        "Linked or unexpected shader pack entry."
-    );
-    let mut names = release_shaders().to_vec();
-    if dir.join(SHADOW_OD).try_exists()? {
-        names.push(SHADOW_OD);
-        names.sort_unstable();
-    }
-    let supplied = |name: &str| {
-        missing
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|&(_, bytes)| bytes)
-    };
-    anyhow::ensure!(
-        shader_fingerprint_with(dir, &names, supplied)? == expected,
-        "Missing declarations were not restored because the pack differs from this release."
-    );
-    for (name, bytes) in &missing {
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(bytes)?;
-        file.persist_noclobber(dir.join(name))?;
-    }
-    Ok(missing.len())
-}
-
-pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usize> {
-    let check_runtime = || {
-        let path = &config.paths.larp_exe;
-        let id = crate::updater::installed_build_id(path);
-        let reason = match id.as_deref() {
-            Some(env!("TEQUILA_BUILD_ID")) => return Ok(()),
-            Some(_) => "is from an older or different release",
-            None => "has no readable release ID and may be from an older or different release",
-        };
-        anyhow::bail!(
-            "The configured tequila.exe ({}) {reason}. Missing declarations were not restored. \
-             Re-extract the full tequila-win64.zip for this launcher, including shader-replace/, \
-             into a new folder and select the matching tequila.exe from that folder.",
-            path.display()
-        )
-    };
-    let pin = if dir.join(SHADOW_OD).exists() {
-        PACK_OD_SHA256
-    } else {
-        PACK_SHA256
-    };
-    repair_bundled_sidecars_checked(dir, check_runtime, pin)
-}
-
-/// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
-#[derive(Debug, Default)]
-pub struct ShaderPackAudit {
-    pub tequila_files: usize,
-    missing: std::collections::BTreeSet<&'static str>,
-    pub foreign_files: Vec<PathBuf>,
-    pub foreign_dxil: usize,
-    pub has_victory_marker: bool,
-    pub is_source_tree: bool,
-}
-
-/// Resolves the active `shader-replace` directory the same way `process.rs` does.
-pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBuf> {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
-        return config.paths.shader_replace.is_dir().then(|| config.paths.shader_replace.clone());
-    }
-    // (A release names nobody's checkout.)
-    #[cfg(debug_assertions)]
-    let source_shaders = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"));
-    #[cfg(not(debug_assertions))]
-    let source_shaders = None;
-    [Some(root.join("shader-replace")), source_shaders]
-        .into_iter()
-        .flatten()
-        .find(|p| p.is_dir())
-}
-
-/// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into TEQUILA's `shader-replace/`).
-pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
-    let mut audit = ShaderPackAudit::default();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return audit;
-    };
-    let files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
-    if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
-        audit.is_source_tree = true;
-        audit.tequila_files = files.len();
-        return audit;
-    }
-    audit.missing.extend(release_shaders());
-    for path in files {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_ascii_lowercase();
-        if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.tequila_files += 1;
-            audit.missing.remove(name);
-        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
-            if lower == ".shader-pack-version" {
-                audit.has_victory_marker = true;
-            }
-            if lower.ends_with(".dxil") {
-                audit.foreign_dxil += 1;
-            }
-            audit.foreign_files.push(path);
-        }
-    }
-    audit.foreign_files.sort();
-    audit
-}
-
-fn check_shader_replace(config: &Config, root: &Path) -> Check {
-    let title = "Shader replacements";
-    let Some(dir) = resolve_shader_replace_dir(config, root) else {
-        return Check::new(
-            "shaders",
-            title,
-            Status::Bad,
-            "Missing shader-replace folder next to tequila.exe. Extract the full tequila-win64.zip archive (including shader-replace) into one folder.",
-        );
-    };
-    // An explicit override can be a deliberately partial custom pack.
-    let bundled =
-        config.paths.shader_replace.as_os_str().is_empty() && dir == root.join("shader-replace");
-    let repair_error = if bundled {
-        repair_bundled_sidecars(config, &dir).err()
-    } else {
-        None
-    };
-    let audit = audit_shader_replace(&dir);
-    if !audit.foreign_files.is_empty() {
-        let n = audit.foreign_files.len();
-        let detail = if audit.has_victory_marker {
-            format!(
-                "Found {n} foreign file(s) in shader-replace (Victory / ReVictory shader pack detected via .shader-pack-version). Foreign shader packs use a different layout and cause missing pipelines / a black 3D world."
-            )
-        } else if audit.foreign_dxil > 0 {
-            format!(
-                "Found {n} unrecognized file(s) in shader-replace ({} foreign .dxil). Mixing shader packs from other forks (Victory, LarpCity, etc.) causes missing pipelines and a black 3D world.",
-                audit.foreign_dxil
-            )
-        } else {
-            format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only TEQUILA's shipped shaders remain."
-            )
-        };
-        let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
-            Status::Bad
-        } else {
-            Status::Warn
-        };
-        return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
-    }
-    if audit.tequila_files == 0 && !audit.is_source_tree {
-        return Check::new(
-            "shaders",
-            title,
-            Status::Bad,
-            "The shader-replace folder has no TEQUILA shader files. Re-extract shader-replace from tequila-win64.zip.",
-        );
-    }
-    if bundled && !audit.is_source_tree && !audit.missing.is_empty() {
-        let missing = audit.missing.len();
-        let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
-        let mut detail = format!("Incomplete TEQUILA shader pack ({missing} missing).");
-        if let Some(error) = repair_error {
-            detail.push_str(&format!(" {error}"));
-        } else {
-            detail.push_str(" Restore shader-replace from the matching release.");
-        }
-        detail.push_str(&format!(" Missing files: {names}."));
-        if let Some((name, _)) = SIDECARS.iter().find(|(name, _)| {
-            dir.join(name).is_file() && !dir.join(name).with_extension("dxil").is_file()
-        }) {
-            detail.push_str(&format!(" Orphaned sidecar {name}."));
-        }
-        return Check::new("shaders", title, Status::Warn, detail);
-    }
-    Check::new(
-        "shaders",
-        title,
-        Status::Ok,
-        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.tequila_files),
-    )
-}
-
 /// Programs that remap controllers (and can swap or double buttons) and
 /// overlays that hook the game's presentation.
 const REMAPPERS: &[(&str, &str)] = &[
@@ -1745,7 +1096,7 @@ pub fn run_checks(
     upscaler: &str,
     upscaler_mode: &str,
 ) -> Vec<Check> {
-    let mut checks = quiet_checks(config, root, console, texture, upscaler, upscaler_mode);
+    let mut checks = quiet_checks(config, console, texture, upscaler, upscaler_mode);
     // (After the pagefile.)
     let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
     if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
@@ -1757,7 +1108,6 @@ pub fn run_checks(
 /// The checks that start no program of ours.
 pub fn quiet_checks(
     config: &Config,
-    root: &Path,
     console: &str,
     texture: &str,
     upscaler: &str,
@@ -1772,16 +1122,13 @@ pub fn quiet_checks(
     checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
-    checks.extend(check_rebar(&facts, crate::native::chosen(config)));
-    if crate::native::chosen(config) {
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        checks.extend(check_d3ds_cache(&facts, &config.paths.cache_dir, local.as_deref()));
-    }
+    checks.extend(check_rebar(&facts));
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    checks.extend(check_d3ds_cache(&facts, &config.paths.cache_dir, local.as_deref()));
     checks
 }
 
@@ -1821,24 +1168,6 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 }
             }
             Ok("tequila.exe now runs on the High performance GPU.".into())
-        }
-        "shaders" => {
-            let dir = resolve_shader_replace_dir(config, root)
-                .context("Could not find the shader-replace folder to clean.")?;
-            let audit = audit_shader_replace(&dir);
-            let mut removed = 0usize;
-            for file in &audit.foreign_files {
-                fs::remove_file(file)
-                    .with_context(|| format!("Removing foreign shader file {}", file.display()))?;
-                removed += 1;
-            }
-            if removed == 0 {
-                Ok("shader-replace is already clean.".into())
-            } else {
-                Ok(format!(
-                    "Removed {removed} foreign file(s) from shader-replace. Run Prepare Shaders once if needed."
-                ))
-            }
         }
         other => bail!("Nothing to apply for {other}"),
     }
@@ -2333,110 +1662,6 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_runtime_explains_how_to_restore_the_matching_release() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir(&dir).unwrap();
-        let missing = dir.join(SIDECARS[0].0);
-        fs::write(missing.with_extension("dxil"), b"fixture").unwrap();
-        let mut cfg = Config::default();
-        cfg.paths.larp_exe = root.path().join("tequila.exe");
-        fs::write(
-            &cfg.paths.larp_exe,
-            b"MZ...TEQUILA-BUILD-ID:000000abcdef-20260101000000;",
-        )
-        .unwrap();
-
-        let check = check_shader_replace(&cfg, root.path());
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains(&cfg.paths.larp_exe.display().to_string()));
-        assert!(check.detail.contains("is from an older or different release"));
-        assert!(check.detail.contains("tequila-win64.zip"));
-        assert!(check.detail.contains("including shader-replace/"));
-        assert!(check.detail.contains("select the matching tequila.exe"));
-        assert!(!missing.exists());
-    }
-
-    #[test]
-    fn raw_folder_holds_only_release_raw_programs() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir_all(dir.join("raw")).unwrap();
-        for name in release_shaders() {
-            fs::write(dir.join(name), b"fixture").unwrap();
-        }
-        for name in RAW_SHADERS {
-            fs::write(dir.join("raw").join(name), b"raw").unwrap();
-        }
-        assert!(only_bundled_members(&dir));
-        fs::write(dir.join("raw").join("0123456789abcdef.compute.dxil"), b"x").unwrap();
-        assert!(!only_bundled_members(&dir));
-    }
-
-    #[test]
-    fn bundled_sidecars_require_a_matching_pack_and_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
-        let mut names = release_shaders().to_vec();
-        assert!(!names.contains(&"6697dff15287e544.compute.dxil"));
-        assert!(!names.contains(&"5630e9f88a7bf24d.pixel.dxil"));
-        assert_eq!(
-            names
-                .iter()
-                .copied()
-                .filter(|n| !n.ends_with(".dxil"))
-                .collect::<Vec<_>>(),
-            SIDECARS.iter().map(|(n, _)| *n).collect::<Vec<_>>()
-        );
-        names.push(SHADOW_OD);
-        names.sort_unstable();
-        for name in &names {
-            let bytes = SIDECARS
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(&b"fixture"[..], |(_, b)| *b);
-            fs::write(dir.join(name), bytes).unwrap();
-        }
-        let expected = shader_fingerprint_with(&dir, &names, |_| None).unwrap();
-        let cfg = Config::default();
-        for ext in ["cbvs", "srvs", "tsrvs", "tuavs", "views", "interface"] {
-            let &(name, bytes) = SIDECARS
-                .iter()
-                .find(|(n, _)| n.ends_with(&format!(".{ext}")))
-                .unwrap();
-            let path = dir.join(name);
-            fs::remove_file(&path).unwrap();
-            let check = check_shader_replace(&cfg, root.path());
-            assert_eq!(check.status, Status::Warn);
-            assert!(
-                check.fix.is_none()
-                    && check.detail.contains(name)
-                    && check.detail.contains("1 missing")
-            );
-            assert!(!path.exists());
-            assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), "wrong").is_err());
-            assert!(!path.exists());
-            assert_eq!(
-                repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).unwrap(),
-                1
-            );
-            assert_eq!(fs::read(path).unwrap(), bytes);
-        }
-        assert_eq!(check_shader_replace(&cfg, root.path()).status, Status::Ok);
-        fs::remove_file(dir.join(SIDECARS[0].0)).unwrap();
-        fs::write(dir.join("notes.txt"), b"user file").unwrap();
-        assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).is_err());
-        assert!(audit_shader_replace(&dir).foreign_files.is_empty());
-        let mut custom = cfg;
-        custom.paths.shader_replace = dir;
-        assert_eq!(
-            check_shader_replace(&custom, &root.path().join("elsewhere")).status,
-            Status::Ok
-        );
-    }
-
-    #[test]
     fn resizable_bar_is_read_from_the_size_of_the_window() {
         let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
         assert_eq!(bar1(text), Some(8192));
@@ -2446,45 +1671,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_resizable_bar_is_told_before_the_native_version_is_tried() {
+    fn missing_resizable_bar_is_told_before_the_game_is_tried() {
         let (on, off) = (told_rebar(true), told_rebar(false));
         assert_eq!((on.status, off.status, off.id), (Status::Ok, Status::Bad, "rebar"));
-        assert!(["BIOS", "Above 4G Decoding", "Classic"].iter().all(|part| off.detail.contains(part)) && off.fix.is_none());
-        // Whoever plays the classic version does not need it, and of another maker's card nothing is known here.
-        assert!(check_rebar(&Facts { vendor: 0x10de, ..Facts::default() }, false).is_none());
-        assert!(check_rebar(&Facts { vendor: 0x1002, ..Facts::default() }, true).is_none());
-    }
-
-    #[test]
-    fn shader_replace_audit_flags_and_removes_foreign_packs() {
-        assert!(!SHIPPED_SHADERS.is_empty(), "build.rs should populate SHIPPED_SHADERS");
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
-        fs::create_dir_all(&dir).unwrap();
-        let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"tequila").unwrap();
-
-        let mut cfg = Config::default();
-        cfg.paths.shader_replace = dir.clone();
-        let clean = check_shader_replace(&cfg, temp.path());
-        assert_eq!(clean.status, Status::Ok);
-        assert!(clean.fix.is_none());
-
-        fs::write(dir.join(".shader-pack-version"), b"1").unwrap();
-        fs::write(dir.join("a53a7977fe762268.compute.dxil"), b"foreign").unwrap();
-        let dirty = check_shader_replace(&cfg, temp.path());
-        assert_eq!(dirty.status, Status::Bad);
-        assert_eq!(dirty.fix, Some("Remove foreign shaders"));
-        assert!(dirty.detail.contains("Victory"), "{}", dirty.detail);
-
-        let msg = apply("shaders", &cfg, temp.path()).unwrap();
-        assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "TEQUILA's shipped file must remain");
-        assert!(!dir.join(".shader-pack-version").exists());
-        assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
-
-        let after = check_shader_replace(&cfg, temp.path());
-        assert_eq!(after.status, Status::Ok);
+        assert!(["BIOS", "Above 4G Decoding", "2.0.0-legacy"].iter().all(|part| off.detail.contains(part)) && off.fix.is_none());
+        // Of another maker's card nothing is known here.
+        assert!(check_rebar(&Facts { vendor: 0x1002, ..Facts::default() }).is_none());
     }
 
     #[test]

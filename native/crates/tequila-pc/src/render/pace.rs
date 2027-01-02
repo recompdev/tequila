@@ -13,6 +13,11 @@
 //! length of frames counts from the last picture and not from the moment it is noticed ([`Clock::retime`]), a wait ends when it was to end as it was
 //! reckoned, the hold of a tick learns how late Windows wakes it ([`hold_to`]), Windows is asked for the screen's rate beside the presents
 //! ([`super::vblanks`]), and the log's many lines are spread over as many frames ([`super::hooks`]).
+//!
+//! A picture that waits for its turn was made of input read before that wait. So where a limit holds the pictures the next ticks begin later by what they
+//! wait, before the game reads its input ([`before_input`]), and only a little is left for the turn itself. `LARP_PC_PREINPUT_PACE=0`: all of it is waited
+//! there, as before. That a limit holds a frame at its start is from EngineHook's `frame/start` (GPL-3.0-or-later), and that nothing is waited for where
+//! the card or the processor is the limit from the `present/lead.rs` of EngineHook-Revamped.
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -278,6 +283,136 @@ impl Clock {
     }
 }
 
+/// The turns of pictures looked at before the ticks are moved, and those passed over after that: their ticks had begun before it.
+const ROUND: usize = 6;
+const PASS: usize = 4;
+/// What the shortest wait for a turn may be off by.
+const NEAR: Duration = Duration::from_micros(250);
+
+/// What is left of the waits for the turn of a picture, so that a tick or its drawing that takes a little longer makes none late.
+fn spare(every: Duration) -> Duration {
+    (every / 8).clamp(Duration::from_millis(2), Duration::from_millis(4))
+}
+
+/// When ticks begin under a limit ([`before_input`]): a frame's length after one another, and so late that pictures wait for no more than [`spare`].
+struct BeforeInput {
+    every: Duration,
+    waits: [Duration; ROUND],
+    seen: usize,
+    pass: usize,
+    /// The limit holds the pictures, and the ticks keep a beat.
+    holds: bool,
+    beat: Option<Instant>,
+}
+
+static BEFORE_INPUT: Mutex<BeforeInput> = Mutex::new(BeforeInput::new(Duration::ZERO));
+/// Ticks held for the limit, and for how many microseconds in all.
+static TICKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl BeforeInput {
+    const fn new(every: Duration) -> BeforeInput {
+        BeforeInput { every, waits: [Duration::ZERO; ROUND], seen: 0, pass: 0, holds: false, beat: None }
+    }
+
+    /// A picture waits `left` for its turn, with frames `every` long.
+    fn flip(&mut self, every: Duration, left: Duration) {
+        if every != self.every {
+            *self = BeforeInput::new(every);
+        }
+        if self.pass > 0 {
+            self.pass -= 1;
+            return;
+        }
+        self.waits[self.seen % ROUND] = left;
+        // (Only whether there were enough counts, and where the next one goes.)
+        self.seen = if self.seen + 1 == 2 * ROUND { ROUND } else { self.seen + 1 };
+    }
+
+    /// How much later (and sooner) than a frame after the one before the next tick is to begin. Half of what is waited too long at a time, but all of what
+    /// is too short.
+    fn moved(&mut self) -> [Duration; 2] {
+        let none = [Duration::ZERO; 2];
+        if self.seen < ROUND {
+            return none;
+        }
+        if self.waits.iter().filter(|w| !w.is_zero()).count() <= ROUND / 2 {
+            self.holds = false;
+            return none;
+        }
+        let (least, spare) = (self.waits.iter().min().copied().unwrap_or_default(), spare(self.every));
+        let moved = if least > spare + NEAR {
+            self.holds = true;
+            [(least - spare) / 2, Duration::ZERO]
+        } else if self.holds && least + NEAR < spare {
+            [Duration::ZERO, spare - least]
+        } else {
+            return none;
+        };
+        (self.seen, self.pass) = (0, PASS);
+        moved
+    }
+
+    /// A tick could begin `now`: until when it waits.
+    fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let Some(before) = self.beat else {
+            self.beat = Some(now);
+            return None;
+        };
+        let [later, sooner] = self.moved();
+        if !self.holds {
+            self.beat = Some(now);
+            return None;
+        }
+        let at = before + (self.every + later).saturating_sub(sooner);
+        if at <= now {
+            // One that is late leaves the beat to those behind it. Later than a frame, it is another one.
+            self.beat = Some(if now - at < self.every { at } else { now });
+            return None;
+        }
+        let at = at.min(now + self.every);
+        self.beat = Some(at);
+        Some(at)
+    }
+
+    /// [`BeforeInput::tick`] where nobody else holds the ticks for the limit (`others`) and the switch is not off (`on`).
+    fn until(&mut self, on: bool, others: bool, now: Instant) -> Option<Instant> {
+        if !on || others {
+            *self = BeforeInput::new(self.every);
+            return None;
+        }
+        self.tick(now)
+    }
+}
+
+fn before_input_state() -> std::sync::MutexGuard<'static, BeforeInput> {
+    BEFORE_INPUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `LARP_PC_PREINPUT_PACE`: see the module.
+fn preinput() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on("LARP_PC_PREINPUT_PACE"))
+}
+
+/// Before a tick reads its input: waits for what its picture would else wait for its turn. How long that was. `others`: somebody else holds the ticks for
+/// the limit, and two of them would be in each other's way.
+pub(super) fn before_input(others: bool) -> Duration {
+    let now = Instant::now();
+    let limit = before_input_state().until(preinput(), others, now);
+    // (Or for the card, whichever is later: [`super::input_wait`].)
+    let Some(until) = limit.max(super::input_wait::until(others, now)) else { return Duration::ZERO };
+    sleep(until.saturating_duration_since(Instant::now()), TICK);
+    let took = now.elapsed();
+    let us = took.as_micros() as u64;
+    if limit.is_some() {
+        TICKS[0].fetch_add(1, Relaxed);
+        TICKS[1].fetch_add(us, Relaxed);
+    }
+    // (The limit's wait as much as the one for the turn: whoever asks whether the processor is the limit has to know.)
+    SLEPT.fetch_add(us, Relaxed);
+    took
+}
+
 /// See the module.
 pub(super) struct Pace {
     clock: Mutex<Clock>,
@@ -289,7 +424,7 @@ pub(super) struct Pace {
     counts: [AtomicU64; 4],
 }
 
-/// Microseconds the engine was kept waiting for the turn of a picture so far.
+/// Microseconds the engine was kept waiting for the turn of a picture so far, there or before the tick that made it.
 static SLEPT: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn slept() -> u64 {
@@ -352,6 +487,10 @@ impl Pace {
                     CAPPED.store(held, Relaxed);
                 }
                 super::tickhold::flipped(turn.left);
+                if preinput() {
+                    let mut state = before_input_state();
+                    if loading.is_zero() { state.flip(every, turn.left) } else { *state = BeforeInput::new(every) }
+                }
             }
             (turn, now, every)
         };
@@ -385,7 +524,7 @@ impl Pace {
             (c.asked, c.every)
         };
         let [with, at_once, without, time] = self.counts.each_ref().map(|c| c.load(Relaxed));
-        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all", time / 1000)
+        format!("pace: a frame every {every:?} (the engine asks for {asked:?}); {with} waits for an event, {at_once} of them over at once, {without} that only looked; slept {} ms in all; {} ticks held before their input, {} ms in all", time / 1000, TICKS[0].load(Relaxed), TICKS[1].load(Relaxed) / 1000)
     }
 }
 
@@ -446,7 +585,7 @@ fn sleep(time: Duration, event: usize) {
     sleep_learning(until, event, AWAKE);
 }
 
-/// Whose waits [`sleep_learning`] learns from beside the three events'.
+/// Whose waits [`sleep_learning`] learns from beside the three events': those before a tick, by either of the two that hold one.
 const TICK: usize = 3;
 
 /// [`sleep_to`] for the hold of a tick ([`super::tickhold`]).
@@ -701,6 +840,145 @@ mod tests {
         c.end(2, &turn, start + 50 * MS);
         c.retime(10 * MS, start + 40 * MS);
         assert_eq!(c.begin(2, EVER, 10 * MS, start + 40 * MS, rules).left, 10 * MS);
+    }
+
+    /// A title under a limit: the tick's thread, the one that draws, and a card, each a frame at a time, and pictures that wait for [`Clock`]'s turn.
+    struct Limited {
+        start: Instant,
+        clock: Clock,
+        ticks: BeforeInput,
+        /// When the tick's thread, the one that draws and the card are free, in microseconds.
+        free: [u64; 3],
+        begun: Vec<u64>,
+        shown: Vec<u64>,
+        /// What the pictures waited for their turn, those whose tick has not been told of it yet.
+        waits: Vec<(u64, u64, Duration)>,
+    }
+
+    impl Limited {
+        fn new() -> Limited {
+            let start = Instant::now();
+            Limited { start, clock: Clock::new(start), ticks: BeforeInput::new(Duration::ZERO), free: [0; 3], begun: Vec::new(), shown: Vec::new(), waits: Vec::new() }
+        }
+
+        fn frame(&mut self, [tick, draw, card]: [u64; 3], every: u64, before_input: bool) {
+            let at = |us| self.start + Duration::from_micros(us);
+            let ready = self.free[0];
+            let (told, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waits).into_iter().partition(|w| w.0 <= ready);
+            self.waits = rest;
+            told.into_iter().for_each(|(_, every, left)| self.ticks.flip(Duration::from_micros(every), left));
+            let until = self.ticks.tick(at(ready)).filter(|_| before_input);
+            let began = until.map_or(ready, |until| (until - self.start).as_micros() as u64);
+            // It hands its frame to the thread that draws once that is done with the one before.
+            let built = (began + tick).max(self.free[1]);
+            self.free[0] = built;
+            // (The card takes at most one more than it works on.)
+            let drawn = (built + draw).max(self.free[2]);
+            let rules = Rules { opt2: true, smooth: false, afresh: true };
+            let turn = self.clock.begin(2, EVER, Duration::from_micros(every), at(drawn), rules);
+            self.waits.push((drawn, every, turn.left));
+            let shown = drawn + turn.left.as_micros() as u64;
+            self.clock.end(2, &turn, at(shown));
+            self.free[1] = shown;
+            self.free[2] = shown.max(self.free[2]) + card;
+            self.begun.push(began);
+            self.shown.push(shown);
+        }
+
+        /// The mean time from the input to the picture's turn, and from one of those to the next, over the last `n`.
+        fn last(&self, n: usize) -> (u64, u64) {
+            let from = self.shown.len() - n;
+            let age = (from..self.shown.len()).map(|i| self.shown[i] - self.begun[i]).sum::<u64>() / n as u64;
+            (age, (self.shown[self.shown.len() - 1] - self.shown[from - 1]) / n as u64)
+        }
+    }
+
+    #[test]
+    fn a_limit_is_waited_for_before_the_input_and_keeps_its_rate() {
+        for every in [16_667, 25_000, 33_333] {
+            let run = |before_input| {
+                let mut t = Limited::new();
+                (0..600).for_each(|i| t.frame([5_000 + i * 7919 % 800, 4_000 + i * 104_729 % 800, 6_000], every, before_input));
+                let apart = apart(&t.shown[200..]);
+                assert!(apart.iter().all(|&a| a.abs_diff(every) <= 10), "{every} {before_input}: {:?}", apart.iter().max());
+                t.last(300)
+            };
+            let (old, new) = (run(false), run(true));
+            assert!(new.1.abs_diff(every) <= 10 && old.1.abs_diff(every) <= 10, "{every}: {old:?} {new:?}");
+            // The work, what is spared, and what the work differs by.
+            assert!(new.0 < 9_000 + 1_600 + spare(Duration::from_micros(every)).as_micros() as u64 + 1_500, "{every}: {old:?} {new:?}");
+            assert!(new.0 + every / 3 < old.0, "{every}: {old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn where_the_card_or_the_processor_is_the_limit_no_tick_waits() {
+        for work in [[9_000, 6_000, 21_000], [21_000, 6_000, 9_000], [6_000, 21_000, 9_000]] {
+            let run = |before_input| {
+                let mut t = Limited::new();
+                (0..400).for_each(|_| t.frame(work, 16_667, before_input));
+                (t.begun, t.shown)
+            };
+            assert_eq!(run(true), run(false), "{work:?}");
+        }
+        // It gets heavy under a limit that held, and light again: no frame is lost to the beat of before.
+        let mut t = Limited::new();
+        let mut free = Limited::new();
+        for card in [6_000, 24_000, 6_000, 24_000] {
+            for _ in 0..200 {
+                t.frame([5_000, 4_000, card], 16_667, true);
+                free.frame([5_000, 4_000, card], 16_667, false);
+            }
+            assert!(t.last(100).1.abs_diff(free.last(100).1) <= 20, "{card}: {:?} {:?}", t.last(100), free.last(100));
+        }
+    }
+
+    #[test]
+    fn a_long_tick_and_another_limit_cost_no_more_than_themselves() {
+        let mut t = Limited::new();
+        for i in 0..900 {
+            t.frame([if i == 300 { 45_000 } else { 5_000 }, 4_000, 6_000], if i < 600 { 25_000 } else { 16_667 }, true);
+        }
+        let all = apart(&t.shown);
+        // (The long one's own picture; those behind it have a whole frame each.)
+        assert!(all[320..590].iter().all(|a| a.abs_diff(25_000) <= 10), "{:?}", &all[298..312]);
+        assert!(all[299..320].iter().filter(|&&a| a > 27_000).count() == 1, "{:?}", &all[298..312]);
+        assert!(all[610..].iter().all(|a| a.abs_diff(16_667) <= 10), "{:?}", &all[598..615]);
+    }
+
+    #[test]
+    fn the_beat_before_input_starts_anew_where_it_should() {
+        let start = Instant::now();
+        let holds = || {
+            let mut b = BeforeInput { beat: Some(start), ..BeforeInput::new(20 * MS) };
+            (0..ROUND).for_each(|_| b.flip(20 * MS, 12 * MS));
+            b
+        };
+        // Half of what is over the spare 2.5 ms.
+        let mut b = holds();
+        assert_eq!(b.tick(start + 10 * MS), Some(start + Duration::from_micros(24_750)));
+        // Those whose ticks had begun do not count, and the beat goes on by frames.
+        (0..PASS).for_each(|_| b.flip(20 * MS, 12 * MS));
+        assert_eq!((b.seen, b.tick(start + 30 * MS)), (0, Some(start + Duration::from_micros(44_750))));
+        // A tick is never held for longer than a frame, and one of long ago is no beat.
+        assert_eq!(holds().tick(start), Some(start + 20 * MS));
+        let mut b = holds();
+        assert_eq!((b.tick(start + 500 * MS), b.beat), (None, Some(start + 500 * MS)));
+        // Another length of frames, or pictures that come too late.
+        let mut b = holds();
+        b.flip(10 * MS, 5 * MS);
+        assert_eq!((b.every, b.seen, b.holds, b.tick(start + MS)), (10 * MS, 1, false, None));
+        let mut b = holds();
+        b.tick(start);
+        (0..PASS + ROUND).for_each(|_| b.flip(20 * MS, Duration::ZERO));
+        assert_eq!((b.tick(start + 25 * MS), b.holds), (None, false));
+        // Somebody else holds the ticks, or `LARP_PC_PREINPUT_PACE=0`: none waits, and nothing of before counts.
+        for (on, others) in [(true, true), (false, false), (false, true)] {
+            let mut b = holds();
+            assert_eq!((b.until(on, others, start + 10 * MS), b.seen, b.beat), (None, 0, None), "{on} {others}");
+        }
+        assert!(holds().until(true, false, start + 10 * MS).is_some());
+        assert_eq!(before_input(true), Duration::ZERO);
     }
 
     #[test]

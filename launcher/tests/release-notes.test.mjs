@@ -5,9 +5,12 @@ import {
   MAX_BLOCKS,
   MAX_INLINE_RUNS,
   MAX_NOTES_CHARS,
-  hasReleaseNotes,
+  isGithubPage,
+  noteForKey,
+  noteTags,
   parseInline,
   parseReleaseNotes,
+  pickNote,
   safeReleaseUrl,
 } from '../src/release-notes.js'
 
@@ -20,15 +23,42 @@ function changelogSection(version) {
   return (next === -1 ? CHANGELOG.slice(start) : CHANGELOG.slice(start, next)).trim()
 }
 
-test('hasReleaseNotes accepts non-empty GitHub notes and rejects empty, non-string, or Local builds', () => {
-  assert.equal(hasReleaseNotes(null), false)
-  assert.equal(hasReleaseNotes(undefined), false)
-  assert.equal(hasReleaseNotes({ notes: 42, source: 'GitHub' }), false)
-  assert.equal(hasReleaseNotes({ notes: '', source: 'GitHub' }), false)
-  assert.equal(hasReleaseNotes({ notes: '   \r\n\t  ', source: 'GitHub' }), false)
-  assert.equal(hasReleaseNotes({ notes: 'Standalone build', source: 'Local' }), false)
-  assert.equal(hasReleaseNotes({ notes: '## v0.8.1\n- Fix', source: 'GitHub' }), true)
-  assert.equal(hasReleaseNotes({ notes: '## v0.8.1' }), true)
+const note = (version, more = {}) => ({
+  version, date: '', title: '', body: '', url: '', candidate: false, isCurrent: false, isNewer: false, isNew: false, ...more,
+})
+
+test('noteTags says what is installed, on offer, new and a candidate', () => {
+  assert.deepEqual(noteTags(note('1.0.0')), [])
+  assert.deepEqual(noteTags(note('1.0.0', { isCurrent: true })), ['Installed'])
+  assert.deepEqual(noteTags(note('1.0.0', { isCurrent: true, isNew: true })), ['Installed', 'New'])
+  assert.deepEqual(noteTags(note('1.1.0-rc1', { isNewer: true, candidate: true })), ['Available', 'Experimental'])
+})
+
+test('pickNote shows what was asked for, then what is shown, then the installed version', () => {
+  const notes = [note('1.1.0', { isNewer: true }), note('1.0.0', { isCurrent: true }), note('0.9.0')]
+  assert.equal(pickNote(notes, '', ''), '1.0.0')
+  assert.equal(pickNote(notes, '1.1.0', '0.9.0'), '1.1.0')
+  assert.equal(pickNote(notes, '1.2.0', '0.9.0'), '0.9.0', 'not there yet: what is read stays')
+  assert.equal(pickNote([notes[0], notes[2]], '', ''), '0.9.0', 'a build of one\'s own')
+  assert.equal(pickNote([notes[0]], '', ''), '1.1.0')
+  assert.equal(pickNote([], '1.1.0', '1.0.0'), '')
+})
+
+test('noteForKey moves within the list and stops at its ends', () => {
+  assert.equal(noteForKey('ArrowDown', 0, 3), 1)
+  assert.equal(noteForKey('ArrowDown', 2, 3), 2)
+  assert.equal(noteForKey('ArrowUp', 0, 3), 0)
+  assert.equal(noteForKey('Home', 2, 3), 0)
+  assert.equal(noteForKey('End', 0, 3), 2)
+  assert.equal(noteForKey('Enter', 0, 3), -1)
+  assert.equal(noteForKey('End', -1, 0), -1)
+})
+
+test('isGithubPage lets only pages of github.com be links', () => {
+  assert.equal(isGithubPage('https://github.com/recompdev/tequila/releases/tag/v1.0.0'), true)
+  for (const url of ['', 'http://github.com/a', 'https://github.com.evil.example/a', 'https://github.com@evil.example/a', 'https://evil.example/https://github.com/', 'https://github.com/a b']) {
+    assert.equal(isGithubPage(url), false, url)
+  }
 })
 
 test('safeReleaseUrl validates schemes and rejects unsafe, bidi, control, and non-canonical URLs', () => {

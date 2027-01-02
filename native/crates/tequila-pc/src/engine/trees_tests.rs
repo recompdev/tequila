@@ -79,7 +79,7 @@ fn only_the_retail_build_is_supported() {
 #[test]
 fn an_image_that_is_not_the_retail_one_is_left_untouched_and_the_hook_stays_inactive() {
     let image = vec![0u8; 0x0770_0000];
-    assert!(!unsafe { install_at(image.as_ptr() as usize, 2.0, None) }.unwrap());
+    assert!(!unsafe { install_at(image.as_ptr() as usize, 2.0, None, Gap::NotRaised) }.unwrap());
     assert!(image.iter().all(|&b| b == 0));
 }
 
@@ -242,7 +242,7 @@ fn retail_preflight_rollback_and_install() {
         // Check the stock and High plans with the same relocated retail bytes.
         for (times, detail) in [(1.0, Some(1.0)), (1.0, None), (1.5, Some(2.0))] {
             let changes = edits(base, times, detail);
-            assert!(install_at(base, times, detail).unwrap());
+            assert!(install_at(base, times, detail, Gap::NotRaised).unwrap());
             assert!(changes.iter().all(|edit| edit.installed(base)));
             if times == 1.0 {
                 assert!(image::matches(
@@ -267,10 +267,10 @@ fn retail_preflight_rollback_and_install() {
             }
             pristine();
         }
-        assert!(install_at(base, 2.0, None).unwrap());
+        assert!(install_at(base, 2.0, None, Gap::NotRaised).unwrap());
         assert!(plan.iter().all(|e| e.installed(base)));
         assert!(image::matches(base, HANDOFF, &handoff(2.0)));
-        assert!(!install_at(base, 1.5, None).unwrap());
+        assert!(!install_at(base, 1.5, None, Gap::NotRaised).unwrap());
         assert!(plan.iter().all(|e| e.installed(base)));
         // The separate Tequila fade patch must still match after the batch call changes.
         assert!(
@@ -634,4 +634,182 @@ fn longer_reach_takes_over_from_the_tree_transition_hooks() {
         slot().after(base, theirs).original().1,
         &theirs.to_le_bytes()[..]
     );
+}
+
+#[test]
+fn the_gap_switch_goes_before_the_quality_and_only_above_medium_mends_by_itself() {
+    let low = [None, Some(0.0), Some(1.0), Some(f64::NAN)];
+    let high = [Some(2.0), Some(3.0)];
+    for unsaid in [None, Some(""), Some("auto"), Some("2")] {
+        for quality in low {
+            assert_eq!(
+                gap(unsaid, quality),
+                Gap::NotRaised,
+                "{unsaid:?} {quality:?}"
+            );
+        }
+        for quality in high {
+            assert_eq!(gap(unsaid, quality), Gap::Closed, "{unsaid:?} {quality:?}");
+        }
+    }
+    for quality in low.into_iter().chain(high) {
+        for off in ["0", " OFF ", "false", "no", "stock", "game"] {
+            assert_eq!(gap(Some(off), quality), Gap::TurnedOff, "{off}");
+        }
+        for on in ["1", " On ", "true", "yes"] {
+            assert_eq!(gap(Some(on), quality), Gap::Closed, "{on}");
+        }
+    }
+}
+
+#[test]
+fn a_longer_reach_keeps_its_own_start_of_the_pictures_whatever_the_gap_switch_says() {
+    let start = |times, gap| {
+        plan(0, times, None, gap)
+            .iter()
+            .find_map(|edit| match edit {
+                Edit::Bytes(HANDOFF, old, new) => Some((*old, *new)),
+                _ => None,
+            })
+    };
+    for gap in [Gap::Closed, Gap::TurnedOff, Gap::NotRaised] {
+        for times in [1.5, 2.0] {
+            assert_eq!(start(times, gap), Some((STOCK, handoff(times))), "{gap:?}");
+            assert!(whole(times, gap));
+        }
+    }
+    // At the title's reach the whole change closes it at any quality, for one raised during play.
+    for gap in [Gap::Closed, Gap::NotRaised] {
+        assert_eq!(start(1.0, gap), Some((STOCK, handoff(1.0))), "{gap:?}");
+        assert!(whole(1.0, gap));
+    }
+    assert_eq!(start(1.0, Gap::TurnedOff), None);
+    assert!(!whole(1.0, Gap::TurnedOff));
+    // The switch takes out nothing else.
+    assert_eq!(
+        plan(0, 1.0, None, Gap::TurnedOff).len(),
+        edits(0, 1.0, None).len() - 1
+    );
+}
+
+#[test]
+fn the_gap_guards_name_the_one_write_and_the_one_read_of_the_factor() {
+    let guard = |at| GAP_GUARDS.iter().find(|g| g.0 == at).map(|g| g.1).unwrap();
+    // Each is an eight-byte instruction with its distance last.
+    let target = |at: usize| {
+        let far = i32::from_le_bytes(guard(at)[4..8].try_into().unwrap());
+        (at + 8).wrapping_add_signed(far as isize)
+    };
+    assert_eq!(target(HANDOFF), CURRENT);
+    assert_eq!(target(0x05eb_78b8), CURRENT);
+    assert_eq!(target(0x00dc_577d), target(IMPOSTER_FACTOR));
+    assert_eq!(0x00dc_576b + guard(0x00dc_576b).len(), HANDOFF);
+    assert_eq!(
+        handoff(1.0),
+        [0xc5, 0xfa, 0x59, 0x05, 0x61, 0x17, 0x20, 0x05]
+    );
+}
+
+fn gap_image() -> super::super::title_code::image::Image {
+    let image = super::super::title_code::image::Image::new(&[]);
+    for (at, bytes) in GAP_GUARDS {
+        image.write(*at, bytes);
+    }
+    image
+}
+
+fn bytes_of(image: &super::super::title_code::image::Image) -> Vec<Vec<u8>> {
+    GAP_GUARDS
+        .iter()
+        .map(|(at, old)| image.read(*at, old.len()))
+        .collect()
+}
+
+#[test]
+fn the_gap_alone_is_mended_only_when_asked_and_only_in_the_title_code() {
+    let image = gap_image();
+    let base = image.base;
+    let stock = bytes_of(&image);
+    // SAFETY: the test's own image, in which nothing runs.
+    unsafe {
+        for gap in [Gap::TurnedOff, Gap::NotRaised] {
+            assert_eq!(close_gap(base, gap, |_| panic!("write")), Ok(false));
+        }
+        for (site, old) in GAP_GUARDS {
+            for at in *site..site + old.len() {
+                let was = image.read(at, 1)[0];
+                image.write(at, &[was ^ 1]);
+                let before = bytes_of(&image);
+                assert_eq!(
+                    close_gap(base, Gap::Closed, |_| panic!("write")),
+                    Ok(false),
+                    "+{at:#x}"
+                );
+                assert_eq!(bytes_of(&image), before);
+                image.write(at, &[was]);
+            }
+        }
+        // A write that fails halfway, and one that only says it was made, change nothing.
+        let half = |_: &Edit| {
+            image.write(HANDOFF, &[0xcc; 3]);
+            Err("injected".to_owned())
+        };
+        assert_eq!(close_gap(base, Gap::Closed, half), Ok(false));
+        assert_eq!(bytes_of(&image), stock);
+        assert_eq!(close_gap(base, Gap::Closed, |_| Ok(())), Ok(false));
+        assert_eq!(bytes_of(&image), stock);
+
+        assert_eq!(close_gap(base, Gap::Closed, |e| e.apply(base)), Ok(true));
+        assert_eq!(image.read(HANDOFF, 8), handoff(1.0));
+        let changed = bytes_of(&image)
+            .iter()
+            .zip(&stock)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(changed, 1);
+        // Code that is ours already is not the title's.
+        assert_eq!(close_gap(base, Gap::Closed, |_| panic!("write")), Ok(false));
+    }
+}
+
+#[test]
+fn a_refused_longer_reach_still_gets_the_gap_mended_alone() {
+    // None of the other places of the whole change are there.
+    for times in [1.0, 1.5, 2.0] {
+        for (gap, closed) in [
+            (Gap::Closed, true),
+            (Gap::TurnedOff, false),
+            (Gap::NotRaised, false),
+        ] {
+            let image = gap_image();
+            // SAFETY: the test's own image, in which nothing runs.
+            let done = unsafe { install_or_mend(image.base, times, None, gap) };
+            assert_eq!(done, Ok((false, closed)), "{times} {gap:?}");
+            let want = if closed { handoff(1.0) } else { STOCK };
+            assert_eq!(image.read(HANDOFF, 8), want);
+        }
+    }
+}
+
+#[test]
+fn the_whole_change_at_the_titles_reach_closes_the_gap_unless_switched_off() {
+    for (gap, closed) in [
+        (Gap::Closed, true),
+        (Gap::NotRaised, true),
+        (Gap::TurnedOff, false),
+    ] {
+        let image = gap_image();
+        let base = image.base;
+        for (at, bytes) in GUARDS {
+            image.write(*at, bytes);
+        }
+        for &(at, target) in NEIGHBORS {
+            image.write(at, &(base + target).to_le_bytes());
+        }
+        // SAFETY: the test's own image, in which nothing runs.
+        let done = unsafe { install_or_mend(base, 1.0, Some(1.0), gap) };
+        assert_eq!(done, Ok((true, closed)), "{gap:?}");
+        let want = if closed { handoff(1.0) } else { STOCK };
+        assert_eq!(image.read(HANDOFF, 8), want);
+    }
 }

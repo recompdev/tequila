@@ -1677,6 +1677,7 @@ extern "system" fn ingame_ticking<const PLACE: bool>(state: usize) -> usize {
     if PLACE {
         larp_core::thread_policy::enter_critical_tick_thread();
     }
+    larp_gpu::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();

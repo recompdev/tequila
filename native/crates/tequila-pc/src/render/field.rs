@@ -14,6 +14,7 @@ use windows::core::w;
 
 use super::card;
 use super::mapper::{Mapper, Row};
+use super::reaper::Reaper;
 use super::recorder::Lists;
 use super::space::buffer_desc;
 use crate::d3d::err;
@@ -40,6 +41,7 @@ const TRIMMED: usize = 8;
 
 /// See the module. Places are counted from its beginning.
 pub(super) struct Field {
+    reaper: Option<Arc<Reaper>>,
     device: ID3D12Device,
     mapper: Arc<Mapper>,
     resource: ID3D12Resource,
@@ -97,6 +99,19 @@ unsafe impl Sync for Field {}
 impl Drop for Field {
     fn drop(&mut self) {
         self.mapper.settle();
+        if let Some(reaper) = &self.reaper {
+            reaper.flush();
+        }
+    }
+}
+
+/// Lets retired heaps go, on the release thread if it takes them. With the card's memory short, or the thread busy, they go here: nothing
+/// waits, and nothing is kept for another try.
+fn release<H: Send + 'static>(reaper: Option<&Reaper>, short: bool, heaps: Vec<H>) {
+    if !heaps.is_empty() && let Some(reaper) = reaper && !short {
+        let bytes = heaps.len() as u64 * BLOCK;
+        // A refusal hands them back, and they are dropped at once.
+        let _ = reaper.offer(heaps, bytes);
     }
 }
 
@@ -237,7 +252,7 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field { reaper: Reaper::shared(), device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
         }
     }
 
@@ -461,7 +476,7 @@ impl Field {
             }
         }
         drop(b);
-        drop(freed);
+        release(self.reaper.as_deref(), card::short(), freed);
     }
 
     /// Bytes dealt out, and bytes of memory.
@@ -497,6 +512,34 @@ mod tests {
         assert_eq!([0, 6, 8, 12, 16].map(|gib| pass2(gib << 30)), [false, false, enabled, enabled, false]);
         assert!(completed(5, 5) && completed(5, 6));
         assert!(!completed(5, 4) && !completed(5, u64::MAX));
+    }
+
+    #[test]
+    fn retired_heaps_go_on_the_release_thread_unless_it_is_busy_or_memory_short() {
+        use std::sync::mpsc::{Sender, channel};
+        use std::thread::{self, ThreadId};
+
+        struct Gone(Sender<ThreadId>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+
+        let (send, seen) = channel();
+        let here = thread::current().id();
+        let (reaper, open) = crate::render::reaper::tests::blocked();
+        release(Some(reaper.as_ref()), false, vec![Gone(send.clone())]);
+        assert_eq!(seen.try_recv(), Ok(here), "busy");
+        open.send(()).unwrap();
+        reaper.flush();
+        release(Some(reaper.as_ref()), true, vec![Gone(send.clone())]);
+        assert_eq!(seen.try_recv(), Ok(here), "memory short");
+        release(None, false, vec![Gone(send.clone())]);
+        assert_eq!(seen.try_recv(), Ok(here), "no release thread");
+        release(Some(reaper.as_ref()), false, vec![Gone(send)]);
+        reaper.flush();
+        assert_eq!(seen.try_recv(), Ok(reaper.thread().id()));
     }
 
     #[test]

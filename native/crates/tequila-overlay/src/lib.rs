@@ -18,11 +18,14 @@ pub struct Now {
     /// The size the engine draws in and the picture's; none without an upscaler of ours.
     pub drawn_for: Option<[u32; 4]>,
     pub output: Option<(u32, u32)>,
-    /// The upscaler: nothing, DLSS, FSR, XeSS (0 to 3), which model of DLSS, and its version where one is known.
+    /// The upscaler: nothing, DLSS, FSR, XeSS, ANR (0 to 4), which model of DLSS, and its version where one is known.
     pub upscaler: u32,
     pub model: Option<String>,
     pub upscaler_version: Option<String>,
     pub ray_reconstruction: bool,
+    /// Paths made the light of the last pictures, and Max Ray Tracing their reflections.
+    pub path_tracing: bool,
+    pub max_ray_tracing: bool,
     /// Neural rendering: asked for, and at work.
     pub neural_asked: bool,
     pub neural: bool,
@@ -31,6 +34,7 @@ pub struct Now {
     pub generator: Option<&'static str>,
     pub hdr: bool,
     pub reflex: bool,
+    pub anti_lag2: bool,
     pub series_s: bool,
     pub warp: Option<Warp>,
     /// Card memory, then ordinary memory shared with the card: how much there may be, and is. Bytes.
@@ -53,7 +57,7 @@ pub struct Now {
     pub window: Option<(u32, u32)>,
 }
 
-pub use dlss::{DLSS, FSR, XESS};
+pub use dlss::{ANR, DLSS, FSR, XESS};
 pub use framewarp::{OverlayStats as Warp, WarpState};
 
 static NOW: Mutex<Option<Now>> = Mutex::new(None);
@@ -102,6 +106,7 @@ mod dlss {
     pub const DLSS: u32 = 1;
     pub const FSR: u32 = 2;
     pub const XESS: u32 = 3;
+    pub const ANR: u32 = 4;
 
     pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
         super::of(|n| n.drawn_for)
@@ -145,6 +150,14 @@ mod xess {
 mod rr {
     pub(crate) fn ready() -> bool {
         crate::of(|n| n.ray_reconstruction)
+    }
+
+    pub(crate) fn max_rays() -> bool {
+        crate::of(|n| n.max_ray_tracing)
+    }
+
+    pub(crate) fn paths() -> bool {
+        crate::of(|n| n.path_tracing)
     }
 
     /// (Whether another denoiser than the last would be a change: at work, it was the last.)

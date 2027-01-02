@@ -5,8 +5,11 @@
 mod controls;
 mod menu;
 mod mods_page;
+mod tune_page;
 #[cfg(test)]
 pub(super) mod tests;
+
+pub(crate) use tune_page::goes_on as tune_goes_on;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -16,7 +19,7 @@ use tequila_overlay::overlay::{self, Band, Laid, Panel, Row, Span, Tone, advisor
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, VK_LBUTTON, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
 
 use crate::render;
@@ -37,6 +40,7 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
     match which {
         Target::PanelScale => overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => overlay::ask_panel_opacity((value.unwrap_or(0.8) * 100.0).round() as u32),
+        Target::PanelCorner => overlay::ask_panel_corner(value.unwrap_or(0.0) as u32),
         Target::PerfAlerts => advisor::set_mode(advisor::Mode::from_setting(value)),
         Target::F10Style => overlay::ask_menu_style(overlay::MenuStyle::from_setting(value)),
         // (The imported menu has figures and a row for them of its own.)
@@ -45,6 +49,7 @@ pub(crate) fn settings_are(which: larp_game::settings::Target, value: Option<f64
             Some(size) => perf::set_size(size),
             None => perf::reset_size(),
         },
+        Target::MenuKey => super::MENU_KEY.store(value.map_or(super::USUAL_MENU_KEY, |vk| vk as u8), Relaxed),
         Target::OverlayKey => super::OVERLAY_KEY.store(value.map_or(super::USUAL_OVERLAY_KEY, |vk| vk as u8), Relaxed),
         Target::FirstPersonKey => super::FIRST_PERSON_KEY.store(value != Some(0.0), Relaxed),
         _ => {}
@@ -70,7 +75,18 @@ pub(super) fn more_figures() {
 
 /// F11: dismisses an alert, or hides and shows the bar that is always there. Whether it did anything: else the key is the game's.
 pub(super) fn dismiss() -> bool {
-    !others() && advisor::hotkey()
+    !others() && (frees_vram() || advisor::hotkey())
+}
+
+/// Shift+F11: gives the card's memory back, while the alert says that it is full. The alert stays until that is no longer so.
+fn frees_vram() -> bool {
+    // SAFETY: a plain question.
+    let with_shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+    let frees = with_shift && advisor::shows_vram();
+    if frees {
+        render::flush::ask();
+    }
+    frees
 }
 
 /// The mouse button that went down over the window, and the place as parts of the window's width and height.

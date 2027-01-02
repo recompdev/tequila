@@ -22,6 +22,11 @@ const MAX_SETTINGS: usize = 1000;
 /// migration flags.
 const LOCAL_LAUNCH: &[&str] = &[
     "engine",
+    "prepareMode",
+    "texturePolicy",
+    "quadPrewarm",
+    "rainBarriers",
+    "lazyPipelines",
     "resolution",
     "display",
     "ultrawide",
@@ -35,14 +40,19 @@ const LOCAL_LAUNCH: &[&str] = &[
     "mfgUnlocker",
     "xemfgStandalone",
     "fgBeforeXemfg",
+    "fgWithOptiscaler",
     "dlssInt8FgEngine",
     "allowDevUpdates",
+    "journal",
     "debugVars",
     "prewarmReviewed",
     "workersReviewed",
     "weatherFixReviewed",
     "consoleReviewed",
     "devUpdatesReviewed",
+    "leftClassic",
+    "gdeflateCacheMode",
+    "amdAgs",
 ];
 
 /// `settings.ini` keys tied to the monitor.
@@ -194,6 +204,10 @@ pub fn settings_changes(incoming: &Values) -> Values {
     settings::shareable_keys()
         .filter(|key| !LOCAL_SETTINGS.contains(key))
         .filter_map(|key| match incoming.get(key) {
+            // (A file of v1.1.0 or before has the side alone.)
+            None if key == "panel_corner" && incoming.contains_key("panel_side") => {
+                settings::corner_of_side(&incoming["panel_side"]).map(|corner| (key.to_owned(), corner.to_owned()))
+            }
             Some(value) if settings::valid_choice(key, value) => Some((key.to_owned(), value.clone())),
             Some(_) => None,
             None => Some((key.to_owned(), settings::DEFAULT.to_owned())),
@@ -292,6 +306,15 @@ mod tests {
         for key in changes.keys() {
             assert!(settings::shareable_keys().any(|k| k == key), "{key}");
         }
+    }
+
+    #[test]
+    fn an_older_files_side_of_the_overlay_is_its_corner() {
+        assert_eq!(settings_changes(&values(&[("panel_side", "right")]))["panel_corner"], "top-right");
+        assert!(!settings_changes(&values(&[("panel_side", "up")])).contains_key("panel_corner"));
+        let both = values(&[("panel_side", "right"), ("panel_corner", "bottom-left")]);
+        assert_eq!(settings_changes(&both)["panel_corner"], "bottom-left");
+        assert_eq!(settings_changes(&values(&[]))["panel_corner"], settings::DEFAULT);
     }
 
     #[test]

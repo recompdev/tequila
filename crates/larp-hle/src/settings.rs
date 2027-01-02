@@ -92,7 +92,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::FsrVersion) && !larp_gpu::dlss::live() => {
                 When::Start("none of DLSS, FSR and XeSS is there, or no hook of the title's frame reset")
             }
             w @ (When::Now | When::Reset) if matches!(self.def.target, Target::FrameGenerator | Target::FrameGeneration) => {
@@ -382,7 +382,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::FsrVersion => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
@@ -449,6 +449,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::PanelScale => parse_panel_scale_env(text),
         Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
+        Target::PanelCorner => larp_gpu::overlay::corner_named(text).map(f64::from),
         Target::F10Style => match text.trim().to_ascii_lowercase().as_str() {
             "tequila" => Some(0.0),
             "game" => Some(1.0),
@@ -489,6 +490,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
+        Target::FsrVersion => larp_gpu::dlss::ask_fsr_3_1(value == Some(3.1)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => {
@@ -555,6 +557,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
+        Target::PanelCorner => larp_gpu::overlay::ask_panel_corner(value.unwrap_or(0.0) as u32),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -587,7 +590,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration | Target::FrameGenerator => frame_generation_status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::FsrVersion => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
@@ -612,6 +615,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::DrawScale
         | Target::PanelScale
         | Target::PanelOpacity
+        | Target::PanelCorner
         | Target::F10Style
         | Target::HudPlacement
         | Target::Field { .. }
@@ -1100,6 +1104,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, height_at, Kind::U32) as u32,
             )),
             Target::UpscalerScale
+            | Target::FsrVersion
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
@@ -1132,6 +1137,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::PanelCorner
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
@@ -1156,6 +1162,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 write(block, height_at, Kind::U32, f64::from(h));
             }
             Target::UpscalerScale
+            | Target::FsrVersion
             | Target::Reflex
             | Target::FrameWarp
             | Target::FrameWarpReach
@@ -1188,6 +1195,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
+            | Target::PanelCorner
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
@@ -2628,7 +2636,7 @@ mod tests {
         };
         press(TOGGLE);
         // Interface is 2 steps back from Display (Display -> Controls -> Interface).
-        // Rows: panel_scale, panel_opacity, perf_alerts, f10_style.
+        // Rows: panel_scale, panel_opacity, panel_corner, perf_alerts, f10_style.
         press(PREV_PAGE);
         press(PREV_PAGE);
         press(UP);
@@ -2688,7 +2696,7 @@ mod tests {
         };
         press(TOGGLE);
         // Interface is 2 steps back from Display (Display -> Controls -> Interface).
-        // Rows: hud_placement (index 0), panel_scale (index 1), panel_opacity, perf_alerts, f10_style.
+        // Rows: hud_placement (index 0), panel_scale (index 1), panel_opacity, panel_corner, perf_alerts, f10_style.
         press(PREV_PAGE);
         press(PREV_PAGE);
         press(DOWN);
@@ -2715,6 +2723,74 @@ mod tests {
         }
         press(TOGGLE);
         assert_eq!(first_person_fov(), Some(91.0));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn panel_corner_is_live_kept_and_yields_to_the_environment() {
+        use larp_gpu::overlay::panel_corner;
+        use std::fs;
+
+        // Isolate the menu state and environment from concurrent settings tests.
+        const CHILD: &str = "LARP_TEST_PANEL_CORNER";
+        let Ok(case) = std::env::var(CHILD) else {
+            // (What names no corner counts for nothing, as before.)
+            for value in ["nonsense", "right"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, value)
+                    .env("LARP_PANEL_CORNER", value)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+
+        let path = std::env::temp_dir().join(format!("larp-panel-corner-{}.ini", std::process::id()));
+        fs::write(&path, "[picture]\n").unwrap();
+        load(path.clone());
+        let fixed = case == "right";
+        assert_eq!(panel_corner(), [fixed, false], "nothing chosen");
+        let text = "[picture]\npanel_corner = bottom-right\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        assert_eq!(panel_corner(), if fixed { [true, false] } else { [true, true] });
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        press(TOGGLE);
+        // Interface is 2 steps back from Display. Rows: hud_placement, panel_scale, panel_opacity, panel_corner.
+        press(PREV_PAGE);
+        press(PREV_PAGE);
+        for _ in 0..3 {
+            press(DOWN);
+        }
+        press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        if fixed {
+            assert_eq!(panel_corner(), [true, false]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        } else {
+            // From the last choice around to the default, then on from there.
+            assert_eq!(panel_corner(), [false, false]);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("bottom-right", "default"));
+            for (label, corner) in [("top-left", [false; 2]), ("top-right", [true, false]), ("bottom-left", [false, true])] {
+                press(CONFIRM);
+                press(RIGHT);
+                press(CONFIRM);
+                assert_eq!(panel_corner(), corner, "{label}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("bottom-right", label));
+            }
+        }
+        press(TOGGLE);
         fs::remove_file(path).unwrap();
     }
 
@@ -2808,6 +2884,20 @@ mod tests {
         let upscaler = SETTINGS.iter().find(|d| d.target == Target::Upscaler).unwrap();
         assert_eq!(env_value(upscaler, "0"), Some(0.0));
         assert_eq!(env_value(upscaler, "3"), Some(3.0));
+        let version = SETTINGS.iter().find(|d| d.target == Target::FsrVersion).unwrap();
+        for (text, value) in [("auto", Some(0.0)), (" Auto ", Some(0.0)), ("3.1", Some(3.1)), ("4", None), ("", None)] {
+            assert_eq!(env_value(version, text), value, "LARP_FSR_VERSION={text}");
+        }
+    }
+
+    #[test]
+    fn the_fsr_version_of_the_file_is_read_and_an_unknown_one_is_left() {
+        for (line, value) in [("", None), ("fsr_version = default", None), ("fsr_version = auto", Some(0.0)), ("fsr_version = 3.1", Some(3.1)), ("fsr_version = 9", None)] {
+            let mut opts = options(Path::new("settings.ini"), &file::File::parse(line));
+            let version = opts.iter_mut().find(|o| o.def.key == "fsr_version").unwrap();
+            version.env = None;
+            assert_eq!(version.written(), value, "{line}");
+        }
     }
 
     #[test]

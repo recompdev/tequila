@@ -19,10 +19,12 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | --- | --- | --- | --- |
 | Game engine | `LARP_ENGINE` | read by `tequila.exe`, not by the game | without it `engine` in the native menu's `menu_style.ini` counts; the launcher always sets it |
 | Console Profile | `--console` | yes, `LARP_CONSOLE` | |
-| Resolution | `LARP_RESOLUTION` | yes | the same 25 sizes in both; a size the game does not list is fitted by both. Auto is the largest of the game's own that fits the screen, at most the console profile's (which is then left unset); a `resolution` in settings.ini (F10) counts before Auto |
+| Resolution | `LARP_RESOLUTION` | yes | the same 25 sizes in both; a size the game does not list is fitted by both. Auto is the screen's own size where it is one of the 25 and has no more pixels than the console profile's, else the largest of the game's own that fits the screen (the profile's own is left unset); a `resolution` in settings.ini (F10) counts before Auto |
 | Aspect ratio | none | yes | the launcher only picks a Resolution by it. Not the F1 menu's `aspect_ratio` |
 | Keyboard and mouse | `LARP_MNK=0`, unset for on | yes, the same | off: no key, button or movement reaches the game and the cursor is not held. `bindings.ini` keeps its own `Enabled` |
 | Skip Intro Movies | `-skipToIIS` | yes, `LARP_SKIP_INTRO=on` | left unset where native's own menu says `all` |
+| OptiScaler's FG Input | `OptiScaler.ini` | yes. With `upscaler` on a GeForce also `LARP_NATIVE_STREAMLINE=0` and `LARP_FRAME_GENERATION=off` | what OptiScaler makes the frames from: `nvngx`, `streamline` or `upscaler`. With the last the game's own frames stay off, whatever its settings say |
+| OptiScaler's FG Output | `OptiScaler.ini` | yes, and `LARP_OPTISCALER_FG` (`xess`, `dlss`, `fsr`) | what makes the frames behind OptiScaler. The file is the launcher's work (`optiscaler_xefg.rs`); Native only names the maker by the variable, and one from before it says Intel XeSS |
 | Stream Budget | `--stream-budget` | yes, `LARP_STREAM_BUDGET_MB` | |
 | Card VRAM Budget | `--card-budget` | yes, any number (`LARP_CARD_BUDGET_MB`) | |
 | Graphics memory governor | `LARP_MEMORY_GOVERNOR=watch` when off (the default), unset when on | yes | Native only. Without the launcher the governor is on unless the variable says otherwise. Not `0`: that also ends the search for memory Windows keeps off the card (#463) |
@@ -53,7 +55,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Far RT Reflections | none | yes, `LARP_RT_FAR_OBJECTS` | native alone, off by default from 0.8.1 (`1` enables 1-degree moving-object RT inclusion at every quality level) |
 | Console-Level Detail | none | yes: `0` for `LARP_MODEL_DETAIL`, `LARP_PEOPLE_DETAIL`, `LARP_TEXTURE_DISTANCE`, `LARP_TEXTURES_AT_SPEED`, `LARP_RT_TREE_DISTANCE`, `LARP_TREE_CHANGE`, `LARP_TREE_FADE`, `LARP_TREE_FAR_FADE`, `LARP_LOD_GRADIENT` and `LARP_FADE_IN`; unset for off | native alone, off by default. One of them named in the Debug tab or given to the launcher keeps its value |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
-| DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, phone calls on the speaker (off by default), police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_PHONE_CALLS`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
+| DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, phone calls on the speaker (off by default), Better car feeling (off by default), police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_PHONE_CALLS`, `LARP_DS_CAR_FEEL`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | none (Debug tab): controller sounds on a DualShock 4 over Bluetooth, an experiment | none | yes, `LARP_DS4_BT_AUDIO=speaker` or `headset`, `LARP_DS4_BT_VOLUME` (0 to 100) | native alone, off by default; see `native/docs/DS4_BT_AUDIO.md` |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |
 | DirectStorage cache | `LARP_DSTORAGE_CACHE_GB` | yes | without it 256 GB, as in classic; what was not used for longest goes first |

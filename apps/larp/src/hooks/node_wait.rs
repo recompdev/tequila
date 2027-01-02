@@ -8,9 +8,10 @@
 //! A thread about to sleep there puts itself on a list, and a thread of ours
 //! looks at the list once a second. A sleep of [`NAMED`] looks is named in
 //! the log. If for `LARP_NODE_WAIT_S` looks (15; 0 turns all of this off)
-//! neither the lock nor the frame count has moved, nobody is left to give
-//! the lock back: every thread's stack goes to the log, and one sleeper gets
-//! the lock, who gives it on. The watchdog would end that run anyway.
+//! neither the lock nor the frame count has moved, every thread's stack goes
+//! to the log once and the stalled lock is reported. By default this watcher
+//! is report-only so it never breaks mutual exclusion during a legitimate
+//! long stall; opt-in `LARP_NODE_WAIT_BREAK=1` also wakes one sleeper.
 //!
 //! Nothing keeps a node while a thread sleeps on its lock. So the thread that
 //! looks reads nodes through the kernel ([`word`]), and a sleeper whose node
@@ -78,6 +79,8 @@ struct Sleeper {
     seen: (u64, u64),
     /// The node was gone at the last look.
     gone: bool,
+    /// `Found::Lost` was already emitted for this unchanged stall.
+    reported_lost: bool,
 }
 
 /// A sleeper's place on the list, given up when dropped.
@@ -90,7 +93,18 @@ impl Asleep {
         // SAFETY: a plain query.
         let thread = unsafe { GetCurrentThreadId() };
         let seen = (0, u64::MAX);
-        sleepers().push(Sleeper { id, lock, thread, class, network, age: 0, still: 0, seen, gone: false });
+        sleepers().push(Sleeper {
+            id,
+            lock,
+            thread,
+            class,
+            network,
+            age: 0,
+            still: 0,
+            seen,
+            gone: false,
+            reported_lost: false,
+        });
         Self(id)
     }
 }
@@ -146,7 +160,8 @@ enum Found {
     Lost,
 }
 
-/// One look at the list: what it found, each lock lost at most once.
+/// One look at the list: what it found, each stalled lock reported at most once
+/// until either its lock word or the frame count moves again.
 fn look(
     list: &mut [Sleeper],
     frame: u64,
@@ -160,7 +175,12 @@ fn look(
         // No lock is one that nobody sleeps on: never given.
         let seen = (now.unwrap_or(0), frame);
         s.age += 1;
-        s.still = if s.seen == seen { s.still + 1 } else { 0 };
+        if s.seen == seen {
+            s.still += 1;
+        } else {
+            s.still = 0;
+            s.reported_lost = false;
+        }
         s.seen = seen;
         let was_gone = std::mem::replace(&mut s.gone, now.is_none());
         let s = *s;
@@ -170,10 +190,14 @@ fn look(
         if s.age == NAMED {
             found.push((Found::Long, s));
         }
-        if s.still >= patience && permits(seen.0) < 0 {
+        if s.still >= patience && permits(seen.0) < 0 && !s.reported_lost {
             found.push((Found::Lost, s));
-            // The others wait for this one now.
-            list.iter_mut().filter(|o| o.lock == s.lock).for_each(|o| o.still = 0);
+            // Report (and if opted in, break) this stalled lock at most once
+            // across all of its sleepers until the lock or frame moves again.
+            for o in list.iter_mut().filter(|o| o.lock == s.lock) {
+                o.still = 0;
+                o.reported_lost = true;
+            }
         }
     }
     found
@@ -192,22 +216,27 @@ fn give(lock: &AtomicU64, wake: OnLock) -> bool {
     false
 }
 
-fn watch(title: &Title, patience: u32) {
+fn watch(title: &Title, patience: u32, break_lock: bool) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let frame = larp_gpu::frame::current();
         let found = look(&mut sleepers(), frame, patience, lock_of);
         for (found, s) in found {
-            let given = found == Found::Lost && {
+            if found == Found::Lost {
                 static STACKS: AtomicBool = AtomicBool::new(false);
                 if !STACKS.swap(true, Ordering::Relaxed) {
                     larp_loader::dump_stacks();
                 }
-                // Again under the list's lock: the sleeper is still there.
+            }
+            let given = found == Found::Lost && break_lock && {
+                // Opt-in recovery only (`LARP_NODE_WAIT_BREAK=1`): verify the
+                // sleeper is still registered and the node still matches via
+                // `ReadProcessMemory` before touching `s.lock`.
                 let list = sleepers();
                 list.iter().any(|o| o.id == s.id)
-                    && lock_of(&s).is_some()
-                    // SAFETY: and so is its node.
+                    && lock_of(&s).is_some_and(|v| permits(v) < 0)
+                    // SAFETY: opted in via `LARP_NODE_WAIT_BREAK=1`; sleeper is
+                    // still on the list and the node's vtable still matches.
                     && give(unsafe { &*(s.lock as *const AtomicU64) }, title.wake)
             };
             tracing::warn!(
@@ -219,11 +248,14 @@ fn watch(title: &Title, patience: u32) {
                 lock = format_args!("{:#x}", s.seen.0),
                 frame,
                 "hook: a thread sleeps on the lock of a motion task's node{} (LARP_NODE_WAIT_S)",
-                match (found, given) {
-                    (Found::Long, _) => "",
-                    (Found::Gone, _) => ", and the node is gone: left asleep",
-                    (Found::Lost, true) => ", which nobody gave back: a sleeper got it",
-                    (Found::Lost, false) => ", which moved again by itself",
+                match (found, break_lock, given) {
+                    (Found::Long, _, _) => "",
+                    (Found::Gone, _, _) => ", and the node is gone: left asleep",
+                    (Found::Lost, false, _) =>
+                        ", which nobody gave back (report-only; set LARP_NODE_WAIT_BREAK=1 to break)",
+                    (Found::Lost, true, true) =>
+                        ", which nobody gave back: a sleeper got it (LARP_NODE_WAIT_BREAK=1)",
+                    (Found::Lost, true, false) => ", which moved again by itself",
                 }
             );
         }
@@ -238,11 +270,20 @@ fn patience(value: Option<&str>) -> u32 {
     }
 }
 
+/// `LARP_NODE_WAIT_BREAK`: opt-in lock breaking on `Found::Lost` (default off / report-only).
+fn break_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
 pub(super) fn install(hash: &str, base: usize) {
     let patience = patience(std::env::var("LARP_NODE_WAIT_S").ok().as_deref());
     if patience == 0 || !super::WATCHDOG_BUILD.eq_ignore_ascii_case(hash) {
         return;
     }
+    let break_lock = break_enabled(std::env::var("LARP_NODE_WAIT_BREAK").ok().as_deref());
     // SAFETY: two functions of this exact image, mapped before the title runs.
     let title = TITLE.get_or_init(|| unsafe {
         Title {
@@ -251,11 +292,6 @@ pub(super) fn install(hash: &str, base: usize) {
             wake: std::mem::transmute::<usize, OnLock>(base + WAKE),
         }
     });
-    let watcher = std::thread::Builder::new().name("larp-node-wait".into()).spawn(move || watch(title, patience));
-    if let Err(error) = watcher {
-        tracing::warn!(%error, "hook: sleeps on motion tasks' nodes not watched");
-        return;
-    }
     let mut calls = 0;
     for (rva, bytes) in CALLS {
         // SAFETY: the loader checks the call's bytes; the hook takes what the
@@ -267,7 +303,22 @@ pub(super) fn install(hash: &str, base: usize) {
             }
         }
     }
-    tracing::info!(calls, seconds = patience, "hook: sleeps on motion tasks' nodes watched (LARP_NODE_WAIT_S)");
+    if calls == 0 {
+        return;
+    }
+    let watcher = std::thread::Builder::new()
+        .name("larp-node-wait".into())
+        .spawn(move || watch(title, patience, break_lock));
+    if let Err(error) = watcher {
+        tracing::warn!(%error, "hook: sleeps on motion tasks' nodes not watched");
+        return;
+    }
+    tracing::info!(
+        calls,
+        seconds = patience,
+        break_lock,
+        "hook: sleeps on motion tasks' nodes watched (LARP_NODE_WAIT_S)"
+    );
 }
 
 #[cfg(test)]
@@ -277,7 +328,18 @@ mod tests {
     const HELD_BY_NOBODY: u64 = (-1i32 as u32 as u64) << 32 | 5;
 
     fn sleeper(id: u64, lock: usize) -> Sleeper {
-        Sleeper { id, lock, thread: 1, class: 2, network: 3, age: 0, still: 0, seen: (0, u64::MAX), gone: false }
+        Sleeper {
+            id,
+            lock,
+            thread: 1,
+            class: 2,
+            network: 3,
+            age: 0,
+            still: 0,
+            seen: (0, u64::MAX),
+            gone: false,
+            reported_lost: false,
+        }
     }
 
     /// `looks` looks with nothing moved: (look, what, whose).
@@ -296,12 +358,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_is_named_once_and_ended_when_nothing_moves() {
+    fn a_sleep_is_named_once_and_lost_reported_once_per_stall() {
         let mut list = [sleeper(7, 0x1008)];
         assert_eq!(looks(&mut list, 9, 15, HELD_BY_NOBODY), [(3, Found::Long, 7)]);
         assert_eq!(looks(&mut list, 9, 1, HELD_BY_NOBODY), [(1, Found::Lost, 7)]);
-        // Still nothing: again after as long.
-        assert_eq!(looks(&mut list, 9, 15, HELD_BY_NOBODY), [(15, Found::Lost, 7)]);
+        // Still nothing moved: do not repeat Found::Lost every patience window.
+        assert_eq!(looks(&mut list, 9, 30, HELD_BY_NOBODY), []);
+        // Once the frame advances, a brand-new stall is reported again.
+        assert_eq!(looks(&mut list, 10, 15, HELD_BY_NOBODY), []);
+        assert_eq!(looks(&mut list, 10, 1, HELD_BY_NOBODY), [(1, Found::Lost, 7)]);
     }
 
     #[test]
@@ -389,5 +454,18 @@ mod tests {
         assert_eq!(patience(Some(" 0 ")), 0);
         assert_eq!(patience(Some("1")), 5);
         assert_eq!(patience(Some("25")), 25);
+    }
+
+    #[test]
+    fn break_defaults_off_and_honors_opt_in() {
+        assert!(!break_enabled(None));
+        assert!(!break_enabled(Some("0")));
+        assert!(!break_enabled(Some("false")));
+        assert!(!break_enabled(Some("off")));
+        assert!(!break_enabled(Some("random")));
+        assert!(break_enabled(Some("1")));
+        assert!(break_enabled(Some(" true ")));
+        assert!(break_enabled(Some("ON")));
+        assert!(break_enabled(Some("yes")));
     }
 }

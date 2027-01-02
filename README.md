@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v1.1.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v2.0.0** is a Windows D3D12 compatibility runtime with its own desktop launcher, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX recommended.** AMD Radeon and Intel Arc are supported since v0.8 as **early support** (with major AMD RDNA layout, probe, and water-sparkle UX improvements in v1.0.0): it does not work on every card yet.
 
@@ -16,17 +16,27 @@
 
 ---
 
-## What's New in v1.1.0
+## What's New in v2.0.0
 
-The full list is in [CHANGELOG.md](CHANGELOG.md).
+**This release runs Native only.** For the Classic renderer, use **2.0.0-legacy**. The full list is in [CHANGELOG.md](CHANGELOG.md).
 
-- **v1.0.0 & RC1 regressions fixed:** `LARP_MESH_PACK` defaults off while finer hair (Darner) is **on** by default with DLSS and DLAA (opt-out in Upscaling or `LARP_PC_RENDER_HAIR=0`), Sharper Textures defaults off with VRAM-headroom backoff and steadier held allowance (`Ememas07#116`, never latching a cap while off), adaptive texture creation pacing with full relief on slow frames, overflow distance clamping without dropping queued promotions, `fetch_back` governor guard (`Ememas07#118`), dynamic unused-texture cache cap (`#513`), and `model_detail`/`textures_at_speed` reset to game defaults.
+- **Liquid Glass Launcher & Classic Toggle:** new Liquid Glass look (default) with Home page, Sunset pink-to-blue gradients, settings tree, starred Quick settings, profiles, 75–150% UI scale, golden Donate placement in both layouts, quick top-right Classic ↔ Liquid Glass toggle, Release Notes with version rollback back to v0.7.0, and **Benchmark** (VIrage) beside Play.
+- **Fast-Stream Cache (LZ4 + Pre-build):** LZ4 is now the default (~90 GB full vs ~190 GB), with a **Pre-build Cache** button beside Play for every cache size and automatic download of files skipped by older updaters.
+- **Engine, VIPT & VRAM Upgrades:** faster and cleaner VIPT (18 lighting fixes + native 4K on 16 GB+ GPUs), full-resolution sun shadows, 1 ms streamed-texture frame budget, lower VRAM usage (default on ≤12 GB NVIDIA cards + up to 265 MiB RT savings + dynamic hair memory + "Free VRAM now" in F10), high-FPS script/water/weather timer fixes, fifth-frame GPU hang fix, and full **Tune my PC** + **Free-camera photo mode** in F10.
+- **Upscaling, Frame Gen & Mods:** DLSS Frame Generation 5×/6× on RTX 50, OptiScaler FG Input/Output routing, experimental OptiScaler-F5 & ANR support, **Tequila Mod Tool** & Mod Host, and expanded **DualSense** haptics (Trigger Style, Road Feel, Hits & Doors, Better car feeling, lower Bluetooth latency, full-press trigger calibration).
+- **Shader note:** `render.pack` prepares once on first launch, and the Fast-Stream Cache rebuilds from scratch for the new LZ4 layout.
+
+## What's New in v1.1.0-rc1
+
+A release candidate. The full list is in [CHANGELOG.md](CHANGELOG.md).
+
+- **v1.0.0 & RC1 regressions fixed:** `LARP_MESH_PACK` defaults off while finer hair (Darner) stays **on** by default with DLSS and DLAA (opt-out in Upscaling or `LARP_PC_RENDER_HAIR=0`), Sharper Textures defaults off with VRAM-headroom backoff and steadier held allowance (`Ememas07#116`, never latching a cap while off), adaptive texture creation pacing with full relief on slow frames, overflow distance clamping without dropping queued promotions, `fetch_back` governor guard (`Ememas07#118`), dynamic unused-texture cache cap (`#513`), and `model_detail`/`textures_at_speed` reset to game defaults.
 - **VRAM, stability & DLSS hardening:** 4 GiB card tier, WDDM demotion tracking that cleanly recovers after alt-tab and ignores noise on roomy 10+ GiB cards, quantized `ResourceMinLODClamp` steps (#506), Ray Reconstruction `Auto` defaulting to Preset **D** (`Ememas07#113`/`#122`) with history-filled water preservation & `LARP_RR_RAW_GLASS`/`LARP_RR_RAW_SPECMV` switches (`#114`), off-list DLSS SR recreation with retry (#491), per-frame glass-ray sync across all upscalers, RTGI Ultra mirror atlas fix and accurate OOM/30s watchdog crash messages (`Ememas07#126`), wheel-ground crash guard (`#514`), `ClearArea` teleport crash fix (`+0x50b2645`), Wine command-list memory reset (`#515`), legacy `fg_backend=ngx` migration, and Native Photo Mode without overlay panels (`#496`).
 - **HDR, shaders & stability:** RenoDX.4 defaults to Vanilla with Classic LUT/root-signature fixes, bloom negative-channel clamp (#502), Radeon lamp shadow barriers (`tequila-dev#349`), RTX 50 breaking-glass guard, OptiScaler + DLSS INT8 mutual exclusion (with cleanup error reporting and env removal when off), and 10 ported GPL-3.0 peer fixes (Rum, Suspect, Darner).
 - **Mod Manager, Launcher & 15 languages:** automatic shared runtime DLL handoff on mod disable/remove, external-modification detection with **Accept changes**, RPF9 raw entry virtual overlays (`or-io`), optional-only sounds and empty `compat` fixes, opt-in dev updates off by default (`Ememas07#107`), Version Menu beside the version number, dated settings exports & import backups, **Benchmark V2 (Experimental)** with 10 scenes, AMD-only toggle display on non-AMD GPUs, 1-click Version Rollback, configurable **Screenshot** hotkey (`F12`, `Ememas07#115`), opt-in DualSense **Phone Calls on Controller** (off by default, `Ememas07#112`), last autosave on Native Quit Game (`Ememas07#108`), NR Preset `Auto/A/B` (`#517`), accurate CPU Profile async-compute status note, support report session version (`Ememas07#117`), Marketplace pagination/filtering, Ryzen X3D SMT warning, `Triangle/Y + D-Pad Down` chord, RTX 50 upscaling UX, and 100% translations across all 15 shipped locales.
 - **Shader note:** Native rebuilds `render.pack` automatically once on first launch; Classic refreshes changed programs automatically.
 
-## What's New in v1.0.1
+## What's New in v1.0.1-rc1
 
 The full list is in [CHANGELOG.md](CHANGELOG.md).
 
@@ -141,11 +151,11 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## The Native Version (optional)
+## Starting the game
 
-Tequila can also run the game as a Windows program of its own, made on your PC from your own copy of the game. The classic version stays the default, and it starts by itself whenever the native one cannot.
+Tequila 2.0 runs Native only. It builds a Windows program on your PC from your own copy of the game. If your PC cannot run Native, see the [releases page](https://github.com/recompdev/tequila/releases) for **2.0.0-legacy**, the last version with the Classic renderer.
 
-- **Turn it on:** launcher → **Play** → **Experimental: Native PC renderer** (off by default). Saves, `settings.ini`, key bindings and mods are the same for both.
+- Choose **Play** in either launcher layout. Existing saves, `settings.ini`, key bindings and mods are kept. The Classic launcher look is still available under Settings.
 - **The first start prepares the game once.** The **Play** tab shows both steps and the time left:
   1. *Converting the game's shaders*, about 10 minutes on a fast processor.
   2. *Building pipelines*, a few minutes up to half an hour. **Play now** starts the game and leaves the rest for after you close it.
@@ -153,12 +163,15 @@ Tequila can also run the game as a Windows program of its own, made on your PC f
 - **After an update** the shaders are converted again only if the new Tequila makes them differently. **Play now** uses the old ones for that session.
 - **Space:** 7.5 GB free on the drive with Tequila for the first start, of which about 1.5 GB stay in use, and up to 3 GB for pipelines in the cache folder.
 - **Where it is:** everything lies in the `native` folder beside `tequila.exe`. Nothing is written to the game's folder. `native\render.pack` and `native\tequila.exe` are made from your game: do not share them.
-- **Options without effect there:** Kept mips, Texture streaming policy, LOD fade variants, Rain streak barrier fix, Shader Preparation and Lazy Pipeline Compilation belong to parts only the classic version has. The launcher says so at each of them.
 - **If it does not start,** the reason is in the launcher's **Console**; its log is `tequila-native.log` behind **Open Logs Folder** there.
 
 The native version comes from Hustler, Darner and LarpSandwich Native; see [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ---
+
+### Running VIrage
+
+On the Play page, choose **Benchmark** to start a VIrage session. If the launcher shows **Install VIrage**, select it first. The default route is a 60-second city flight. VIrage closes the game after the run. Open **Console → Performance tools → Results** for the files. In the Classic launcher layout, **Results** is directly on Console. Normal Play leaves VIrage off.
 
 ## Building from Source (Windows x64)
 
@@ -184,25 +197,27 @@ npm test                                           # frontend unit tests
 cargo test --manifest-path src-tauri\Cargo.toml    # Rust backend tests
 ```
 
+A test fails that your change has nothing to do with? See [docs/testing.md](docs/testing.md).
+
 ### Native PC Renderer (`native/`)
 
 ```powershell
 cd native
 cargo build --release --locked -p tequila-game --lib
-cargo build --release --locked -p tequila-native --bin tequila-native
+cargo build --release --locked -p tequila-game --bin tequila-native
 ```
 
 Outputs `native\target\release\tequila_native.dll` and `native\target\release\tequila-native.exe`.
 
-### Classic Engine (`tequila.exe`)
+### Native host (`tequila.exe`)
+
+From the repository root, run
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "local"
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
-cargo build --release --locked -p larp --bin tequila
+cargo build --release --locked -p larp --features native-pack --bin tequila
 ```
 
-Outputs `target\release\tequila.exe` (classic engine alone).
+Outputs `target\release\tequila.exe`. To package the host with the native runtime, use `scripts/build-release.ps1`.
 
 ### Full Portable Package
 
@@ -212,3 +227,5 @@ Outputs `target\release\tequila.exe` (classic engine alone).
 .\scripts\build-release.ps1 -Lto thin -SkipInstaller -AllowDirty   # fast local test build
 .\scripts\build-release.ps1 -Lto fat                               # full release build (clean tree)
 ```
+
+Test packages built with `-TestPasswordFile` include VIrage. Use `-IncludeVIrage` to bundle it in a build without a password.

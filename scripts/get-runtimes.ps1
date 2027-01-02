@@ -3,6 +3,8 @@
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
 Directory containing tequila.exe. Defaults to the parent of the scripts directory.
+.PARAMETER FileManifest
+Return the selected file manifests without installing or downloading anything.
 .PARAMETER Components
 Runtimes to install. Defaults to D3D12, DLSS, Streamline, MFG, FSR, and SDL3.
 Use DLSSRR, DLSSINT8, or VIrage to install the optional DLSS or benchmark runtimes.
@@ -18,6 +20,7 @@ param(
     [string]$Destination = (Join-Path $PSScriptRoot '..'),
     [ValidateSet('D3D12', 'DLSS', 'DLSSRR', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3', 'VIrage')]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
+    [switch]$FileManifest,
     [switch]$Help
 )
 
@@ -192,6 +195,13 @@ function Save-UpstreamFile {
     } else {
         Invoke-WebRequest -Uri $Uri -OutFile $Path -UseBasicParsing
     }
+}
+
+if ($FileManifest) {
+    foreach ($component in ($Components | Select-Object -Unique)) {
+        $runtimes[$component].Files
+    }
+    return
 }
 
 $Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)

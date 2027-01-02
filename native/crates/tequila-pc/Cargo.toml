@@ -10,9 +10,12 @@ publish.workspace = true
 [dependencies]
 serde_json = "1"
 blake3.workspace = true
+tequila-anr.workspace = true
 tequila-input.workspace = true
+tequila-journal.workspace = true
 tequila-overlay.workspace = true
 tequila-sound.workspace = true
+larp-backups.workspace = true
 larp-core.workspace = true
 larp-deflate.workspace = true
 larp-formats.workspace = true
@@ -20,6 +23,9 @@ larp-game.workspace = true
 larp-loader.workspace = true
 larp-modman.workspace = true
 larp-pe.workspace = true
+larp-hdr.workspace = true
+larp-rays.workspace = true
+larp-triggers.workspace = true
 larp-wide.workspace = true
 memchr.workspace = true
 tracing.workspace = true
@@ -88,6 +94,7 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [dev-dependencies]
+iced-x86.workspace = true
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]

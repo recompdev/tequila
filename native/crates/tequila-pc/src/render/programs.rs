@@ -145,6 +145,9 @@ pub(crate) struct Program {
     pub(crate) role: Option<super::recorder::estimate::Role>,
 }
 
+#[path = "../journal/taps/programs.rs"]
+mod tap;
+
 /// The form for draws while no depth buffer is bound ([`Programs::for_targets`]). None: it has no other than its own.
 pub(super) fn without_depth(of: &Pipeline) -> Option<Pipeline> {
     let mut g = of.graphics.clone().filter(|g| g.depth_format != DXGI_FORMAT_UNKNOWN)?;
@@ -272,6 +275,8 @@ pub(crate) struct Counts {
     pub(crate) deferred: AtomicU64,
     /// Draws that waited for longer than that budget because they may be made only once.
     kept: AtomicU64,
+    /// Those of them that were left out all the same: the driver did not come back.
+    lost: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
     /// Pipelines nobody drew with that were taken from disk because of what stands beside them ([`super::kin`]).
@@ -651,6 +656,8 @@ impl Programs {
             false
         } else if budgeted {
             self.wait_budget.take(frame, |left| made.comes(left.min(self.wait))).unwrap_or(false)
+        } else if self.wait_budget.keeps_once {
+            made.comes_once(self.wait)
         } else {
             made.comes(self.wait)
         };
@@ -700,6 +707,15 @@ impl Programs {
                 "PC renderer: a draw that may be made only once waited for its pipeline"
             );
         }
+        // (What it was to fill may stay empty until the game ends: whoever reads the log has to find it, however many waited before.)
+        if !there && self.wait_budget.keeps_once && self.counts.lost.fetch_add(1, Relaxed) < 16 {
+            tracing::warn!(
+                frame,
+                waited_ms = waited.as_millis() as u64,
+                programs = %p.names(),
+                "PC renderer: a draw that may be made only once is left out: its pipeline did not come"
+            );
+        }
     }
 
     fn say(&self, why: &str) {
@@ -741,7 +757,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there ({} deferred by wait budget), {} for good; waited {} ms; {} waited past the budget (may be drawn only once); {} guessed from what is beside them; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}; {}",
+             {} draws left out until theirs is there ({} deferred by wait budget), {} for good; waited {} ms; {} waited past the budget (may be drawn only once), {} of them in vain; {} guessed from what is beside them; {} root signatures; {}; {} drawn with so far, in all runs; {} begun ahead and then waited for; {}; {}",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -758,6 +774,7 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             n(&c.kept),
+            n(&c.lost),
             n(&c.guesses),
             s.signatures,
             self.pipelines.kept(),
@@ -1171,7 +1188,8 @@ fn a_draw_that_is_made_once_outwaits_the_budget_and_one_that_comes_again_does_no
     // Before the world is there everything waits, and that is no matter of the budget's.
     assert!(took(&material, 11, false) >= ms(300) && took(&table, 11, false) >= ms(300));
     assert_eq!([&programs.counts.deferred, &programs.counts.kept].map(|n| n.load(Relaxed)), [1, 1]);
-    assert!(programs.line().contains("1 waited past the budget"), "{}", programs.line());
+    assert_eq!(programs.counts.lost.load(Relaxed), 1);
+    assert!(programs.line().contains("1 waited past the budget (may be drawn only once), 1 of them in vain"), "{}", programs.line());
 }
 
 #[test]
@@ -1191,6 +1209,21 @@ fn a_draw_that_is_made_once_is_there_whatever_the_budget() {
     assert!(programs.ready_at(&material, false, u64::MAX - 1, true).is_some(), "{}", programs.line());
     assert_eq!([&programs.counts.deferred, &programs.counts.late, &programs.counts.without].map(|n| n.load(Relaxed)), [left_out, left_out, 0]);
     assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+/// The tables, bakes and kept shadows the engine fills once: whatever is spent of the budget, none of them goes by it, and turned off all do.
+#[test]
+fn what_lights_are_read_from_never_goes_by_the_budget() {
+    use super::no_drop_once::tests::{MATERIAL, words};
+    type Pass = (&'static [u32], u32, bool, bool);
+    let once: [Pass; 6] = [(&[10], 0, false, false), (&[26], 0, false, false), (&[34], 0, false, false), (&[35], 0, false, false), (&[], 55, true, true), (&[28, 28, 28], 0, false, false)];
+    let of = |(targets, depth, tests, writes): Pass| created::pipeline(&words([1, 2], targets, depth, tests, writes)).unwrap();
+    let budget = |keeps_once| WaitBudget { keeps_once, ..WaitBudget::new(Some(Duration::from_millis(5))) };
+    for pass in once {
+        assert!(!budget(true).is_for(&of(pass)), "{pass:?}");
+        assert!(budget(false).is_for(&of(pass)), "{pass:?} with LARP_PC_NO_DROP_ONCE=0");
+    }
+    assert!(budget(true).is_for(&of((MATERIAL, 20, true, true))) && !budget(true).is_for(&Pipeline::compute(1, 0)));
 }
 
 #[test]

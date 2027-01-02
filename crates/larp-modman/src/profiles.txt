@@ -1,6 +1,7 @@
 # id|display name|file aliases|requires|keys|capability|conflicts|evidence (owner/project = git.gtahub.st)
+# requires: comma separated, all needed; a|b is any one of them; hook is vicehook.dll|vise_core.dll
 jf-input|JF PC Native Controls|native_input.dll||2|input||jfmmm/jf-pc-native-controls
-truekeys|TrueKeys|truekeys.dll,truekey.dll,truekeys.asi,truekey.asi|||input||Tequila tequila-input EXTERNAL_INPUT_MODS
+truekeys|TrueKeys|truekeys.dll,truekey.dll,truekeys.asi,truekey.asi,native-truekeys.dll,native_truekeys.dll|||input||Tequila tequila-input EXTERNAL_INPUT_MODS
 fastermp|FasterMP|sixm_host.dll|sixm.dll|8,9|||FasterMP/FasterMP
 kerosene|Kerosene|kerosene.asi|hook|4|||Kerosene 0.12.1 release
 enhanced-gore|Enhanced Gore|enhancedgore.asi|hook||copy|enhancegore.dll|github.com/ChuangHoward902/gta6-enhanced-gore v1.5.0
@@ -10,20 +11,20 @@ homestead|Homestead|homestead.dll|||||Homestead 0.4.0 release
 outfitters|Leonida Outfitters|wardrobestudio.asi|hook,uikit.dll||||Leonida Outfitters release
 world-outfits|World Outfits|worldoutfits.asi|hook||||Leonida Outfitters release
 pandamart|PandaMart|phonemod.asi|vise_core.dll|||phonemod.dll,phonemod-v7.dll|PandaMart v8 release
-extended-shops|Extended Shops|extendedshops.asi|vise_core.dll||||ExtendedShops 1.1.2 release
+extended-shops|Extended Shops|extendedshops.asi|vicehook.dll|vise_core.dll||||ExtendedShops 1.1.2 release
 vicenet|ViceNet|vicenet.asi|vise_core.dll||||ViceNet 2.1.47 VISE release
 exchange|Leonida Exchange|leonidaexchange.asi|vise_core.dll,vise-luau.asi||||github.com/Geovannisz/leonida-exchange v1.3.4
 phone-kit|Phone Kit|phone-kit.asi|vise_core.dll,vise-luau.asi||||github.com/dazacode/phone-kit
-vi-emotes|VI Emotes|vi_emotes.luau|||||VI Emotes v1.2.1 scripts
+vi-emotes|VI Emotes|vi_emotes.luau|vi-emotes-pose.asi||||VI Emotes v1.2.1 scripts
 homeplus|Home Plus|homeplus.luau|||||HomePlus script
 homeplus-sg|Home Plus SG|homeplussg.luau|||||HomePlusSG script
 save-garage|Save Garage Outfits|savegarageoutfits.luau||8|||Save Garage F8 script
-vi-radio|VI Radio|vi_radio.asi|vise_core.dll||||VI Radio plugin
+vi-radio|VI Radio|vi_radio.asi|vicehook.dll|vise_core.dll||||VI Radio plugin
 fight-club|Fight Club VI|fight_club.dll|||||Fight Club VI install
 minimap|Minimap Toggle|minimaptoggle.asi||12|||elifin/GTA-mod-show_hide_minimap
 wallpapers|Wallpapers Expanded|wallpapersexpanded.asi|vise_core.dll,vise-menu.asi|||vise-wallpaper.asi|Nexomorph/wallpapers-expanded
 ow-radio|Open World Radio|ow_radio.asi,ow_radio.dll||||vi_radio_allstations.asi|rural/VI-OpenWorld-Radio
-marina|Brian's Boatworks Marina|briansmarina.dll,brianmarina.asi|||||sjackp/brians-boatworks-marina
+marina|Brian's Boatworks Marina|briansmarina.dll,briansmarina.asi,brianmarina.asi|||||sjackp/brians-boatworks-marina
 gloves|Glove Compartment|gloves.dll,gloves.asi|||||sjackp/glove-compartment
 home-sweet-home|Home Sweet Home|homesweethome.dll,homesweethome.asi|||||sjackp/Home-Sweet-Home
 nmvi|Native Menu VI|nmvi.asi|vicehook.dll||||sjackp/nmvi

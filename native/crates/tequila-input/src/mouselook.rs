@@ -515,9 +515,7 @@ pub fn captured() -> bool {
 /// the client area while captured. Called every frame; the counts gathered
 /// while not captured are dropped.
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor;
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         discard_raw();
@@ -528,6 +526,14 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         }
         return;
     }
+    keep_in(hwnd);
+}
+
+/// Keeps the pointer in the window's client area.
+fn keep_in(hwnd: *mut std::ffi::c_void) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a window of this process; plain queries and a clip.
     unsafe {
@@ -558,7 +564,7 @@ unsafe extern "system" fn raw_wndproc(
     lparam: isize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
-    if msg == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if msg == WM_INPUT && counted() {
         static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         raw_input(lparam, *BATCH.get_or_init(|| batches(std::env::var("LARP_MOUSE_RAW_BATCH").ok().as_deref())));
     }
@@ -980,7 +986,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         register_raw(hwnd);
     }
-    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if message == WM_INPUT && counted() {
         // (This queue is the game's too: only what the message is about.)
         raw_input(lparam, false);
     }
@@ -996,6 +1002,45 @@ fn register_raw(hwnd: *mut std::ffi::c_void) {
     } else {
         tracing::info!("mouse aiming: raw mouse input registered on the game window");
     }
+}
+
+/// Whether anybody wants to know of the mouse's way: the look, or a panel of the host's.
+fn counted() -> bool {
+    CAPTURED.load(Ordering::Relaxed) || FOR_PANEL.load(Ordering::Relaxed)
+}
+
+/// A panel of the host's wants to know how far the mouse goes, and how far it went since it was last asked (counts: to the right, down).
+/// From Xiaohu 4.3.0 (`larpxiaohu/xiaohu-launcher`, GPL-3.0-or-later), `xiaohu-native-input/src/mouselook.rs`; there the pointer stays free.
+static FOR_PANEL: AtomicBool = AtomicBool::new(false);
+static PANEL_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static PANEL_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// From now on the mouse's way is counted for the host's panel, or no longer. What was counted before is dropped.
+pub(crate) fn for_panel(on: bool) {
+    let was = FOR_PANEL.swap(on, Ordering::Relaxed);
+    PANEL_X.store(0, Ordering::Relaxed);
+    PANEL_Y.store(0, Ordering::Relaxed);
+    if was && !on {
+        // SAFETY: releases the clip. (The look takes the pointer again in the next frame, if it is to have it.)
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
+    }
+}
+
+/// Whether a panel of the host's has the mouse.
+pub(crate) fn panel_has() -> bool {
+    FOR_PANEL.load(Ordering::Relaxed)
+}
+
+/// How far the mouse went since the last asking: to the right, down. The pointer is kept in the window again: whoever let the look's go
+/// meanwhile let this one go too.
+pub(crate) fn panel_moved() -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let window = GAME_WINDOW.load(Ordering::Relaxed) as *mut std::ffi::c_void;
+    // SAFETY: a plain query.
+    if panel_has() && !window.is_null() && unsafe { GetForegroundWindow() } == window {
+        keep_in(window);
+    }
+    (PANEL_X.swap(0, Ordering::Relaxed), PANEL_Y.swap(0, Ordering::Relaxed))
 }
 
 /// What the packets of one wake of the mouse's thread say together. (VK v0.9.2 `mouselook.rs`, GPL-3.0-or-later.)
@@ -1024,6 +1069,11 @@ impl MouseBatch {
     }
 
     fn apply(self) {
+        // (For a panel that flies a camera, while the game gets nothing.)
+        if panel_has() {
+            PANEL_X.fetch_add(self.dx, Ordering::Relaxed);
+            PANEL_Y.fetch_add(self.dy, Ordering::Relaxed);
+        }
         if !self.moved || !captured() || crate::held_out() {
             return;
         }
@@ -2582,6 +2632,28 @@ mod tests {
         assert!(!lock.record(us + 3_000, ms, false));
         let (us, ms) = tick(6);
         assert!(!lock.record(us, ms, true));
+    }
+
+    #[test]
+    fn a_panel_gets_the_mouses_way_once_and_only_while_it_wants_it() {
+        use super::{MouseBatch, counted, for_panel, panel_has, panel_moved};
+        let moves = |dx, dy| {
+            let mut batch = MouseBatch::default();
+            batch.add(dx, dy);
+            batch.apply();
+        };
+        for_panel(false);
+        moves(5, 5);
+        assert!(!panel_has());
+        for_panel(true);
+        assert!(panel_has() && counted());
+        assert_eq!(panel_moved(), (0, 0), "what was before is not counted");
+        moves(3, -2);
+        moves(4, 1);
+        assert_eq!((panel_moved(), panel_moved()), ((7, -1), (0, 0)));
+        moves(9, 9);
+        for_panel(false);
+        assert_eq!(panel_moved(), (0, 0));
     }
 
     #[test]

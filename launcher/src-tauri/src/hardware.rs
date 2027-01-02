@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use crate::{
     cpu_profile::{self, AutoChoice, CpuInfo, Profile},
-    settings::TITLE_SIZES,
+    settings::{SETTINGS, TITLE_SIZES},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -236,8 +236,8 @@ fn enumerate_monitors() -> Vec<MonitorInfo> {
     Vec::new()
 }
 
-/// The screen the game starts on: the one Native is told to use (`LARP_DISPLAY`, [`MonitorInfo::index`]), else the
-/// primary one. Classic has no choice of screen, and for a number no screen has, Native takes the primary one too.
+/// The screen the game starts on: the one it is told to use (`LARP_DISPLAY`, [`MonitorInfo::index`]), else the
+/// primary one. For a number no screen has, the game takes the primary one too.
 pub(crate) fn launch_display(
     opt: &crate::LaunchOptions,
     primary: Option<(u32, u32)>,
@@ -246,7 +246,6 @@ pub(crate) fn launch_display(
     opt.display
         .parse::<usize>()
         .ok()
-        .filter(|_| opt.engine == crate::config::ENGINE_NATIVE)
         .and_then(|index| monitors.iter().find(|m| m.index == index))
         .map(|m| (m.width, m.height))
         .or(primary)
@@ -262,16 +261,24 @@ fn console_size(console: &str) -> (u32, u32) {
     if console == "series-x" { (3840, 2160) } else { (1920, 1080) }
 }
 
-/// What Resolution on Auto asks the game for: the largest of its own sizes that fits the screen, and never more than
-/// the console profile's. None: nothing is asked for, as the game has that size by itself, Ultrawide takes the
-/// screen's in the game, or the screen is unknown. (`autoResolution` in launcher/src/controls.ts says the same.)
+/// What Resolution on Auto asks the game for: the screen's own size where the Resolution option lists it, else the
+/// largest of the game's own sizes that fits the screen, and never more pixels than the console profile's. None:
+/// nothing is asked for, as the game has that size by itself, Ultrawide takes the screen's in the game, or the screen
+/// is unknown. (`autoResolution` in launcher/src/controls.ts says the same.)
 pub(crate) fn auto_size(opt: &crate::LaunchOptions, display: Option<(u32, u32)>) -> Option<String> {
     if opt.resolution != crate::settings::DEFAULT || opt.ultrawide {
         return None;
     }
     let (width, height) = display?;
     let own = console_size(&opt.console);
-    // (Sizes it does not list itself need the any-resolution patches: those are only for who chooses one.)
+    // A 16:10 or 21:9 screen is filled, by the same any-resolution patches as when its size is chosen by hand.
+    // (Only the option's sizes: one that nobody offers, as 1366x768, is not asked for.)
+    let screen = format!("{width}x{height}");
+    let offered = SETTINGS.iter().any(|def| def.key == "resolution" && def.choices.iter().any(|c| c.text == screen));
+    let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    if offered && (width, height) != own && pixels((width, height)) <= pixels(own) {
+        return Some(screen);
+    }
     let sizes = || TITLE_SIZES.into_iter().filter(|&(w, h)| w <= own.0 && h <= own.1);
     let fits = sizes().filter(|&(w, h)| w <= width && h <= height).max().or(sizes().min())?;
     (fits != own).then(|| format!("{}x{}", fits.0, fits.1))
@@ -421,10 +428,10 @@ fn auto_ultrawide_budgets_native_pixels_and_preserves_explicit_modes() {
     for (console, fallback) in [("series-s", "1920x1080"), ("series-x", "3840x2160")] {
         cfg.launch.console = console.into();
         for (w, h, inside) in [
-            (3840, 1600, "2560x1440"),
+            (3840, 1600, "3840x1600"),
             (5120, 2160, "3840x2160"),
-            (5120, 1440, "2560x1440"),
-            (2560, 1080, "1920x1080"),
+            (5120, 1440, "5120x1440"),
+            (2560, 1080, "2560x1080"),
         ] {
             hw.display_width = Some(w);
             hw.display_height = Some(h);
@@ -502,24 +509,32 @@ fn auto_draws_no_more_than_the_screen_shows() {
     for (display, size) in [
         ((2560, 1440), "2560x1440"),
         ((1920, 1080), "1920x1080"),
-        // Another shape: the largest 16:9 size inside it, as the game has no other.
-        ((2560, 1600), "2560x1440"),
-        ((2880, 1800), "2560x1440"),
-        ((1920, 1200), "1920x1080"),
-        ((3440, 1440), "2560x1440"),
-        ((1600, 900), "1280x720"),
+        // Another shape, or a size the game does not list: the screen's own, as the Resolution option has it.
+        ((2560, 1600), "2560x1600"),
+        ((2880, 1800), "2880x1800"),
+        ((1920, 1200), "1920x1200"),
+        ((3440, 1440), "3440x1440"),
+        ((5120, 1440), "5120x1440"),
+        ((1600, 900), "1600x900"),
+        // More pixels than the console's, or a size the option does not have: the largest of the game's own inside it.
+        ((3840, 2400), "3840x2160"),
+        ((5120, 2160), "3840x2160"),
+        ((2560, 1664), "2560x1440"),
+        ((1366, 768), "1280x720"),
         // Smaller than all of them, or upright.
         ((1024, 768), "1280x720"),
         ((1080, 1920), "1280x720"),
     ] {
         let given = auto("series-x", Some(display));
-        assert_eq!(given, (Some(size.to_owned()), size.to_owned()), "{display:?}");
+        assert_eq!(given, (Some(size.to_owned()).filter(|size| size != "3840x2160"), size.to_owned()), "{display:?}");
     }
+    // Series S draws 1920x1080: larger screens stay at that, smaller ones have their own size.
+    assert_eq!(auto("series-s", Some((1680, 1050))), (Some("1680x1050".to_owned()), "1680x1050".to_owned()));
     // The console's own size stays the most there is, and the game has it by itself: nothing is said then.
     for display in [Some((3840, 2160)), Some((5120, 2880)), Some((3840, 2400)), None] {
         assert_eq!(auto("series-x", display), (None, "3840x2160".to_owned()), "{display:?}");
     }
-    for display in [Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160)), None] {
+    for display in [Some((1920, 1080)), Some((1920, 1200)), Some((2560, 1080)), Some((2560, 1440)), Some((3840, 2160)), None] {
         assert_eq!(auto("series-s", display), (None, "1920x1080".to_owned()), "{display:?}");
     }
     // Chosen by hand, or Ultrawide, which takes the screen's own size in the game.
@@ -536,17 +551,11 @@ fn auto_goes_by_the_screen_native_is_told_to_start_on() {
     let monitor = |index, width, height| MonitorInfo { index, name: String::new(), width, height, primary: index == 1 };
     let monitors = [monitor(1, 1920, 1080), monitor(2, 2560, 1440)];
     let primary = Some((1920, 1080));
-    let launch = |engine: &str, display: &str| crate::LaunchOptions {
-        engine: engine.into(),
-        display: display.into(),
-        ..Default::default()
-    };
-    let native = crate::config::ENGINE_NATIVE;
-    assert_eq!(launch_display(&launch(native, "2"), primary, &monitors), Some((2560, 1440)));
-    // No choice, a screen that is not there, or Classic, which has no choice: the primary one.
-    assert_eq!(launch_display(&launch(native, crate::settings::DEFAULT), primary, &monitors), primary);
-    assert_eq!(launch_display(&launch(native, "3"), primary, &monitors), primary);
-    assert_eq!(launch_display(&launch("classic", "2"), primary, &monitors), primary);
+    let launch = |display: &str| crate::LaunchOptions { display: display.into(), ..Default::default() };
+    assert_eq!(launch_display(&launch("2"), primary, &monitors), Some((2560, 1440)));
+    // No choice, or a screen that is not there: the primary one.
+    assert_eq!(launch_display(&launch(crate::settings::DEFAULT), primary, &monitors), primary);
+    assert_eq!(launch_display(&launch("3"), primary, &monitors), primary);
 }
 
 // The same as `Auto names the Resolution chosen in the game` in launcher/tests/resolution-aspect.test.mjs.

@@ -85,9 +85,10 @@ impl Strength {
         }
     }
 
-    /// Every 5%. (A key at 0% would press nothing.)
+    /// Every 5%. (A key at 0% would press nothing.) The grips go on to 200%.
     fn steps(self) -> Vec<f32> {
-        (u8::from(self.of_keys())..=20).map(|n| f32::from(n) * 5.0).collect()
+        let most = if self == Self::Vibration { 40 } else { 20 };
+        (u8::from(self.of_keys())..=most).map(|n| f32::from(n) * 5.0).collect()
     }
 
     fn set(self, percent: f32) -> Result<PathBuf, String> {
@@ -429,7 +430,7 @@ impl Control {
             Self::Strength(Strength::Vibration) => (
                 t("menu.f10.ctrl.vibration_strength.label", "Vibration strength"),
                 "now",
-                t("menu.f10.ctrl.vibration_strength.about", "How strongly any controller's grips vibrate, a DualSense's haptics too. 100% is the full strength; 0% turns it off."),
+                t("menu.f10.ctrl.vibration_strength.about", "How strongly any controller's grips vibrate, a DualSense's haptics too. 100% is the game's own strength; up to 200% makes weak vibration stronger (not a DualSense's haptics); 0% turns it off."),
             ),
             Self::Strength(Strength::TriggerVibration) => (
                 t("menu.f10.ctrl.trigger_vibration_strength.label", "Trigger vibration strength"),
@@ -671,6 +672,7 @@ impl Menu {
         });
         rows.push(row(Band::Plain, vec![span(1, tail(&status, usize::from(COLUMNS - 2)), Tone::Later)]));
         rows.push(rule());
+        let browse = format!("Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  {} hide", menu_key_name());
         let hints = if self.capture.is_some() {
             "Press buttons and let go   Esc cancel   Delete clear"
         } else if self.rebind.is_some() {
@@ -678,7 +680,7 @@ impl Menu {
         } else if self.edit.is_some() {
             "Left/Right choose   A/Enter set   B/Esc cancel"
         } else {
-            "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+            &*browse
         };
         rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
         Panel { columns: COLUMNS, rows, tabs: panel_tabs(), active_tab: CONTROLS_PAGE }

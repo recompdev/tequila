@@ -290,3 +290,5 @@ Not known without a run of the game: whether the picture is right, and what the 
 On by default. Launcher → Upscaling → Finer hair, or `LARP_PC_RENDER_HAIR=0`, turns it off for preparation and play. A change makes these two programs anew at the next start, or drops them. Classic has none of it.
 
 Only the strand vertex program and the hair blur pixel program get additional forms. Native selects them for DLSS (including DLAA) once their pipelines are ready. The original programs stay available for other upscalers, quad masking, shader overrides, and packs missing either matching form. To compare, use the same camera and resolution, checking fine strands close up and shimmer in motion.
+
+The ribbons that stand for hair in the scene of the rays (sun shadows, mirror images) are not in the pack's two forms. `engine/hair_rays.rs` makes them finer with `LARP_PC_HAIR_RAYS=1` while `LARP_PC_RENDER_HAIR` is on, with any upscaler. It is an experiment and off by default: it was not seen in the game yet, and the memory and time it takes for ray tracing are not measured.

@@ -19,17 +19,9 @@ pub fn safe_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 96
         && !s.starts_with('.')
-        && !s.ends_with(['.', ' '])
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.- ".contains(&c))
-        && !matches!(
-            s.split('.')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "aux" | "con" | "nul" | "prn"
-        )
+        && !crate::windows_reserved(s)
 }
 fn module(s: &str) -> Result<String, String> {
     let s = s.trim().to_ascii_lowercase();
@@ -260,6 +252,17 @@ mod tests {
         assert_eq!(ids, ["real"]);
     }
 
+    #[test]
+    fn device_names_are_unsafe() {
+        for name in [
+            "CON", "prn.asi", "Aux.dll", "nul", "com1", "COM9.asi", "lpt1.dll", "LPT9",
+        ] {
+            assert!(!safe_name(name), "{name}");
+        }
+        for name in ["console.asi", "com10.dll", "lpt.asi", "nullable"] {
+            assert!(safe_name(name), "{name}");
+        }
+    }
     #[test]
     fn guards() {
         let p = profile("requires=vicehook.dll\nconflicts=old.asi\nkeys=F4,f8\nexternal_input=1");

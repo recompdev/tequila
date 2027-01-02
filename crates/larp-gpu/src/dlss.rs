@@ -76,6 +76,8 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const XESS: u32 = 3;
+/// Only the native version has it (Apex Neural Rendering); its panels are drawn by the same code.
+pub const ANR: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -83,12 +85,17 @@ const DEFAULT: u32 = u32::MAX;
 /// output size (an `f32`'s bits, or DEFAULT to follow the console).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(DEFAULT);
+/// FSR 3.1 in place of the runtime's own pick ([`ask_fsr_3_1`]).
+static ASKED_FSR_3_1: AtomicBool = AtomicBool::new(false);
 
 /// What the title is answered with: the scale's bits, the upscaler above
-/// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
+/// them ([`UPSCALER_SHIFT`]) and, with FSR, [`FSR_3_1`]; nothing until the
+/// title first asks.
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
+/// FSR 3.1 is asked for: a change of it is taken at a frame reset, too.
+const FSR_3_1: u64 = 1 << 40;
 
 /// Why DLSS, FSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
@@ -129,7 +136,7 @@ fn name(upscaler: u32) -> &'static str {
 
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
-    (taken >> UPSCALER_SHIFT) as u32
+    (taken >> UPSCALER_SHIFT) as u32 & 0xFF
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
@@ -235,7 +242,14 @@ fn request_for(console: Console, upscaler: u32, requested: u32, output: Option<(
 }
 
 fn asked_for() -> u64 {
-    request_for(crate::console::current(), asked_upscaler(), ASKED_SCALE.load(Relaxed), BUDGETED_OUTPUT.get().copied())
+    let request = request_for(crate::console::current(), asked_upscaler(), ASKED_SCALE.load(Relaxed), BUDGETED_OUTPUT.get().copied());
+    with_fsr_version(request, ASKED_FSR_3_1.load(Relaxed))
+}
+
+/// `request` with the FSR version in it. Only FSR has one: to another
+/// upscaler a change of it is no change, and no reset.
+fn with_fsr_version(request: u64, three: bool) -> u64 {
+    if three && upscaler_of(request) == FSR { request | FSR_3_1 } else { request }
 }
 
 fn native_fallback(taken: u64) -> bool {
@@ -256,6 +270,12 @@ pub fn ask_upscaler(which: Option<u32>) {
         return;
     }
     ASKED_UPSCALER.store(which, Relaxed);
+}
+
+/// Asks for FSR 3.1 (`true`) or for the version the runtime picks for this
+/// card; from any thread, taken at the title's frame reset.
+pub fn ask_fsr_3_1(three: bool) {
+    ASKED_FSR_3_1.store(three, Relaxed);
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -329,7 +349,13 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push("DLSS answers.".to_owned()),
-            FSR => said.push(crate::fsr::version().map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers."))),
+            FSR => {
+                let version = crate::fsr::version();
+                if taken != NOT_TAKEN && taken & FSR_3_1 != 0 && version.as_ref().is_some_and(|v| !v.starts_with("3.1")) {
+                    said.push("FSR 3.1 is not to be had here.".to_owned());
+                }
+                said.push(version.map_or("FSR answers.".to_owned(), |v| format!("FSR {v} answers.")));
+            }
             XESS => said.push(crate::xess::version().map_or("XeSS answers.".to_owned(), |v| format!("XeSS {v} answers."))),
             _ => {}
         },
@@ -397,6 +423,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
+    crate::rayregen::note_reset();
     crate::rr::reset_guides(None);
     // Beer RR: the raw chain's views and traces were of the old targets.
     crate::rrraw::state::reset_boot_generation();
@@ -408,6 +435,7 @@ pub fn resetting() {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
+            fsr_3_1 = asked & FSR_3_1 != 0,
             "upscaler: the settings' choice taken at the title's frame reset"
         );
         // (The title's own upscaler renders at the same part of the output
@@ -1590,13 +1618,14 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
-    let upscaler = match upscaler_of(taken()) {
+    let taken = taken();
+    let upscaler = match upscaler_of(taken) {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
     let (fsr, xess, code) = match upscaler {
         FSR => {
-            let (fsr, code) = crate::fsr::create(desc);
+            let (fsr, code) = crate::fsr::create(desc, taken & FSR_3_1 != 0);
             (Some(fsr), None, code)
         }
         XESS => {
@@ -1627,6 +1656,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    crate::rayregen::note_depth_inverted(ctx.flags & FFX_DEPTH_INVERTED != 0);
     if upscaler == DLSS {
         crate::rr::make_ahead();
         menu::make_ahead();
@@ -1836,7 +1866,15 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
         if let Some(fsr) = &ctx.fsr
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
-            let i = match header_type(desc) {
+            let kind = header_type(desc);
+            if kind == QUERY_JITTER_OFFSET && code == FFX_OK {
+                let (x, y): (*const f32, *const f32) = (read(desc.cast_const(), 0x18), read(desc.cast_const(), 0x20));
+                if !x.is_null() && !y.is_null() {
+                    // SAFETY: `fsr::query` returned `FFX_OK` and populated both non-null out pointers.
+                    crate::rayregen::note_jitter(unsafe { [x.read_unaligned(), y.read_unaligned()] });
+                }
+            }
+            let i = match kind {
                 QUERY_PHASE_COUNT => 0,
                 QUERY_JITTER_OFFSET => 1,
                 _ => 2,
@@ -1875,11 +1913,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let (jx, jy) = (halton(i, 2) - 0.5, halton(i, 3) - 0.5);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(jx);
+                y.write(jy);
             }
+            crate::rayregen::note_jitter([jx, jy]);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {
@@ -4026,6 +4066,21 @@ mod tests {
                 assert_eq!(take(), QUALITY);
                 assert_eq!(render_size(w, h), expected);
             }
+        }
+    }
+
+    #[test]
+    fn the_fsr_version_is_part_of_what_is_taken_with_fsr_alone() {
+        use super::{FSR_3_1, NOT_TAKEN, upscaler_of, with_fsr_version};
+        for backend in [OWN, DLSS, FSR, XESS] {
+            let request = super::request_for(Console::SeriesX, backend, super::DEFAULT, None);
+            assert_eq!(with_fsr_version(request, false), request);
+            let three = with_fsr_version(request, true);
+            // A difference is what has the title asked for its frame reset.
+            assert_eq!(three != request, backend == FSR, "{backend}");
+            assert_eq!(three & FSR_3_1 != 0, backend == FSR);
+            assert_eq!((upscaler_of(three), three as u32), (backend, request as u32));
+            assert_ne!(three, NOT_TAKEN);
         }
     }
 

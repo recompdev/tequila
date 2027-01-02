@@ -32,7 +32,12 @@
 //!
 //! Not for ever: whoever leaves the game in its menu has an idle card again
 //! after [`MOST`], and nothing counts for longer than [`MOST_DARK`].
-//! `LARP_CARD_AWAKE=0` turns all of it off, `boost` only the counting.
+//!
+//! The counting is off unless it is asked for: on an RTX 4070 Ti (driver 621.47)
+//! its first count now and then never came back, the graphics queue stood still
+//! with it, and the game could not be ended (2027-01-01). `LARP_CARD_AWAKE=1`
+//! turns both on, `load` only the counting, `0` neither; without it there is
+//! the boost alone.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
@@ -284,6 +289,22 @@ static BUSY: AtomicU64 = AtomicU64::new(0);
 static TOOK: AtomicU64 = AtomicU64::new(0);
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 
+/// Since when the count that is at work is out. One takes milliseconds.
+static RUNS: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// For a game that stands still: whether its card came to an end with the last count.
+pub(super) fn standing() -> String {
+    let since = *RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    told(SENT.load(Relaxed), since.map(|since| since.elapsed()))
+}
+
+fn told(done: u64, out: Option<Duration>) -> String {
+    match out {
+        Some(out) => format!("a count that keeps it awake is out for {:.1} s, {done} came back before", out.as_secs_f64()),
+        None => format!("no count that keeps it awake is out, {done} came back"),
+    }
+}
+
 /// How many counts went to the card, and how many frames came before those of the last one were through.
 pub(super) fn counted() -> (u64, u64) {
     (SENT.load(Relaxed), BUSY.load(Relaxed))
@@ -304,7 +325,10 @@ fn counts() -> Option<&'static Counts> {
             let mut load = Load::new(&device)?;
             loop {
                 of.next(drawn);
-                if !load.run()? {
+                *RUNS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                let ran = load.run();
+                *RUNS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                if !ran? {
                     return Ok(());
                 }
                 SENT.fetch_add(1, Relaxed);
@@ -328,7 +352,7 @@ fn counts() -> Option<&'static Counts> {
 }
 
 /// `LARP_CARD_AWAKE`: whether the driver's boost is asked for, and whether the
-/// card is given something to do. Both by default.
+/// card is given something to do. Only the boost by default (see above).
 fn parts() -> (bool, bool) {
     static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
     *PARTS.get_or_init(|| {
@@ -341,9 +365,9 @@ fn parts() -> (bool, bool) {
 fn parse(value: &str) -> (bool, bool) {
     match value.trim() {
         "0" | "off" | "false" | "no" => (false, false),
-        "boost" => (true, false),
         "load" => (false, true),
-        _ => (true, true),
+        "1" | "on" | "true" | "yes" => (true, true),
+        _ => (true, false),
     }
 }
 
@@ -381,6 +405,12 @@ pub(super) fn frame(draws: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_that_never_came_back_is_told_of() {
+        assert_eq!(told(0, Some(Duration::from_millis(5_250))), "a count that keeps it awake is out for 5.2 s, 0 came back before");
+        assert_eq!(told(41, None), "no count that keeps it awake is out, 41 came back");
+    }
 
     /// Frames of `draws` for `ms` at 60 a second: what the last one says.
     fn play(w: &mut Watch, at: &mut Instant, draws: u64, ms: u64) -> bool {
@@ -473,7 +503,7 @@ mod tests {
 
     #[test]
     fn each_part_can_be_had_alone() {
-        for (value, parts) in [("", (true, true)), ("1", (true, true)), ("0", (false, false)), (" boost ", (true, false)), ("load", (false, true))] {
+        for (value, parts) in [("", (true, false)), ("1", (true, true)), (" on ", (true, true)), ("0", (false, false)), (" boost ", (true, false)), ("load", (false, true))] {
             assert_eq!(parse(value), parts, "{value}");
         }
     }

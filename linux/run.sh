@@ -68,6 +68,15 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     export "$key=$mapped"
 done
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache,no_descriptor_heap}
+# What "no_descriptor_heap" says, for versions of vkd3d-proton that do not know it. A list of the user's own is kept.
+VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:-}
+if [[ ,${VKD3D_DISABLE_EXTENSIONS//;/,}, != *,VK_EXT_descriptor_heap,* && $VKD3D_CONFIG == *no_descriptor_heap* ]]; then
+    export VKD3D_DISABLE_EXTENSIONS=${VKD3D_DISABLE_EXTENSIONS:+$VKD3D_DISABLE_EXTENSIONS,}VK_EXT_descriptor_heap
+fi
+# The drivers' own shader caches are not cut short; what the user says counts.
+export __GL_SHADER_DISK_CACHE_SIZE=${__GL_SHADER_DISK_CACHE_SIZE:-68719476736}
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}
+export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-64G}
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"

@@ -484,16 +484,7 @@ fn prepare_dxcache_dir(path: &Path, explicit: bool) -> Result<String, String> {
         if !path.is_absolute() {
             return Err(format!("DXCache directory {} is not absolute", path.display()));
         }
-        let real = std::fs::canonicalize(path)
-            .map_err(|e| format!("DXCache directory {} must already exist: {e}", path.display()))?;
-        if !real.is_dir() {
-            return Err(format!("DXCache directory {} is not a folder", path.display()));
-        }
-        let real = real.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
-        let (normalized, drive) = normalize_dxcache_dir(real)?;
-        ensure_outside_repo(Path::new(&normalized))?;
-        check_fixed_drive(drive)?;
-        return Ok(normalized);
+        return resolve_dxcache_dir(path);
     }
     let abs = std::path::absolute(path).map_err(|e| format!("resolving DXCache directory {}: {e}", path.display()))?;
     let abs = abs.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
@@ -502,6 +493,20 @@ fn prepare_dxcache_dir(path: &Path, explicit: bool) -> Result<String, String> {
     check_fixed_drive(drive)?;
     std::fs::create_dir_all(&normalized)
         .map_err(|e| format!("creating NVIDIA DXCache directory {normalized}: {e}"))?;
+    // Match the elevated profile write even when the default folder is a junction.
+    resolve_dxcache_dir(Path::new(&normalized))
+}
+
+fn resolve_dxcache_dir(path: &Path) -> Result<String, String> {
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("DXCache directory {} must already exist: {e}", path.display()))?;
+    if !real.is_dir() {
+        return Err(format!("DXCache directory {} is not a folder", path.display()));
+    }
+    let real = real.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
+    let (normalized, drive) = normalize_dxcache_dir(real)?;
+    ensure_outside_repo(Path::new(&normalized))?;
+    check_fixed_drive(drive)?;
     Ok(normalized)
 }
 
@@ -961,6 +966,7 @@ mod tests {
             .args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
         assert!(made.status.success(), "{made:?}");
         assert_eq!(prepare_dxcache_dir(&link, true).unwrap(), expected);
+        assert_eq!(prepare_dxcache_dir(&link, false).unwrap(), expected);
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }

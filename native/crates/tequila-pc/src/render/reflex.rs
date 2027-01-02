@@ -10,14 +10,15 @@
 //!
 //! With the mode on the tick is held by us as a rule and not by the driver ([`super::tickhold`]), whose own mode is off then: its sleep has no margin,
 //! and with it on a present stands until the card is nearly done. The markers go on. The driver has the ticks where the screen's refresh holds the
-//! presents, where more pictures are generated to a frame than the card makes by itself (but on an RTX 40 with its gate opened, unless the INT8 proxy
-//! makes them: [`paced_as`]), and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
+//! presents and leaves no room beside the pictures ([`super::tickhold::roomy_for`]; `LARP_PC_REFLEX_VSYNC_HOLD=0`: with V-Sync and DLSS's pictures always), where more pictures are generated to a frame than the card makes by itself (but on an RTX 40 with its gate opened, unless the INT8 proxy
+//! makes them: [`paced_as`]; and but for ANR's: [`shown_by_us`]), and where the hold gave up ([`own_hold`]). `LARP_SL_REFLEX_SLEEP`: `1` the driver always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
 //! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic, and so it can in the 3x and more that an RTX 50
 //! makes by itself (`LARP_PC_REFLEX_MFG_HOLD=0` leaves those to the driver). When the flip clock regularly holds frames
 //! the driver paces the ticks instead (`LARP_PC_REFLEX_FG_CAP=0` restores the old hold), and for the rest of the session once held ticks have left the
-//! title at half its own 30 frames a second ([`halved`]), also in 3x and 4x where they are held like 2x ([`held_like_2x`]). `LARP_PC_REFLEX_FG_FIX=0` leaves the ticks of all of DLSS's pictures to the
+//! title at half its own 30 frames a second ([`halved`]), also in 3x and 4x where they are held like 2x ([`held_like_2x`]). Where the screen holds the
+//! presents and they stand again and again under our hold, the driver gets the ticks for a while ([`Stalls`]). `LARP_PC_REFLEX_FG_FIX=0` leaves the ticks of all of DLSS's pictures to the
 //! driver in auto mode. Where MFG Unlocker makes the pictures with Intel's XeSS the ticks stay ours whatever their number and however the presents
 //! stand ([`xemfg`]). The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
@@ -26,13 +27,16 @@
 //! Where the driver has them and generates nothing, `LARP_REFLEX_CPU_SLEEP` says whether it holds them while the processor is the limit
 //! ([`super::cpubound`]): `auto` (without it) not, `always`, `never` at any time.
 //!
+//! Ticks that are not ours are held for the limit of the frame rate before all that, and before the input is read ([`super::pace::before_input`]). One it
+//! held does not sleep for the driver too ([`held_once`]).
+//!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use larp_game::hooks::Hooks;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
@@ -161,6 +165,91 @@ pub(super) fn halved() {
     }
 }
 
+/// A present that stood this long, in microseconds, is a stall. (A frame at the title's own 30 a second takes 33 ms.)
+const STALL_US: u64 = 40_000;
+/// So many of them within [`WITHIN`] give the driver the ticks.
+const STALLS: usize = 3;
+const WITHIN: Duration = Duration::from_secs(1);
+/// How long the driver has them the first time; each time after that twice as long, up to [`LONGEST`].
+const FIRST: Duration = Duration::from_secs(30);
+const LONGEST: Duration = Duration::from_secs(480);
+/// After they are back, stalls of the change itself do not count.
+const SETTLES: Duration = Duration::from_secs(2);
+/// Held this long without another handback, the next is as short as the first.
+const FORGOTTEN: Duration = Duration::from_secs(600);
+
+/// Presents that stand under our hold with DLSS's pictures, on a screen that holds them: runs of 50 ms and more that leave the rate far above half,
+/// which [`halved`] does not see. They give the driver the ticks for a while, not for the session, as its sleep costs frames.
+struct Stalls {
+    recent: VecDeque<Instant>,
+    /// Until when the driver has the ticks, or had them last.
+    over: Option<Instant>,
+    handed: bool,
+    /// Handbacks without a long rest between them.
+    times: u32,
+}
+
+impl Stalls {
+    const fn new() -> Stalls {
+        Stalls { recent: VecDeque::new(), over: None, handed: false, times: 0 }
+    }
+
+    /// A present took `took` microseconds; `counts`: one that stalls now speaks against our hold ([`speaks`]). For how long the driver is to have the
+    /// ticks from here on, where this one decides that.
+    fn present(&mut self, now: Instant, took: u64, counts: bool) -> Option<Duration> {
+        if !counts || took < STALL_US || self.over.is_some_and(|over| now < over + SETTLES) {
+            return None;
+        }
+        self.recent.retain(|&at| now.saturating_duration_since(at) <= WITHIN);
+        self.recent.push_back(now);
+        if self.recent.len() < STALLS {
+            return None;
+        }
+        self.recent.clear();
+        if self.over.is_some_and(|over| now.saturating_duration_since(over) >= FORGOTTEN) {
+            self.times = 0;
+        }
+        let long = (FIRST * (1 << self.times.min(4))).min(LONGEST);
+        self.times = self.times.saturating_add(1);
+        self.over = Some(now + long);
+        self.handed = true;
+        Some(long)
+    }
+
+    /// Whether the driver has the ticks for stalls, and whether that just ended.
+    fn handed(&mut self, now: Instant) -> (bool, bool) {
+        let ended = self.handed && self.over.is_none_or(|over| now >= over);
+        self.handed &= !ended;
+        (self.handed, ended)
+    }
+}
+
+static STALLED: Mutex<Stalls> = Mutex::new(Stalls::new());
+
+fn stalls() -> MutexGuard<'static, Stalls> {
+    STALLED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a stall counts: we hold the ticks of a game with DLSS's pictures by our own choice (`LARP_SL_REFLEX_SLEEP` not set), the screen holds the
+/// presents, and they are not XeMFG's ([`xemfg`]: the driver would do far worse there).
+fn speaks(given: u8, policy: Holder, xemfg: bool, refresh: bool) -> bool {
+    given != NOTHING && given & (OWN | GENERATES) == OWN | GENERATES && policy == Holder::Auto && !xemfg && refresh
+}
+
+fn presented(took: u64) {
+    if took < STALL_US || !speaks(GIVEN.load(Relaxed), holder(), xemfg(), super::refresh::holds()) {
+        return;
+    }
+    let long = stalls().present(Instant::now(), took, true);
+    if let Some(long) = long {
+        tracing::warn!(
+            "Reflex: {STALLS} presents within a second stood {} ms or more on a screen that holds them, leaving the ticks to the driver for {} s",
+            STALL_US / 1000,
+            long.as_secs()
+        );
+    }
+}
+
 /// Whether ticks with `each` pictures to a frame are held as in 2x, so that they too can be left at half the title's rate ([`halved`]).
 pub(super) fn held_like_2x(each: u32) -> bool {
     like_2x(each, super::dlss::on_ada(), super::unlock::proxy(), mfg_hold() && by_the_card(each))
@@ -223,6 +312,25 @@ fn kept(xemfg: bool, each: u32, useful: bool, given_up: bool, blind: bool, cappe
 /// What the INT8 proxy makes stays the driver's to pace.
 const fn paced_as(each: u32, ada: bool, proxy: bool, own: bool) -> u32 {
     if own || ada && each > 1 && !proxy { 1 } else { each }
+}
+
+/// With V-Sync on and DLSS's pictures the ticks are ours too while the screen takes more pictures than come, as in Tequila's classic version
+/// (`own_hold_now`). `LARP_PC_REFLEX_VSYNC_HOLD=0`: they are always the driver's then.
+pub(super) fn vsync_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_REFLEX_VSYNC_HOLD"))
+}
+
+/// Whether the refresh holds DLSS's pictures. `vsync`: it is waited for; `hold`: [`vsync_hold`]; `roomy`: it leaves room beside all of them.
+const fn refresh_binds(vsync: bool, hold: bool, roomy: bool) -> bool {
+    vsync && !(hold && roomy)
+}
+
+/// The same for the others. ANR's pictures are shown by us at any number ([`super::generate::Pace`]), and the driver's sleep knows nothing of them: at 6x it
+/// held no tick at all (0.0 ms), each frame waited behind another one, its pictures were there more than a frame late, and about half were left out. So they
+/// are held as in 2x.
+const fn shown_by_us(anr: bool, each: u32) -> u32 {
+    if anr && each > 1 { 1 } else { each }
 }
 
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
@@ -352,17 +460,24 @@ fn meant() -> (u8, u32) {
     let streamline = super::streamline::active();
     let policy = holder();
     let xemfg = dlss && xemfg();
-    let alike = if streamline && dlss { paced_as(each, super::dlss::on_ada(), super::unlock::proxy(), mfg_hold() && by_the_card(each)) } else { each };
+    let anr = asked.1 == super::generate::Generator::Anr;
+    let alike = if streamline && dlss { paced_as(each, super::dlss::on_ada(), super::unlock::proxy(), mfg_hold() && by_the_card(each)) } else { shown_by_us(anr, each) };
     let (useful, given_up, blind) = (super::tickhold::useful(), super::tickhold::given_up(), super::tickhold::blind());
     let (counted, useful, given_up, capped) = kept(xemfg, alike, useful, given_up, blind, cap_holds());
     let left = FG_REFUSED.load(Relaxed) || HALVED.load(Relaxed);
     let paced = streamline && dlss && driver_paces(counted, fg_fix(), left, capped, || !xemfg && alike == each && super::generate::unlocked());
-    // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
+    // Streamline does not report refresh headroom for generated pictures: it is told from how fast the frames come, and never from those with fewer pictures.
     let refresh = if each == 0 {
         super::refresh::holds()
     } else {
-        // (A `pace` does not count: with 2x generation the hold of our own is as good as without one, and the driver's sleep leaves the card without work.)
-        policy == Holder::Auto && streamline && dlss && !paced && super::refresh::interval() != 0
+        // (A `pace` does not count by itself: with 2x generation the hold of our own is as good as without one, and the driver's sleep leaves the card
+        // without work. It counts for a while once presents have stalled: [`Stalls`].)
+        let (stalled, ended) = stalls().handed(Instant::now());
+        if ended {
+            tracing::info!("Reflex: the time the driver had the ticks for stalled presents is over");
+        }
+        policy == Holder::Auto && streamline && dlss && !paced
+            && (refresh_binds(super::refresh::interval() != 0, vsync_hold(), super::tickhold::roomy_for(each)) || stalled && !xemfg)
     };
     let who = if mode == OFF {
         0
@@ -632,14 +747,29 @@ fn driver_sleeps(given: u8, policy: Holder) -> bool {
     given & (OWN | PAUSED) == 0 && policy != Holder::Nobody
 }
 
+/// Whether the limit's clock held this tick (`capped`) and the driver is not asked to hold it once more: the card was ready before the limit was. Where
+/// pictures are generated, or somebody named the driver's sleep, it stays.
+fn held_once(capped: bool, each: u32, policy: Holder, sleeps: Sleeps) -> bool {
+    capped && each == 0 && policy == Holder::Auto && sleeps == Sleeps::Auto
+}
+
+/// Whether somebody else has the ticks for the limit too, so that its clock does not hold them before the input: our hold goes by it itself, the driver
+/// was given a limit (`least`), or Intel's latency library sleeps.
+const fn limited_elsewhere(given: u8, active: bool, least: u32, intel: bool) -> bool {
+    active && (given & OWN != 0 || least != 0) || intel
+}
+
 fn tick_begins() {
-    let Some(to) = api() else { return };
+    let active = api().is_some();
+    let capped = super::pace::before_input(limited_elsewhere(GIVEN.load(Relaxed), active, LEAST.load(Relaxed), super::generate::by_intel()));
+    // (After the wait: the mode may be another one.)
+    let Some(to) = told() else { return };
     let given = GIVEN.load(Relaxed);
     let own = given & OWN != 0;
     // (Before the sleep: Streamline's is that of the frame the tick makes.)
     let frame = number();
     let mut slept = 0;
-    if driver_sleeps(given, holder()) {
+    if driver_sleeps(given, holder()) && !held_once(!capped.is_zero(), super::generate::wanted().unwrap_or(0), holder(), sleeps()) {
         let began = Instant::now();
         let taken = match to {
             // SAFETY: the renderer's device.
@@ -652,7 +782,7 @@ fn tick_begins() {
         COUNTS[2].fetch_max(slept, Relaxed);
         COUNTS[5].fetch_add((!taken).into(), Relaxed);
     }
-    super::tickhold::tick(frame, own, slept);
+    super::tickhold::tick(frame, own, slept + capped.as_micros() as u64);
     TICK.store(frame, Relaxed);
     mark(to, frame, Kind::SimulationStart);
 }
@@ -673,6 +803,7 @@ fn ends_built() -> bool {
 
 /// The frame heaps turn: the tick has built its frame. (Outside of a tick, and at its second turn, nothing.)
 pub(super) fn frame_built() {
+    super::input_wait::frame_built();
     let frame = TICK.load(Relaxed);
     if frame != 0 && TURNED.swap(frame, Relaxed) != frame {
         BUILT.store(frame, Relaxed);
@@ -688,6 +819,7 @@ pub(super) fn frame_built() {
 
 /// The thread that feeds the card begins a frame.
 pub(super) fn submit_begin() {
+    super::input_wait::submit_begin();
     let Some(to) = api() else { return };
     let frame = submitting().begin();
     FRAME.store(frame, Relaxed);
@@ -727,6 +859,7 @@ pub(super) fn present_start(frame: u64) {
 pub(super) fn present_end(frame: u64, took: u64) {
     if let Some(to) = api().filter(|_| frame != 0) {
         mark(to, frame, Kind::PresentEnd);
+        presented(took);
         look(frame, took);
     }
 }
@@ -791,7 +924,9 @@ extern "system" fn ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICKING.load(Acquire)) };
     tick_begins();
     super::antilag::input();
+    super::input_wait::input();
     let done = original(state);
+    super::input_wait::tick_over();
     tick_ends();
     done
 }
@@ -803,6 +938,9 @@ extern "system" fn posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POSTING.load(Acquire)) };
     super::upscaler::frame_begins();
     let built = BUILT.swap(0, Relaxed);
+    if token == 0 {
+        super::input_wait::drawn();
+    }
     if token == 0 && ACTIVE.load(Relaxed) {
         submitting().post(built);
         if built != 0 {
@@ -892,6 +1030,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn with_vsync_dlss_ticks_are_ours_while_the_screen_has_room() {
+        // An RTX 50 in 2x, 3x and 4x; any other card's 3x and 4x are the driver's whatever the screen does.
+        let own = |each, by_the_card, vsync, hold, roomy| {
+            let alike = paced_as(each, false, false, by_the_card && each > 1);
+            let paced = driver_paces(alike, true, false, false, || false);
+            own_hold(Holder::Auto, alike, true, !paced && refresh_binds(vsync, hold, roomy), false, paced)
+        };
+        for each in 1..=3 {
+            assert!(own(each, true, true, true, true), "{each}: below the refresh");
+            assert!(!own(each, true, true, true, false), "{each}: near it");
+            // Without V-Sync neither the room nor the switch counts.
+            assert!([(false, false), (false, true), (true, false), (true, true)].into_iter().all(|(hold, roomy)| own(each, true, false, hold, roomy)), "{each}");
+            // `LARP_PC_REFLEX_VSYNC_HOLD=0`: as before, room or not.
+            assert!([false, true].into_iter().all(|roomy| !own(each, true, true, false, roomy)), "{each}");
+            assert_eq!(own(each, false, true, true, true), each == 1);
+            for given in [own(each, true, true, true, true), own(each, true, true, true, false)].map(|own| ON | STREAMLINE | GENERATES | if own { OWN } else { 0 }) {
+                // Streamline keeps its mode on, and one of the two holds the tick, never both.
+                assert_eq!(through_streamline(given), (1, given & OWN != 0));
+                assert_eq!(driver_sleeps(given, Holder::Auto), given & OWN == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tick_is_held_by_one_limiter() {
+        assert!(held_once(true, 0, Holder::Auto, Sleeps::Auto));
+        // The card or the processor is the limit: nothing was waited for, and the driver goes on as it did.
+        assert!(!held_once(false, 0, Holder::Auto, Sleeps::Auto));
+        assert!((1..=3).all(|each| !held_once(true, each, Holder::Auto, Sleeps::Auto)), "generation is paced by it");
+        assert!(!held_once(true, 0, Holder::Driver, Sleeps::Auto) && !held_once(true, 0, Holder::Auto, Sleeps::Always));
+        // Our hold, a limit of the driver's, and Intel's library. What was given before the mode went off does not count.
+        assert!(limited_elsewhere(ON | OWN, true, 0, false) && limited_elsewhere(ON, true, 16_667, false) && limited_elsewhere(OFF, false, 0, true));
+        assert!(!limited_elsewhere(ON, true, 0, false) && !limited_elsewhere(ON | PAUSED, true, 0, false) && !limited_elsewhere(ON | OWN, false, 16_667, false));
+    }
+
+    #[test]
     fn with_xemfg_the_ticks_stay_ours_whatever_presents_do() {
         let at = |xemfg, each, useful, given_up, blind, capped| {
             let (each, useful, given_up, capped) = kept(xemfg, each, useful, given_up, blind, capped);
@@ -952,6 +1126,14 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn anr_s_pictures_are_held_as_in_2x_whatever_their_number() {
+        let auto = |anr, each, given_up| own_hold(Holder::Auto, shown_by_us(anr, each), true, false, given_up, false);
+        assert!((0..=5).all(|each| auto(true, each, false) && !auto(true, each, true)));
+        // Nothing changes for the others.
+        assert_eq!([0, 1, 2, 3].map(|each| auto(false, each, false)), [true, true, false, false]);
+    }
+
+    #[test]
     fn what_is_held_like_2x_goes_to_the_driver_too_once_it_is_halved() {
         // (`left`: held ticks left the title at half its rate.)
         let ours = |each, ada, proxy, own, left| {
@@ -980,6 +1162,67 @@ pub(super) mod tests {
         assert_eq!([1, 2, 3].map(|each| like_2x(each, false, false, false)), [true, false, false]);
         assert_eq!([1, 2, 3].map(|each| like_2x(each, true, true, false)), [true, false, false]);
         assert!(!like_2x(0, true, false, false));
+    }
+
+    /// What [`Stalls`] says to presents of `took` microseconds at these milliseconds after `began`.
+    fn told_of(stalls: &mut Stalls, began: Instant, took: u64, at: &[u64]) -> Vec<Option<u64>> {
+        at.iter().map(|&ms| stalls.present(began + Duration::from_millis(ms), took, true).map(|long| long.as_secs())).collect()
+    }
+
+    #[test]
+    fn three_stalled_presents_within_a_second_give_the_driver_the_ticks() {
+        let (mut s, began) = (Stalls::new(), Instant::now());
+        assert_eq!(told_of(&mut s, began, 55_000, &[0, 500, 1000]), [None, None, Some(30)]);
+        assert_eq!(s.handed(began + Duration::from_millis(1001)), (true, false));
+        // Too far apart: never three within a second.
+        let mut s = Stalls::new();
+        assert!(told_of(&mut s, began, 55_000, &[0, 600, 1200, 1800, 2400]).iter().all(Option::is_none));
+        // The threshold itself counts, a microsecond less does not.
+        assert_eq!(told_of(&mut Stalls::new(), began, STALL_US, &[0, 1, 2])[2], Some(30));
+        assert!(told_of(&mut Stalls::new(), began, STALL_US - 1, &[0, 1, 2]).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn frames_of_30_to_35_ms_are_no_stalls() {
+        let (mut s, began) = (Stalls::new(), Instant::now());
+        for n in 0..300 {
+            let took = 30_000 + n % 6 * 1000;
+            assert_eq!(s.present(began + Duration::from_micros(n * took), took, true), None);
+        }
+        assert_eq!(s.handed(began + Duration::from_secs(20)), (false, false));
+    }
+
+    #[test]
+    fn the_handback_ends_and_does_not_flap() {
+        let (mut s, began) = (Stalls::new(), Instant::now());
+        let at = |ms| began + Duration::from_millis(ms);
+        assert_eq!(told_of(&mut s, began, 50_000, &[0, 1, 2])[2], Some(30));
+        // Stalls meanwhile, and right after it, say nothing.
+        assert!(told_of(&mut s, began, 50_000, &[10, 11, 12, 30_003, 30_004, 30_005]).iter().all(Option::is_none));
+        assert_eq!([30_001, 30_002, 30_003].map(|ms| s.handed(at(ms))), [(true, false), (false, true), (false, false)]);
+        // Then it takes three again, and the driver keeps them twice as long, at most eight minutes.
+        assert_eq!(told_of(&mut s, began, 50_000, &[40_000, 40_001, 40_002]), [None, None, Some(60)]);
+        let mut from = 110_000;
+        for long in [120, 240, 480, 480] {
+            assert_eq!(told_of(&mut s, began, 50_000, &[from, from + 1, from + 2])[2], Some(long));
+            from += long * 1000 + 10_000;
+        }
+        // A long rest under our hold, and it is as at first.
+        from += 600_000;
+        assert_eq!(told_of(&mut s, began, 50_000, &[from, from + 1, from + 2])[2], Some(30));
+    }
+
+    #[test]
+    fn stalls_count_only_under_our_own_hold_of_dlss_pictures_on_a_screen_that_holds_them() {
+        let ours = ON | OWN | STREAMLINE | GENERATES;
+        assert!(speaks(ours, Holder::Auto, false, true));
+        assert!(!speaks(ours, Holder::Auto, true, true), "XeMFG");
+        assert!(!speaks(ours, Holder::Auto, false, false), "the screen holds nothing");
+        assert!([Holder::Driver, Holder::Nobody, Holder::Hold].into_iter().all(|p| !speaks(ours, p, false, true)), "forced");
+        assert!([ON | STREAMLINE | GENERATES, ON | OWN | STREAMLINE, ON | OWN, NOTHING].into_iter().all(|given| !speaks(given, Holder::Auto, false, true)));
+        // What does not count leaves nothing behind.
+        let (mut s, now) = (Stalls::new(), Instant::now());
+        assert!((0..5).all(|_| s.present(now, 55_000, false).is_none()) && s.recent.is_empty());
     }
 
     #[test]

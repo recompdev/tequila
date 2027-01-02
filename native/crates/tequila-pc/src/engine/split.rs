@@ -1,5 +1,6 @@
 //! The lighting's recording job in up to four, each on a thread of its own. Automatic with at least six recording
 //! workers lending async contexts on a discrete adapter. `LARP_LIGHTING_SPLIT=0` disables it, `=1` requests it explicitly.
+//! Where this is not in place the job may be cut in two by [`super::light_halves`], which always gives way to this.
 //!
 //! It is by far the longest of a frame's jobs, and with it first (`order.rs`) a frame can be recorded no faster than this one. Here it is cut at places
 //! where no pass is open, its parts go into the ring one behind the other, so the card runs them as before, and each waits for what it reads of the
@@ -26,6 +27,11 @@ pub(super) fn active() -> bool {
 
 pub(super) fn wanted() -> bool {
     asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(), super::threads::discrete_lending_workers())
+}
+
+/// Whether the player wants the lighting in one job: then [`super::light_halves`] does not cut it by itself either.
+pub(super) fn turned_off() -> bool {
+    std::env::var("LARP_LIGHTING_SPLIT").is_ok_and(|v| !v.trim().is_empty() && !asked_for(Some(&v), None))
 }
 
 fn asked_for(value: Option<&str>, discrete_lending_workers: Option<usize>) -> bool {

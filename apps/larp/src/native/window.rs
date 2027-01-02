@@ -25,9 +25,11 @@ use std::time::{Duration, Instant};
 pub(super) struct Look {
     pub(super) title: &'static str,
     pub(super) about: &'static str,
-    /// The button that stops the work and goes on without it, and the line that explains it.
+    /// The button that stops the work and goes on without it, and the line that explains it. Empty where there is no going on without.
     pub(super) play: &'static str,
     pub(super) play_about: &'static str,
+    /// The game starts behind it.
+    pub(super) then_plays: bool,
 }
 
 /// How the work ended.
@@ -338,10 +340,10 @@ pub(super) fn show(mut command: Command, look: &'static Look, among: (usize, usi
         match resolved {
             Resolved::Quit => embed::clear(dir),
             Resolved::PlayNow | Resolved::Finished if among.1 == 0 => {
-                if look.play.is_empty() {
-                    embed::clear(dir);
-                } else {
+                if look.then_plays {
                     embed::write_starting(dir, look);
+                } else {
+                    embed::clear(dir);
                 }
             }
             Resolved::PlayNow | Resolved::Finished => {}
@@ -987,7 +989,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = after(&[&step_line(1, 2, PIPELINES, (50, 100), Some((40000, 80000)))]);
-        for (look, can_play) in [(&super::super::PREPARING, true), (&super::super::PREPARE_PIPELINES, false), (&super::super::PREPARE_MAKING, false)] {
+        let looks = [(&super::super::PREPARING, true), (&super::super::MAKING_FIRST, false), (&super::super::PREPARE_PIPELINES, false), (&super::super::PREPARE_MAKING, false)];
+        for (look, can_play) in looks {
             embed::write_state(&dir, look, &p, Instant::now());
             let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
             assert!(state.contains(&format!("\"canPlayNow\":{can_play}")) && state.contains("\"begins\":false"), "{state}");

@@ -51,7 +51,7 @@ pub(crate) enum On {
 /// How many kinds there are.
 pub(crate) const KINDS: usize = 17;
 
-pub(super) const NAMES: [&str; KINDS] = [
+pub(crate) const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
     "waiting for textures",
     "making textures",
@@ -292,6 +292,7 @@ impl Slow {
         }
         self.before = now;
         let long = is_long(took, usual);
+        crate::journal::shown(number, took, long.then_some(usual), |kind| (longest[kind], covered(&mut when[kind]), of[kind][1]));
         super::hitch_chain::shown(number, usual, long);
         if !long {
             return None;

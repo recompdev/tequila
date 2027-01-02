@@ -15,7 +15,8 @@
 //! (`darner-loader` `script_null.rs`, GPL-3.0-or-later).
 
 use crate::crash::diagnostic_read;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::fmt;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -60,6 +61,68 @@ fn off(value: Option<&std::ffi::OsStr>) -> bool {
 /// Where the title is mapped; nought: such a call is left to crash.
 static TITLE: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free VEH counters: `[answered_calls, untested_calls]`.
+static COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const C_CALL: usize = 0;
+const C_UNTESTED: usize = 1;
+
+/// Last site metadata, written lock-free from the VEH.
+static LAST_SCRIPT: AtomicU32 = AtomicU32::new(0);
+static LAST_AT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn record_site(kind: usize, script: u32, at: usize) -> u64 {
+    LAST_SCRIPT.store(script, Relaxed);
+    LAST_AT.store(at, Relaxed);
+    COUNTS[kind].fetch_add(1, Relaxed) + 1
+}
+
+/// Snapshot of recovery counts for crash reports or normal-thread polling.
+pub(crate) struct Counts([u64; 2]);
+
+/// The counts for a crash report, if the guard is on. No lock and no allocation.
+pub(crate) fn counts() -> Option<Counts> {
+    (TITLE.load(Relaxed) != 0).then(snapshot)
+}
+
+fn snapshot() -> Counts {
+    Counts(std::array::from_fn(|i| COUNTS[i].load(Relaxed)))
+}
+
+impl fmt::Display for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [calls, untested] = self.0;
+        let script = LAST_SCRIPT.load(Relaxed);
+        let at = LAST_AT.load(Relaxed);
+        write!(
+            f,
+            "script null guard: calls={calls}, untested={untested} (last script {script:#010x} at {at:#x})"
+        )
+    }
+}
+
+fn take_notice(said: &[AtomicU64; 2], counts: &Counts) -> Option<String> {
+    let new = |(s, &n): (&AtomicU64, &u64)| {
+        let prev = s.load(Relaxed);
+        n > prev && (prev < 8 || n >= 2 * prev)
+    };
+    if !said.iter().zip(&counts.0).any(new) {
+        return None;
+    }
+    for (s, &n) in said.iter().zip(&counts.0) {
+        s.store(n, Relaxed);
+    }
+    Some(counts.to_string())
+}
+
+/// Normal-thread notice poller: emits on each of the first eight occurrences
+/// of any kind, then on each doubling, with zero locks or allocations in VEH.
+pub fn script_null_notice() -> Option<String> {
+    static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let counts = snapshot();
+    take_notice(&SAID, &counts)
+}
+
 /// Has such calls answered in the title mapped at `base`, the build these places are of; whether it does.
 pub fn answer_gone_objects(base: usize) -> bool {
     let on = !off(std::env::var_os("LARP_SCRIPT_NULL").as_deref()) && read(base + READ.0) == Some(READ.1) && read(base + GO_ON.0) == Some(GO_ON.1);
@@ -91,7 +154,10 @@ fn recover_at(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     let Some(call) = call_of(ctx) else { return false };
     let (kind, method, at, script) = (ctx.Rbx as u32, ctx.Rbp as u32, call.at, call.script);
     if !call.tested {
-        tracing::warn!("script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, answer not tested: left to crash");
+        let n = record_site(C_UNTESTED, script, at);
+        if n <= 8 || n.is_power_of_two() {
+            crate::crash::report_script_null_untested(script, method, kind, at, n);
+        }
         return false;
     }
     let top = call.args + 8;
@@ -105,11 +171,9 @@ fn recover_at(base: usize, record: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     ctx.Rbp = call.vm as u64;
     ctx.Rdi = ctx.R14 * 8;
     ctx.Rip = (base + GO_ON.0) as u64;
-    static SEEN: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(script, at)) {
-        seen.push((script, at));
-        tracing::warn!("script {script:#010x}: method {method} of type {kind:#x} called at {at:#x} on an object that is gone, answered 0 (LARP_SCRIPT_NULL)");
+    let n = record_site(C_CALL, script, at);
+    if n <= 8 || n.is_power_of_two() {
+        crate::crash::report_script_null_call(script, method, kind, at, n);
     }
     true
 }
@@ -224,5 +288,19 @@ mod tests {
         assert_eq!(top(), full - 4 * 8);
         assert_eq!((ctx.Rip as usize, ctx.Rbp as usize, ctx.Rsi as usize), (base + GO_ON.0, vm.as_ptr() as usize, pc));
         assert_eq!(stack, [123, 0, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn notice_reports_first_eight_then_doublings() {
+        let said: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        assert!(take_notice(&said, &Counts([0; 2])).is_none());
+        for n in 1..=8 {
+            let msg = take_notice(&said, &Counts([n, 0])).expect("first eight should emit");
+            assert!(msg.contains(&format!("calls={n}")), "{msg}");
+        }
+        assert!(take_notice(&said, &Counts([9, 0])).is_none());
+        assert!(take_notice(&said, &Counts([15, 0])).is_none());
+        let msg = take_notice(&said, &Counts([16, 0])).expect("doubling should emit");
+        assert!(msg.contains("calls=16"), "{msg}");
     }
 }

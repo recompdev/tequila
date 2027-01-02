@@ -8,10 +8,12 @@
 //! The separate ReBAR profile request can take effect on a later launch. Its size setting is
 //! a minimum we request, not a guarantee that a particular GPU_UPLOAD allocation will fit.
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Once, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-use windows::core::w;
+use windows::core::{Interface, w};
 
 pub(super) const NVIDIA: u32 = 0x10de;
 
@@ -26,6 +28,10 @@ const DWORD: u32 = 0;
 const BINARY: u32 = 1;
 /// The profile a program without one gets.
 const PROFILE: &str = "Tequila";
+/// `NvAPI_D3D_GetSleepStatus`: also says how many frames the driver shows for each one drawn.
+const GET_SLEEP_STATUS: u32 = 0xaef9_6ca1;
+/// Takes a forced number of frames back, given an otherwise empty structure. Not in NVAPI's headers.
+const CLEAR_FG_MULTIPLIER: u32 = 0xb9f6_faff;
 
 /// Answers of the driver's that mean something here.
 const NO_SUCH_SETTING: i32 = -160;
@@ -69,11 +75,32 @@ struct Setting {
     value: [u32; 1025],
 }
 
+/// `NV_GET_SLEEP_STATUS_PARAMS_V1`, with the multiplier named among its reserved bytes.
+#[repr(C)]
+struct SleepStatus {
+    version: u32,
+    low_latency: u8,
+    fs_vrr: u8,
+    cpl_vsync: u8,
+    interval_us: u32,
+    game_sleep: u8,
+    reserved: u8,
+    multiplier: u8,
+    rest: [u8; 121],
+}
+
+#[repr(C)]
+struct ClearMultiplier {
+    version: u32,
+    rest: [u32; 11],
+}
+
 const _: () = assert!(size_of::<Profile>() == 4116 && size_of::<Program>() == 12296 && size_of::<Setting>() == 12320);
+const _: () = assert!(size_of::<SleepStatus>() == 0x88 && size_of::<ClearMultiplier>() == 0x30);
 
 /// A structure of the driver's: numbers throughout, with its version (which has its size in it).
 fn empty<T>() -> Box<T> {
-    // SAFETY: only the three above are made, for which noughts are fine; each begins with its version.
+    // SAFETY: only the structures above are made, for which noughts are fine; each begins with its version.
     unsafe {
         let mut new: Box<T> = Box::new(std::mem::zeroed());
         (&raw mut *new).cast::<u32>().write(size_of::<T>() as u32 | 1 << 16);
@@ -162,6 +189,131 @@ pub(super) fn busy() -> Option<f32> {
     // SAFETY: as above; the structure says its size.
     let answer = unsafe { ask(of as Handle, &mut states) };
     (answer == 0 && states.parts[0][0] & 1 != 0).then_some(states.parts[0][1] as f32)
+}
+
+/// 0 is what the driver says when it was told nothing: one frame shown for each one drawn.
+fn fg_multiplier(raw: u8) -> u32 {
+    u32::from(raw.max(1))
+}
+
+fn read_sleep_status(read: impl FnOnce(&mut SleepStatus) -> i32) -> Result<Box<SleepStatus>, Refused> {
+    let mut status = empty::<SleepStatus>();
+    good(read(&mut status), "NvAPI_D3D_GetSleepStatus")?;
+    Ok(status)
+}
+
+/// Clears only a multiplier above one. The multiplier and frame interval (µs) there were, if it was cleared.
+fn clear_forced(read: impl FnOnce(&mut SleepStatus) -> i32, clear: impl FnOnce(&mut ClearMultiplier) -> i32) -> Result<Option<(u32, u32)>, Refused> {
+    let status = read_sleep_status(read)?;
+    let multiplier = fg_multiplier(status.multiplier);
+    if multiplier == 1 {
+        return Ok(None);
+    }
+    good(clear(&mut empty::<ClearMultiplier>()), "clearing the frame generation multiplier")?;
+    Ok(Some((multiplier, status.interval_us)))
+}
+
+#[derive(Clone, Copy)]
+struct FgCalls {
+    status: unsafe extern "C" fn(*mut c_void, *mut SleepStatus) -> i32,
+    /// (Not every driver has it.)
+    clear: Option<unsafe extern "C" fn(*mut c_void, *mut ClearMultiplier) -> i32>,
+}
+
+/// `LARP_NV_CLEAR_FORCED_FG=1`. Off without it: who turned Smooth Motion on in NVIDIA's own app wants to keep it, and the function that clears it is
+/// in none of NVIDIA's headers.
+fn clears_forced() -> bool {
+    std::env::var("LARP_NV_CLEAR_FORCED_FG").is_ok_and(|v| v.trim() == "1")
+}
+
+/// None unless it is asked for ([`clears_forced`]), on another vendor's card, without NVAPI or its function, and in test programs. Why is logged once.
+fn fg_calls(vendor: u32) -> Option<FgCalls> {
+    static CALLS: OnceLock<Option<FgCalls>> = OnceLock::new();
+    if cfg!(test) || vendor != NVIDIA {
+        return None;
+    }
+    *CALLS.get_or_init(|| {
+        if !clears_forced() {
+            return None;
+        }
+        let load = || -> Result<FgCalls, Refused> {
+            let driver = Driver::load()?;
+            // SAFETY: both take the device and a structure which says its version.
+            unsafe { Ok(FgCalls { status: driver.get(GET_SLEEP_STATUS)?, clear: driver.get(CLEAR_FG_MULTIPLIER).ok() }) }
+        };
+        load().inspect_err(|Refused(why, _)| tracing::info!("PC renderer: cannot check for a driver-forced frame generation multiplier: {why}")).ok()
+    })
+}
+
+fn fg_refused(why: &str) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| tracing::warn!("PC renderer: could not check or clear the driver's frame generation multiplier: {why}"));
+}
+
+/// The driver can force a multiplier at any time, so it is looked for again after this many frames.
+pub(crate) const FG_RECHECK_INTERVAL_FRAMES: u32 = 120;
+
+/// Frames left until the next look.
+static FG_RECHECK_COUNTDOWN: AtomicU32 = AtomicU32::new(FG_RECHECK_INTERVAL_FRAMES);
+
+/// Counts one frame. True when the interval has run out, which starts it again.
+fn fg_recheck_due(countdown: &AtomicU32) -> bool {
+    let next = |left| if left <= 1 { FG_RECHECK_INTERVAL_FRAMES } else { left - 1 };
+    // (The closure always gives a value, so the update cannot fail.)
+    countdown.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| Some(next(left))).is_ok_and(|left| left <= 1)
+}
+
+/// For every frame: asks the driver only once in [`FG_RECHECK_INTERVAL_FRAMES`]. Frames with `fg_active` (this program's own frame generation, whose
+/// multiplier the driver may report) are neither counted nor looked at. The multiplier that was cleared, if one was.
+#[allow(dead_code)]
+pub(crate) fn maybe_recheck_driver_fg_multiplier(vendor: u32, device: &ID3D12Device, fg_active: bool) -> Option<u32> {
+    if fg_active || !fg_recheck_due(&FG_RECHECK_COUNTDOWN) {
+        return None;
+    }
+    clear_driver_fg_multiplier(vendor, device)
+}
+
+/// For when frame generation starts or is switched: starts the interval again and, unless `fg_active`, clears at once.
+#[allow(dead_code)]
+pub(crate) fn recheck_driver_fg_multiplier_now(vendor: u32, device: &ID3D12Device, fg_active: bool) -> Option<u32> {
+    FG_RECHECK_COUNTDOWN.store(FG_RECHECK_INTERVAL_FRAMES, Ordering::Relaxed);
+    if fg_active {
+        return None;
+    }
+    clear_driver_fg_multiplier(vendor, device)
+}
+
+/// The number of frames the driver says it shows for each one drawn (1: no more than drawn). None if it cannot be asked.
+#[allow(dead_code)]
+pub(crate) fn check_driver_fg_multiplier(vendor: u32, device: &ID3D12Device) -> Option<u32> {
+    let calls = fg_calls(vendor)?;
+    // SAFETY: the caller's live device, and a structure of the version it names.
+    read_sleep_status(|status| unsafe { (calls.status)(device.as_raw(), status) }).map(|status| fg_multiplier(status.multiplier)).map_err(|Refused(why, _)| fg_refused(&why)).ok()
+}
+
+/// Takes back a multiplier above one. Only for when the game itself is not generating frames, as its own multiplier may be reported too.
+/// The multiplier that was cleared; None if there was nothing to clear or the driver did not do it.
+#[allow(dead_code)]
+pub(crate) fn clear_driver_fg_multiplier(vendor: u32, device: &ID3D12Device) -> Option<u32> {
+    let calls = fg_calls(vendor)?;
+    let Some(clear) = calls.clear else {
+        fg_refused("the driver has no function to clear it");
+        return None;
+    };
+    // SAFETY: the caller's live device, and structures of the versions they name.
+    let cleared = clear_forced(|status| unsafe { (calls.status)(device.as_raw(), status) }, |params| unsafe { clear(device.as_raw(), params) });
+    match cleared {
+        Ok(Some((multiplier, interval_us))) => {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| tracing::info!("PC renderer: cleared the driver's forced {multiplier}x frame generation (frame interval {interval_us} µs)"));
+            Some(multiplier)
+        }
+        Ok(None) => None,
+        Err(Refused(why, _)) => {
+            fg_refused(&why);
+            None
+        }
+    }
 }
 
 /// A binary DRS value starts with its byte count. Leave larger limits and unknown types intact.
@@ -436,6 +588,65 @@ mod tests {
                 assert!(rebar_update(id, Some(&value)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn frame_generation_structures_have_the_drivers_layout() {
+        use std::mem::offset_of;
+        assert_eq!((size_of::<SleepStatus>(), size_of::<ClearMultiplier>()), (136, 48));
+        assert_eq!((empty::<SleepStatus>().version, empty::<ClearMultiplier>().version), (0x1_0088, 0x1_0030));
+        assert_eq!((offset_of!(SleepStatus, interval_us), offset_of!(SleepStatus, multiplier)), (8, 14));
+        assert_eq!(empty::<ClearMultiplier>().rest, [0; 11]);
+    }
+
+    #[test]
+    fn only_a_multiplier_above_one_is_cleared() {
+        assert_eq!([0, 1, 2, 4].map(fg_multiplier), [1, 1, 2, 4]);
+        for raw in [0, 1] {
+            let kept = clear_forced(
+                |status| {
+                    status.multiplier = raw;
+                    0
+                },
+                |_| panic!("nothing is forced"),
+            );
+            assert!(matches!(kept, Ok(None)));
+        }
+        let cleared = clear_forced(
+            |status| {
+                (status.multiplier, status.interval_us) = (3, 8333);
+                0
+            },
+            |_| 0,
+        );
+        assert!(matches!(cleared, Ok(Some((3, 8333)))));
+    }
+
+    #[test]
+    fn the_driver_is_asked_again_once_an_interval() {
+        let countdown = AtomicU32::new(FG_RECHECK_INTERVAL_FRAMES);
+        for _ in 0..2 {
+            assert!((1..FG_RECHECK_INTERVAL_FRAMES).all(|_| !fg_recheck_due(&countdown)));
+            assert_eq!(countdown.load(Ordering::Relaxed), 1);
+            assert!(fg_recheck_due(&countdown));
+            assert_eq!(countdown.load(Ordering::Relaxed), FG_RECHECK_INTERVAL_FRAMES);
+        }
+        countdown.store(0, Ordering::Relaxed);
+        assert!(fg_recheck_due(&countdown));
+        assert_eq!(countdown.load(Ordering::Relaxed), FG_RECHECK_INTERVAL_FRAMES);
+    }
+
+    #[test]
+    fn unknown_answers_leave_the_multiplier_alone() {
+        assert!(clear_forced(|_| -9999, |_| panic!("the status was not read")).is_err());
+        let refused = clear_forced(
+            |status| {
+                status.multiplier = 2;
+                0
+            },
+            |_| -9999,
+        );
+        assert!(refused.is_err());
     }
 
     #[test]

@@ -133,6 +133,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+
+/// The number of the title's main thread; nought until it is known, or if nobody looks for it.
+pub(crate) fn main_thread() -> u32 {
+    MAIN_TID.load(Relaxed)
+}
 // Zero leaves the timing-only return hook uninstalled.
 static MARK_MS: AtomicU64 = AtomicU64::new(0);
 static TICKS_PER_MS: AtomicU64 = AtomicU64::new(1);

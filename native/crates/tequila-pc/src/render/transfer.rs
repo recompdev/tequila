@@ -457,13 +457,16 @@ impl Recorder {
             };
             for &view in targets {
                 match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
+                    Ok((tex, t)) => {
+                        crate::render::lives::clears(&tex, || true);
+                        list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None);
+                    }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
             if depth || stencil {
                 match self.targets.get(&r.textures, of_depth, true) {
-                    Ok((_, t)) => {
+                    Ok((tex, t)) => {
                         // What a view only tests against is not cleared through it.
                         let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
                         let mut what = D3D12_CLEAR_FLAGS(0);
@@ -473,6 +476,7 @@ impl Recorder {
                             r.counts.kept.fetch_add(1, Relaxed);
                         }
                         if what.0 != 0 {
+                            crate::render::lives::clears(&tex, || what.0.count_ones() == tex.planes);
                             let at = value(of_depth);
                             list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
                         }
@@ -978,6 +982,14 @@ impl Recorder {
                 _ => Use::Write,
             };
             let to_side = self.side(get(to + end::OBJECT), usage)?;
+            let layout = |side: &Side| match side {
+                Side::Ours(t) => t.map_layout,
+                _ => None,
+            };
+            let map = layout(&from_side);
+            if map != layout(&to_side) {
+                return Err("pause map: incompatible raster sizes in texture copy".into());
+            }
             if all
                 && let (Side::Ours(a), Side::Ours(b)) = (&to_side, &from_side)
                 && whole_copy(a, b)
@@ -989,8 +1001,12 @@ impl Recorder {
                 self.leave(&sides);
                 return Ok(());
             }
-            let [x, y] = get::<[u32; 2]>(to + end::BOX);
-            let b = get::<[u32; 6]>(from + end::BOX);
+            let mut dst = get::<[u32; 2]>(to + end::BOX);
+            let mut b = get::<[u32; 6]>(from + end::BOX);
+            if let Some(layout) = map && !layout.copy_box(&mut dst, &mut b) {
+                return Ok(());
+            }
+            let [x, y] = dst;
             let cut = (b[0] != b[3] || b[1] != b[4] || b[2] != b[5]).then_some(D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] });
             let (into, of) = (parts(n_to, to_side.shape()), parts(n_from, from_side.shape()));
             // As many as both have, from the first each names.

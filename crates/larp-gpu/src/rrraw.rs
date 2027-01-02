@@ -832,6 +832,24 @@ fn record_energy(list: &HostList, token: Token, opaque: &Opaque, boot: Option<Bo
         },
         state::words_asked().then(|| u64::from(token.serial)),
     )?;
+    if crate::rayregen::active() {
+        let frame_gpu = opaque.frame.gpu().map_or(0, |s| {
+            // SAFETY: live D3D12 buffer resource.
+            unsafe { s.resource.GetGPUVirtualAddress() }.saturating_add(u64::from(s.offset))
+        });
+        let first = opaque.outputs[0].resource();
+        let second = opaque.outputs[1].resource();
+        let second_tex = (!std::ptr::eq(first, second)).then_some(second);
+        let _ = crate::rayregen::denoise_opaque_specular(
+            list,
+            opaque.extent,
+            None,
+            &opaque.rays,
+            frame_gpu,
+            first,
+            second_tex,
+        );
+    }
     if let Some(frame) = boot {
         state::boot_producer(list, frame, Producer::Energy);
     } else {
@@ -882,6 +900,9 @@ fn resolved(list: &HostList, lookup: Lookup<'_>) -> bool {
             token.raw
         }
         Err(why) => {
+            if crate::rayregen::active() {
+                crate::rayregen::note_reset();
+            }
             if !OUTPUT_REFUSALS.contains(&why) {
                 blocked(why);
             }

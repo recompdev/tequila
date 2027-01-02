@@ -476,6 +476,14 @@ pub(super) fn described(object: usize) -> Option<Arc<[u8]>> {
     unsafe { one_of::<Described, 30>(object, &PIPELINES) }.map(|p| p.words.clone())
 }
 
+impl Device {
+    /// One of the programs of a pipeline that is described.
+    fn program(&self, stage: u8, hash: u64, code: &[u8]) {
+        self.of.met.program(stage, hash, code);
+        crate::journal::program_met(hash, code);
+    }
+}
+
 fn with_description(this: &Device, words: Vec<u8>, out: *mut usize) -> i32 {
     let words: Arc<[u8]> = words.into();
     this.of.met.pipeline(&words);
@@ -488,7 +496,7 @@ extern "system" fn compute_pipeline(this: &Device, desc: *const u8, _settings: u
         return REFUSED;
     }
     // SAFETY: the engine's description, there for the call with all it names.
-    let words = unsafe { created::of_compute(desc, &mut |stage, hash, code| this.of.met.program(stage, hash, code)) };
+    let words = unsafe { created::of_compute(desc, &mut |stage, hash, code| this.program(stage, hash, code)) };
     with_description(this, words, out)
 }
 
@@ -497,7 +505,7 @@ extern "system" fn pipeline(this: &Device, desc: *const (usize, *const u8), _: u
     // SAFETY: the engine's description, there for the call with all it names.
     unsafe {
         let Some((bytes, stream)) = words(desc).filter(|d| !d.1.is_null()) else { return REFUSED };
-        let words = created::of_stream(stream, bytes, &mut |stage, hash, code| this.of.met.program(stage, hash, code));
+        let words = created::of_stream(stream, bytes, &mut |stage, hash, code| this.program(stage, hash, code));
         with_description(this, words, out)
     }
 }

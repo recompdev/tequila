@@ -15,7 +15,6 @@ const WORKS: &[&str] =
 
 /// Rows whose question this program does not have: what it always does.
 const ALWAYS: &[(&str, &str)] = &[
-    ("engine", "The launcher says which way the game runs."),
     ("movie_gate", "Always on: no pictures are generated for a film."),
     ("mfg_unlocker", "The launcher's MFG Unlocker option loads the library you have for it, at the start: DLSS then makes up to 4x on any card it works on."),
     ("force_mfg_rtx40", "The launcher's MFG Unlocker option loads the library you have for it, at the start: DLSS then makes up to 4x on any card it works on."),

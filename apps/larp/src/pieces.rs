@@ -509,6 +509,15 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
     }
     let _ = AT.set(At { p, base });
+    // Verified build signature for LARP_HAIR_TILED (`0x145701e63` writes `0x147c177f0`;
+    // `0x140c1eaf5` zeroes `0x147c17800`).
+    const HAIR_PTR_STORE: &[u8] = &[0x48, 0x89, 0x05, 0x86, 0x59, 0x51, 0x02];
+    const HAIR_RANGE_ZERO: &[u8] = &[0xc7, 0x05, 0x01, 0x8d, 0xff, 0x06, 0x00, 0x00, 0x00, 0x00];
+    if bytes(0x570_1e63, HAIR_PTR_STORE.len()) == HAIR_PTR_STORE
+        && bytes(0x0c1_eaf5, HAIR_RANGE_ZERO.len()) == HAIR_RANGE_ZERO
+    {
+        larp_hle::hairtiled::set_title_base(base);
+    }
     larp_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at

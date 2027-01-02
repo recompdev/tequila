@@ -1,0 +1,2841 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Tequila Mod Tool</title>
+<style>
+:root {
+  color-scheme: dark;
+  /* Titanium graphite: canvas, rail and three surface steps */
+  --bg: #0d0f12;
+  --bg-rail: #111418;
+  --surface: #161a20;
+  --surface-2: #1c2128;
+  --surface-3: #232933;
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fg: #f3f4f6;
+  --fg-muted: #a1a9b8;
+  --fg-subtle: #808999;
+  /* One accent: focus, active indicator, links, selection */
+  --accent: #4e8dff;
+  --accent-hover: #6aa0ff;
+  --accent-soft: rgba(78, 141, 255, 0.12);
+  --accent-line: rgba(78, 141, 255, 0.36);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.10);
+  --ok-line: rgba(52, 211, 153, 0.28);
+  --warn: #f0b429;
+  --warn-soft: rgba(240, 180, 41, 0.11);
+  --warn-line: rgba(240, 180, 41, 0.30);
+  --danger: #f0616d;
+  --danger-soft: rgba(240, 97, 109, 0.11);
+  --danger-line: rgba(240, 97, 109, 0.32);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  --r-xs: 6px;
+  --r-sm: 8px;
+  --r: 12px;
+  --r-lg: 14px;
+  /* Motion bands */
+  --t-micro: 130ms;
+  --e-micro: cubic-bezier(0.2, 0, 0, 1);
+  --t-move: 230ms;
+  --e-move: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-enter: 270ms;
+  --e-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-exit: 170ms;
+  --e-exit: cubic-bezier(0.4, 0, 1, 1);
+  --spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
+body {
+  color: var(--fg);
+  font: 400 13.5px/1.5 var(--font);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+input, pre, code, .selectable { user-select: text; }
+button, select, input { font-family: inherit; }
+::selection { background: rgba(78, 141, 255, 0.34); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.11); border: 3px solid transparent; background-clip: padding-box; border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); background-clip: padding-box; }
+
+/* Hover is a tint layer, so that only opacity and transform ever transition. */
+.btn, .nav-item, .seg button, .mod-row, .code-card, summary, .hash-box, .chip.copy { position: relative; }
+.btn::after, .nav-item::after, .mod-row::after, .code-card::after, .hash-box::after, .chip.copy::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+  background: rgba(255, 255, 255, 0.045); opacity: 0; transition: opacity var(--t-micro) var(--e-micro);
+}
+.btn:hover:not(:disabled)::after, .nav-item:hover::after, .mod-row:hover::after, .code-card:hover::after, .hash-box:hover::after, .chip.copy:hover::after { opacity: 1; }
+
+.app { display: grid; grid-template-columns: 232px minmax(0, 1fr); height: 100vh; }
+
+/* Sidebar */
+.sidebar { background: var(--bg-rail); border-right: 1px solid var(--border); display: flex; flex-direction: column; padding: 14px 10px 10px; gap: 14px; min-height: 0; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 0 6px; height: 34px; flex-shrink: 0; }
+.brand-mark { width: 30px; height: 30px; border-radius: var(--r-sm); display: grid; place-items: center; flex-shrink: 0; background: var(--fg); color: var(--bg); }
+.brand-mark svg { width: 17px; height: 17px; }
+.brand-name { font: 650 14px/1.15 var(--display); letter-spacing: -0.015em; }
+.brand-sub { font-size: 10.5px; color: var(--fg-subtle); margin-top: 2px; white-space: nowrap; }
+.nav { position: relative; flex: 1; overflow-y: auto; min-height: 0; padding: 2px; margin: 0 -2px; }
+.nav-pill {
+  position: absolute; left: 2px; right: 2px; top: 0; height: 34px; border-radius: var(--r-sm); pointer-events: none; opacity: 0;
+  background: var(--surface-3); border: 1px solid var(--border); box-shadow: var(--edge);
+}
+.nav-pill::before { content: ""; position: absolute; left: -1px; top: 9px; bottom: 9px; width: 2px; border-radius: 2px; background: var(--accent); }
+.nav.placed .nav-pill { opacity: 1; }
+.nav.ready .nav-pill { transition: transform var(--t-move) var(--e-move); }
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group + .nav-group { margin-top: 14px; }
+.nav-label { font: 600 11px/1 var(--font); color: var(--fg-subtle); padding: 0 10px 6px; }
+.nav-item {
+  width: 100%; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; flex-shrink: 0;
+  border-radius: var(--r-sm); border: 0; background: transparent; color: var(--fg-muted);
+  font: 500 13px/1.2 var(--font); cursor: pointer; text-align: left;
+}
+.nav-item svg { width: 16px; height: 16px; flex-shrink: 0; }
+.nav-item:focus-visible { outline-offset: -2px; }
+.nav-item:hover { color: var(--fg); }
+.nav-item.active { color: var(--fg); }
+.nav-item.active::after { display: none; }
+.nav-item.active > svg { color: var(--accent); }
+.nav-item:active > svg { transform: scale(0.9); }
+.nav-label-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-key { display: none; }
+.nav-item:hover .nav-key, .nav-item:focus-visible .nav-key { display: inline-block; }
+.nav-count { font: 600 11px/1 var(--font); min-width: 20px; text-align: center; padding: 4px 6px; border-radius: var(--r-xs); background: rgba(255, 255, 255, 0.07); color: var(--fg-muted); }
+.nav-count.warn { background: var(--warn-soft); color: var(--warn); }
+.nav-count.danger { background: var(--danger-soft); color: var(--danger); }
+.nav-count.live { position: relative; background: var(--accent-soft); color: var(--accent); }
+.nav-count.live::after { content: ""; position: absolute; inset: -1px; border-radius: inherit; border: 1px solid var(--accent); pointer-events: none; animation: ping 2.2s var(--e-enter) infinite; }
+.nav-item.active .nav-count.danger { color: #ff8a93; }
+.nav-item.active .nav-count.live { color: #8ab4ff; }
+.nav-count.bump { animation: pop var(--t-enter) var(--spring); }
+@keyframes pop { from { transform: scale(0.6); opacity: 0; } }
+
+kbd { font: 500 10.5px/1 var(--mono); color: var(--fg-subtle); padding: 3px 5px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); white-space: nowrap; }
+
+/* Game folder */
+.folder-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--edge); padding: 8px; display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+.folder-top { display: flex; align-items: center; gap: 9px; min-width: 0; padding: 2px; }
+.folder-icon { width: 30px; height: 30px; border-radius: var(--r-xs); background: var(--surface-2); display: grid; place-items: center; color: var(--fg-muted); flex-shrink: 0; position: relative; }
+.folder-icon svg { width: 15px; height: 15px; }
+.folder-icon .dot { position: absolute; right: -3px; bottom: -3px; width: 9px; height: 9px; border: 2px solid var(--surface); }
+.folder-icon .dot.ok::after { content: ""; position: absolute; inset: -2px; border-radius: 50%; border: 1px solid var(--ok); animation: ping 2.8s var(--e-enter) infinite; }
+@keyframes ping { 0% { transform: scale(0.7); opacity: 0.8; } 60%, 100% { transform: scale(2); opacity: 0; } }
+.folder-meta { min-width: 0; flex: 1; }
+.folder-kicker { font-size: 11px; color: var(--fg-subtle); }
+.folder-name { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.folder-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.folder-card .btn { border-radius: var(--r-xs); }
+
+.dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--fg-subtle); }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.danger { background: var(--danger); }
+.dot.accent { background: var(--accent); }
+
+/* Top bar */
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+/* The right padding adds the content scrollbar gutter, so both columns share their edges. */
+.topbar { height: 60px; padding: 0 34px 0 24px; border-bottom: 1px solid var(--border); display: flex; align-items: center; flex-shrink: 0; }
+.topbar-inner { width: 100%; max-width: 1040px; margin: 0 auto; display: flex; align-items: center; gap: 14px; min-width: 0; }
+.title-wrap { min-width: 0; flex: 1; }
+.crumbs { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.crumb-root { color: var(--fg-subtle); font-size: 12.5px; white-space: nowrap; }
+.crumb-sep { color: var(--fg-subtle); opacity: 0.6; }
+.view-title { font: 650 16px/1.25 var(--display); letter-spacing: -0.025em; margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.view-sub { font-size: 12px; color: var(--fg-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-actions { display: flex; align-items: center; gap: 8px; }
+
+/* Buttons */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 32px; padding: 0 12px;
+  border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-2); box-shadow: var(--edge);
+  color: var(--fg); font: 600 12.5px/1 var(--font); cursor: pointer; white-space: nowrap;
+  transition: transform var(--t-micro) var(--e-micro), opacity var(--t-micro) var(--e-micro);
+}
+.btn svg { width: 15px; height: 15px; flex-shrink: 0; }
+.btn:hover:not(:disabled) { border-color: var(--border-strong); }
+.btn:active:not(:disabled) { transform: scale(0.975); }
+/* The dimming waits a moment, so that a quick request does not make every button blink. */
+.btn:disabled { opacity: 0.42; cursor: default; transition-delay: 0s, 250ms; }
+.btn.primary { background: var(--fg); border-color: var(--fg); color: var(--bg); box-shadow: none; }
+.btn.primary::after { background: rgba(13, 15, 18, 0.1); }
+.btn.primary:hover:not(:disabled) { border-color: #fff; }
+.btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--fg-muted); }
+.btn.ghost:hover:not(:disabled) { border-color: transparent; color: var(--fg); }
+.btn.sm { height: 26px; padding: 0 10px; font-size: 12px; gap: 5px; }
+.btn.sm svg { width: 13px; height: 13px; }
+.btn.lg { height: 40px; padding: 0 18px; font-size: 13.5px; border-radius: 10px; }
+.btn.icon-only { width: 30px; height: 30px; padding: 0; }
+.btn.danger { background: var(--danger-soft); border-color: var(--danger-line); color: var(--danger); }
+.btn.danger::after { background: rgba(0, 0, 0, 0.1); }
+.btn.ok { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
+.btn.warn { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
+.btn.danger:hover:not(:disabled) { border-color: var(--danger); }
+.btn.ok:hover:not(:disabled) { border-color: var(--ok); }
+.btn.warn:hover:not(:disabled) { border-color: var(--warn); }
+.btn.copied { color: var(--ok); border-color: var(--ok-line); }
+.topbar .btn.refresh { width: 32px; padding: 0; }
+.topbar .btn.refresh span { display: none; }
+body.busy .btn.refresh svg { animation: spin 0.8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Copy to checkmark */
+.swap { display: inline-grid; place-items: center; flex-shrink: 0; }
+.swap > svg { grid-area: 1 / 1; transition: transform var(--t-move) var(--spring), opacity var(--t-micro) var(--e-micro); }
+.swap > .swap-b, .copied .swap > .swap-a { opacity: 0; transform: scale(0.4) rotate(-45deg); }
+.copied .swap > .swap-b { opacity: 1; transform: none; }
+
+/* Viewport */
+.content { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 20px 24px 44px; min-height: 0; }
+.content-inner { max-width: 1040px; margin: 0 auto; }
+.content-inner.enter { animation: rise var(--t-enter) var(--e-enter); }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+.stagger { animation: rise var(--t-enter) var(--e-enter) backwards; animation-delay: calc(var(--i) * 22ms - var(--age, 0ms)); }
+
+/* Search */
+.search-box { position: relative; display: flex; align-items: center; width: 232px; }
+.search-box > svg { position: absolute; left: 10px; width: 14px; height: 14px; color: var(--fg-subtle); pointer-events: none; }
+.search-box input { width: 100%; height: 32px; padding: 0 54px 0 32px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-2); color: var(--fg); font-size: 13px; outline: none; }
+.search-box input::placeholder { color: var(--fg-subtle); }
+.search-box input:hover { border-color: var(--border-strong); }
+.search-box input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.search-box kbd { position: absolute; right: 7px; pointer-events: none; }
+.search-clear { position: absolute; right: 7px; width: 19px; height: 19px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; background: var(--surface-3); color: var(--fg-muted); display: grid; place-items: center; }
+.search-clear:hover { color: var(--fg); }
+.search-clear svg { width: 10px; height: 10px; }
+.btn.quick { width: 180px; justify-content: flex-start; color: var(--fg-muted); font-weight: 500; }
+.btn.quick span { flex: 1; text-align: left; }
+.btn.quick svg { width: 14px; height: 14px; }
+
+/* Status banner */
+.hero {
+  border-radius: var(--r-lg); border: 1px solid var(--border); background: var(--surface); box-shadow: var(--edge);
+  padding: 16px; display: flex; align-items: center; gap: 14px; margin-bottom: 12px;
+  --tone: var(--fg-muted); --tone-soft: var(--surface-2); --tone-line: var(--border);
+}
+.hero.ok { --tone: var(--ok); --tone-soft: var(--ok-soft); --tone-line: var(--ok-line); }
+.hero.warn { --tone: var(--warn); --tone-soft: var(--warn-soft); --tone-line: var(--warn-line); }
+.hero.danger { --tone: var(--danger); --tone-soft: var(--danger-soft); --tone-line: var(--danger-line); }
+.hero.ok, .hero.warn, .hero.danger { border-color: var(--tone-line); }
+.hero-icon { width: 40px; height: 40px; border-radius: var(--r-sm); display: grid; place-items: center; flex-shrink: 0; color: var(--tone); background: var(--tone-soft); }
+.hero-icon svg { width: 20px; height: 20px; }
+.stagger .hero-icon { animation: pop var(--t-enter) var(--spring) 80ms backwards; }
+.hero-body { flex: 1; min-width: 0; }
+.hero-title { font: 650 15.5px/1.3 var(--display); letter-spacing: -0.025em; text-wrap: balance; }
+.hero-desc { color: var(--fg-muted); font-size: 13px; margin-top: 2px; overflow-wrap: anywhere; max-width: 68ch; text-wrap: pretty; }
+.hero.big { padding: 24px; }
+.hero.big .hero-icon { width: 50px; height: 50px; border-radius: 10px; }
+.hero.big .hero-icon svg { width: 25px; height: 25px; }
+.hero.big .hero-title { font-size: 19px; }
+
+/* Stats */
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+.stat {
+  position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--edge);
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; text-align: left; color: inherit; font: inherit; width: 100%; min-width: 0;
+  transition: transform var(--t-micro) var(--e-micro);
+}
+button.stat { cursor: pointer; }
+button.stat:hover { border-color: var(--border-strong); background: var(--surface-2); transform: translateY(-2px); }
+button.stat:active { transform: scale(0.985); }
+button.stat.on { border-color: var(--accent); background: var(--surface-2); box-shadow: 0 0 0 1px var(--accent); }
+.stat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--fg-muted); font-size: 12.5px; font-weight: 600; }
+.stat-icon { width: 24px; height: 24px; border-radius: var(--r-xs); display: grid; place-items: center; background: var(--surface-3); color: var(--fg-muted); flex-shrink: 0; }
+.stat-icon svg { width: 13px; height: 13px; }
+.stat-icon.ok { background: var(--ok-soft); color: var(--ok); }
+.stat-icon.warn { background: var(--warn-soft); color: var(--warn); }
+.stat-icon.danger { background: var(--danger-soft); color: var(--danger); }
+.stat-icon.accent { background: var(--accent-soft); color: var(--accent); }
+.stat-val { font: 650 27px/1.15 var(--display); letter-spacing: -0.025em; }
+.stat-val.text { font-size: 17px; line-height: 31px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-val.warn { color: var(--warn); }
+.stat-val.danger { color: var(--danger); }
+.stat-foot { font-size: 11.5px; color: var(--fg-subtle); overflow-wrap: anywhere; }
+
+/* Toolbar and segmented filter */
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.seg { position: relative; display: inline-flex; padding: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); gap: 2px; }
+.seg-thumb { position: absolute; inset: 0; background: var(--surface-3); opacity: 0; pointer-events: none; }
+.seg-thumb.placed { opacity: 1; }
+.seg-thumb.ready { transition: clip-path var(--t-move) var(--e-move); }
+.seg button { height: 26px; padding: 0 12px; border-radius: 7px; border: 0; background: transparent; color: var(--fg-muted); font: 600 12px/1 var(--font); cursor: pointer; z-index: 1; transition: transform var(--t-micro) var(--e-micro); }
+.seg button:hover { color: var(--fg); }
+.seg button:active { transform: scale(0.96); }
+.seg button.on { color: var(--fg); }
+.sort { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-subtle); }
+.select-wrap { position: relative; display: inline-flex; align-items: center; }
+.select-wrap select { appearance: none; height: 32px; padding: 0 30px 0 11px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface); color: var(--fg); font-weight: 600; font-size: 12px; cursor: pointer; }
+.select-wrap select:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.select-wrap svg { position: absolute; right: 9px; width: 12px; height: 12px; transform: rotate(90deg); pointer-events: none; color: var(--fg-subtle); }
+.list-note { font-size: 11.5px; color: var(--fg-subtle); margin: 0 2px 8px; }
+
+/* Switch */
+.switch { width: 36px; height: 21px; border-radius: 999px; border: 0; padding: 0; position: relative; background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--border-strong); cursor: pointer; flex-shrink: 0; z-index: 1; }
+.switch::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background: var(--accent); opacity: 0; transition: opacity var(--t-move) var(--e-move); }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 999px; background: var(--fg-muted); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45); transform-origin: left center; transition: transform var(--t-micro) var(--e-micro); }
+.switch.on::before { opacity: 1; }
+.switch.on::after { transform: translateX(15px); background: #fff; }
+.switch:active:not(:disabled)::after { transform: scaleX(1.22); }
+.switch.on:active:not(:disabled)::after { transform: translateX(11.7px) scaleX(1.22); }
+.switch.flip::before { animation: fade-in var(--t-move) var(--e-move) var(--flip-delay, 0ms) backwards; }
+.switch.flip:not(.on)::before { animation-name: fade-from-full; }
+.switch.flip.on::after { animation: thumb-on 260ms var(--spring) var(--flip-delay, 0ms) backwards; }
+.switch.flip:not(.on)::after { animation: thumb-off 260ms var(--spring) var(--flip-delay, 0ms) backwards; }
+@keyframes thumb-on { from { transform: translateX(0) scaleX(1.22); } }
+@keyframes thumb-off { from { transform: translateX(11.7px) scaleX(1.22); } }
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes fade-from-full { from { opacity: 1; } }
+.switch:disabled { cursor: default; }
+
+/* Mod list: 14px shell, 4px pad, 10px rows */
+.list-shell { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--edge); padding: 4px; }
+.mod-row { content-visibility: auto; contain-intrinsic-size: auto 52px; display: grid; grid-template-columns: 40px minmax(0, 1fr) 144px 120px 18px; gap: 14px; align-items: center; padding: 8px 12px; border-radius: 10px; cursor: pointer; }
+.mod-row + .mod-row::before { content: ""; position: absolute; left: 12px; right: 12px; top: 0; height: 1px; background: var(--border); }
+.mod-row:focus-visible { outline-offset: -2px; }
+.mod-row.selected { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-line); }
+.mod-row.off .role-tile { opacity: 0.5; }
+.mod-row.off .mod-name { color: var(--fg-muted); }
+.row-fixed { margin-left: 14px; }
+.mod-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.role-tile { width: 34px; height: 34px; border-radius: var(--r-sm); display: grid; place-items: center; flex-shrink: 0; border: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); }
+.role-tile svg { width: 16px; height: 16px; }
+.role-tile.host { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); }
+.role-tile.unknown { color: var(--fg-subtle); }
+.mod-titles { min-width: 0; flex: 1; }
+.mod-name { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mod-sub { font-size: 11.5px; color: var(--fg-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mod-role { font-size: 12.5px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mod-status { display: flex; align-items: center; gap: 8px; font-size: 12.5px; white-space: nowrap; }
+.chev { color: var(--fg-subtle); display: grid; place-items: center; transition: transform var(--t-micro) var(--e-micro); }
+.chev svg { width: 15px; height: 15px; }
+.mod-row:hover .chev { transform: translateX(3px); color: var(--fg); }
+
+/* Category filter: tabs wrap on narrow windows, the thumb follows them */
+.seg.cats { flex-wrap: wrap; max-width: 100%; }
+.seg.cats button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; padding: 0 10px; }
+.cat-count { font: 600 10.5px/1 var(--font); color: var(--fg-subtle); }
+.seg.cats button.on .cat-count { color: var(--fg-muted); }
+.cat-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.cat-dot.danger { background: var(--danger); }
+.attention { display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--fg-muted); font: 600 12px/1 var(--font); cursor: pointer; }
+.attention:hover { border-color: var(--border-strong); color: var(--fg); }
+.attention.on { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
+
+/* Collapsible category sections */
+.sect > .sect-head { width: 100%; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.sect > .sect-head:focus-visible { outline-offset: -2px; }
+.sect > .sect-title-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; font: 650 12.5px/1.2 var(--display); color: var(--fg); }
+.sect > .sect-title-head:hover { background: var(--surface-2); }
+.sect-title-head .sect-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sect > .sect-head > .chev { transition: transform var(--t-move) var(--e-move); }
+.sect.open > .sect-head > .chev { transform: rotate(90deg); }
+.sect-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t-move) var(--e-move); }
+.sect.open > .sect-body { grid-template-rows: 1fr; }
+.sect-clip { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s var(--t-move); }
+.sect.open > .sect-body > .sect-clip { visibility: visible; transition-delay: 0s; }
+.sect.group > .sect-body > .sect-clip { padding-left: 20px; }
+.sect + .sect, .sect + .mod-row, .mod-row + .sect { border-top: 1px solid var(--border); }
+.mod-row.locked { cursor: default; }
+.mod-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mod-line .mod-name { min-width: 0; }
+.mod-line .warn-pill { flex-shrink: 0; padding: 2px 6px; border: 1px solid var(--warn-line); }
+.warn-pill svg { width: 11px; height: 11px; }
+.cat-pill { flex-shrink: 0; font: 600 10px/1 var(--font); padding: 3px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface-2); color: var(--fg-muted); white-space: nowrap; }
+
+/* Cards and sections */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--edge); padding: 14px 16px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.card.sev-danger { border-color: var(--danger-line); }
+.card.sev-warn { border-color: var(--warn-line); }
+.card.sev-ok { border-color: var(--ok-line); }
+.sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 24px 0 10px; }
+.sec-title { font: 650 13.5px/1.2 var(--display); letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.sec-count { font: 600 11px/1 var(--font); padding: 3px 7px; border-radius: var(--r-xs); background: var(--surface-2); color: var(--fg-muted); }
+.note-row { display: flex; gap: 12px; align-items: flex-start; }
+.note-row .note-icon { width: 28px; height: 28px; border-radius: var(--r-xs); display: grid; place-items: center; flex-shrink: 0; background: var(--surface-2); color: var(--fg-muted); }
+.note-row .note-icon svg { width: 15px; height: 15px; }
+.note-row.danger .note-icon { background: var(--danger-soft); color: var(--danger); }
+.note-row.warn .note-icon { background: var(--warn-soft); color: var(--warn); }
+.note-row.info .note-icon { background: var(--accent-soft); color: var(--accent); }
+.note-body { flex: 1; min-width: 0; }
+.note-kicker { font: 600 11.5px/1.3 var(--font); color: var(--fg-subtle); margin-bottom: 2px; }
+.note-text { font-size: 13px; max-width: 68ch; text-wrap: pretty; }
+.issue-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.issue-title { font: 650 14px/1.35 var(--display); letter-spacing: -0.01em; text-wrap: balance; }
+.issue-lines { display: grid; grid-template-columns: 108px minmax(0, 68ch); gap: 5px 12px; margin: 8px 0 0; font-size: 13px; }
+.issue-lines dt { color: var(--fg-subtle); font-size: 12px; font-weight: 600; }
+.issue-lines dd { margin: 0; color: var(--fg-muted); text-wrap: pretty; }
+
+/* Badges and chips */
+.badge { display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: var(--r-xs); white-space: nowrap; font: 600 11px/1.1 var(--font); background: var(--surface-2); color: var(--fg-muted); }
+.badge.ok { background: var(--ok-soft); color: var(--ok); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.danger { background: var(--danger-soft); color: var(--danger); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chip { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; text-align: left; font: 400 11.5px/1.3 var(--mono); padding: 5px 9px; border-radius: var(--r-xs); background: var(--bg); border: 1px solid var(--border); color: var(--fg-muted); overflow-wrap: anywhere; }
+.chip svg { width: 11px; height: 11px; flex-shrink: 0; }
+.chip.copy { cursor: pointer; transition: transform var(--t-micro) var(--e-micro); }
+.chip.copy:hover { border-color: var(--accent-line); color: var(--fg); }
+.chip.copy:active { transform: scale(0.975); }
+.chip.copied { border-color: var(--ok-line); color: var(--ok); }
+.chip.missing { color: var(--danger); border-color: var(--danger-line); }
+
+/* Disclosures */
+details { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; margin-top: 12px; flex-shrink: 0; }
+summary { padding: 11px 14px; cursor: pointer; color: var(--fg-muted); font: 600 12.5px/1.2 var(--font); list-style: none; display: flex; align-items: center; justify-content: space-between; }
+summary::-webkit-details-marker { display: none; }
+summary:hover { color: var(--fg); background: var(--surface-2); }
+summary:focus-visible { outline-offset: -2px; }
+summary::after { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--t-move) var(--e-move); margin-right: 3px; }
+details[open] summary { border-bottom: 1px solid var(--border); color: var(--fg); }
+details[open] summary::after { transform: rotate(45deg); }
+details.reveal[open] summary::after { animation: chevron var(--t-move) var(--e-move); }
+details.reveal[open] .details-body { animation: unfold var(--t-enter) var(--e-enter); }
+@keyframes chevron { from { transform: rotate(-45deg); } }
+@keyframes unfold { from { opacity: 0; transform: translateY(-6px); } }
+.details-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.details-body .kv-v { font-size: 12px; }
+
+/* Empty state */
+.empty { border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--edge); padding: 44px 28px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.empty-icon { width: 48px; height: 48px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--border-strong); box-shadow: var(--edge); display: grid; place-items: center; color: var(--fg); margin-bottom: 4px; }
+.empty-icon svg { width: 22px; height: 22px; }
+.empty-title { font: 650 18px/1.25 var(--display); letter-spacing: -0.025em; text-wrap: balance; }
+.empty-desc { color: var(--fg-muted); max-width: 56ch; margin-bottom: 8px; text-wrap: pretty; }
+
+/* Loading skeleton */
+.skel-label { font-size: 12.5px; color: var(--fg-muted); margin: 0 2px 10px; }
+.skel { position: relative; overflow: hidden; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); margin-bottom: 10px; }
+.skel::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.045), transparent); transform: translateX(-100%); animation: shimmer 1.4s ease-in-out infinite; }
+body:not(.busy) .skel::after { animation-play-state: paused; }
+.skel.banner { height: 74px; }
+.skel.tile { height: 88px; margin: 0; }
+.skel.line { height: 52px; margin-bottom: 4px; border-radius: 10px; }
+@keyframes shimmer { to { transform: translateX(100%); } }
+
+/* Checker */
+.checker { max-width: 620px; margin: 12px auto 0; }
+.checks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: 100%; margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
+.check-item { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-muted); text-wrap: balance; }
+.check-item svg { width: 16px; height: 16px; color: var(--ok); }
+.types { font-size: 11.5px; color: var(--fg-subtle); text-wrap: pretty; }
+
+/* Drawer */
+.drawer-backdrop { position: fixed; inset: 0; background: rgba(6, 7, 9, 0.56); backdrop-filter: blur(4px); z-index: 40; animation: fade-in var(--t-enter) var(--e-enter); }
+.drawer { position: fixed; top: 8px; right: 8px; bottom: 8px; width: 420px; max-width: 92vw; z-index: 50; display: flex; flex-direction: column; overflow: hidden; border-radius: var(--r-lg); background: var(--bg-rail); border: 1px solid var(--border-strong); box-shadow: var(--shadow), var(--edge); animation: slide-in var(--t-enter) var(--e-enter); }
+.drawer-backdrop.closing, .modal-backdrop.closing { animation: fade-out var(--t-exit) var(--e-exit) forwards; pointer-events: none; }
+.drawer.closing { animation: slide-out var(--t-exit) var(--e-exit) forwards; pointer-events: none; }
+.drawer.still:not(.closing), .drawer-backdrop.still:not(.closing) { animation: none; }
+.drawer:not(.still) .drawer-body > * { animation: rise var(--t-enter) var(--e-enter) 60ms backwards; }
+.drawer:not(.still) .drawer-body > :nth-child(2) { animation-delay: 82ms; }
+.drawer:not(.still) .drawer-body > :nth-child(3) { animation-delay: 104ms; }
+.drawer:not(.still) .drawer-body > :nth-child(n+4) { animation-delay: 126ms; }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes slide-in { from { transform: translateX(28px); opacity: 0; } }
+@keyframes slide-out { to { transform: translateX(28px); opacity: 0; } }
+.drawer-head { padding: 14px 14px 14px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+.drawer-title { font: 650 15.5px/1.3 var(--display); letter-spacing: -0.025em; overflow-wrap: anywhere; }
+.drawer-sub { font-size: 12px; color: var(--fg-subtle); margin-top: 1px; }
+.drawer-body { scrollbar-gutter: stable; padding: 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+.drawer-body .card { margin: 0; padding: 11px 13px; font-size: 12.5px; }
+.drawer-body .card + .card { margin-top: 6px; }
+.drawer-foot { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; align-items: center; background: var(--bg); }
+.drawer-foot .hint { margin-right: auto; font-size: 11.5px; color: var(--fg-subtle); }
+.group-title { font-weight: 600; font-size: 12.5px; margin-bottom: 7px; }
+.group-title.danger { color: var(--danger); }
+.group-title.warn { color: var(--warn); }
+.group-title.info { color: var(--accent); }
+.group-title + .chips { margin-top: 0; }
+.kv { display: grid; grid-template-columns: 84px minmax(0, 1fr); font-size: 12.5px; }
+.kv.boxed { border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); flex-shrink: 0; }
+.kv-k { color: var(--fg-subtle); font-size: 12px; font-weight: 600; padding: 5px 0; }
+.kv-v { color: var(--fg); overflow-wrap: anywhere; min-width: 0; padding: 5px 0; }
+.kv.boxed > * { padding: 8px 12px; }
+.kv.boxed > :nth-child(n+3) { border-top: 1px solid var(--border); }
+.hash-box { background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 9px 11px; width: 100%; text-align: left; font: 400 11px/1.4 var(--mono); color: var(--fg-muted); display: flex; align-items: center; gap: 9px; cursor: pointer; }
+.hash-box:hover { border-color: var(--border-strong); color: var(--fg); }
+.hash-box.copied { border-color: var(--ok-line); color: var(--ok); }
+.hash-box svg { width: 14px; height: 14px; flex-shrink: 0; }
+.hash-box .kv-k { padding: 0; flex-shrink: 0; }
+.hash-txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Entropy meter */
+.meter-row { display: grid; grid-template-columns: 76px 72px 72px 46px minmax(60px, 1fr) 40px; gap: 10px; align-items: center; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--fg-muted); }
+.meter-row:last-child { border-bottom: 0; }
+.meter-row.head { font: 600 11px/1.3 var(--font); color: var(--fg-subtle); }
+.meter-track { position: relative; height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.meter-track::before, .meter-track::after { content: ""; position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255, 255, 255, 0.3); z-index: 1; }
+.meter-track::before { left: 81.25%; }
+.meter-track::after { left: 90%; }
+.meter-fill { height: 100%; border-radius: 999px; background: var(--ok); transform-origin: left; animation: grow 520ms var(--e-enter) 180ms backwards; }
+.meter-fill.warn { background: var(--warn); }
+.meter-fill.danger { background: var(--danger); }
+details.reveal[open] .meter-fill { animation: grow 520ms var(--e-enter) 120ms backwards; }
+@keyframes grow { from { transform: scaleX(0); } }
+.legend { font-size: 11.5px; color: var(--fg-subtle); }
+
+/* Stepper */
+.stepper { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 4px 0 20px; padding: 0; list-style: none; }
+.step { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; color: var(--fg-subtle); font-size: 12.5px; font-weight: 600; }
+.step + .step::before, .step + .step::after { content: ""; position: absolute; top: 14px; height: 2px; border-radius: 2px; left: calc(-50% + 24px); right: calc(50% + 24px); background: var(--border-strong); }
+.step + .step::after { background: var(--accent); transform: scaleX(0); transform-origin: left; }
+.step.done + .step::after { transform: none; }
+.step.done.fresh + .step::after { animation: grow 420ms var(--e-move) backwards; }
+.step-num { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font: 700 12.5px/1 var(--font); background: var(--surface); border: 1px solid var(--border-strong); }
+.step-num svg { width: 14px; height: 14px; }
+.step.on { color: var(--fg); }
+.step.on .step-num { background: var(--accent); border-color: var(--accent); color: var(--bg); box-shadow: 0 0 0 4px var(--accent-soft); }
+.step.done { color: var(--fg-muted); }
+.step.done .step-num { background: var(--ok-soft); border-color: var(--ok-line); color: var(--ok); }
+.step.fresh.on .step-num, .step.fresh.done .step-num svg { animation: pop 300ms var(--spring) 120ms backwards; }
+.action-card { display: flex; flex-direction: column; gap: 14px; padding: 18px; }
+.action-title { font: 650 14.5px/1.3 var(--display); letter-spacing: -0.01em; }
+.action-desc { color: var(--fg-muted); font-size: 13px; margin-top: 2px; }
+.bisect-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.bisect-actions .push { margin-left: auto; }
+pre.term { margin: 10px 0 0; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-xs); font: 400 11.5px/1.6 var(--mono); color: var(--fg-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Crash timeline */
+.timeline { position: relative; padding-left: 24px; }
+.timeline::before { content: ""; position: absolute; left: 7px; top: 16px; bottom: 16px; width: 1px; background: var(--border-strong); }
+.crash { position: relative; }
+.crash > .dot { position: absolute; left: -21px; top: 19px; width: 9px; height: 9px; box-shadow: 0 0 0 3px var(--bg); }
+.crash-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11.5px; color: var(--fg-subtle); margin-top: 8px; }
+.confidence { display: inline-flex; align-items: center; gap: 7px; font-size: 11.5px; font-weight: 600; white-space: nowrap; color: var(--fg-muted); }
+.pips { display: inline-flex; gap: 3px; }
+.pips i { width: 7px; height: 7px; border-radius: 50%; background: var(--surface-3); }
+.confidence.l3 i { background: var(--danger); }
+.confidence.l2 i:nth-child(-n+2) { background: var(--warn); }
+.confidence.l1 i:first-child { background: var(--fg-muted); }
+.stagger .pips i { animation: pop 300ms var(--spring) 160ms backwards; }
+.stagger .pips i:nth-child(2) { animation-delay: 210ms; }
+.stagger .pips i:nth-child(3) { animation-delay: 260ms; }
+.gauge { padding: 16px; overflow: hidden; }
+.gauge-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; font-weight: 600; margin-bottom: 12px; }
+.gauge-track { position: relative; height: 6px; display: grid; grid-template-columns: 80fr 70fr 150fr; gap: 3px; }
+.gauge-track span { border-radius: 999px; transform-origin: left; animation: grow 420ms var(--e-enter) backwards; }
+.gauge-track span:nth-child(1) { background: rgba(52, 211, 153, 0.34); }
+.gauge-track span:nth-child(2) { background: rgba(240, 180, 41, 0.34); animation-delay: 80ms; }
+.gauge-track span:nth-child(3) { background: rgba(240, 97, 109, 0.34); animation-delay: 160ms; }
+.gauge-pin { position: absolute; inset: 0; pointer-events: none; animation: sweep 620ms var(--e-enter) 160ms backwards; }
+.gauge-pin b { position: absolute; top: -5px; left: 0; width: 4px; height: 16px; margin-left: -2px; border-radius: 3px; background: var(--fg); box-shadow: 0 0 0 3px var(--surface); }
+@keyframes sweep { from { transform: translateX(0); } }
+.gauge-scale { display: grid; grid-template-columns: 80fr 70fr 150fr; gap: 3px; margin-top: 9px; font-size: 11.5px; color: var(--fg-subtle); }
+
+/* Advanced */
+.split-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.host-card { margin: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.code-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 6px 6px 12px; border-radius: 10px; }
+.code-card code { font: 400 12px/1.4 var(--mono); color: var(--fg); overflow-wrap: anywhere; min-width: 0; }
+.code-card .btn { min-width: 82px; border-radius: var(--r-xs); z-index: 1; }
+
+/* Toasts */
+.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; z-index: 90; pointer-events: none; }
+body:has(.drawer:not(.closing), .modal-backdrop:not(.closing)) .toasts { bottom: 80px; }
+.toast { position: relative; overflow: hidden; display: flex; align-items: center; gap: 10px; max-width: 380px; padding: 8px 14px 9px 8px; pointer-events: auto; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--r); box-shadow: var(--shadow), var(--edge); font-size: 12.5px; font-weight: 500; overflow-wrap: anywhere; animation: toast-in var(--t-enter) var(--e-enter); }
+.toast::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--accent); transform-origin: left; animation: drain var(--life, 2600ms) linear forwards; }
+.toast.ok::after { background: var(--ok); }
+.toast.danger::after { background: var(--danger); }
+.toast-icon { width: 24px; height: 24px; border-radius: var(--r-xs); display: grid; place-items: center; flex-shrink: 0; background: var(--accent-soft); color: var(--accent); }
+.toast-icon svg { width: 13px; height: 13px; animation: pop 300ms var(--spring) 100ms backwards; }
+.toast.ok .toast-icon { background: var(--ok-soft); color: var(--ok); }
+.toast.danger { border-color: var(--danger-line); }
+.toast.danger .toast-icon { background: var(--danger-soft); color: var(--danger); }
+.toast.out { animation: toast-out var(--t-exit) var(--e-exit) forwards; }
+@keyframes toast-in { from { transform: translate(16px, 6px); opacity: 0; } }
+@keyframes toast-out { to { transform: translateX(16px); opacity: 0; } }
+@keyframes drain { to { transform: scaleX(0); } }
+
+.progress-bar { position: fixed; top: 0; left: 0; right: 0; height: 2px; z-index: 100; overflow: hidden; opacity: 0; transition: opacity var(--t-exit) var(--e-exit); pointer-events: none; }
+.progress-bar.on { opacity: 1; }
+.progress-bar::after { content: ""; display: block; width: 36%; height: 100%; background: linear-gradient(90deg, transparent, var(--accent), transparent); }
+.progress-bar.on::after { animation: slide-bar 1.1s ease-in-out infinite; }
+@keyframes slide-bar { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+
+/* Add mod: drop overlay and install preview */
+.drop-overlay { position: fixed; inset: 0; z-index: 85; display: flex; padding: 16px; pointer-events: none; background: rgba(6, 7, 9, 0.76); backdrop-filter: blur(8px); opacity: 0; visibility: hidden; transition: opacity var(--t-exit) var(--e-exit), visibility 0s var(--t-exit); }
+.drop-overlay.on { opacity: 1; visibility: visible; transition: opacity var(--t-enter) var(--e-enter); }
+.drop-zone { position: relative; flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; border-radius: var(--r-lg); background: var(--accent-soft); font: 650 19px/1.3 var(--display); letter-spacing: -0.025em; padding: 24px; transform: scale(0.96); transition: transform var(--t-exit) var(--e-exit); }
+.drop-zone::before { content: ""; position: absolute; inset: 0; border: 1.5px dashed var(--accent); border-radius: inherit; }
+.drop-overlay.on .drop-zone { transform: none; transition: transform var(--t-enter) var(--e-enter); }
+.drop-overlay.on .drop-zone::before { animation: breathe 1.6s ease-in-out infinite; }
+.drop-overlay.on .drop-zone .empty-icon { animation: hover-bob 1.6s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: 0.55; transform: scale(0.992); } }
+@keyframes hover-bob { 50% { transform: translateY(-4px); } }
+.drop-zone .empty-icon { margin: 0; border-color: var(--accent-line); color: var(--accent); }
+.modal-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(6, 7, 9, 0.64); backdrop-filter: blur(5px); animation: fade-in var(--t-enter) var(--e-enter); }
+.modal { width: 600px; max-width: 100%; max-height: 100%; display: flex; flex-direction: column; overflow: hidden; border-radius: var(--r-lg); background: var(--bg-rail); border: 1px solid var(--border-strong); box-shadow: var(--shadow), var(--edge); animation: zoom-in var(--t-enter) var(--e-enter); transition: transform var(--t-exit) var(--e-exit); }
+.modal-backdrop.closing .modal { transform: scale(0.97); }
+.modal.still, .modal-backdrop.still { animation: none; }
+.modal-backdrop.still.closing { animation: fade-out var(--t-exit) var(--e-exit) forwards; }
+@keyframes zoom-in { from { opacity: 0; transform: scale(0.96); } }
+.modal-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; }
+.modal-body .card { margin: 0; padding: 11px 14px; font-size: 12.5px; max-height: 110px; overflow-y: auto; flex-shrink: 0; }
+.summary-row { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
+.plan-list { overflow-y: auto; min-height: 120px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); }
+.plan-item { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 12px; border-bottom: 1px solid var(--border); }
+.plan-item:last-child { border-bottom: 0; }
+.modal:not(.still) .plan-item:nth-child(-n+14) { animation: rise var(--t-enter) var(--e-enter) 80ms backwards; }
+.modal:not(.still) .plan-item:nth-child(2) { animation-delay: 100ms; }
+.modal:not(.still) .plan-item:nth-child(3) { animation-delay: 120ms; }
+.modal:not(.still) .plan-item:nth-child(n+4) { animation-delay: 140ms; }
+.plan-item .badge { justify-content: center; }
+.plan-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.plan-reason { font-size: 12px; color: var(--fg-subtle); overflow-wrap: anywhere; }
+.plan-dest { font: 400 11.5px/1.3 var(--mono); color: var(--fg-muted); overflow-wrap: anywhere; max-width: 180px; text-align: right; }
+.modal .drawer-foot .btn.folder-link { margin-right: auto; padding: 0 4px; color: var(--accent); }
+.modal .drawer-foot .btn.folder-link:hover:not(:disabled) { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
+.drawer-foot .hint.confirm { flex: 1; min-width: 0; color: var(--fg-muted); animation: rise var(--t-move) var(--e-move); }
+
+/* Installer (.exe) and self-extracting archives, inside the preview */
+.note { display: flex; align-items: flex-start; gap: 9px; flex-shrink: 0; padding: 10px 12px; border: 1px solid var(--accent-line); border-radius: var(--r); background: var(--accent-soft); font-size: 12.5px; overflow-wrap: anywhere; }
+.note > svg { width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+.note.ok { border-color: var(--ok-line); background: var(--ok-soft); }
+.note.ok > svg { color: var(--ok); }
+.note.warn { border-color: var(--warn-line); background: var(--warn-soft); }
+.note.warn > svg { color: var(--warn); }
+.note.danger { border-color: var(--danger-line); background: var(--danger-soft); }
+.note.danger > svg { color: var(--danger); }
+.exe-card { display: flex; flex-direction: column; gap: 10px; flex-shrink: 0; }
+.modal:not(.still) .exe-card { animation: rise var(--t-enter) var(--e-enter) 80ms backwards; }
+.exe-card .kv { grid-template-columns: 104px minmax(0, 1fr); }
+.exe-card .skel { height: 132px; margin: 0; }
+.exe-card .skel-label { margin: 0; }
+.exe-steps { margin: 0; padding: 0; list-style: none; counter-reset: exe; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.exe-steps li { counter-increment: exe; display: flex; gap: 10px; align-items: flex-start; }
+.exe-steps li::before { content: counter(exe); width: 20px; height: 20px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; font: 700 11px/1 var(--font); background: var(--surface-2); border: 1px solid var(--border-strong); }
+.exe-track { height: 4px; flex-shrink: 0; overflow: hidden; border-radius: 999px; background: var(--surface-3); }
+.exe-track::after { content: ""; display: block; width: 36%; height: 100%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: slide-bar 1.1s ease-in-out infinite; }
+
+@media (max-width: 1080px) {
+  .app { grid-template-columns: 216px minmax(0, 1fr); }
+  .topbar { padding: 0 26px 0 16px; }
+  .topbar-inner { gap: 10px; }
+  .content { padding: 16px 16px 40px; }
+  .search-box { width: 180px; }
+  .btn.quick { width: auto; }
+  .btn.quick span { display: none; }
+  .crumb-root, .crumb-sep { display: none; }
+  .mod-row { grid-template-columns: 40px minmax(0, 1fr) 110px 18px; }
+  .mod-role { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  button.stat:hover, button.stat:active, .btn:active, .mod-row:hover .chev, .drop-zone, .modal-backdrop.closing .modal { transform: none !important; }
+  .toast::after, .skel::after, .nav-count.live::after { display: none; }
+  .progress-bar::after, .exe-track::after { width: 100%; background: var(--accent); }
+}
+</style>
+</head>
+<body>
+<div class="progress-bar" id="pbar"></div>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" id="brand-icon"></div>
+      <div>
+        <div class="brand-name">Tequila Mods</div>
+        <div class="brand-sub">Mod Manager &amp; Troubleshooter</div>
+      </div>
+    </div>
+    <nav class="nav" id="nav"><span class="nav-pill" id="nav-pill" aria-hidden="true"></span><div id="nav-list"></div></nav>
+    <div class="folder-card" id="folder-card"></div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="title-wrap">
+          <div class="crumbs"><span class="crumb-root">Tequila Mods</span><span class="crumb-sep" aria-hidden="true">/</span><h1 class="view-title" id="view-title">My Mods</h1></div>
+          <div class="view-sub" id="view-sub">Pick your Tequila folder to get started.</div>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </div>
+    </header>
+    <main class="content" id="content">
+      <div class="content-inner" id="view"></div>
+    </main>
+  </div>
+</div>
+<div id="drawer-root"></div>
+<div id="modal-root"></div>
+<div class="drop-overlay" id="drop-overlay" aria-hidden="true"><div class="drop-zone" id="drop-zone">Drop your mod here to preview it first<div class="types" style="font-weight:500">.zip, .7z, .dll, .asi, .luau, .lua, .exe, .cmd, .bat or a folder</div></div></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+const ICONS = {
+  logo: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>',
+  mods: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>',
+  verify: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>',
+  bisect: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3.5 3.5 0 0 0 3.5 3.5h5A3.5 3.5 0 0 0 18 10.5v-2M12 14v1.5"/></svg>',
+  diag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+  host: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+  info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  copy: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+  layers: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+  code: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  bolt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9L7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>',
+  file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>',
+  chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
+};
+
+function icon(name) {
+  const span = document.createElement("span");
+  span.innerHTML = ICONS[name] || ICONS.file;
+  return span.firstChild;
+}
+
+const NAV_GROUPS = [
+  ["Manage", [
+    ["mods", "My Mods", "mods"],
+    ["health", "Problems", "health"],
+    ["verify", "Check a File", "verify"]
+  ]],
+  ["Fix Issues", [
+    ["bisect", "Find a Bad Mod", "bisect"],
+    ["diag", "Crash Reports", "diag"]
+  ]],
+  ["More", [
+    ["host", "Advanced", "host"]
+  ]]
+];
+const TABS = NAV_GROUPS.flatMap(([, items]) => items.map(item => item[0]));
+
+const VIEW_META = {
+  mods: ["My Mods", "Turn mods on or off, and check if everything is ready to play."],
+  health: ["Problems", "Simple tips to fix clashes, duplicates, or misplaced files."],
+  verify: ["Check a File", "Pick any mod file to see if it's safe and compatible with Tequila."],
+  bisect: ["Find a Bad Mod", "Turn half your mods off at a time to quickly spot which one causes crashes."],
+  diag: ["Crash Reports", "See what caused recent crashes or stuttering in plain English."],
+  host: ["Advanced", "Optional helper status and command-line shortcuts for power users."]
+};
+
+const state = {
+  tab: "mods",
+  root: null,
+  modhost: [],
+  scan: null,
+  cat: "game",
+  attention: false,
+  openSects: new Map(),
+  openFiltered: new Map(),
+  scanError: null,
+  logPath: null,
+  diagError: null,
+  diagBusy: false,
+  sort: "Status",
+  query: "",
+  selected: null,
+  verify: null,
+  bisect: null,
+  text: "",
+  diag: null,
+  installModal: null,
+  booting: true,
+  busy: 0
+};
+
+const waiting = new Map();
+/* Time based, so a late reply meant for an earlier load of the page matches nothing. */
+let nextId = Date.now();
+let scanSeq = 0;
+let diagSeq = 0;
+
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "disabled") node.disabled = true;
+    else node.setAttribute(k, v);
+  }
+  if (tag === "button") node.type = "button";
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+
+const fileName = p => (p || "").split(/[\\/]/).pop() || p || "";
+const prettyName = p => fileName(p).replace(/\.(dll|asi|luau|lua)$/i, "").replace(/[_-]+/g, " ");
+const folderOf = p => {
+  const parts = (p || "").split(/[\\/]/);
+  parts.pop();
+  return parts.length ? parts.join("/") : "Game folder";
+};
+const fmtBytes = n => {
+  if (n == null) return "—";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+  return (n / (1024 * 1024)).toFixed(1) + " MB";
+};
+const sameSlot = p => p.toLowerCase().replace(/^native\//, "");
+const isMirrorGroup = paths => new Set(paths.map(sameSlot)).size === 1;
+const isData = f => f.path.toLowerCase().endsWith(".json") && !f.path.toLowerCase().endsWith("tequila.mod.json");
+const isIncompatible = f => !!(f.badge && f.badge.startsWith("Incompatible"));
+const hasIssue = f => !!((f.warnings && f.warnings.length) || (f.missing && f.missing.length) || isIncompatible(f));
+const isError = f => !!(f.enabled && ((f.missing && f.missing.length) || isIncompatible(f)));
+const canToggle = f =>
+  /^(native\/)?(mods|plugins|scripts)\/(\.?disabled\/)?[^/]+\.(dll|asi|lua|luau)$/i.test(f.path) ||
+  /^native\/packages\/[^/]+\/(plugins|scripts)\/(\.?disabled\/)?[^/]+\.(dll|asi|lua|luau)$/i.test(f.path) ||
+  /^(native\/)?(\.?disabled\/)?(vise_core|vicehook|xinput1_4)\.dll$/i.test(f.path);
+/* Stays the same when a mod moves into or out of "disabled", so keyboard focus can follow it. */
+const slotKey = p => p.replace(/\/\.?disabled\//i, "/");
+
+const CATEGORIES = [
+  ["all", "All"],
+  ["game", "Game Mods"],
+  ["loader", "Mod Loaders"],
+  ["graphics", "Graphics Add-ons"],
+  ["helper", "Helper Files"],
+  ["system", "Tequila System"],
+  ["data", "Settings & Data"],
+  ["other", "Other"]
+];
+const CATEGORY_PILLS = {game: "Game Mod", loader: "Mod Loader", graphics: "Graphics", helper: "Helper", system: "System", data: "Settings", other: "Other"};
+const STORE_PATH = /^(native\/)?(mfg|dlss-int8|optiscaler)\//i;
+const GRAPHICS_NAME = /int8|mfg|optiscaler/i;
+
+/* For a scan that does not name categories itself. */
+function guessCategory(f) {
+  const path = f.path.toLowerCase().replace(/^native\//, "");
+  const name = fileName(path);
+  const inMods = /(^|\/)(mods|plugins|scripts)\//.test(path);
+  if (/\.(json|ini|toml|cfg|yaml|yml|xml)$/.test(name)) return "data";
+  if (f.is_optiscaler || f.is_unlocker || f.is_int8_fg || f.is_nukem || f.is_xefg_plugin || STORE_PATH.test(path)) return "graphics";
+  if (["vise-host", "vicehook-host", "vise-plugin"].includes(f.role)) return "loader";
+  if (/^tequila([_-].*)?\.(dll|exe|asi)$/.test(name)) return "system";
+  if (/\.(dll|lua|luau)$/.test(name) && /(^|\/)libs?\//.test(path)) return "helper";
+  if (f.role === "proxy") return "helper";
+  if (/\.(dll|asi|lua|luau)$/.test(name) && (inMods || ["vicehook-client", "abi-v1", "native-mod", "script"].includes(f.role))) return "game";
+  if (name.endsWith(".dll")) return "helper";
+  return "other";
+}
+const catOf = f => !f.category ? guessCategory(f) : CATEGORY_PILLS[f.category] ? f.category : "other";
+const pillText = f => f.category_label || CATEGORY_PILLS[catOf(f)];
+const inDotDisabled = f => /(^|\/)\.disabled\//i.test(f.path);
+const canSwitch = f => canToggle(f) && (catOf(f) === "game" || catOf(f) === "loader");
+const fileSwitchHint = f => (f.enabled
+  ? "Turn off this file only: it moves into " + (/\/plugins\//i.test("/" + f.path) && /\.asi$/i.test(f.path) ? ".disabled" : "a disabled folder") + " beside it."
+  : "Turn on this file only: it moves back out of the disabled folder.") + " The rest of the mod stays.";
+const warningPill = list => list.length
+  ? el("span", {class: "badge warn warn-pill", title: list.join("\n")}, icon("warn"), list.length === 1 ? "1 warning" : list.length + " warnings")
+  : null;
+
+function roleClass(role) {
+  if (role === "vise-host" || role === "vicehook-host") return "host";
+  if (role === "proxy") return "proxy";
+  if (role === "script") return "script";
+  if (["abi-v1", "vise-plugin", "vicehook-client", "native-mod"].includes(role)) return "plugin";
+  return "unknown";
+}
+function roleIcon(role) {
+  const cls = roleClass(role);
+  return cls === "host" ? "gear" : cls === "proxy" ? "layers" : cls === "script" ? "code" : cls === "plugin" ? "bolt" : "file";
+}
+function roleLabel(role) {
+  const map = {
+    "vise-host": "Mod Framework",
+    "vicehook-host": "Script Loader",
+    "vise-plugin": "Framework Add-on",
+    "vicehook-client": "Script Mod",
+    "abi-v1": "Tequila Mod",
+    "native-mod": "Mod",
+    "library": "Helper Library",
+    "proxy": "Helper File",
+    "script": "Script",
+    "unknown": "Extra File"
+  };
+  return map[role] || "Mod";
+}
+function roleExplain(role) {
+  const map = {
+    "vise-host": "Main mod framework. Other add-ons depend on this, so leave it on.",
+    "vicehook-host": "Loads script mods inside the game. Leave it on if you use script mods.",
+    "vise-plugin": "An add-on that runs inside the mod framework.",
+    "vicehook-client": "A gameplay or menu mod started by the script loader.",
+    "abi-v1": "A modern mod built directly for Tequila.",
+    "native-mod": "A standard mod loaded when the game starts.",
+    "library": "Shared program code that another mod depends on.",
+    "proxy": "A helper library (like ReShade or OptiScaler) that plugs into graphics or controllers.",
+    "script": "A lightweight script mod.",
+    "unknown": "A support or data file."
+  };
+  return map[role] || "A mod file in your Tequila folder.";
+}
+function friendlyStatus(f) {
+  if (isIncompatible(f)) return ["Won't work", f.enabled ? "danger" : "warn"];
+  if (f.missing && f.missing.length) return ["Missing file", f.enabled ? "danger" : "warn"];
+  if (f.warnings && f.warnings.length) return ["Check this", "warn"];
+  if (!f.enabled) return ["Turned off", ""];
+  if (catOf(f) === "graphics") return [STORE_PATH.test(f.path) ? "Stored" : "Installed", "accent"];
+  if (f.role === "proxy") return ["Helper", "accent"];
+  return ["Good to go", "ok"];
+}
+
+function toast(text, kind) {
+  if (!text) return;
+  const life = kind === "danger" ? 5000 : 2600;
+  const node = el("div", {class: "toast " + (kind || ""), style: "--life:" + life + "ms"},
+    el("span", {class: "toast-icon"}, icon(kind === "danger" ? "warn" : kind === "ok" ? "check" : "info")),
+    el("span", null, text));
+  const stack = $("toasts");
+  stack.append(node);
+  while (stack.children.length > 4) stack.firstChild.remove();
+  setTimeout(() => { node.classList.add("out"); setTimeout(() => node.remove(), 180); }, life);
+}
+
+/* Shows a checkmark on the clicked control for a moment. */
+function flash(node) {
+  if (!node || node.classList.contains("copied") || node.querySelector(".swap")) return;
+  const old = node.querySelector("svg");
+  let swap = null;
+  if (old) {
+    const tick = icon("check");
+    swap = el("span", {class: "swap"});
+    old.replaceWith(swap);
+    old.classList.add("swap-a");
+    tick.classList.add("swap-b");
+    swap.append(old, tick);
+    void swap.offsetWidth;
+  }
+  node.classList.add("copied");
+  setTimeout(() => {
+    node.classList.remove("copied");
+    if (swap) setTimeout(() => { old.classList.remove("swap-a"); swap.replaceWith(old); }, 260);
+  }, 1400);
+}
+function copyText(txt, label, node) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt)
+      .then(() => { flash(node); toast((label || "Text") + " copied", "ok"); })
+      .catch(() => toast("Could not copy", "danger"));
+  } else toast("Could not copy", "danger");
+}
+
+window.__reply = (id, answer) => {
+  const wait = waiting.get(id);
+  if (!wait) return;
+  waiting.delete(id);
+  if ("error" in answer) wait.reject(new Error(answer.error));
+  else wait.resolve(answer.data);
+};
+
+function setBusy() {
+  $("pbar").classList.toggle("on", state.busy > 0);
+  document.body.classList.toggle("busy", state.busy > 0);
+  lock();
+}
+
+async function call(cmd, args) {
+  const id = nextId++;
+  state.busy++;
+  setBusy();
+  try {
+    return await new Promise((resolve, reject) => {
+      waiting.set(id, {resolve, reject});
+      window.ipc.postMessage(JSON.stringify(Object.assign({id, cmd}, args)));
+    });
+  } catch (error) {
+    toast(error.message, "danger");
+    error.reported = true;
+    throw error;
+  } finally {
+    state.busy--;
+    setBusy();
+  }
+}
+
+/* The key of a focused control that a lock disabled, so focus can return to it. */
+let parkedKey = null;
+function lock() {
+  const active = document.activeElement;
+  const paused = !!(state.bisect && state.bisect.active);
+  for (const b of document.querySelectorAll("[data-lock], .switch")) {
+    b.disabled = state.busy > 0 || b.hasAttribute("data-off") || (!state.root && !b.hasAttribute("data-free")) ||
+      (paused && b.hasAttribute("data-moves"));
+    if (b === active && b.disabled && b.dataset.key) parkedKey = b.dataset.key;
+  }
+  if (parkedKey === null || state.busy > 0) return;
+  const now = document.activeElement;
+  if (!now || now === document.body || now.disabled) {
+    const next = findKey(parkedKey);
+    if (next && !next.disabled) next.focus({preventScroll: true});
+  }
+  parkedKey = null;
+}
+const findKey = key => [...document.querySelectorAll("[data-key]")].find(n => n.dataset.key === key);
+/* Failures of a request were already shown by call(); anything else must not vanish silently. */
+const quiet = p => p.catch(error => {
+  if (error && error.reported) return;
+  console.error(error);
+  toast((error && error.message) || "Something went wrong", "danger");
+});
+
+function allFiles() { return state.scan ? state.scan.files : []; }
+const scanCache = new WeakMap();
+/* Lists that only change with a new scan. */
+function derived() {
+  if (!state.scan) return {unique: [], mods: [], shared: new Set(), mirrors: new Set()};
+  let d = scanCache.get(state.scan);
+  if (!d) {
+    const unique = allFiles().filter(f => !f.is_mirrored);
+    const slots = new Set(), shared = new Set();
+    for (const f of unique) {
+      const k = slotKey(f.path);
+      if (slots.has(k)) shared.add(k);
+      slots.add(k);
+    }
+    d = {unique, mods: unique.filter(f => !isData(f)), shared, mirrors: new Set(allFiles().filter(f => f.is_mirrored).map(f => f.path.toLowerCase()))};
+    scanCache.set(state.scan, d);
+  }
+  return d;
+}
+/* The slot, unless two files share it; then the full path. */
+const rowKey = f => derived().shared.has(slotKey(f.path)) ? f.path : slotKey(f.path);
+function nonMirrorMods() { return derived().mods; }
+function errorCount() { return nonMirrorMods().filter(isError).length; }
+function issueCount() { return nonMirrorMods().filter(hasIssue).length; }
+function conflictCount() { return state.scan ? state.scan.name_collisions.length : 0; }
+const hasAchievements = () => allFiles().some(f => f.enabled && fileName(f.path).toLowerCase() === "achievements.dll");
+function problemTotal() {
+  if (!state.scan) return 0;
+  const on = allFiles().filter(f => f.enabled);
+  let n = conflictCount();
+  if (hasAchievements()) n++;
+  if (on.some(f => /(^|\/)(mods|plugins|scripts)\//i.test(f.path) && /^(dxgi|d3d12)\.dll$/i.test(fileName(f.path)))) n++;
+  const hasOpti = on.some(f => f.is_optiscaler);
+  const hasUnl = on.some(f => f.is_unlocker);
+  if (hasOpti && hasUnl) n++;
+  return n;
+}
+
+const launcherPackages = () => (state.scan && state.scan.launcher_packages) || [];
+function offPackages() {
+  const present = new Set(derived().unique.filter(f => f.package).map(f => f.package.id));
+  return launcherPackages().filter(p => !p.enabled && !present.has(p.id));
+}
+const isGraphicsPackage = p => GRAPHICS_NAME.test(p.id + " " + p.title);
+function gameUnits(files) {
+  const units = new Map();
+  const dirCounts = new Map();
+  const dirOf = f => {
+    const parts = f.path.replace(/^native\//i, "").split("/");
+    if (parts.length < 3) return null;
+    if (!/^(mods|plugins|scripts)$/i.test(parts[0])) return null;
+    if (/^(\.disabled|disabled)$/i.test(parts[1])) return null;
+    return parts[0].toLowerCase() + "/" + parts[1].toLowerCase();
+  };
+  for (const f of files) {
+    if (catOf(f) !== "game" || f.package) continue;
+    const d = dirOf(f);
+    if (d) dirCounts.set(d, (dirCounts.get(d) || 0) + 1);
+  }
+  for (const f of files) {
+    if (catOf(f) !== "game") continue;
+    const d = !f.package ? dirOf(f) : null;
+    const groupedDir = d && dirCounts.get(d) >= 3 ? d : null;
+    const key = f.package ? "pkg:" + f.package.id : groupedDir ? "dir:" + groupedDir : "file:" + f.path;
+    if (!units.has(key)) {
+      const folderName = groupedDir ? f.path.replace(/^native\//i, "").split("/")[1] : null;
+      units.set(key, {key, pack: f.package || null, folderName, files: []});
+    }
+    units.get(key).files.push(f);
+  }
+  return [...units.values()].map(u => Object.assign(u, {
+    on: u.files.some(f => f.enabled),
+    name: u.pack ? u.pack.title : u.folderName || displayName(u.files[0])
+  }));
+}
+function modCounts() {
+  if (!state.scan) return null;
+  const units = gameUnits(derived().unique);
+  const on = units.filter(u => u.on).length;
+  return {on, off: units.length - on + offPackages().filter(p => !isGraphicsPackage(p)).length};
+}
+
+async function useRoot(promise) {
+  const data = await promise;
+  if (!data) return;
+  scanSeq++;
+  diagSeq++;
+  clearTimeout(queryTimer);
+  armedPkg = null;
+  Object.assign(state, {root: data.root, modhost: data.modhost || [], scan: null, verify: null, bisect: null, text: "", diag: null,
+    selected: null, installModal: null, query: "", cat: "game", attention: false, scanError: null, logPath: null, diagError: null, diagBusy: false});
+  state.openSects.clear();
+  state.openFiltered.clear();
+  render();
+  if (data.root) {
+    await quiet(rescan(true));
+    /* Always loaded: a running bad-mod test pauses switching, removing and adding. */
+    quiet(bisect("state"));
+    if (state.tab === "diag") quiet(diagnose("diagnose"));
+  }
+}
+
+async function rescan(silent) {
+  if (!state.root) return;
+  const seq = ++scanSeq;
+  if (state.scanError) { state.scanError = null; render(); }
+  let scan;
+  try {
+    scan = await call("scan", {});
+  } catch (error) {
+    if (seq !== scanSeq) return;
+    state.scan = null;
+    state.scanError = error.message;
+    state.selected = null;
+    render();
+    throw error;
+  }
+  if (seq !== scanSeq) return;
+  for (const f of scan.files) if (inDotDisabled(f)) f.enabled = false;
+  state.scan = scan;
+  if (state.selected && !allFiles().some(f => f.path === state.selected)) state.selected = null;
+  render();
+  if (!silent) toast("Mods refreshed", "ok");
+}
+
+async function refresh() {
+  if (!state.root || state.busy > 0 || state.installModal) return;
+  diagSeq++;
+  Object.assign(state, {verify: null, diag: null, diagError: null, diagBusy: false});
+  render();
+  await quiet(call("init", {}).then(data => { if (data.root === state.root) state.modhost = data.modhost || []; }));
+  render();
+  await quiet(rescan(false));
+  if (state.tab === "diag") quiet(diagnose("diagnose"));
+  quiet(bisect("state"));
+}
+
+function show(tab) {
+  state.tab = tab;
+  state.selected = null;
+  armedPkg = null;
+  render();
+  if (!state.root) return;
+  if (tab === "bisect") quiet(bisect("state"));
+  if (tab === "diag" && !state.diag && !state.diagBusy) quiet(diagnose("diagnose"));
+}
+
+/* Keeps keyboard focus on the same control when a part of the page is rebuilt. */
+function keepFocus(build) {
+  const active = document.activeElement;
+  const key = active && active.dataset ? active.dataset.key : null;
+  build();
+  if (!key || active.isConnected) return;
+  const next = findKey(key);
+  if (next) next.focus({preventScroll: true});
+}
+
+const lastCounts = {};
+function countPill(id, value, kind) {
+  const changed = lastCounts[id] !== value;
+  lastCounts[id] = value;
+  return el("span", {class: "nav-count " + (kind || "") + (changed && kind !== "live" ? " bump" : "")}, value);
+}
+
+function renderSidebar() {
+  const counts = modCounts();
+  const onCount = counts ? counts.on : null;
+  const errors = errorCount();
+  const probs = problemTotal() + errors;
+  const urgentNav = errors > 0 || problemTotal() > (hasAchievements() ? 1 : 0);
+  const warns = state.scan ? issueCount() : 0;
+  const bisectActive = !!(state.bisect && state.bisect.active);
+
+  $("nav-list").replaceChildren(...NAV_GROUPS.map(([groupTitle, items]) =>
+    el("div", {class: "nav-group"},
+      el("div", {class: "nav-label"}, groupTitle),
+      items.map(([id, name, ico]) => {
+        let badge = null;
+        if (id === "mods" && onCount !== null) badge = countPill(id, onCount);
+        else if (id === "health" && (probs || warns)) badge = countPill(id, probs || warns, urgentNav ? "danger" : "warn");
+        else if (id === "bisect" && bisectActive) badge = countPill(id, "ON", "live");
+        const key = TABS.indexOf(id) + 1;
+        return el("button", {
+          class: "nav-item" + (state.tab === id ? " active" : ""),
+          "data-key": "nav:" + id, "aria-current": state.tab === id ? "page" : null, "aria-keyshortcuts": String(key),
+          onclick: () => show(id)
+        }, icon(ico), el("span", {class: "nav-label-txt"}, name), badge, badge ? null : el("kbd", {class: "nav-key"}, key));
+      }))));
+
+  $("folder-card").replaceChildren(
+    el("div", {class: "folder-top"},
+      el("div", {class: "folder-icon"}, icon("folder"), el("span", {class: "dot " + (state.root ? "ok" : "warn")})),
+      el("div", {class: "folder-meta"},
+        el("div", {class: "folder-kicker"}, "Game Folder"),
+        el("div", {class: "folder-name", title: state.root || ""}, state.root ? fileName(state.root.replace(/[\\/]+$/, "")) : "Not selected"))),
+    el("div", {class: "folder-actions"},
+      el("button", {class: "btn sm", "data-key": "browse", "data-free": "", "data-lock": "", onclick: () => quiet(useRoot(call("browse", {})))}, "Change"),
+      el("button", {class: "btn sm", "data-key": "open", "data-lock": "", onclick: () => quiet(call("openFolder", {}))}, "Open"))
+  );
+  placePill();
+}
+
+/* The sidebar highlight is one element that outlives renders, so it can glide between items. */
+function placePill() {
+  const nav = $("nav");
+  const item = nav.querySelector(".nav-item.active");
+  if (!item) return;
+  const pill = $("nav-pill");
+  pill.style.height = item.offsetHeight + "px";
+  pill.style.transform = "translateY(" + item.offsetTop + "px)";
+  nav.classList.add("placed");
+  if (!nav.classList.contains("ready")) {
+    void pill.offsetWidth;
+    nav.classList.add("ready");
+  }
+}
+
+/* The segmented thumb is rebuilt with the toolbar, so it starts where the last one was and slides. */
+let segClip = null;
+function placeSeg(animate) {
+  const seg = document.querySelector(".seg");
+  if (!seg) return;
+  const thumb = seg.querySelector(".seg-thumb");
+  const on = seg.querySelector("button.on");
+  if (!thumb || !on) return;
+  const clip = "inset(" + on.offsetTop + "px " + (seg.clientWidth - on.offsetLeft - on.offsetWidth) + "px " +
+    (seg.clientHeight - on.offsetTop - on.offsetHeight) + "px " + on.offsetLeft + "px round 7px)";
+  thumb.classList.remove("ready");
+  thumb.style.clipPath = animate && segClip ? segClip : clip;
+  thumb.classList.add("placed");
+  if (animate && segClip && segClip !== clip) {
+    void thumb.offsetWidth;
+    thumb.classList.add("ready");
+    thumb.style.clipPath = clip;
+  }
+  segClip = clip;
+}
+
+let queryTimer = 0;
+function setQuery(value) {
+  clearTimeout(queryTimer);
+  if (value !== state.query) state.openFiltered.clear();
+  state.query = value;
+  syncSearch();
+  keepFocus(renderViewOnly);
+}
+function typeQuery(e) {
+  if (e.isComposing) return;
+  const value = e.target.value;
+  clearTimeout(queryTimer);
+  queryTimer = setTimeout(() => setQuery(value), 120);
+}
+
+function openSearch() {
+  if (state.selected) closeDrawer();
+  if (state.tab !== "mods") show("mods");
+  if ($("search")) { $("search").focus(); $("search").select(); }
+}
+
+/* Only the parts that follow the query change; the input itself stays mounted. */
+function syncSearch() {
+  const input = $("search");
+  if (!input) return;
+  if (input.value !== state.query) input.value = state.query;
+  $("search-clear").hidden = !state.query;
+  $("search-hint").hidden = !!state.query;
+}
+
+let topbarKind = null;
+function renderTopbar() {
+  const [title, defaultSub] = VIEW_META[state.tab];
+  $("view-title").textContent = title;
+  $("view-sub").textContent = defaultSub;
+  $("view-sub").title = defaultSub;
+
+  const kind = !state.scan ? "none" : state.tab === "mods" ? "search" : "quick";
+  if (kind === topbarKind) return syncSearch();
+  topbarKind = kind;
+
+  const actions = [];
+  if (kind === "search") {
+    const input = el("input", {
+      id: "search", "data-key": "search", type: "text", placeholder: "Search mods…", "aria-label": "Search mods",
+      autocomplete: "off", spellcheck: "false",
+      oninput: typeQuery, oncompositionend: typeQuery
+    });
+    input.value = state.query;
+    actions.push(el("div", {class: "search-box"},
+      icon("verify"), input,
+      el("button", {id: "search-clear", class: "search-clear", "aria-label": "Clear search", onclick: () => { setQuery(""); $("search").focus(); }}, icon("close")),
+      el("kbd", {id: "search-hint"}, "Ctrl K")));
+  }
+  if (kind === "quick") {
+    actions.push(el("button", {class: "btn quick", "data-key": "quick-search", title: "Search mods (Ctrl+K)", "aria-label": "Search mods", onclick: openSearch}, icon("verify"), el("span", null, "Search mods"), el("kbd", null, "Ctrl K")));
+  }
+  actions.push(el("button", {class: "btn primary", "data-key": "add-mod", "data-lock": "", "data-moves": "", onclick: () => quiet(pickInstall("pickInstall"))}, icon("plus"), "Add Mod"));
+  actions.push(
+    el("button", {class: "btn refresh", "data-key": "refresh", "data-lock": "", title: "Refresh (F5)", "aria-label": "Refresh", onclick: () => quiet(refresh())}, icon("refresh"), el("span", null, "Refresh")),
+    el("button", {class: "btn ghost", "data-key": "export", "data-lock": "", onclick: () => quiet(call("export", {}).then(p => { if (p) toast("Saved report for support", "ok"); }))}, icon("download"), "Save Report")
+  );
+  $("topbar-actions").replaceChildren(...actions);
+  syncSearch();
+}
+
+function render() {
+  keepFocus(() => {
+    renderSidebar();
+    renderTopbar();
+    renderViewOnly();
+  });
+  renderDrawer();
+  renderModal();
+  lock();
+}
+
+let shownTab = null;
+function renderViewOnly() {
+  const views = {mods: viewMods, health: viewHealth, verify: viewVerify, bisect: viewBisect, diag: viewDiag, host: viewHost};
+  const node = $("view");
+  const openDetails = shownTab === state.tab ? [...node.querySelectorAll("details")].map(d => d.open) : [];
+  const before = rowTops(node);
+  node.replaceChildren(...[views[state.tab]()].flat().filter(Boolean));
+  node.querySelectorAll("details").forEach((d, i) => { if (openDetails[i]) d.open = true; });
+  const tabChanged = shownTab !== state.tab;
+  if (tabChanged) {
+    shownTab = state.tab;
+    $("content").scrollTop = 0;
+    node.classList.remove("enter");
+    void node.offsetWidth;
+    node.classList.add("enter");
+  }
+  animateView(node, tabChanged, before);
+  placeSeg(!tabChanged);
+  lock();
+}
+
+/* What the page is showing. Rows animate in only when this changes, not on every rebuild. */
+let shownShape = [];
+function viewShape() {
+  return [state.booting, state.root, !!state.scan, state.scanError, state.diag, state.diagError, state.verify];
+}
+let staggeredAt = 0;
+let shownList = "";
+
+const stillMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+function rowTops(node) {
+  const rows = node.querySelectorAll(".mod-row");
+  if (rows.length > 200 && !node.querySelector(".sect:not(.open)")) return new Map();
+  return new Map([...rows].map(r => [r.dataset.key, r.getBoundingClientRect().top]));
+}
+
+function animateView(node, tabChanged, before) {
+  const shape = viewShape(), list = state.cat + "|" + state.attention + "|" + state.sort;
+  const all = tabChanged || shape.some((part, i) => part !== shownShape[i]);
+  const rowsOnly = !all && state.tab === "mods" && list !== shownList;
+  shownShape = shape;
+  shownList = list;
+  if (all || rowsOnly) staggeredAt = performance.now();
+  /* A quick reply can rebuild the page mid-entrance; the new nodes pick up where the old ones were. */
+  const age = performance.now() - staggeredAt;
+  if (all || rowsOnly || age < 400) {
+    const picked = node.querySelectorAll(rowsOnly ? ".mod-row, .sect-title-head, .empty" : ".hero, .stats, .toolbar, .mod-row, .sect-title-head, .card, .code-card, .sec-head, .empty, .skel");
+    [...picked].slice(0, 14).forEach((item, i) => {
+      item.style.setProperty("--i", i);
+      if (age > 1) item.style.setProperty("--age", Math.round(age) + "ms");
+      item.classList.add("stagger");
+    });
+    return;
+  }
+  if (stillMotion.matches || !before.size) return;
+  /* A row that changed place, for instance after being switched, glides to its new spot. */
+  const rows = [...node.querySelectorAll(".mod-row")].filter(r => !r.closest(".sect:not(.open) > .sect-body"));
+  if (rows.length > 200) return;
+  /* Every position is read before the first animation is started, to avoid repeated layout. */
+  const moves = [];
+  for (const row of rows) {
+    const from = before.get(row.dataset.key);
+    if (from === undefined) continue;
+    const top = row.getBoundingClientRect().top;
+    const shift = from - top;
+    if (!shift || Math.min(from, top) > window.innerHeight || Math.max(from, top) < 0) continue;
+    moves.push([row, shift]);
+  }
+  for (const [row, shift] of moves) {
+    row.animate([{transform: "translateY(" + shift + "px)"}, {transform: "none"}], {duration: 260, easing: "cubic-bezier(0.22, 1, 0.36, 1)"});
+  }
+}
+
+function skeleton(label) {
+  const bar = cls => el("div", {class: "skel " + cls, "aria-hidden": "true"});
+  return el("div", {role: "status"},
+    el("div", {class: "skel-label"}, label),
+    bar("banner"),
+    el("div", {class: "stats"}, bar("tile"), bar("tile"), bar("tile")),
+    [0, 1, 2, 3, 4].map(() => bar("line")));
+}
+
+function hero(kind, ico, title, desc, action, extra) {
+  return el("div", {class: "hero " + kind + (extra ? " " + extra : "")},
+    el("div", {class: "hero-icon"}, icon(ico)),
+    el("div", {class: "hero-body"}, el("div", {class: "hero-title"}, title), el("div", {class: "hero-desc"}, desc)),
+    action || null);
+}
+
+function emptyState(ico, title, desc, ...more) {
+  return el("div", {class: "empty"},
+    el("div", {class: "empty-icon"}, icon(ico)),
+    el("div", {class: "empty-title"}, title),
+    el("div", {class: "empty-desc"}, desc),
+    more);
+}
+
+function emptyRoot(title, desc) {
+  if (state.booting) return skeleton("Opening your game folder\u2026");
+  return emptyState("folder", title, desc || "Pick your Tequila folder so we can check your mods. It's the folder where tequila.exe lives.",
+    el("button", {class: "btn primary lg", "data-key": "pick-root", "data-free": "", "data-lock": "", onclick: () => quiet(useRoot(call("browse", {})))}, icon("folder"), "Pick My Game Folder"));
+}
+
+function scanFailed() {
+  return emptyState("warn", "Your mods could not be checked", state.scanError,
+    el("button", {class: "btn primary lg", "data-key": "scan-retry", "data-lock": "", onclick: () => quiet(rescan(true))}, icon("refresh"), "Retry"));
+}
+
+const STATUS_RANK = {danger: 0, warn: 1, ok: 2, accent: 3, "": 4};
+const collator = new Intl.Collator(undefined, {sensitivity: "base", numeric: true});
+const names = new WeakMap();
+function displayName(f) {
+  let name = names.get(f);
+  if (name === undefined) { name = prettyName(f.path); names.set(f, name); }
+  return name;
+}
+const byName = (a, b) => collator.compare(displayName(a), displayName(b));
+const SORTS = {
+  Status: (a, b) => STATUS_RANK[friendlyStatus(a)[1]] - STATUS_RANK[friendlyStatus(b)[1]] || byName(a, b),
+  Name: byName,
+  Type: (a, b) => collator.compare(roleLabel(a.role), roleLabel(b.role)) || byName(a, b),
+  Size: (a, b) => (b.size || 0) - (a.size || 0) || byName(a, b)
+};
+const unitRank = u => Math.min(...u.files.map(f => STATUS_RANK[friendlyStatus(f)[1]]));
+const unitName = (a, b) => collator.compare(a.name, b.name);
+const unitSize = u => u.files.reduce((n, f) => n + (f.size || 0), 0);
+const UNIT_SORTS = {
+  Status: (a, b) => unitRank(a) - unitRank(b) || unitName(a, b),
+  Name: unitName,
+  Type: (a, b) => collator.compare(roleLabel(a.files[0].role), roleLabel(b.files[0].role)) || unitName(a, b),
+  Size: (a, b) => unitSize(b) - unitSize(a) || unitName(a, b)
+};
+
+function statTile(label, value, foot, ico, kind, onclick, on) {
+  return el(onclick ? "button" : "div", {
+      class: "stat" + (on ? " on" : ""), onclick,
+      "data-key": onclick ? "stat:" + label : null,
+      "aria-pressed": on === undefined ? null : String(on)
+    },
+    el("div", {class: "stat-top"}, el("span", null, label), el("div", {class: "stat-icon " + (kind || "")}, icon(ico))),
+    el("div", {class: "stat-val " + (typeof value === "string" && !value.startsWith("#") && !value.endsWith(" ms") ? "text " : "") + (kind && kind !== "accent" ? kind : "")}, value),
+    el("div", {class: "stat-foot"}, foot));
+}
+
+function setCategory(cat) {
+  state.cat = cat;
+  render();
+}
+
+/* The On and Off tiles lead to that half of the Game Mods tab. */
+function openGameSection(which) {
+  state.attention = false;
+  state.openSects.set("game:on", which === "on");
+  state.openSects.set("game:off", which === "off");
+  setQuery("");
+  setCategory("game");
+  const head = findKey("sect:game:" + which);
+  if (head) head.scrollIntoView({block: "nearest"});
+}
+
+/* While searching or filtering, sections start open so that matches are visible. */
+function section(key, head, build, openByDefault, group) {
+  const filtered = !!(state.query || state.attention);
+  const memory = filtered ? state.openFiltered : state.openSects;
+  const open = memory.has(key) ? memory.get(key) : filtered || openByDefault;
+  const clip = el("div", {class: "sect-clip"});
+  if (open) clip.append(...build());
+  const box = el("div", {class: "sect" + (group ? " group" : "") + (open ? " open" : "")});
+  const button = el("button", {
+    class: "sect-head " + (group ? "mod-row" : "sect-title-head"), "data-key": "sect:" + key, "aria-expanded": String(open),
+    onclick: () => {
+      const next = !box.classList.contains("open");
+      memory.set(key, next);
+      if (next && !clip.childElementCount) { clip.append(...build()); void box.offsetHeight; }
+      box.classList.toggle("open", next);
+      button.setAttribute("aria-expanded", String(next));
+      lock();
+    }
+  }, head);
+  box.append(button, el("div", {class: "sect-body"}, clip));
+  return box;
+}
+
+function titledSection(key, title, count, build, openByDefault) {
+  return section(key, [
+    el("span", {class: "chev"}, icon("chev")),
+    el("span", {class: "sect-name"}, title),
+    el("span", {class: "sec-count"}, count)
+  ], build, openByDefault !== false);
+}
+
+const flips = new Map();
+const flipAge = key => performance.now() - (flips.get(key) ?? -1000);
+
+function markSelected() {
+  for (const row of document.querySelectorAll(".mod-row[data-path]")) row.classList.toggle("selected", row.dataset.path === state.selected);
+}
+
+function openDrawer(path) {
+  state.selected = path;
+  markSelected();
+  renderDrawer();
+  lock();
+}
+
+function modRow(f, opts) {
+  const [stText, stKind] = friendlyStatus(f);
+  const title = (opts && opts.title) || displayName(f);
+  const open = () => openDrawer(f.path);
+  const age = flipAge(slotKey(f.path));
+  const toggle = canSwitch(f)
+    ? el("button", {
+        class: "switch" + (f.enabled ? " on" : "") + (age < 260 ? " flip" : ""),
+        style: age < 260 ? "--flip-delay:-" + Math.round(age) + "ms" : null,
+        role: "switch", "aria-checked": String(!!f.enabled), "aria-label": title,
+        "data-key": "switch:" + rowKey(f), "data-moves": "",
+        title: fileSwitchHint(f),
+        onclick: e => {
+          e.stopPropagation();
+          /* Move the knob at once; a failed move rebuilds the row from the real state. */
+          flips.set(slotKey(f.path), performance.now());
+          e.currentTarget.style.removeProperty("--flip-delay");
+          e.currentTarget.classList.remove("flip");
+          e.currentTarget.classList.toggle("on");
+          void e.currentTarget.offsetWidth;
+          e.currentTarget.classList.add("flip");
+          quiet(toggleMod(f.path).catch(error => { render(); throw error; }));
+        }
+      })
+    : el("span", {class: "dot row-fixed " + (f.enabled ? "ok" : ""), title: f.enabled ? "Present" : "Off"});
+  const stored = stText === "Stored";
+
+  return el("div", {
+      class: "mod-row" + (f.enabled ? "" : " off") + (state.selected === f.path ? " selected" : ""),
+      tabindex: "0", "data-key": "row:" + rowKey(f), "data-path": f.path, "aria-label": title + ", " + stText,
+      onclick: open,
+      onkeydown: e => {
+        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); open(); }
+      }
+    },
+    toggle,
+    el("div", {class: "mod-main"},
+      el("div", {class: "role-tile " + roleClass(f.role)}, icon(roleIcon(f.role))),
+      el("div", {class: "mod-titles"},
+        el("div", {class: "mod-line"},
+          el("div", {class: "mod-name"}, title),
+          state.cat === "all" ? el("span", {class: "cat-pill"}, pillText(f)) : null,
+          warningPill(f.warnings || [])),
+        el("div", {class: "mod-sub"}, (f.package && !opts?.hideOwner ? f.package.title + " · " : "") + fileName(f.path) + " · " + (state.sort === "Size" ? fmtBytes(f.size) : folderOf(f.path))))),
+    el("div", {class: "mod-role"}, roleLabel(f.role)),
+    el("div", {class: "mod-status"}, stored ? el("span", {class: "badge"}, stText) : [el("span", {class: "dot " + stKind}), el("span", null, stText)]),
+    el("div", {class: "chev"}, icon("chev")));
+}
+
+function unitRow(u) {
+  if (u.files.length === 1) return modRow(u.files[0], {title: u.pack ? u.pack.title : null, hideOwner: true});
+  const managedPack = !!(u.pack && !String(u.pack.id || "").startsWith("bundle:"));
+  const worst = u.files.slice().sort(SORTS.Status)[0];
+  const [stText, stKind] = u.on || hasIssue(worst) ? friendlyStatus(worst) : ["Turned off", ""];
+  const switchable = u.files.filter(canSwitch);
+  const delKey = managedPack ? u.pack.id : u.key;
+  const toggle = switchable.length || managedPack
+    ? el("button", {
+        class: "switch" + (u.on ? " on" : ""),
+        role: "switch", "aria-checked": String(!!u.on), "aria-label": u.name,
+        "data-key": "pkg-switch:" + u.key, "data-moves": "",
+        title: u.on ? "Turn off entire mod" : "Turn on entire mod",
+        onclick: e => {
+          e.stopPropagation();
+          const wantOn = !u.on;
+          e.currentTarget.classList.toggle("on", wantOn);
+          const task = managedPack
+            ? setLibraryPackage(u.pack.id, u.name, wantOn)
+            : togglePackage(u.name, switchable.map(f => f.path), wantOn);
+          quiet(task.catch(error => { render(); throw error; }));
+        }
+      })
+    : el("span", {class: "dot row-fixed " + (u.on ? "ok" : "")});
+  return section(u.key, [
+    toggle,
+    el("div", {class: "mod-main"},
+      el("div", {class: "role-tile"}, icon("layers")),
+      el("div", {class: "mod-titles"},
+        el("div", {class: "mod-line"}, el("div", {class: "mod-name"}, u.name), warningPill(u.files.flatMap(f => f.warnings || []))),
+        el("div", {class: "mod-sub"}, (u.pack && u.pack.version ? "v" + String(u.pack.version).replace(/^v/i, "") + " · " : "") + u.files.length + " files"))),
+    el("button", {
+      class: "btn ghost sm", "data-key": "pkg-del:" + delKey, "data-lock": "", "data-moves": "",
+      style: "color:var(--danger)",
+      title: "Delete this mod completely",
+      onkeydown: e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); },
+      onclick: e => {
+        e.stopPropagation();
+        if (armedPkg !== delKey) {
+          armedPkg = delKey;
+          e.currentTarget.textContent = "Delete all?";
+          toast("Click Delete all? again to permanently remove " + u.name, "warn");
+          return;
+        }
+        if (e.detail > 1) return;
+        armedPkg = null;
+        quiet(managedPack ? deleteLibraryPackage(u.pack.id, u.name) : deletePack(u));
+      }
+    }, armedPkg === delKey ? "Delete all?" : "Delete all"),
+    el("div", {class: "mod-status"}, el("span", {class: "dot " + stKind}), el("span", null, stText)),
+    el("div", {class: "chev"}, icon("chev"))
+  ], () => u.files.slice().sort(SORTS[state.sort]).map(f => modRow(f, {hideOwner: true})), false, true);
+}
+
+let armedPkg = null;
+function packageRow(p) {
+  const count = p.files ? p.files.length : 0;
+  return el("div", {class: "mod-row off", "data-key": "launcher:" + p.id},
+    el("button", {
+      class: "switch", role: "switch", "aria-checked": "false", "aria-label": "Turn on " + p.title,
+      "data-key": "lib-switch:" + p.id, "data-moves": "",
+      title: "Turn on " + p.title,
+      onclick: e => {
+        e.stopPropagation();
+        e.currentTarget.classList.add("on");
+        quiet(setLibraryPackage(p.id, p.title, true).catch(error => { render(); throw error; }));
+      }
+    }),
+    el("div", {class: "mod-main"},
+      el("div", {class: "role-tile"}, icon("layers")),
+      el("div", {class: "mod-titles"},
+        el("div", {class: "mod-name"}, p.title),
+        el("div", {class: "mod-sub"}, "Saved in ModLibrary" + (count ? " · " + count + " files" : "")))),
+    el("button", {
+      class: "btn ghost sm", "data-key": "lib-del:" + p.id, "data-lock": "", "data-moves": "",
+      style: "color:var(--danger)",
+      title: "Delete permanently from game & ModLibrary",
+      onkeydown: e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); },
+      onclick: e => {
+        e.stopPropagation();
+        if (armedPkg !== p.id) {
+          armedPkg = p.id;
+          e.currentTarget.textContent = "Delete?";
+          toast("Click Delete? again to permanently remove " + p.title, "warn");
+          return;
+        }
+        if (e.detail > 1) return;
+        armedPkg = null;
+        quiet(deleteLibraryPackage(p.id, p.title));
+      }
+    }, armedPkg === p.id ? "Delete?" : "Delete"),
+    el("div", {class: "mod-status"}, el("span", {class: "dot"}), el("span", null, "Off")),
+    el("span"));
+}
+
+const matches = (f, q) => !q || (displayName(f) + " " + f.path + " " + roleLabel(f.role) + " " + pillText(f) + " " + (f.package ? f.package.title : "")).toLowerCase().includes(q);
+
+/* The sections of one category, built from the files that pass the search and attention filters. */
+function categoryBody(cat, files, packs) {
+  const sorted = list => list.slice().sort(SORTS[state.sort]);
+  const rows = list => () => sorted(list).map(f => modRow(f));
+  const split = (groups, pick, extra) => groups.map(([id, title]) => {
+    const list = files.filter(f => pick(f) === id);
+    const off = extra ? packs.filter(p => extra(p) === id) : [];
+    if (!list.length && !off.length) return null;
+    return titledSection(cat + ":" + id, title, list.length + off.length, () => [...rows(list)(), ...off.map(packageRow)]);
+  }).filter(Boolean);
+  const graphicsKind = (text, f) => (f && f.is_int8_fg) || /int8/i.test(text) ? "int8" : (f && f.is_unlocker) || /mfg/i.test(text) ? "mfg" : "opti";
+
+  if (cat === "game") {
+    const units = gameUnits(files).sort(UNIT_SORTS[state.sort]);
+    const offs = packs.filter(p => !isGraphicsPackage(p)).sort((a, b) => collator.compare(a.title, b.title));
+    const on = units.filter(u => u.on), off = units.filter(u => !u.on);
+    const out = [];
+    if (on.length) out.push(titledSection("game:on", "On", on.length, () => on.map(unitRow)));
+    if (off.length || offs.length) out.push(titledSection("game:off", "Off", off.length + offs.length, () => [...off.map(unitRow), ...offs.map(packageRow)]));
+    return out;
+  }
+  if (cat === "loader") return split([["core", "VISE core"], ["plugins", "VISE plugins"]], f => f.role === "vise-host" || f.role === "vicehook-host" ? "core" : "plugins");
+  if (cat === "graphics") {
+    return split([["int8", "DLSS INT8"], ["mfg", "MFG Unlocker"], ["opti", "OptiScaler"]], f => graphicsKind(f.path, f),
+      p => isGraphicsPackage(p) ? graphicsKind(p.id + " " + p.title) : null);
+  }
+  if (cat === "helper") return split([["program", "Program libraries"], ["script", "Script libraries"]], f => /\.(lua|luau)$/i.test(f.path) ? "script" : "program");
+  if (cat === "data") {
+    const owners = new Map();
+    for (const f of files) {
+      const owner = f.package ? f.package.title : folderOf(f.path);
+      if (!owners.has(owner)) owners.set(owner, []);
+      owners.get(owner).push(f);
+    }
+    return [...owners].sort((a, b) => collator.compare(a[0], b[0])).map(([owner, list]) =>
+      titledSection("data:" + owner, owner, list.length, rows(list), false));
+  }
+  return sorted(files).map(f => modRow(f));
+}
+
+function viewMods() {
+  if (!state.root) return emptyRoot("Welcome to Tequila Mods");
+  if (state.scanError) return scanFailed();
+  if (!state.scan) return skeleton("Checking your mods\u2026");
+
+  const mods = nonMirrorMods();
+  const offPacks = offPackages();
+  if (!mods.length && !offPacks.length) {
+    return emptyState("folder", "No mods yet", "This game folder has no mods. Add one and you will see it here before anything is copied.",
+      el("button", {class: "btn primary lg", "data-key": "add-first", "data-lock": "", "data-moves": "", onclick: () => quiet(pickInstall("pickInstall"))}, icon("plus"), "+ Add Mod"));
+  }
+
+  const counts = modCounts();
+  const issues = mods.filter(hasIssue);
+  const warns = issues.length;
+  const errors = errorCount();
+  const alerts = problemTotal();
+  const serious = alerts - (hasAchievements() ? 1 : 0) + errors;
+
+  /* Achievements.dll alone is a caution, not a problem: amber, as on the sidebar badge. */
+  const urgent = serious > 0;
+  const checks = alerts || warns;
+  const heroKind = urgent ? "danger" : checks ? "warn" : "ok";
+  const heroTitle = urgent
+    ? `${serious} problem${serious === 1 ? "" : "s"} found`
+    : checks
+      ? `${checks} mod${checks === 1 ? "" : "s"} worth checking`
+      : "Your mods look good!";
+  const heroDesc = urgent
+    ? "We spotted something that could cause crashes or glitches. Click \u201cSee Fixes\u201d for simple steps."
+    : checks
+      ? "Most mods are fine, but a few have small warnings you may want to glance at."
+      : "No clashes detected. You're ready to play.";
+
+  const banner = hero(heroKind, heroKind === "ok" ? "check" : "warn", heroTitle, heroDesc,
+    checks || urgent
+      ? el("button", {class: "btn " + (urgent ? "danger" : "warn"), "data-key": "see-fixes", onclick: () => show("health")}, "See Fixes")
+      : null);
+
+  const stats = el("div", {class: "stats"},
+    statTile("Mods On", counts.on, "loaded when you play", "check", "ok", () => openGameSection("on")),
+    statTile("Mods Off", counts.off, "kept safe & disabled", "folder", "", () => openGameSection("off")),
+    warns
+      ? statTile("Needs a Look", warns, errors ? "includes mods that won't work" : "mods with warnings", "warn", errors ? "danger" : "warn",
+          () => { state.attention = !state.attention; state.openFiltered.clear(); render(); }, state.attention)
+      : statTile("Needs a Look", alerts, alerts ? "see the Problems tab" : "nothing urgent", "warn", urgent ? "danger" : alerts ? "warn" : "ok", () => show("health"))
+  );
+
+  const q = state.query.toLowerCase();
+  if (!warns) state.attention = false;
+  const attention = state.attention;
+  const passing = derived().unique.filter(f => (!attention || (hasIssue(f) && !isData(f))) && matches(f, q));
+  const packs = attention ? [] : offPacks.filter(p => !q || p.title.toLowerCase().includes(q));
+  const inCategory = cat => passing.filter(f => catOf(f) === cat);
+  const countOf = cat => {
+    if (cat === "all") return passing.length;
+    if (cat === "game") return gameUnits(passing).length + packs.filter(p => !isGraphicsPackage(p)).length;
+    return inCategory(cat).length + (cat === "graphics" ? packs.filter(isGraphicsPackage).length : 0);
+  };
+  const hasOther = derived().unique.some(f => catOf(f) === "other");
+  if (state.cat === "other" && !hasOther) state.cat = "all";
+
+  const tabs = el("div", {class: "seg cats", role: "group", "aria-label": "Mod categories"}, el("span", {class: "seg-thumb", "aria-hidden": "true"}),
+    CATEGORIES.filter(([id]) => id !== "other" || hasOther).map(([id, label]) => {
+      const flagged = id === "all" ? [] : issues.filter(f => catOf(f) === id);
+      return el("button", {class: state.cat === id ? "on" : "", "data-key": "filter:" + id, "aria-pressed": String(state.cat === id), onclick: () => setCategory(id)},
+        label,
+        el("span", {class: "cat-count"}, countOf(id)),
+        flagged.length ? el("span", {class: "cat-dot" + (flagged.some(isError) ? " danger" : ""), title: "Needs attention"}) : null);
+    }));
+
+  const select = el("select", {"data-key": "sort", "aria-label": "Sort mods", onchange: e => { state.sort = e.target.value; render(); }},
+    Object.keys(SORTS).map(name => el("option", {value: name}, name)));
+  select.value = state.sort;
+
+  const chip = warns
+    ? el("button", {class: "attention" + (attention ? " on" : ""), "data-key": "attention", "aria-pressed": String(attention),
+        onclick: () => { state.attention = !state.attention; state.openFiltered.clear(); render(); }}, el("span", {class: "dot " + (errors ? "danger" : "warn")}), "Needs attention (" + warns + ")")
+    : el("span");
+
+  const toolbar = [
+    el("div", {class: "toolbar"}, tabs),
+    el("div", {class: "toolbar"}, chip, el("label", {class: "sort"}, "Sort by", el("span", {class: "select-wrap"}, select, icon("chev"))))
+  ];
+
+  const shown = countOf(state.cat);
+  const paused = state.bisect && state.bisect.active;
+  const note = el("div", {class: "list-note"},
+    `${shown} shown · click any mod for details` + (paused ? " · switching, removing and adding are paused while Find a Bad Mod runs" : ""));
+
+  if (!shown) {
+    return [banner, stats, ...toolbar, emptyState("verify", "No mods here", "Try another category or clear the search box.")];
+  }
+  const body = state.cat === "all"
+    ? passing.slice().sort(SORTS[state.sort]).map(f => modRow(f))
+    : categoryBody(state.cat, inCategory(state.cat), packs);
+  return [banner, stats, ...toolbar, note, el("div", {class: "list-shell"}, body)];
+}
+
+let drawerPath = null;
+let drawerReturn = null;
+let drawerSignature = "";
+let armedPath = null;
+
+function closeDrawer() {
+  if (!state.selected) return;
+  state.selected = null;
+  markSelected();
+  renderDrawer();
+}
+
+function dismissDrawer() {
+  const root = $("drawer-root");
+  const back = drawerReturn;
+  drawerPath = null;
+  drawerReturn = null;
+  drawerSignature = "";
+  armedPath = null;
+  $("app").inert = false;
+  const nodes = [...root.children];
+  for (const n of nodes) n.classList.add("closing");
+  setTimeout(() => nodes.forEach(n => n.remove()), 180);
+  const target = back && findKey(back);
+  if (target) target.focus({preventScroll: true});
+}
+
+function renderDrawer() {
+  const root = $("drawer-root");
+  const f = state.selected && state.scan ? allFiles().find(x => x.path === state.selected) : null;
+  if (!f) {
+    state.selected = null;
+    if (drawerPath !== null) dismissDrawer();
+    return;
+  }
+
+  const alsoNative = derived().mirrors.has("native/" + f.path.toLowerCase());
+  const signature = JSON.stringify([f, alsoNative]);
+  if (drawerPath === f.path && drawerSignature === signature) return;
+  drawerSignature = signature;
+
+  const fresh = drawerPath !== f.path;
+  const detailsOpen = !fresh && !!root.querySelector("details[open]");
+  if (drawerPath === null) drawerReturn = "row:" + rowKey(f);
+  if (fresh) armedPath = null;
+  const oldScroll = !fresh && root.querySelector(".drawer-body") ? root.querySelector(".drawer-body").scrollTop : 0;
+  const focusedKey = !fresh && root.contains(document.activeElement) ? document.activeElement.dataset.key || "drawer:close" : null;
+  drawerPath = f.path;
+  const [stText, stKind] = friendlyStatus(f);
+
+  const body = [
+    el("div", {class: "card " + (stKind === "danger" ? "sev-danger" : stKind === "warn" ? "sev-warn" : "sev-ok")},
+      el("div", {class: "mod-status", style: "margin-bottom:5px"}, el("span", {class: "dot " + stKind}), el("b", null, stText)),
+      el("div", {style: "color:var(--fg-muted)"}, roleExplain(f.role))),
+
+    el("div", {class: "kv boxed"},
+      el("div", {class: "kv-k"}, "Type"), el("div", {class: "kv-v"}, roleLabel(f.role)),
+      el("div", {class: "kv-k"}, "File"), el("div", {class: "kv-v selectable"}, fileName(f.path)),
+      el("div", {class: "kv-k"}, "Folder"), el("div", {class: "kv-v selectable"}, folderOf(f.path)),
+      el("div", {class: "kv-k"}, "Size"), el("div", {class: "kv-v"}, fmtBytes(f.size)),
+      el("div", {class: "kv-k"}, "Category"), el("div", {class: "kv-v"}, pillText(f)),
+      f.package ? [el("div", {class: "kv-k"}, "Package"), el("div", {class: "kv-v"}, f.package.title + (f.package.version ? " " + f.package.version : ""))] : null,
+      alsoNative ? [el("div", {class: "kv-k"}, "Copies"), el("div", {class: "kv-v"}, "Also in native/")] : null)
+  ];
+
+  const notes = (title, kind, list, cls) => el("div", null,
+    el("div", {class: "group-title " + kind}, title),
+    list.map(text => el("div", {class: "card " + cls}, text)));
+
+  if (f.warnings && f.warnings.length) body.splice(1, 0, el("div", null,
+    el("div", {class: "group-title warn"}, "Things to know"),
+    f.warnings.map(text => el("div", {class: "note warn selectable", style: "margin-bottom:8px"}, icon("warn"), el("span", null, text)))));
+  if (canSwitch(f) && /\.asi$/i.test(f.path)) body.push(el("div", {class: "note"}, icon("info"), el("span", null, fileSwitchHint(f))));
+  if (f.missing && f.missing.length) {
+    body.push(el("div", null,
+      el("div", {class: "group-title danger"}, "Missing required files"),
+      el("div", {class: "chips"}, f.missing.map(m => el("span", {class: "chip missing"}, m)))));
+  }
+  if (f.hints && f.hints.length) body.push(notes("Tips", "info", f.hints, ""));
+
+  body.push(el("details", {open: detailsOpen ? "" : null},
+    el("summary", null, "Technical details"),
+    el("div", {class: "details-body"},
+      el("div", {class: "kv"},
+        el("div", {class: "kv-k"}, "Full path"), el("div", {class: "kv-v selectable", style: "font-family:var(--mono);color:var(--fg-muted)"}, f.path),
+        el("div", {class: "kv-k"}, "Type"), el("div", {class: "kv-v"}, f.role + " (" + f.arch + ")")),
+      f.sha256 ? el("button", {class: "hash-box", "data-key": "drawer:hash", title: "Copy file ID", onclick: e => copyText(f.sha256, "File ID", e.currentTarget)},
+        el("span", {class: "kv-k"}, "ID"), el("span", {class: "hash-txt"}, f.sha256), icon("copy")) : null,
+      el("button", {class: "btn sm", "data-key": "drawer:verify", "data-lock": "", onclick: () => { const p = f.path; closeDrawer(); quiet(runVerify("verify", {path: p})); }}, icon("verify"), "Run deep file check"))));
+
+  const hint = el("span", {class: "hint"}, el("kbd", null, "Esc"), " to close");
+  const arm = button => {
+    armedPath = f.path;
+    button.textContent = "Move to removed?";
+    hint.classList.add("confirm");
+    hint.textContent = "Safe: the file moves to removed\\ and is never permanently deleted.";
+  };
+  const isSystem = catOf(f) === "system";
+  const remove = !isSystem
+    ? el("button", {class: "btn danger", "data-key": "drawer:remove", "data-lock": "", "data-moves": "",
+        /* A held Enter key must not confirm by itself. */
+        onkeydown: e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); },
+        onclick: e => {
+          if (armedPath !== "rm:" + f.path) {
+            armedPath = "rm:" + f.path;
+            e.currentTarget.textContent = "Confirm Delete?";
+            hint.classList.add("confirm");
+            hint.textContent = canToggle(f) ? "Click again to delete permanently (or use Backup)." : "Click again to delete permanently.";
+            return;
+          }
+          if (e.detail > 1) return;
+          const p = f.path;
+          closeDrawer();
+          quiet(deleteMod(p));
+        }}, armedPath === "rm:" + f.path ? "Confirm Delete?" : "Delete")
+    : null;
+  const backup = canToggle(f) && /^native\/|^mods\/|^plugins\/|^scripts\//i.test(f.path) && !/^native\/packages\//i.test(f.path)
+    ? el("button", {class: "btn sm", "data-key": "drawer:backup", "data-lock": "", "data-moves": "",
+        title: "Move to removed\\ folder instead of deleting forever",
+        onclick: () => { const p = f.path; closeDrawer(); quiet(removeMod(p)); }}, "Backup")
+    : null;
+
+  const closeBtn = el("button", {class: "btn ghost icon-only", "data-key": "drawer:close", "aria-label": "Close details", title: "Close (Esc)", onclick: closeDrawer}, icon("close"));
+  const still = fresh ? "" : " still";
+
+  root.replaceChildren(
+    el("div", {class: "drawer-backdrop" + still, onclick: closeDrawer}),
+    el("aside", {class: "drawer" + still, role: "dialog", "aria-modal": "true", "aria-label": prettyName(f.path)},
+      el("div", {class: "drawer-head"},
+        el("div", {class: "role-tile " + roleClass(f.role)}, icon(roleIcon(f.role))),
+        el("div", {style: "flex:1;min-width:0"},
+          el("div", {class: "drawer-title"}, prettyName(f.path)),
+          el("div", {class: "drawer-sub"}, f.enabled ? "Currently On" : "Currently Off")),
+        closeBtn),
+      el("div", {class: "drawer-body"}, body),
+      el("div", {class: "drawer-foot"},
+        hint,
+        backup,
+        remove,
+        canSwitch(f)
+          ? el("button", {class: "btn " + (f.enabled ? "warn" : "primary"), "data-key": "drawer:toggle", "data-lock": "", "data-moves": "", title: fileSwitchHint(f), onclick: () => { const p = f.path; closeDrawer(); quiet(toggleMod(p)); }}, f.enabled ? "Turn Off" : "Turn On")
+          : el("button", {class: "btn", "data-key": "drawer:done", onclick: closeDrawer}, "Done")))
+  );
+  $("app").inert = true;
+  root.querySelector(".drawer-body").scrollTop = oldScroll;
+  lock();
+  if (fresh) closeBtn.focus({preventScroll: true});
+  else if (focusedKey) (findKey(focusedKey) || closeBtn).focus({preventScroll: true});
+}
+
+async function toggleMod(path) {
+  await call("toggle", {path});
+  toast("Updated " + prettyName(path), "ok");
+  await rescan(true);
+}
+
+async function togglePackage(name, paths, enable) {
+  await call("toggleMany", {paths, enable});
+  toast((enable ? "Turned on " : "Turned off ") + name, "ok");
+  await rescan(true);
+}
+
+function showWarnings(result) {
+  for (const w of (result && result.warnings) || []) toast(w, "warn");
+}
+
+async function setLibraryPackage(id, name, enable) {
+  const result = await call("setLibraryPackage", {id, enable});
+  toast((enable ? "Turned on " : "Turned off ") + name, "ok");
+  showWarnings(result);
+  await rescan(true);
+}
+
+async function deleteLibraryPackage(id, name) {
+  const result = await call("deleteLibraryPackage", {id});
+  toast("Deleted " + name, "ok");
+  showWarnings(result);
+  await rescan(true);
+}
+
+/* The whole pack, not only the rows that pass the search or attention filter. */
+async function deletePack(u) {
+  const bundleId = u.pack ? u.pack.id : null;
+  const all = derived().unique;
+  const files = bundleId
+    ? all.filter(f => f.package && f.package.id === bundleId && /^(native\/)?(mods|plugins|scripts|profiles|packages)\//i.test(f.path))
+    : (gameUnits(all).find(x => x.key === u.key) || u).files;
+  const result = await call("deletePack", {name: u.name, paths: files.map(f => f.path), bundle_id: bundleId});
+  toast("Deleted " + result.removed + (result.removed === 1 ? " file" : " files") + " from " + u.name, result.skipped.length ? "warn" : "ok");
+  showWarnings(result);
+  await rescan(true);
+}
+
+async function deleteMod(path) {
+  const result = await call("deleteMod", {path});
+  toast("Deleted " + fileName(path), "ok");
+  showWarnings(result);
+  await rescan(true);
+}
+
+async function removeMod(path) {
+  const result = await call("removeMod", {path});
+  if (result.ok) toast("Moved " + fileName(path) + " to removed\\", "ok");
+  else toast(result.error || "Could not remove the mod", "danger");
+  showWarnings(result);
+  await rescan(true);
+}
+
+/* Add Mod: nothing is copied until the preview is confirmed. */
+const PLAN_ACTIONS = {
+  add: ["Add", "ok", "New"],
+  replace: ["Replace", "warn", "Replace"],
+  skip: ["Skip", "", "Skipped"],
+  blocked: ["Blocked", "danger", "Blocked"],
+  "run-exe": ["Run installer", "ok", "Run installer"]
+};
+const planItems = plan => plan.items || [];
+const planCount = plan => planItems(plan).filter(i => i.action === "add" || i.action === "replace").length;
+const modFiles = n => n + (n === 1 ? " File" : " Files");
+
+function destFolder(dest) {
+  let path = (dest || "").replace(/\\/g, "/");
+  const root = (state.root || "").replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+  if (path.toLowerCase().startsWith(root.toLowerCase())) path = path.slice(root.length);
+  const folder = folderOf(path);
+  return folder === "Game folder" ? folder : folder + "/";
+}
+
+function openInstall(data) {
+  if (!data) return;
+  state.selected = null;
+  const modal = {paths: data.paths, plan: data.plan, root: data.root || state.root, rev: 0, exe: null};
+  const program = planItems(data.plan).find(i => i.action === "run-exe");
+  if (program) modal.exe = {path: program.source, info: null, error: null, runError: null, result: null};
+  state.installModal = modal;
+  render();
+  if (program) quiet(inspectExe(modal));
+}
+
+function redrawModal(modal) {
+  if (state.installModal !== modal) return;
+  modal.rev++;
+  render();
+}
+
+async function inspectExe(modal) {
+  const exe = modal.exe;
+  exe.error = null;
+  redrawModal(modal);
+  try {
+    exe.info = await call("inspectExe", {path: exe.path});
+  } catch (error) {
+    exe.error = error.message;
+  }
+  redrawModal(modal);
+}
+
+async function runExeInstaller() {
+  const modal = state.installModal;
+  if (!modal || !modal.exe || !modal.exe.info || modal.applying || modal.exe.result) return;
+  const exe = modal.exe;
+  exe.runError = null;
+  modal.applying = true;
+  redrawModal(modal);
+  try {
+    exe.result = await call("runExeInstaller", {path: exe.path, root: modal.root});
+  } catch (error) {
+    exe.runError = error.message;
+  }
+  modal.applying = false;
+  redrawModal(modal);
+  /* Also after a failure: the installer may already have written files. */
+  await quiet(rescan(true));
+}
+
+async function pickInstall(cmd) {
+  openInstall(await call(cmd, {}));
+}
+
+function closeInstall() {
+  const modal = state.installModal;
+  if (!modal || modal.applying) return;
+  state.installModal = null;
+  const result = modal.exe && modal.exe.result;
+  if (!result) {
+    render();
+    return;
+  }
+  if (changeCount(result)) {
+    state.cat = "game";
+    state.attention = false;
+    show("mods");
+  } else render();
+  quiet(rescan(true));
+}
+
+const changeCount = r => (r.added || []).length + (r.modified || []).length + (r.deleted || []).length;
+const note = (kind, ico, ...kids) => el("div", {class: "note selectable " + kind}, icon(ico), el("div", {style: "min-width:0"}, ...kids));
+
+/* What the preview shows, and offers, when it was given a program installer. */
+function exeView(modal) {
+  const {exe, plan, applying} = modal;
+  const blockers = [...(plan.blockers || [])];
+  if (plan.error && !blockers.includes(plan.error)) blockers.push(plan.error);
+
+  if (exe.result) {
+    const r = exe.result;
+    const changed = changeCount(r);
+    const failed = r.exit_code !== 0;
+    const count = (list, label, kind) => el("span", {class: "badge " + ((list || []).length ? kind : "")}, label + " " + (list || []).length);
+    let message;
+    if (!changed) message = failed ? "No files in your game folder changed." : "The installer closed without changing any files in your game folder.";
+    else if (r.package_id) message = "Saved as \u201c" + (r.title || r.package_id) + "\u201d under Game Mods. You can turn it ON/OFF or Delete it there.";
+    else message = "Your game folder changed, but the changes were not saved as a tracked mod.";
+    const done = el("button", {class: "btn primary", "data-key": "exe-done", onclick: closeInstall}, "Done");
+    return {
+      sub: "Installer finished",
+      body: [
+        el("div", {class: "summary-row"},
+          el("span", {class: "badge " + (failed ? "warn" : "ok")}, "Exit code " + (r.exit_code ?? "unknown")),
+          count(r.added, "Added", "ok"), count(r.modified, "Modified", "warn"), count(r.deleted, "Deleted", "danger")),
+        note(changed && r.package_id && !failed ? "ok" : changed ? "warn" : "", changed && r.package_id && !failed ? "check" : "info", message),
+        failed ? note("warn", "warn", "The installer reported a problem, so the installation may be incomplete.") : null,
+        (r.warnings || []).map(text => note("warn", "warn", text))
+      ].flat(),
+      foot: [done],
+      focus: done
+    };
+  }
+
+  const cancel = el("button", {class: "btn", "data-key": "exe-cancel", disabled: applying, onclick: closeInstall}, "Cancel");
+  const ready = !!exe.info && !blockers.length;
+  const run = el("button", {class: "btn primary", "data-key": "exe-run", "data-lock": "", "data-moves": "", "data-off": ready && !applying ? null : "", disabled: !ready || applying, onclick: () => quiet(runExeInstaller())},
+    applying ? "Running\u2026" : exe.info && exe.info.kind === "script" ? "Run & Track Script" : "Run & Track Installer");
+  const info = exe.info;
+  const script = !!info && info.kind === "script";
+  const title = script ? "Script Installer (.cmd / .bat)" : "Program Installer (.exe)";
+  const row = (key, value) => [el("div", {class: "kv-k"}, key), el("div", {class: "kv-v selectable"}, value)];
+  let details;
+  if (info) {
+    details = [
+      el("div", {class: "kv boxed"},
+        row("File name", info.name || fileName(exe.path)),
+        row("Size", fmtBytes(info.size)),
+        script ? null : row("Architecture", info.arch || "Unknown"),
+        script ? row("Type", el("span", {class: "badge"}, "Script")) : row("Signature", info.signed
+          ? el("span", {class: "badge ok", title: "Has a digital signature. This alone does not prove it is safe."}, "Signed")
+          : el("span", {class: "badge warn"}, "Unsigned"))),
+      info.sha256
+        ? el("button", {class: "hash-box", "data-key": "exe-hash", title: "Copy SHA-256", "aria-label": "Copy SHA-256 " + info.sha256, onclick: e => copyText(info.sha256, "SHA-256", e.currentTarget)},
+            el("span", {class: "kv-k"}, "SHA-256"), el("span", {class: "hash-txt"}, info.sha256), icon("copy"))
+        : null
+    ];
+  } else if (exe.error) {
+    details = [
+      note("danger", "warn", "Couldn't inspect this file: " + exe.error),
+      el("div", null, el("button", {class: "btn sm", "data-key": "exe-retry", "data-lock": "", onclick: () => quiet(inspectExe(modal))}, "Try again"))
+    ];
+  } else {
+    details = [el("div", {class: "skel-label", role: "status"}, "Inspecting " + fileName(exe.path) + "\u2026"), el("div", {class: "skel", "aria-hidden": "true"})];
+  }
+
+  /* "nothing to install" is about copying files, which an installer does for itself. */
+  const warnings = (plan.warnings || []).filter(text => text !== "nothing to install");
+  return {
+    sub: applying ? "Installer running" : "Check it before you run it",
+    body: [
+      note("warn", "warn", script ? "This is a script installer. Only run it if you trust the source." : "This is an executable installer (.exe). Only run it if you trust the source."),
+      blockers.map(text => note("danger", "warn", text)),
+      warnings.map(text => note("warn", "info", text)),
+      exe.runError ? note("danger", "warn", "The installer could not be tracked: " + exe.runError) : null,
+      applying
+        ? [el("div", {class: "exe-track", role: "progressbar", "aria-label": "Waiting for installer"}),
+           el("div", {role: "status"}, "Waiting for installer to finish\u2026 Complete the installer window, then we'll track what it changed.")]
+        : null,
+      el("section", {class: "exe-card", "aria-label": title},
+        el("div", {class: "group-title", style: "margin:0"}, title),
+        details,
+        el("ol", {class: "exe-steps"},
+          el("li", null, "Snapshot your game folder"),
+          el("li", null, "Run the installer (wait until it finishes)"),
+          el("li", null, el("span", null, "Save all added or changed files as a tracked mod, so you can turn it ", el("b", null, "ON/OFF"), " or ", el("b", null, "Delete"), " it anytime")))),
+      planItems(plan).length > 1
+        ? el("div", {class: "types"}, "Only " + fileName(exe.path) + " will be run. Add the other files you picked separately afterwards.")
+        : null
+    ].flat(),
+    foot: [cancel, run],
+    focus: cancel
+  };
+}
+
+async function applyInstall() {
+  const modal = state.installModal;
+  if (!modal || modal.applying) return;
+  modal.applying = true;
+  render();
+  let plan;
+  try {
+    plan = (await call("applyInstall", {paths: modal.paths, root: modal.root})).plan;
+  } catch (error) {
+    modal.applying = false;
+    render();
+    return;
+  }
+  modal.applying = false;
+  if (plan.ok && plan.applied) {
+    const n = planCount(plan);
+    state.installModal = null;
+    toast("Installed " + n + " mod file" + (n === 1 ? "!" : "s!"), "ok");
+  } else {
+    modal.plan = plan;
+    toast(plan.error || "The mod could not be installed", "danger");
+  }
+  render();
+  await quiet(rescan(true));
+}
+
+let shownModal = null;
+let modalReturn = null;
+
+function renderModal() {
+  const root = $("modal-root");
+  const modal = state.installModal;
+  $("app").inert = !!(modal || drawerPath !== null);
+  if (!modal) {
+    if (!shownModal) return;
+    shownModal = null;
+    const leaving = [...root.children];
+    for (const n of leaving) { n.classList.add("closing"); n.inert = true; }
+    setTimeout(() => leaving.forEach(n => n.remove()), 180);
+    const target = modalReturn && findKey(modalReturn);
+    if (target) target.focus({preventScroll: true});
+    return;
+  }
+
+  /* Rebuilt only when what it shows changes, so scrolling and focus survive other renders. */
+  const {plan, applying} = modal;
+  if (shownModal && shownModal.modal === modal && shownModal.plan === plan && shownModal.applying === !!applying && shownModal.rev === modal.rev) return;
+  const fresh = !shownModal;
+  if (fresh) modalReturn = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key || "add-mod" : "add-mod";
+  shownModal = {modal, plan, applying: !!applying, rev: modal.rev};
+
+  const items = planItems(plan);
+  const blockers = [...(plan.blockers || [])];
+  if (plan.error && !blockers.includes(plan.error)) blockers.push(plan.error);
+  const warnings = plan.warnings || [];
+  const n = planCount(plan);
+  const blocked = blockers.length > 0 || !plan.ok || n === 0;
+
+  const banner = (kind, title, list) => list.length
+    ? el("div", {class: "card selectable sev-" + kind},
+        el("div", {class: "group-title " + kind}, title),
+        list.map(text => el("div", null, text)))
+    : null;
+
+  const summary = el("div", {class: "summary-row"}, Object.entries(PLAN_ACTIONS).map(([action, [, kind, label]]) => {
+    const count = items.filter(i => i.action === action).length;
+    if (action === "run-exe" && !count) return null;
+    return el("span", {class: "badge " + (count ? kind : "")}, label + " " + count);
+  }));
+
+  const rows = items.map(item => {
+    const [label, kind] = PLAN_ACTIONS[item.action] || PLAN_ACTIONS.blocked;
+    return el("div", {class: "plan-item"},
+      el("span", {class: "badge " + kind}, label),
+      el("div", {style: "min-width:0"},
+        el("div", {class: "plan-name selectable", title: item.source || ""}, fileName(item.dest || item.source)),
+        item.reason ? el("div", {class: "plan-reason"}, item.reason) : null),
+      item.dest ? el("div", {class: "plan-dest"}, destFolder(item.dest)) : el("span"));
+  });
+
+  const still = fresh ? "" : " still";
+  const closeBtn = el("button", {class: "btn ghost icon-only", "aria-label": "Close", title: "Close (Esc)", disabled: applying, onclick: closeInstall}, icon("close"));
+  const cancelBtn = el("button", {class: "btn", disabled: applying, onclick: closeInstall}, "Cancel");
+
+  const view = modal.exe ? exeView(modal) : null;
+  const packed = items.some(i => /self-extracting/i.test(i.reason || i.note || "")) || warnings.some(w => /self-extracting/i.test(w));
+
+  root.replaceChildren(el("div", {class: "modal-backdrop" + still, onclick: e => { if (e.target === e.currentTarget) closeInstall(); }},
+    el("div", {class: "modal" + still, role: "dialog", "aria-modal": "true", "aria-label": "Add Mod", tabindex: "-1"},
+      el("div", {class: "drawer-head"},
+        el("div", {class: "role-tile host"}, icon("plus")),
+        el("div", {style: "flex:1;min-width:0"},
+          el("div", {class: "drawer-title"}, "Add Mod"),
+          el("div", {class: "drawer-sub"}, view ? view.sub : "Review before installing")),
+        closeBtn),
+      el("div", {class: "modal-body"}, view ? view.body : [
+        packed ? note("ok", "info", "Self-extracting archive \u2014 unpacked safely without running the .exe.") : null,
+        summary,
+        banner("danger", "Can't install yet", blockers),
+        banner("warn", "Good to know", warnings),
+        rows.length ? el("div", {class: "plan-list"}, rows) : el("div", {class: "card"}, "No mod files were found in what you picked."),
+        el("div", {class: "types"}, "You can add .zip, .7z, .dll, .asi, .luau, .lua, .exe, .cmd and .bat files, or a folder. An installer only runs when you choose to run it. Extract .rar files first.")]),
+      el("div", {class: "drawer-foot"}, view ? view.foot : [
+        el("button", {class: "btn ghost folder-link", "data-lock": "", "data-moves": "", onclick: () => quiet(pickInstall("pickInstallFolder"))}, "Choose folder instead\u2026"),
+        cancelBtn,
+        el("button", {class: "btn primary", "data-lock": "", "data-moves": "", "data-off": blocked ? "" : null, disabled: blocked, onclick: () => quiet(applyInstall())},
+          applying ? "Installing\u2026" : "Install " + modFiles(n))]))));
+  lock();
+  const target = view ? view.focus : cancelBtn;
+  (target.disabled ? root.querySelector(".modal") : target).focus({preventScroll: true});
+}
+
+window.__dropHover = active => {
+  $("drop-overlay").classList.toggle("on", !!active);
+};
+
+/* A dropped file is being looked at: counts as busy until its preview arrives. */
+let dropPending = 0;
+window.__dropStart = () => {
+  dropPending++;
+  state.busy++;
+  setBusy();
+};
+
+window.__dropPreview = answer => {
+  if (dropPending > 0) { dropPending--; state.busy--; setBusy(); }
+  if (state.installModal && state.installModal.applying) toast("Still installing. Drop it again in a moment.");
+  else if ("error" in answer) toast(answer.error, "danger");
+  else openInstall(answer.data);
+};
+
+function copyChip(path) {
+  return el("button", {class: "chip copy", title: "Click to copy", onclick: e => copyText(path, "Path", e.currentTarget)}, path, icon("copy"));
+}
+
+function viewHealth() {
+  if (!state.root) return emptyRoot("Problems", "Pick your game folder and we'll look for clashes, duplicate files, or anything in the wrong place.");
+  if (state.scanError) return scanFailed();
+  if (!state.scan) return skeleton("Checking your mods\u2026");
+  const scan = state.scan;
+  const on = allFiles().filter(f => f.enabled);
+  const items = [];
+
+  for (const c of (scan.name_collisions || [])) {
+    items.push({
+      sev: "danger",
+      badge: "Clash",
+      title: `Two different versions of "${c.name}"`,
+      what: "Two different files share this name, which can confuse the game.",
+      todo: "Keep only the one you want.",
+      paths: c.paths
+    });
+  }
+  const hasOpti = on.some(f => f.is_optiscaler);
+  const hasUnl = on.some(f => f.is_unlocker);
+  if (hasOpti && hasUnl) {
+    items.push({
+      sev: "danger",
+      badge: "Clash",
+      title: "OptiScaler and MFG Unlocker are both installed",
+      what: "These two graphics mods conflict with each other and can crash the game.",
+      todo: "Turn one of them off.",
+      paths: on.filter(f => f.is_optiscaler || f.is_unlocker).map(f => f.path)
+    });
+  }
+  const misplaced = on.filter(f => /(^|\/)(mods|plugins|scripts)\//i.test(f.path) && /^(dxgi|d3d12)\.dll$/i.test(fileName(f.path)));
+  if (misplaced.length) {
+    items.push({
+      sev: "danger",
+      badge: "Wrong folder",
+      title: "Graphics helper placed in the wrong folder",
+      what: "dxgi.dll and d3d12.dll don't work inside mods, plugins or scripts.",
+      todo: "Move the file into the native folder (beside the game exe).",
+      paths: misplaced.map(f => f.path)
+    });
+  }
+  const ach = on.filter(f => fileName(f.path).toLowerCase() === "achievements.dll");
+  if (ach.length) {
+    items.push({
+      sev: "warn",
+      badge: "Known crash risk",
+      title: "Achievements.dll is installed",
+      what: "This file has been linked to repeated crashes on some PCs.",
+      todo: "If your game crashes, try turning it off first.",
+      paths: ach.map(f => f.path)
+    });
+  }
+  const dupes = (scan.duplicates || []).filter(d => !isMirrorGroup(d.paths));
+  for (const d of dupes) {
+    items.push({
+      sev: "info",
+      badge: "Extra copy",
+      title: "Exact same file appears more than once",
+      what: "Identical copies are usually harmless.",
+      todo: "Remove the extra copies if you like a tidy folder.",
+      paths: d.paths
+    });
+  }
+
+  /* Each file's own trouble, unless a card above already says it. */
+  const covered = new Set([...ach, ...misplaced]);
+  for (const f of nonMirrorMods().filter(hasIssue)) {
+    if (covered.has(f) && !(f.missing && f.missing.length) && !isIncompatible(f)) continue;
+    const [label] = friendlyStatus(f);
+    const what = [...(f.warnings || [])];
+    if (f.missing && f.missing.length && !what.some(w => w.startsWith("missing DLLs"))) what.unshift("Missing DLLs: " + f.missing.join(", "));
+    if (isIncompatible(f)) what.unshift(f.badge);
+    items.push({
+      sev: isError(f) ? "danger" : "warn",
+      badge: label,
+      title: displayName(f) + (f.enabled ? "" : " (turned off)"),
+      what: what.join(" · "),
+      todo: f.missing && f.missing.length ? "Add the missing files, or turn this mod off."
+        : isIncompatible(f) ? "Get a 64-bit version made for this game, or remove it."
+        : "Open it in My Mods for details.",
+      paths: [f.path]
+    });
+  }
+  items.sort((a, b) => (a.sev === "danger" ? 0 : a.sev === "warn" ? 1 : 2) - (b.sev === "danger" ? 0 : b.sev === "warn" ? 1 : 2));
+
+  const urgent = items.filter(i => i.sev === "danger").length;
+  const heroKind = urgent ? "danger" : items.length ? "warn" : "ok";
+  const heroTitle = heroKind === "ok" ? "No problems found!" : urgent ? `${urgent} issue${urgent === 1 ? " needs" : "s need"} your attention` : `${items.length} small tip${items.length === 1 ? "" : "s"}`;
+  const heroDesc = heroKind === "ok" ? "All your mods look clean and compatible." : "Each card below says what happened and what to do.";
+
+  const out = [hero(heroKind, heroKind === "ok" ? "check" : "warn", heroTitle, heroDesc, null, items.length ? "" : "big")];
+
+  for (const it of items) {
+    out.push(el("div", {class: "card" + (it.sev === "info" ? "" : " sev-" + it.sev)},
+      el("div", {class: "issue-head"},
+        el("div", {class: "issue-title"}, it.title),
+        el("span", {class: "badge " + (it.sev === "info" ? "" : it.sev)}, it.badge)),
+      el("dl", {class: "issue-lines"},
+        el("dt", null, "What happened"), el("dd", null, it.what),
+        el("dt", null, "What to do"), el("dd", null, it.todo)),
+      it.paths.length ? el("div", {class: "chips"}, it.paths.map(copyChip)) : null));
+  }
+
+  if (scan.notes && scan.notes.length) {
+    out.push(el("details", null,
+      el("summary", null, `Extra scan notes (${scan.notes.length})`),
+      el("div", {class: "details-body"},
+        scan.notes.map(n => el("div", {class: "selectable", style: "font-size:12.5px;color:var(--fg-muted)"}, "• " + n)))));
+  }
+  return out;
+}
+
+async function runVerify(cmd, args) {
+  const tab = state.tab, root = state.root;
+  const data = await call(cmd, args);
+  if (!data || root !== state.root) return;
+  state.verify = data;
+  /* Do not pull the user back if they moved on while the check ran. */
+  if (state.tab === tab) state.tab = "verify";
+  render();
+}
+
+function noteRow(kind, label, text) {
+  return el("div", {class: "card note-row " + kind},
+    el("div", {class: "note-icon"}, icon(kind === "info" ? "info" : "warn")),
+    el("div", {class: "note-body"},
+      el("div", {class: "note-kicker"}, label),
+      el("div", {class: "note-text selectable"}, text)));
+}
+
+function pickButton(cls, text) {
+  return el("button", {class: "btn " + cls, "data-key": "pick-file", "data-free": "", "data-lock": "", onclick: () => quiet(runVerify("pickVerify", {}))}, icon("verify"), text);
+}
+
+function viewVerify() {
+  const v = state.verify;
+  if (!v) {
+    const item = text => el("div", {class: "check-item"}, icon("check"), el("span", null, text));
+    return el("div", {class: "checker"},
+      emptyState("file", "Check a mod before installing",
+        "Choose a mod file and we'll tell you in plain English whether it works with Tequila or is missing something.",
+        pickButton("primary lg", "Pick a Mod File…"),
+        el("div", {class: "types"}, "Works with .dll, .asi and tequila.mod.json files"),
+        el("div", {class: "checks"}, item("Right type of file for your PC"), item("Nothing it needs is missing"), item("Warnings worth knowing"))));
+  }
+
+  const r = v.result;
+  const again = pickButton("", "Check Another…");
+  if (v.manifest) {
+    return [
+      hero(r.valid ? "ok" : "danger", r.valid ? "check" : "warn", r.valid ? "Manifest looks good!" : "This manifest has errors", fileName(v.path), again, "big"),
+      (r.errors || []).map(e => noteRow("danger", "Error", e)),
+      (r.warnings || []).map(w => noteRow("warn", "Warning", w))
+    ];
+  }
+
+  const code = /\.(dll|asi)$/i.test(v.path);
+  const badArch = code && r.arch !== "x64";
+  const isBad = badArch || (r.missing && r.missing.length > 0);
+  const isWarn = r.warnings && r.warnings.length > 0;
+  const heroKind = isBad ? "danger" : isWarn ? "warn" : "ok";
+  const heroTitle = badArch
+    ? (r.arch === "x86" ? "This file won't work (32-bit)" : r.arch === "non-PE" ? "This file is damaged or not a real mod" : "This file won't work on your PC")
+    : (r.missing && r.missing.length)
+      ? "Missing required files"
+      : isWarn
+        ? "Looks usable, with a few warnings"
+        : "This file looks safe & compatible!";
+  const heroDesc = badArch
+    ? (r.arch === "non-PE" ? "It is not a working program file. Download it again from where you got it." : "Tequila requires 64-bit mods. Download the x64 version instead.")
+    : (r.missing && r.missing.length)
+      ? "Install these missing files first: " + r.missing.join(", ")
+      : `${roleLabel(r.role)} · ${fmtBytes(r.size)}`;
+
+  const out = [
+    hero(heroKind, heroKind === "ok" ? "check" : "warn", heroTitle, prettyName(v.path) + " — " + heroDesc, again, "big"),
+    ...(r.warnings || []).map(w => noteRow("warn", "Warning", w)),
+    ...(r.hints || []).map(h => noteRow("info", "Tip", h))
+  ];
+
+  const tech = [];
+  tech.push(el("button", {class: "hash-box", title: "Copy SHA-256", onclick: e => copyText(r.sha256, "SHA-256", e.currentTarget)},
+    el("span", {class: "kv-k"}, "SHA-256"), el("span", {class: "hash-txt"}, r.sha256), icon("copy")));
+  if (r.sections && r.sections.length) {
+    tech.push(el("div", {class: "list-shell"},
+      el("div", {class: "meter-row head"},
+        el("span", null, "Section"), el("span", null, "On disk"), el("span", null, "In memory"), el("span", null, "Access"), el("span", null, "Entropy"), el("span", null)),
+      r.sections.map(s => {
+        const pct = Math.max(2, Math.min(100, Math.round((s.entropy / 8) * 100)));
+        const cls = s.entropy > 7.2 ? "danger" : s.entropy > 6.5 ? "warn" : "";
+        return el("div", {class: "meter-row"},
+          el("span", {style: "font-family:var(--mono);font-weight:600;color:var(--fg)"}, s.name),
+          el("span", null, fmtBytes(s.raw_size)),
+          el("span", null, fmtBytes(s.virtual_size)),
+          el("span", {class: "badge"}, (s.writable ? "W" : "R") + (s.executable ? "X" : "")),
+          el("div", {class: "meter-track"}, el("div", {class: "meter-fill " + cls, style: "width:" + pct + "%"})),
+          el("span", {style: "text-align:right;font-family:var(--mono)"}, s.entropy.toFixed(2)));
+      })));
+    tech.push(el("div", {class: "legend"}, "Entropy runs from 0 to 8. The marks show 6.5 and 7.2, above which data may be packed or compressed."));
+  }
+  if (r.imports && r.imports.length) {
+    tech.push(el("div", {class: "note-kicker", style: "margin-top:4px"}, "Imports"));
+    tech.push(el("div", {class: "chips", style: "margin-top:0"}, r.imports.map(i => el("span", {class: "chip"}, i.dll + (i.delayed ? " (delayed)" : "")))));
+  }
+  out.push(el("details", null,
+    el("summary", null, "Technical details (for mod authors)"),
+    el("div", {class: "details-body"}, tech)));
+  return out;
+}
+
+async function bisect(action) {
+  const run = state.bisect ? state.bisect.runs + 1 : null;
+  try {
+    const data = await call("bisect", {action, run});
+    state.bisect = data.state;
+    if (action !== "state") {
+      state.text = data.text;
+      toast("Step saved!", "ok");
+      await quiet(rescan(true));
+    } else render();
+  } catch (error) {
+    if (action !== "state") await quiet(bisect("state"));
+    else {
+      state.bisect = {active: false, runs: 0, enabled: [], held: [], damaged: error.message};
+      render();
+    }
+  }
+}
+
+let lastStep = 0;
+function viewBisect() {
+  if (!state.root) return emptyRoot("Find a Bad Mod", "Not sure which mod causes a crash? We'll help you narrow it down step by step.");
+  const b = state.bisect || {active: false, runs: 0, enabled: [], held: []};
+  const finished = /^Finished after/m.test(state.text);
+  const stepIdx = finished ? 3 : b.active ? 2 : 1;
+
+  const moved = stepIdx !== lastStep ? lastStep : 0;
+  lastStep = stepIdx;
+  const fresh = n => moved && (n === stepIdx || (n >= moved && n < stepIdx)) ? " fresh" : "";
+  const mkStep = (n, txt) => el("li", {class: "step" + (stepIdx > n ? " done" : stepIdx === n ? " on" : "") + fresh(n), "aria-current": stepIdx === n ? "step" : null},
+    el("div", {class: "step-num"}, stepIdx > n ? icon("check") : n),
+    el("span", null, txt));
+
+  const act = (text, action, cls) =>
+    el("button", {class: "btn " + cls, "data-key": "bisect:" + action, "data-lock": "", onclick: () => quiet(bisect(action))}, text);
+
+  return [
+    el("ol", {class: "stepper"},
+      mkStep(1, "Start the test"),
+      mkStep(2, "Launch game & answer"),
+      mkStep(3, "Culprit found!")),
+    b.damaged ? el("div", {class: "card sev-warn selectable"}, b.damaged) : null,
+    hero("ok", "health", "Don't worry — nothing is deleted",
+      "Mods turned off during testing are kept safe and put right back when you finish. Close the Tequila Launcher while testing and launch tequila.exe directly."),
+    el("div", {class: "card action-card"},
+      el("div", null,
+        el("div", {class: "action-title"}, b.active ? "Play the game, then tell us what happened" : "Ready when you are"),
+        el("div", {class: "action-desc"}, b.active ? "Pick the answer that matches your last launch." : "Each round turns some mods off. You launch the game and answer one question.")),
+      el("div", {class: "bisect-actions"},
+        !b.active
+          ? act("Start Finding Bad Mod", "start", "primary lg")
+          : [
+              act("It Still Broke", "fail", "danger lg"),
+              act("It Worked!", "pass", "ok lg"),
+              act("Not Sure", "unsure", "lg"),
+              act("Cancel & Restore All", "stop", "ghost push")
+            ])),
+    b.active ? el("div", {class: "stats", style: "margin-top:12px"},
+      statTile("Test Round", "#" + (b.runs + 1), "answer after playing", "bisect", "accent"),
+      statTile("Mods On Right Now", (b.enabled || []).length, "active in this test", "check", "ok"),
+      statTile("Paused Safely", (b.held || []).length, "restored when done", "folder", "warn")) : null,
+    state.text ? el("div", {class: "card" + (finished ? " sev-ok" : "")},
+      el("b", null, finished ? "Result" : "Current status"),
+      el("pre", {class: "term"}, state.text)) : null
+  ];
+}
+
+async function diagnose(cmd) {
+  const seq = ++diagSeq;
+  state.diagBusy = true;
+  state.diagError = null;
+  let data;
+  try {
+    data = await call(cmd, cmd === "diagnose" && state.logPath ? {log: state.logPath} : {});
+  } catch (error) {
+    if (seq !== diagSeq) return;
+    state.diagBusy = false;
+    state.diagError = error.message;
+    render();
+    throw error;
+  }
+  if (seq !== diagSeq) return;
+  state.diagBusy = false;
+  if (!data) {
+    if (!state.diag && state.tab === "diag") quiet(diagnose("diagnose"));
+    return;
+  }
+  state.diag = data;
+  if (cmd === "pickLog") state.logPath = data.log;
+  render();
+}
+
+const CRASH_TITLES = {
+  plugin_crash: "A mod crashed",
+  stack_overflow: "Stack overflow",
+  watchdog_hang: "The game stopped responding",
+  overlay_crash: "An overlay crashed",
+  overlay_hang: "An overlay froze the game",
+  illegal_instruction: "Unsupported instruction",
+  antivirus_block: "Blocked by antivirus",
+  crash: "Crash"
+};
+
+function renderCrashEntry(e) {
+  const kindText = CRASH_TITLES[e.kind] || e.kind;
+  const title = e.blame || e.blamed || e.module || kindText || e.title || "Crash found";
+  const c = String(e.confidence || "").toLowerCase();
+  const level = c.includes("high") ? 3 : c.includes("med") ? 2 : 1;
+  const sev = level === 3 ? "danger" : level === 2 ? "warn" : "";
+  const niceConf = level === 3 ? "Very likely" : level === 2 ? "Possible" : "Low clue";
+  const text = e.detail || e.summary || e.reason || e.advice || e.message;
+  const meta = [];
+  if (kindText && title !== kindText) meta.push(kindText);
+  if (e.last_unix_time) meta.push("Last seen " + new Date(e.last_unix_time * 1000).toLocaleString());
+  else if (e.timestamp) meta.push(String(e.timestamp));
+  if (e.count && e.count > 1) meta.push("Happened " + e.count + " times");
+  return el("div", {class: "card crash" + (sev ? " sev-" + sev : "")},
+    el("span", {class: "dot " + sev}),
+    el("div", {class: "issue-head"},
+      el("div", {class: "issue-title"}, title),
+      el("span", {class: "confidence l" + level, title: "How sure we are"},
+        el("span", {class: "pips", "aria-hidden": "true"}, el("i"), el("i"), el("i")), niceConf)),
+    text ? el("div", {class: "selectable", style: "color:var(--fg-muted);font-size:13px;margin-top:6px"}, text) : null,
+    meta.length ? el("div", {class: "crash-meta"}, meta.map(m => el("span", null, m))) : null);
+}
+
+function freezeGauge(ms) {
+  const pct = Math.max(0, Math.min(100, (ms / 300) * 100));
+  const verdict = ms > 150 ? "Severe freeze" : ms > 80 ? "Noticeable" : "Smooth";
+  return el("div", {class: "card gauge"},
+    el("div", {class: "gauge-head"}, el("span", null, "Smoothness gauge"), el("span", {style: "color:var(--fg-muted)"}, verdict + " · worst " + ms + " ms")),
+    el("div", {class: "gauge-track", role: "img", "aria-label": verdict + ", worst freeze " + ms + " milliseconds"},
+      el("span"), el("span"), el("span"), el("i", {class: "gauge-pin", style: "transform:translateX(" + pct + "%)"}, el("b"))),
+    el("div", {class: "gauge-scale", "aria-hidden": "true"}, el("span", null, "Smooth"), el("span", null, "Noticeable · 80 ms"), el("span", null, "Severe · 150 ms+")));
+}
+
+function slowModsSection(entries) {
+  const rows = entries.map(h => {
+    const name = String(h.name || h.mod || "Unknown mod");
+    const worst = Number(h.ms ?? h.worst_ms ?? h.max_ms);
+    const count = Number(h.count);
+    let text = Number.isFinite(worst) ? `${name} took up to ${Math.round(worst * 10) / 10} ms per frame` : `${name} slowed some frames`;
+    if (count > 0) text += ` (${count}\u00d7)`;
+    return el("div", {class: "card sev-warn selectable"},
+      el("div", {class: "issue-title"}, text),
+      el("div", {class: "crash-meta"}, el("span", null, "From " + h.source)));
+  });
+  return [
+    el("div", {class: "sec-head"}, el("div", {class: "sec-title"}, "Slow Mods (measured by host)", el("span", {class: "sec-count"}, rows.length))),
+    ...rows
+  ];
+}
+
+function viewDiag() {
+  if (!state.root) return emptyRoot("Crash Reports", "We'll read your recent logs and explain crashes or stuttering in plain English.");
+  const out = [
+    el("div", {class: "toolbar"},
+      el("div", {style: "display:flex;gap:8px;flex-wrap:wrap"},
+        el("button", {class: "btn refresh", "data-key": "diag-again", "data-lock": "", onclick: () => quiet(diagnose("diagnose"))}, icon("refresh"), "Check Logs Again"),
+        el("button", {class: "btn", "data-key": "diag-pick", "data-lock": "", onclick: () => quiet(diagnose("pickLog"))}, icon("file"), "Pick Another Log…")))
+  ];
+
+  if (!state.diag) {
+    if (state.diagError) {
+      out.push(emptyState("warn", "Your logs could not be read", state.diagError,
+        el("button", {class: "btn primary", "data-key": "diag-retry", "data-lock": "", onclick: () => quiet(diagnose("diagnose"))}, icon("refresh"), "Retry")));
+      return out;
+    }
+    out.push(skeleton("Reading your logs… looking for recent crashes and stutters."));
+    return out;
+  }
+
+  const {crashes, hitches} = state.diag;
+  if (state.diag.log) out.push(el("div", {class: "list-note selectable"}, "Gameplay log: " + state.diag.log));
+  let data = {};
+  let list = [];
+  if (!crashes.error) {
+    data = crashes.data || {};
+    list = data.findings || data.events || data.crashes || (Array.isArray(data) ? data : []);
+  }
+  out.push(el("div", {class: "sec-head"}, el("div", {class: "sec-title"}, "Recent Crashes", list.length ? el("span", {class: "sec-count"}, list.length) : null)));
+  if (crashes.error) {
+    out.push(el("div", {class: "card sev-warn"}, crashes.error));
+  } else {
+    if (!list.length) {
+      out.push(data.sources && data.sources.length === 0
+        ? hero("", "info", "No crash logs found yet", "Play the game once, then check back here.")
+        : hero("ok", "check", "No crashes found!", "We didn't find any crash records in this folder."));
+    }
+    else out.push(el("div", {class: "timeline"}, list.map(renderCrashEntry)));
+
+    const tech = [];
+    for (const e of list) {
+      if (e.signature) tech.push(el("div", {class: "chips", style: "margin:0"}, copyChip(e.signature)));
+    }
+    for (const w of (data.warnings || [])) tech.push(el("div", {class: "selectable", style: "font-size:12.5px;color:var(--fg-muted)"}, "Warning: " + w));
+    for (const s of (data.sources || [])) tech.push(el("div", {class: "selectable", style: "font-size:12px;color:var(--fg-subtle);overflow-wrap:anywhere"}, "Read: " + s));
+    if (tech.length) out.push(el("details", null, el("summary", null, "Technical details"), el("div", {class: "details-body"}, tech)));
+  }
+
+  const slow = state.diag.mod_hitches || [];
+  if (slow.length) out.push(...slowModsSection(slow));
+
+  out.push(el("div", {class: "sec-head"}, el("div", {class: "sec-title"}, "Stuttering & Smoothness")));
+  if (hitches.error) {
+    out.push(el("div", {class: "card selectable", style: "color:var(--fg-muted)"}, "Smoothness could not be checked: " + hitches.error));
+  } else {
+    const h = hitches.data;
+    const worst = h.worst_ms ?? 0;
+    out.push(freezeGauge(worst));
+    out.push(el("div", {class: "stats"},
+      statTile("Smoothness", h.periodic ? "Repeating hitch" : worst > 150 ? "Severe freeze" : worst > 80 ? "Noticeable" : "Looks smooth",
+        h.periodic ? "happens on a timer" : "no repeating stutter", "diag", h.periodic ? "warn" : worst > 150 ? "danger" : worst > 80 ? "warn" : "ok"),
+      statTile("Biggest Freeze", worst + " ms", "longest frame after load", "bolt", worst > 150 ? "danger" : worst > 80 ? "warn" : "ok"),
+      statTile("Slow Frames", h.spikes ?? 0, h.top_cause ? "mostly: " + h.top_cause : "loading ignored", "layers", "")));
+  }
+  return out;
+}
+
+function viewHost() {
+  const hostCards = state.modhost.length
+    ? el("div", {class: state.modhost.length === 1 ? "" : "split-2"}, state.modhost.map(h =>
+        el("div", {class: "card host-card"},
+          el("div", {style: "min-width:0"},
+            el("div", {style: "font:600 12.5px/1.4 var(--mono)"}, h.name),
+            el("div", {style: "font-size:12px;color:var(--fg-subtle);margin-top:2px"}, h.size === null ? "Not installed (optional)" : fmtBytes(h.size))),
+          el("span", {class: "badge " + (h.size === null ? "" : "ok")}, h.size === null ? "Absent" : "Ready"))))
+    : el("div", {class: "card", style: "color:var(--fg-muted)"}, "Pick a game folder first.");
+
+  const cmds = [
+    "tequila-modtool scan <folder> --json",
+    "tequila-modtool verify <file.asi>",
+    "tequila-modtool manifest-check tequila.mod.json",
+    "tequila-modtool bisect start --root <folder>",
+    "tequila-modtool crashes <folder> --json",
+    "tequila-modtool hitch-check <log.txt>"
+  ];
+
+  return [
+    hero("", "code", "For advanced users & mod creators",
+      "You don't need anything on this page to play normally. These tools are for scripting, debugging, and building new Tequila mods."),
+    el("div", {class: "sec-head"}, el("div", {class: "sec-title"}, "Optional Tequila ModHost Helper")),
+    hostCards,
+    el("div", {class: "sec-head"}, el("div", {class: "sec-title"}, "Command-Line Shortcuts")),
+    el("div", {class: "list-shell"}, cmds.map(cmd => el("div", {class: "code-card"},
+      el("code", null, cmd),
+      el("button", {class: "btn sm", "aria-label": "Copy command: " + cmd, onclick: e => copyText(cmd, "Command", e.currentTarget)}, icon("copy"), "Copy"))))
+  ];
+}
+
+$("brand-icon").append(icon("logo"));
+$("drop-zone").prepend(el("div", {class: "empty-icon"}, icon("plus")));
+document.addEventListener("keydown", e => {
+  /* The page must never reload itself; these keys refresh the data instead. */
+  if (e.key === "F5" || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "r")) {
+    e.preventDefault();
+    if (!e.repeat) quiet(refresh());
+    return;
+  }
+  if (e.isComposing) return;
+  if (state.installModal) {
+    /* The preview is modal: page shortcuts wait until it is closed. */
+    if (e.key === "Escape") { e.preventDefault(); closeInstall(); }
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") e.preventDefault();
+    return;
+  }
+  if (e.key === "Escape") {
+    if (state.selected) { e.preventDefault(); closeDrawer(); }
+    else if (e.target.id === "search" && state.query) setQuery("");
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openSearch();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.repeat) return;
+  const field = e.target.closest && e.target.closest("input, textarea, select, [contenteditable]");
+  if (!field && /^[1-6]$/.test(e.key)) {
+    e.preventDefault();
+    show(TABS[Number(e.key) - 1]);
+  }
+});
+
+/* A disclosure animates when it is opened by hand, not when a rebuild restores it. */
+document.addEventListener("click", e => {
+  const summary = e.target.closest && e.target.closest("summary");
+  if (summary) summary.parentElement.classList.add("reveal");
+});
+window.addEventListener("resize", () => { placePill(); placeSeg(false); });
+
+render();
+quiet(useRoot(call("init", {}).finally(() => { state.booting = false; })).catch(error => { render(); throw error; }));
+</script>
+</body>
+</html>

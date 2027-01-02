@@ -425,7 +425,10 @@ void comp_main()
                 float _706 = _699 * 2.0f;
                 float _707 = _706 + (-1.0f);
                 float _710 = _701 * _701;
-                uint _711 = _702 & 255u;
+                // Bit 7, which the engine never sets: every ray looks for holes in leaves and fences, not only those from marked surfaces (bit 27),
+                // and through as many as it is told (`larp-rays`; the translation has the same, `every_ray_looks`).
+                bool every = 0u != (_702 & 128u);
+                uint _711 = _702 & 127u;
                 float3 basis0 = asfloat(h_srv_raw_171_192.Load3(sh_171_192 + 16u));
                 float3 basis1 = asfloat(h_srv_raw_171_192.Load3(sh_171_192 + 28u));
                 float3 basis2 = asfloat(h_srv_raw_171_192.Load3(sh_171_192 + 40u));
@@ -512,7 +515,7 @@ void comp_main()
                 float _805 = 0.0005000000237487256526947021484375f * _804;
                 float _806 = _805 + _793;
                 uint _807 = asuint(_806);
-                bool _815 = _597 ? false : (_261 ? false : (!(0u == _696)));
+                bool _815 = (_597 || every) ? false : (_261 ? false : (!(0u == _696)));
                 float _824 = float(_815 ? ((_719 < 1u) ? _719 : 1u) : _719);
                 float _825 = 1.0f / spvUnpackHalf2x16((_702 >> 16u) & 65535u).x;
                 float _826 = float(_815 ? ((_711 < 1u) ? _711 : 1u) : _711) - _824;
@@ -521,7 +524,7 @@ void comp_main()
                 float _830 = _829 + _824;
                 uint _832 = uint(ceil(_830));
                 uint _857;
-                if ((1u == (1u & (_266 >> 27u))) ? (!(0u != _832)) : true)
+                if ((every || (1u == (1u & (_266 >> 27u)))) ? (!(0u != _832)) : true)
                 {
                     _857 = 0u;
                 }

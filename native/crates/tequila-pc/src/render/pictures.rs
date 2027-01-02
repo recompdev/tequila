@@ -15,8 +15,9 @@ struct Wish {
     from: u64,
     /// For the game's Photo Mode: in HDR what is brighter than white still differs.
     photo: bool,
-    /// For [`super::capture`]: nobody asks how it went. Of half the size.
+    /// For [`super::capture`] and the journal's marks: nobody asks how it went.
     kept: bool,
+    /// Of half the size.
     half: bool,
     taken: bool,
     done: Option<Result<(), String>>,
@@ -45,7 +46,7 @@ fn want_from(path: &Path, from: u64, photo: bool) -> u64 {
 }
 
 /// Wants frame `n` as the file `path`, of `half` the size or whole, and does not wait for it.
-pub(super) fn keep(path: &Path, n: u64, half: bool) {
+pub(crate) fn keep(path: &Path, n: u64, half: bool) {
     wish(Wish { path: path.to_owned(), from: n, photo: false, kept: true, half, taken: false, done: None });
 }
 

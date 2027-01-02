@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TEQUILA",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "identifier": "app.tequila.launcher",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -15,6 +15,7 @@
       "create": false,
       "title": "TEQUILA",
       "decorations": false,
+      "shadow": false,
       "center": true,
       "width": 1280,
       "height": 720,
@@ -23,7 +24,7 @@
       "backgroundColor": "#080c1d"
     }],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' market-img: http://market-img.localhost; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: market-img: http://market-img.localhost; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": { "active": false, "icon": ["icons/icon.ico"] }

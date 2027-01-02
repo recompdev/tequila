@@ -37,8 +37,8 @@ export function modeOfPercent(percent) {
 }
 
 /**
- * The size the game draws for an output, by the rules of both engines (`drawn` in the native version's upscaler.rs, `render_size` in the
- * classic dlss.rs): whole tiles of 16 pixels (DLSS at full size excepted), at most 4096 pixels a side, and Quality in place of nearly or
+ * The size the game draws for an output (`drawn` in upscaler.rs): whole tiles of 16 pixels (DLSS at full size excepted),
+ * at most 4096 pixels a side, and Quality in place of nearly or
  * wholly native on Series S where that cannot be had.
  */
 export function drawnSize(output, scale, { dlss = false, seriesS = false, nativeAllowed = true } = {}) {

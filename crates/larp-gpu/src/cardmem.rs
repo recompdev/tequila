@@ -1307,6 +1307,19 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
+    let (hair_mapped, hair_reserved, hair_chunks, hair_total, hair_maps, hair_unmaps) =
+        crate::hairtiled::stats();
+    if hair_reserved > 0 {
+        tracing::info!(
+            mapped_mb = hair_mapped / (1 << 20),
+            reserved_mb = hair_reserved / (1 << 20),
+            chunks = hair_chunks,
+            total_chunks = hair_total,
+            maps = hair_maps,
+            unmaps = hair_unmaps,
+            "hair tiled (LARP_HAIR_TILED)"
+        );
+    }
     // Most of `other_heap_free_mb`: the heaps of the frame's buffers, of ray
     // tracing's tiles, of geometry's, and those that the CPU maps, for lists'
     // scratch and for buffer objects (left out: in use just now). The rest is

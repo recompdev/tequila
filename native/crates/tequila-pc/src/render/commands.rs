@@ -90,10 +90,8 @@ impl Card {
 
     /// Each card's signals are serialized under going (LAST under end). Publish before Signal, never after:
     /// a follower that saw the old value still arms its event for that value + 1.
-    pub(super) fn signal(&self, n: u64, track: bool) {
-        if track {
-            self.issued.store(n, Release);
-        }
+    pub(super) fn signal(&self, n: u64) {
+        self.issued.store(n, Release);
         // SAFETY: this queue owns the fence. On removal the next fresh poll reports all ones.
         let _ = unsafe { self.queue.Signal(&self.done, n) };
     }
@@ -115,6 +113,11 @@ impl Card {
             self.completed.fetch_max(done, Release);
         }
         done
+    }
+
+    /// The last signal this queue was given and the last the card has reached. Takes no lock: whoever has one may be who stands still.
+    pub(super) fn standing(&self) -> [u64; 2] {
+        [self.issued.load(Acquire), self.poll(false)]
     }
 
     pub(super) fn reached(&self, n: u64, cache: bool) -> bool {

@@ -284,6 +284,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::lifecycle::drain_saves();
     super::gameinput::shutdown();
+    larp_hdr::end();
     larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
 }
@@ -299,6 +300,7 @@ pub fn save_pipelines_on_console_close() {
         // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
         if event <= 2 {
             super::xgamesave::flush_on_console_event();
+            larp_hdr::end();
             larp_gpu::pipeline::save_pipeline_cache();
         }
         0
@@ -339,6 +341,7 @@ pub fn report_host_aborts() {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     extern "C" fn on_abort(_: i32) {
+        larp_hdr::end();
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
@@ -389,6 +392,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::lifecycle::drain_saves();
         super::gameinput::shutdown();
+        larp_hdr::end();
         larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)

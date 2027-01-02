@@ -25,8 +25,10 @@ pub mod callhook;
 mod console_insn;
 mod crash;
 mod frame_batch_take;
+mod kind_lookup_guard;
 mod parachute_guard;
 mod script_guard;
+mod script_null;
 mod detour;
 pub mod ps5_rumble;
 pub mod vehicle_notch;
@@ -45,12 +47,14 @@ mod tls_watch;
 mod windows;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    before_a_crash_ends_it, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes,
 };
 pub use frame_batch_take::{enable_frame_batch_take, frame_batch_waits};
+pub use kind_lookup_guard::enable_kind_lookup_guard;
 pub use parachute_guard::{enable_parachute_guard, enable_script_list_guard};
 pub use script_guard::enable_script_guard;
+pub use script_null::{enable_script_null_guard, script_null_notice};
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};

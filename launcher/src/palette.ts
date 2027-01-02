@@ -208,6 +208,11 @@ export function applyThemeToDocument(theme: Theme): void {
   const root = document.documentElement
   const active = detectActivePreset(theme)
   root.dataset.theme = active
+  if (hasCustomTokenOverrides(theme)) {
+    root.dataset.customTheme = 'true'
+  } else {
+    delete root.dataset.customTheme
+  }
   const resolved = resolveEffectiveTokens(theme)
   for (const { key } of THEME_TOKENS) {
     const custom = theme.colors[key]

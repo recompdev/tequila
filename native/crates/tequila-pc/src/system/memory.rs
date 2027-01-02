@@ -4,9 +4,10 @@
 //! range is a range: the heaps have memory at once, in pieces the card can be shown ([`pieces`]), what is streamed gets it as it comes
 //! ([`super::streamed`]), the heap both processors use as it is handed out, and the pool of the render targets has none: each of those is a
 //! texture on the card, and its address no more than a name.
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
@@ -321,7 +322,55 @@ pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
 pub(crate) fn in_pool(at: u64) -> bool {
     POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
 }
-extern "system" fn pool_page(_at: usize, _number: u64) {}
+
+// The pages' books are Xiaohu's (`larpxiaohu/xiaohu-launcher` v4.2.4, GPL-3.0-or-later).
+/// The engine lays page `number` of the pool behind the 64 KiB at `at`. Ours are textures by themselves: this is only to know which of them the console
+/// has in the same memory ([`pool_pages_of`]).
+extern "system" fn pool_page(at: usize, number: u64) {
+    if !crate::render::wants_pool_pages() {
+        return;
+    }
+    let before = POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner).insert(at / PAGE, number);
+    if before != Some(number) {
+        if before.is_some() {
+            POOL_MOVED_IN.store(crate::render::frame_now(), Relaxed);
+        }
+        POOL_CHANGES.fetch_add(1, Release);
+    }
+}
+
+/// Which page lies behind which 64 KiB of the pool's addresses, if somebody wants to know; how often that changed, and in which frame another page came
+/// behind an address at last (0: never).
+static POOL_MAPPED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+static POOL_CHANGES: AtomicU64 = AtomicU64::new(0);
+static POOL_MOVED_IN: AtomicU32 = AtomicU32::new(0);
+
+/// What was written until this frame may lie on other pages than those known now.
+pub(crate) fn pool_moved_in() -> u32 {
+    POOL_MOVED_IN.load(Relaxed)
+}
+
+/// As long as this stays, so do the answers of [`pool_pages_of`].
+pub(crate) fn pool_changes() -> u64 {
+    POOL_CHANGES.load(Acquire)
+}
+
+/// The numbers of the pages behind `bytes` at `at` in the pool, rising. `None`: nobody knows them all, or two are the same, or one is none of the
+/// table's ([`pool`]): then they are no pages' numbers.
+pub(crate) fn pool_pages_of(at: u64, bytes: u64) -> Option<Arc<[u64]>> {
+    if bytes == 0 || !in_pool(at) {
+        return None;
+    }
+    pages_of(&POOL_MAPPED.lock().unwrap_or_else(PoisonError::into_inner), at, bytes)
+}
+
+fn pages_of(mapped: &BTreeMap<usize, u64>, at: u64, bytes: u64) -> Option<Arc<[u64]>> {
+    let (first, last) = (at as usize / PAGE, at.checked_add(bytes.checked_sub(1)?)? as usize / PAGE);
+    let mut pages: Vec<u64> = mapped.range(first..=last).map(|(_, &number)| number).collect();
+    pages.sort_unstable();
+    let known = pages.len() == last - first + 1 && pages.windows(2).all(|two| two[0] != two[1]) && pages.last().is_some_and(|&n| n <= POOL_PAGES as u64);
+    known.then(|| pages.into())
+}
 
 // ---- The block of the frames' data ---------------------------------------------------------------------------------------------------------
 
@@ -583,6 +632,18 @@ mod tests {
         POOL_TABLE.store(0, Relaxed);
         assert!(pages == table.len() && pages << 16 > 2406 << 20);
         assert!(table.iter().zip(1..).all(|(page, number)| *page == number));
+    }
+
+    #[test]
+    fn the_pages_of_a_target_are_known_only_when_all_are() {
+        const P: u64 = PAGE as u64;
+        // Addresses 10 to 13 show pages 4 to 7 in another order; 20 and 21 the same page; 30 none of the table's.
+        let mapped: BTreeMap<usize, u64> = [(10, 7), (11, 4), (12, 6), (13, 5), (20, 9), (21, 9), (30, POOL_PAGES as u64 + 1)].into();
+        let of = |at: u64, bytes: u64| pages_of(&mapped, at, bytes);
+        assert_eq!(of(10 * P, 4 * P).as_deref(), Some(&[4, 5, 6, 7][..]));
+        assert_eq!(of(11 * P + 256, P).as_deref(), Some(&[4, 6][..]), "over the end of a page");
+        assert_eq!([of(10 * P, 5 * P), of(20 * P, 2 * P), of(30 * P, P), of(40 * P, P), of(10 * P, 0), of(u64::MAX, 2)], [const { None }; 6]);
+        assert_eq!(pool_pages_of(10 * P, P), None, "no address of the pool's");
     }
 
     #[test]

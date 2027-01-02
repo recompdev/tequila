@@ -36,7 +36,6 @@ fn bits(b: &Batch) -> Vec<u32> {
 fn every_form_makes_the_plain_forms_bits() {
     let all = forms();
     assert_eq!(all.last().map(|f| f.0), Some("plain"));
-    assert_eq!(form().0, all[0].0, "the widest the processor has is the one chosen");
     println!("forms checked on this processor: {:?}", all.iter().map(|f| f.0).collect::<Vec<_>>());
     let mut n = Numbers(0x9E37_79B9_7F4A_7C15);
     for round in 0..20_000 {
@@ -66,6 +65,22 @@ fn every_form_makes_the_plain_forms_bits() {
             assert_eq!(bits(&made), bits(&reference), "{name}, round {round}: {c:?} {b:?}");
         }
     }
+}
+
+/// The widest the processor has is chosen, and never one above the limit. (The limit is the process's; every form makes the same bits, so a
+/// test beside this one does not notice.)
+#[test]
+fn a_limit_takes_the_next_narrower_form() {
+    let all = forms();
+    for lanes in [N, 8, 1] {
+        limit(lanes);
+        let chosen = form().0;
+        assert!(width(chosen) <= lanes, "{chosen} for {lanes}");
+        assert!(all.iter().all(|(name, _)| width(name) > lanes || width(name) <= width(chosen)), "{chosen} is not the widest for {lanes}");
+    }
+    assert_eq!(form().0, "plain");
+    limit(N);
+    assert_eq!(form().0, all[0].0);
 }
 
 #[test]

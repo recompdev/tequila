@@ -61,6 +61,16 @@ pub(crate) fn kept() -> Kept {
     Kept { files: all - free, free, drawn, buffers, rays }
 }
 
+/// The renderer, for the journal ([`crate::journal`]), which only reads its counters.
+pub(crate) fn renderer() -> Option<&'static super::recorder::Renderer> {
+    hooks::pt_renderer()
+}
+
+/// The textures of the game's files, for the same.
+pub(crate) fn files() -> Option<&'static super::files::Files> {
+    handles::files().map(|files| &**files)
+}
+
 fn adapter() -> Option<&'static IDXGIAdapter3> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &card::get()?.device;

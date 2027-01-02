@@ -12,6 +12,7 @@
 //!   [`scale`]: the size it draws in.
 //! * [`panels`]: figures and the settings' menu over the picture.
 //!   `achievements`: the game's, kept on this PC. `screenshot`: the key for one.
+//! * `journal`: what is written down of a session for whoever looks for the reason of something (`tequila-journal`), if anybody asks for it.
 //! * [`trainer`]: options that change the play, by the title's own script functions ([`scripthook`]).
 //! * [`scene`]: scripted scenes for tests. [`mods`]: libraries of others beside the program.
 //!
@@ -22,6 +23,7 @@ mod advice;
 pub mod d3d;
 pub mod engine;
 mod impulse;
+mod journal;
 pub mod mods;
 pub mod panels;
 pub mod player;

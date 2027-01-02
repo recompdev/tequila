@@ -146,6 +146,12 @@ pub(crate) fn text(key: &str) -> String {
     text_in(texts(), key).or_else(|| text_in(TEXTS[0].1, key)).unwrap_or_else(|| key.to_owned())
 }
 
+/// The same in English, whatever the language of this PC is.
+#[cfg(test)]
+pub(crate) fn english(key: &str) -> String {
+    text_in(TEXTS[0].1, key).unwrap_or_else(|| key.to_owned())
+}
+
 /// Says on the picture how hard keys press the triggers when one of the player's keys has changed that.
 pub(crate) fn tell_of_steps() {
     use tequila_input::strength;

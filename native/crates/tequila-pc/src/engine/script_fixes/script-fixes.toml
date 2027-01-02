@@ -1,0 +1,23 @@
+# Site table of the seam policy/script-fixes.
+# From EngineHook (github.com/SavageCore/EngineHook, d20f72b, crates/enginehook-adapter/sites/script-fixes.toml), GPL-3.0-or-later.
+
+format = 1
+
+[image]
+blake3 = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+sha256 = "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
+size = 120181760
+
+[[site]]
+seam = "policy/script-fixes"
+name = "program_construct"
+rva = 0x2994acf
+bytes = "e8ec464701"
+blake3 = "4e80c66d677e1ba88a9b2477bf593ebbce59a19d3e0ff307b58b20daea5fc2e8"
+kind = "patch"
+point = "patch"
+injection = "bytes"
+flags = ["whole-instructions", "writes-code", "reviewed"]
+
+[site.fields]
+target_rva = 0x3e091c0

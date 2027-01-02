@@ -161,8 +161,16 @@ fn the_places_are_the_programs() {
     assert_eq!(JOB.start as usize, SITES[3].at + 2);
     let table = laid.info.sections.iter().find(|section| section.name == ".pdata").unwrap();
     let functions: Vec<_> = (0..table.virtual_size / 12).map(|n| (table.rva + n * 12) as usize).map(|at| u64::from(read(at))..u64::from(read(at + 4))).collect();
-    for range in [TICK, HAND_OVER, WORKER] {
+    for range in [TICK, HANDS, WORKER] {
         assert!(functions.contains(&range), "{range:x?}");
+    }
+    // The wait for the render thread is over where the second stamp is stored; what the function does behind it is the sync, through
+    // `mov rcx, [+0xa210cc0]; mov rax, [rcx]; call [rax+0x38]`.
+    assert_eq!(HAND_OVER.end as usize, SITES[2].at + 7);
+    let behind = |at: usize, bytes: &[u8]| (0..bytes.len()).all(|n| read(at + n) as u8 == bytes[n]);
+    assert!(behind(HAND_OVER.end as usize, &[0x84, 0xDB, 0x74, 0x12, 0x48, 0x8B, 0x0D]) && behind(0x23C_F780, &[0x48, 0x8B, 0x01, 0xFF, 0x50, 0x38]));
+    for function in RUNNERS.into_iter().chain(MIXER) {
+        assert!(functions.iter().any(|range| range.start == function), "{function:#x}");
     }
     // Where the title registers its systems: `lea rcx, function; mov edx, hash` for each.
     let mut found = Vec::new();
@@ -186,6 +194,97 @@ fn the_places_are_the_programs() {
 const A: u64 = 0x1000;
 const B: u64 = 0x2000;
 const C: u64 = 0x3000;
+
+#[test]
+fn the_wait_for_the_render_thread_ends_where_the_sync_begins() {
+    let base = 0x7FF6_0000_0000u64;
+    let places = Places::of(base as usize, 0xB00_0000);
+    // Where the two calls that wait for the render thread return to; then the sync's return, and the end of the function.
+    for waits in [0x23C_F71B, 0x23C_F735] {
+        assert!(places.hand_over.contains(&(base + waits)), "{waits:#x}");
+    }
+    for sync in [0x23C_F775, 0x23C_F786, 0x23C_F78B, 0x23C_F79F] {
+        assert!(!places.hand_over.contains(&(base + sync)) && HANDS.contains(&sync), "{sync:#x}");
+    }
+    assert_eq!((places.hand_over.start, HAND_OVER.end), (base + HANDS.start, SITES[2].at as u64 + SITES[2].bytes.len() as u64));
+    assert_eq!((places.runners, places.mixer), (RUNNERS.map(|rva| base + rva), MIXER.map(|rva| base + rva)));
+    // All of them have a word in the report.
+    for function in RUNNERS.into_iter().chain(MIXER).chain([0x3D9_7300, 0x258_DB70, 0x5_69F0]) {
+        assert!(about(function as u32).is_some(), "{function:#x}");
+    }
+}
+
+#[test]
+fn a_look_counts_for_the_time_since_the_look_before() {
+    // A clock of 10,000 in a millisecond. The look before was 1.5 ms ago; the tick began before that.
+    assert!(close(stands_for(50_000, 35_000, 20_000, 10_000.0), 1.5));
+    // The tick began 0.4 ms ago: what was before that is the last tick's.
+    assert!(close(stands_for(50_000, 35_000, 46_000, 10_000.0), 0.4));
+    // A stamp from after the look is of a tick this look is not in.
+    assert!(close(stands_for(50_000, 35_000, 50_001, 10_000.0), 1.5));
+    // Never nothing, whatever the clock says.
+    assert!(stands_for(50_000, 50_000, 0, 10_000.0) > 0.0 && stands_for(40_000, 50_000, 0, 10_000.0) > 0.0);
+
+    // Three looks: a short one at the wait for the render thread, and two long ones at the workers' jobs. By the look the wait would have a third of
+    // the tick; it has a tenth.
+    let mut profile = Profile::new();
+    profile.ends(1.0, 0.0);
+    profile.seen(Kind::HandOver, &[A], A, 0.5);
+    profile.seen_of(Kind::Jobs, &[A, JOBS, B], B, 1.5, B);
+    profile.seen_of(Kind::Jobs, &[A, JOBS, B], B, 1.5, B);
+    profile.seen_of(Kind::Jobs, &[A, JOBS, C], C, 1.5, C);
+    profile.ends(20.0, 2.0);
+    assert!(close(profile.kinds[Kind::HandOver as usize], 2.0) && close(profile.kinds[Kind::Jobs as usize], 18.0));
+    assert_eq!((time(&profile, B), time(&profile, C)), ([12.0, 12.0], [6.0, 6.0]));
+    assert_eq!((profile.bodies[&B][ALL], profile.bodies[&C][ALL], profile.bodies.len()), (12.0, 6.0, 2));
+    // A tick whose looks stand for no time at all is left out, and nothing of it is counted.
+    profile.seen(Kind::Works, &[A], A, 0.0);
+    profile.ends(20.0, 0.0);
+    assert_eq!((profile.sums[ALL].ticks, profile.left_out), (1, 1));
+}
+
+#[test]
+fn a_jobs_body_is_below_what_only_runs_it() {
+    let places = Places { runners: [10, 11, 12], ..places() };
+    // A piece of a batch runs it; a node of a graph that is a task with children; a batch's last piece that goes on with the graph's next node.
+    assert_eq!([places.body(&[10, 20, 30]), places.body(&[40, 11, 12, 21, 31]), places.body(&[10, 20, 11, 22])], [20, 21, 22]);
+    // What is in one of those itself is its own; a job that none of them runs is its first function.
+    assert_eq!([places.body(&[10]), places.body(&[40, 11]), places.body(&[50, 60]), places.body(&[CUT, 60]), places.body(&[])], [10, 11, 50, CUT, 0]);
+}
+
+#[test]
+fn the_sound_mixers_job_is_no_part_of_a_wait() {
+    let mut profile = Profile::new();
+    let report = |profile: &Profile| profile.report("a test", |key| format!("<{key}>"), |pc| pc);
+    profile.ends(1.0, 0.0);
+    assert!(!report(&profile).contains("sound mixer") && !report(&profile).contains("job bodies"));
+    // Four looks of a tick of 8 ms. At two of them the mixer's worker has a job beside the one the tick waits for, at one beside nobody's.
+    profile.seen(Kind::Works, &[A], A, 1.0);
+    for _ in 0..2 {
+        profile.seen_of(Kind::Jobs, &[A, JOBS, B], B, 1.0, B);
+        profile.seen_beside(C, 1.0);
+        profile.joined(1.0, 1);
+    }
+    profile.seen(Kind::Nobody, &[A, JOBS, NO_JOB], A, 1.0);
+    profile.seen_beside(C, 1.0);
+    profile.joined(1.0, 0);
+    profile.looked = 4;
+    profile.ends(8.0, 0.0);
+    // The tick is all there without it, and it has its own line.
+    assert!(close(profile.kinds.iter().sum::<f64>(), 8.0) && close(profile.kinds[Kind::Jobs as usize], 4.0));
+    assert_eq!((time(&profile, C), profile.beside[&C][ALL], profile.bodies.get(&C)), ([0.0, 0.0], 6.0, None));
+    assert_eq!((profile.looks, profile.joins, profile.jobs, profile.few), (4.0, 3.0, 2.0, 3.0));
+    let text = report(&profile);
+    assert!(text.contains("4 looks, one every 2000 us") && text.contains("0.7 jobs run on average, and 3 or fewer for 100 % of that time"), "{text}");
+    let beside: Vec<&str> = text.split("sound mixer's jobs.").nth(1).unwrap().lines().skip(2).take(1).collect();
+    assert_eq!(beside[0].split_whitespace().collect::<Vec<_>>().join(" "), "6.000 75.0 +0.000 <12288>", "{text}");
+    let bodies: Vec<&str> = text.split("job bodies").nth(1).unwrap().split("\n\n").next().unwrap().lines().skip(2).collect();
+    assert_eq!(bodies.iter().map(|row| row.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>(), ["4.000 50.0 +0.000 <8192>"], "{text}");
+    // What was seen of a tick that does not count goes with it.
+    profile.seen_beside(C, 1.0);
+    profile.interrupted();
+    assert!(profile.beside_now.is_empty() && profile.looked == 0);
+}
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
@@ -393,6 +492,8 @@ fn places() -> Places {
         worker: range_of(the_worker as *const () as usize),
         job: range_of(calls_a_job as *const () as usize),
         stamps: [&raw const STAMPED[0] as usize, &raw const STAMPED[1] as usize],
+        runners: [0; 3],
+        mixer: [0; 3],
     }
 }
 
@@ -422,7 +523,10 @@ fn a_wait_goes_to_the_job_that_is_waited_for() {
     let (stop, stopped) = channel();
     let threads = a_game(stopped);
     let file = a_file("job");
-    let mut sampler = Sampler::new(places(), file.clone(), Duration::from_millis(1));
+    // (The job's first function only runs the one it calls, as a piece of a batch does.)
+    let start = |function: usize| range_of(function).start;
+    let places = Places { runners: [start(the_job as *const () as usize), 0, 0], ..places() };
+    let mut sampler = Sampler::new(places, file.clone(), Duration::from_millis(1));
     let until = Instant::now() + Duration::from_secs(3);
     sampler.follow(found(), || Instant::now() < until);
     stop.send(()).unwrap();
@@ -440,7 +544,6 @@ fn a_wait_goes_to_the_job_that_is_waited_for() {
     let all: f64 = profile.kinds.iter().sum();
     assert!((all - profile.sums[ALL].ms).abs() < 1e-6 * all, "nothing is lost");
     // The job is there with its time below the wait of the tick, and not as a wait.
-    let start = |function: usize| range_of(function).start;
     let (tick, job, own) = (start(the_tick as *const () as usize), start(the_job as *const () as usize), start(its_own_work as *const () as usize));
     assert!(time(profile, job)[1] > 3.0 && time(profile, own)[1] > 1.0, "{text}");
     let at = profile.nodes.iter().position(|node| node.key == job).unwrap();
@@ -448,7 +551,43 @@ fn a_wait_goes_to_the_job_that_is_waited_for() {
     assert!(callers.contains(&JOBS) && callers.last() == Some(&tick), "{callers:x?}");
     let names = &sampler.names;
     assert!([tick, job, own].iter().all(|&key| text.contains(&names.label(key))), "{text}");
+    // Its body is what it is there to run: all the job's time, under the name of the function below it.
+    let body = start(works as *const () as usize);
+    let jobs = profile.kinds[Kind::Jobs as usize] + profile.kinds[Kind::Blocked as usize];
+    // (But for a look that meets the job before or behind its call, which is its own then.)
+    assert!(profile.bodies[&body][ALL] > 0.98 * jobs && close(profile.bodies.values().map(|times| times[ALL]).sum(), jobs), "{text}");
+    assert!(text.contains("job bodies") && profile.beside.is_empty() && !text.contains("sound mixer"), "{text}");
+    // One job at a time: three or fewer all the time. And the looks are counted one by one, whatever they stand for.
+    assert!(close(profile.few, profile.joins) && profile.jobs <= profile.joins && profile.jobs > 0.3 * profile.joins, "{text}");
+    assert!(profile.looks > 300.0 && profile.looks <= 4000.0, "{text}");
     println!("{text}");
+}
+
+#[test]
+fn the_sound_mixers_worker_is_told_apart() {
+    let _alone = alone();
+    let (stop, stopped) = channel();
+    let threads = a_game(stopped);
+    let file = a_file("mixer");
+    // The only worker there is runs the mixer's function: the tick's wait has nobody's job then.
+    let mixer = range_of(the_job as *const () as usize).start;
+    let mut sampler = Sampler::new(Places { mixer: [0, mixer, 0], ..places() }, file.clone(), Duration::from_millis(1));
+    let until = Instant::now() + Duration::from_secs(2);
+    sampler.follow(found(), || Instant::now() < until);
+    stop.send(()).unwrap();
+    threads.into_iter().for_each(|thread| thread.join().unwrap());
+
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let profile = &sampler.profile;
+    let ticks = profile.sums[ALL].ticks as f64;
+    assert!(ticks > 30.0, "{text}");
+    let of = |kind: Kind| profile.kinds[kind as usize] / ticks;
+    assert!(of(Kind::Jobs) == 0.0 && of(Kind::Nobody) > 3.0 && profile.bodies.is_empty() && profile.jobs == 0.0, "{text}");
+    assert!(profile.beside[&mixer][ALL] / ticks > 3.0 && profile.beside.len() == 1, "{text}");
+    let all: f64 = profile.kinds.iter().sum();
+    assert!((all - profile.sums[ALL].ms).abs() < 1e-6 * all, "nothing is lost");
+    assert!(text.contains("sound mixer's jobs") && !text.contains("job bodies"), "{text}");
 }
 
 #[test]
@@ -469,6 +608,15 @@ fn it_ends_with_the_thread_it_follows() {
 
 #[test]
 fn no_thread_stays_open_or_stopped() {
+    const OWN: &str = "TEQUILA_TEST_THREADS_LET_GO";
+    if std::env::var_os(OWN).is_none() {
+        // (In a process of its own: the handles are counted for all of it, and the tests of the renderer open hundreds meanwhile.)
+        let of_this = ["--exact", "engine::update_profile::tests::no_thread_stays_open_or_stopped", "--test-threads=1", "--nocapture"];
+        let ended = std::process::Command::new(std::env::current_exe().unwrap()).args(of_this).env(OWN, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
     let _alone = alone();
     let handles = || {
         let mut count = 0;
@@ -482,7 +630,7 @@ fn no_thread_stays_open_or_stopped() {
     let before = handles();
     const TIMES: usize = 60;
     (0..TIMES).for_each(|_| drop(found()));
-    // Every time at least four threads were opened. (Other tests may have some of their own meanwhile.)
+    // Every time at least four threads were opened.
     let after = handles();
     assert!(after < before + 2 * TIMES as u32, "{before} handles, then {after}");
     // They run on: ticks go by.

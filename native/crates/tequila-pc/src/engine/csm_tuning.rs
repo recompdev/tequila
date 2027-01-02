@@ -337,6 +337,11 @@ unsafe extern "C" fn c0_asks(_: *mut larp_loader::callhook::Regs) {
     FOR_C0.set(true);
 }
 
+/// In how many frames the title wanted the small map and did not get it.
+pub(crate) fn half_wanted() -> u64 {
+    CSM_HALFRES_BLOCKED.load(Ordering::Relaxed)
+}
+
 extern "system" fn csm_no_halfres_detour(mgr: *const c_void) -> u8 {
     type Original = extern "system" fn(*const c_void) -> u8;
     // SAFETY: `install` stored the trampoline with this exact Win64 ABI (`rcx -> al`).

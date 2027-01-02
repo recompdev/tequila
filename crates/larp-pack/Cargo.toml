@@ -15,6 +15,10 @@ path = "src/main.rs"
 blake3.workspace = true
 larp-archive.workspace = true
 larp-shader.workspace = true
+# The clean programs that `corrections` changes.
+tequila-ssa-decompiler.workspace = true
+# The packed code of a console container (`repairs`).
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

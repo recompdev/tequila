@@ -73,6 +73,10 @@ The program's log lies beside that of `tequila.exe` (`LARP_LOG_FILE`) as `<its n
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
+   Then the saves are copied to `save-backups` beside them, if something in them is new (`crates/larp-backups`, shared with the classic version;
+   `LARP_SAVE_BACKUPS=0`).
+   Then Windows' HDR is switched on if the game is to have it (`crates/larp-hdr`, shared with the classic version; `LARP_HDR_AUTO=0`).
+   `system/ending.rs` puts that back.
 5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `tequila.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `tequila.exe` comes first. `LARP_NO_MODS=1`: no folder is read.
 6. The settings, for the next steps ask for them.
 7. While the first thread makes the device, `pc-recording` aims the engine's instructions at larger arrays. The first thread joins it before anything copies instructions. If the worker cannot start, the first thread does both jobs in order.
@@ -297,7 +301,8 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 | `LARP_DRAW_SEARCH` | End the engine's search of the frame's instance map (`+0x50EB750`) at the first group with a place never used, as its other searches of that map do. An object that left the map is left out for the frame and does not keep a worker searching for ever. This takes the place of the full search `LARP_VIEW_FINISH_GUARD` made before each of the engine's own; `0`, or `LARP_VIEW_FINISH_GUARD=report`, brings that one back. |
 | `LARP_TEMPORAL_MASK` | Focus mode marks the right places under the engine's own upscaler where that shows more pixels than are drawn: with `LARP_CONSOLE=series-s` and `LARP_UPSCALER=off`, with `LARP_PC_SCALE` below two thirds, and for outputs wider than 6144. The engine writes its mask into a pair of textures too small for it there and never fills the pair it reads; the function it has for that under FidelityFX (`+0x28F0D50`) is called in this place as well. Series X at its own two thirds, DLSS, FSR and XeSS are as before. |
 | `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
-| `LARP_RT_FAR_OBJECTS` | Opt-in (`1`; off by default from 0.8.1). Take moving objects (cars, people) into the ray-traced reflections from 1 degree of apparent size on, at every ray-tracing structure quality. The original is 2 degrees at Low and 1.5 from Medium to Ultra. |
+| `LARP_RT_FAR_OBJECTS` | Opt-in (`1`, off by default from 0.8.1). Cars and people enter ray-traced reflections farther away. Caps both visibility and scene insertion thresholds at 1 degree before engine scaling. The original visibility threshold is 1.5 degrees. Insertion uses 2 degrees at Low and 1.5 from Medium to Ultra. More distant objects can increase ray-tracing work. |
+| `LARP_RT_FAR_SCAN` | With Far RT Reflections enabled, set `0` to restore the previous behavior that extends scene insertion alone. |
 | `LARP_RT_TREE_DISTANCE` | On (`4`; `2`, `3`; `0`: the title's own). In the scene the rays are traced in, a tree keeps its mesh at least that many times the distance of its kind before its flat stand-in takes over, so reflected trees are trees and not blocks. The picture itself and all other objects stay as they are. |
 | `LARP_TREE_FADE` | On (10 m). The dither crossfade between a tree's flat stand-in and its mesh runs over this many metres, not the title's 5. `0`, `5` or `off`: the title's own. `15`: 15 m. A number above 15 asks for a longer band, at most 100 m; only 10 and 15 m use the title's own constants, and longer bands have not been tried in the game. Other values count as unset. The distance at which the stand-in takes over stays as it is. |
 | `LARP_RT_STEADY_OBJECTS` | Objects at the edge of the ray-traced reflections stay in them. The engine drops an object from the ray-traced scene in one frame when its angular size falls below a fixed number, so the sway of a standing player's camera could take a parked car off a wet road, or a post out of the reflection in a window, and bring it back every second or so. With this, a car or a person that is in stays until it is 15 percent below that number, and anything else until it is 8 percent below. Nothing comes in earlier than before. |
@@ -307,19 +312,29 @@ These Native changes are enabled by default. Set a switch to `0` before launch t
 | `LARP_TICK_4DCD` | Two loops of the engine's jobs, with the same results in fewer cycles. Triangles that hide things (`+0x4DE9760`): whether one shows its front is asked before the game's function for it is called, 13 to 23 percent less a triangle on made-up boxes. A filter of the sound mixer's (`+0x4DCD7D0`): 27 percent less a block. The mixer has a worker of its own that the update tick never waits for, so the filter saves processor time and does not shorten a frame. |
 | `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 | `LARP_WIDE_CLEAR` | A frame without projected decals does no work for them (`engine/wide_clear.rs`). Their 128-bit target is not cleared again while it still holds only zero, and it is not searched for tiles to blend: one dispatch over the whole picture, four of no groups, and six G-buffer targets that change their layout and back. The picture is the same to the bit. The log says how many frames had none. |
+| `LARP_STALE_JOB_GUARD` | The engine's job worker leaves out a job whose object is gone (`engine/stale_job.rs`). It called a method through the first word of memory that had long been used for something else, which ended the game with `0xC0000005` at `+0x27EFBE`. An object counts as gone when that word does not point into the program's constant data, where all its tables of methods lie. The log counts them. |
+| `LARP_WORLD_CLEAR` | The world is cleared, after a teleport or for a script, only when the people of the frame have been placed in it (`engine/world_clear.rs`). Both use one pool and could run at once on two threads. |
+| `LARP_SCRIPT_RATE` | A script that asks for the frame rate is told 60 at most, and not a higher limit or the 1,000 the engine aims at without one (`engine/script_rate.rs`); scripts that make numbers of frames out of seconds waited many times too long. The frame rate itself does not change. |
+| `LARP_SUN_SHADOW_CHEQUERED` | The other way round: `1` turns the change off. The sun's shadows are worked out for every pixel on beaches, coast roads and motorways too (`engine/sun_every_pixel.rs`). The engine does every second pixel there and leaves the rest to its own temporal anti-aliasing, which does not run beside DLSS. The mask costs as much there as it does everywhere else. |
 
 ### Gathering the ray-traced scene
 
 In each frame with ray tracing one job (kind 78, `+0x93cd30`) goes through every entity of the scene for the rays (`+0x3261fd0`) and adds the instances: 6
 to 8 ms of one processor in a city. `engine/rt_gather/` is that walk in two steps. A block of 64 records is looked at first, which only reads, and
 then committed in the list's order on the job's own thread, through the engine's own functions. One thread of ours looks at blocks ahead. What it has not
-finished when the job gets there the job looks at itself, so it never waits for a block. The instances, their order and their bits are the engine's.
+finished when the job gets there the job looks at itself, so it never waits for a block. The instances, their order and their bits are the engine's,
+but for one thing. Things of the same model with moving parts (gates, doors) are strands of one entity, and the engine keeps one bit (the sign of
+`+0x360`) for all of them: posed, or as the model was made. Each strand writes it as it is added (`+0x4f13a50`), in an order that changes from frame to
+frame, and the last one stands. An open gate with a shut one of its model down the road so threw a shut gate's shadow in about every second frame. Where
+only some of an entity's strands have a pose (`+0x310` differs from `+0x338`), each is asked for itself here (`parts::poses`).
 
 | `LARP_RT_GATHER` | |
 |---|---|
 | unset | With the second thread, where the game's threads have twelve processors or more. With fewer the engine's walk stays: on one thread this one is no faster. |
 | `alone` | Without the second thread, to measure. |
-| `0` | The engine's own walk. |
+| `0` | The engine's own walk, also for gates and doors. |
+
+`LARP_RT_POSES=0` keeps this walk and asks the entity's one bit, as the engine does.
 
 All of the engine's code that is written again is compared before the walk goes in (`REPLACED`). A change of somebody else's inside it would be lost, so the
 engine's walk stays then, and the log names the place. One such change is known and followed: the load at `+0x32649b9`, by which trees keep their meshes
@@ -795,7 +810,7 @@ have to stay as they are. Everything else in the log says it in its own.
 
 | | |
 |---|---|
-| Unit tests | All: `cargo test --release --locked -p tequila-pc --lib -- --test-threads=1` (some measure time or the processor's work, and fail now and then beside others or on a busy PC). Parts: `cargo test -p tequila-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p tequila-input -p tequila-sound` |
+| Unit tests | All: `cargo test --release --locked -p tequila-pc --lib -- --test-threads=1` (some measure time or the processor's work, and fail now and then beside others or on a busy PC; which, and why: [testing.md](../../docs/testing.md)). Parts: `cargo test -p tequila-pc --lib system::`, `settings::`, `engine::`, `start::`; `cargo test -p tequila-input -p tequila-sound` |
 | Visibility and streaming loops | With `TEQUILA_TEST_PROGRAM=<exe>` and default switches, `cargo test -p tequila-pc --lib engine::tick_2628:: -- --test-threads=1 --include-ignored --nocapture` compares results and times the original and patched code on synthetic records. |
 | Input's places against the exe | `TEQUILA_TEST_PROGRAM=<exe>`, `cargo test -p tequila-input program_tests -- --ignored` |
 | Visible list, frame heaps and page overlap | Set `TEQUILA_TEST_PROGRAM` to the retail exe. From `native/`, run `cargo test --locked -p tequila-pc --lib -- engine::visible:: engine::early:: engine::shared_pages:: --test-threads=1 --include-ignored --nocapture`. The image tests run isolated routines on private copies and time the forward overlap scan over 65,000 synthetic page entries. |

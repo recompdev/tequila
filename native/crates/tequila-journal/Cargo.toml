@@ -1,0 +1,17 @@
+[package]
+name = "tequila-journal"
+description = "The journal of a session: what the engine did, written to a file that describes itself, its reader and a summary in plain words."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[[bin]]
+name = "tequila-journal"
+path = "src/bin/read.rs"
+
+[lints]
+workspace = true

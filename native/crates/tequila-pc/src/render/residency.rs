@@ -35,6 +35,16 @@ impl Local {
 /// Only the first takes a process handle. NON_LOCAL includes intentional uploads
 /// and tells us nothing about how much of LOCAL Windows has demoted.
 pub(super) fn read(device: &ID3D12Device) -> Result<Option<Local>, i32> {
+    let translated = super::polling().is_some() || super::proton_eh::on_wine();
+    wddm(translated, || counters(device))
+}
+
+fn wddm(translated: bool, query: impl FnOnce() -> Result<Option<Local>, i32>) -> Result<Option<Local>, i32> {
+    // Wine has no WDDM demotion counters. Never interpret a stub's success as a measurement.
+    if translated { Ok(None) } else { query() }
+}
+
+fn counters(device: &ID3D12Device) -> Result<Option<Local>, i32> {
     // SAFETY: a plain query on the renderer's live device.
     let id = unsafe { device.GetAdapterLuid() };
     let query = |kind, process, input| {
@@ -95,6 +105,14 @@ mod tests {
     use super::*;
     use crate::render::testgpu::{Gpu, committed};
     use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE};
+
+    #[test]
+    fn translated_devices_skip_even_the_luid_query_and_native_results_pass_through() {
+        assert_eq!(wddm(true, || panic!("queried WDDM")), Ok(None));
+        let local = Local::from_counters(100, [1; 5], 200);
+        assert_eq!(wddm(false, || Ok(local)), Ok(local));
+        assert_eq!(wddm(false, || Err(-1)), Err(-1));
+    }
 
     #[test]
     fn demotions_across_priorities_are_part_of_the_local_request() {

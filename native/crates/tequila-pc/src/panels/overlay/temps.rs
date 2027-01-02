@@ -62,7 +62,7 @@ pub(super) fn gpu() -> Reading {
 }
 
 /// The same for the strip: only a reading.
-pub(super) fn celsius() -> Option<u32> {
+pub(crate) fn celsius() -> Option<u32> {
     match gpu() {
         Reading::Celsius(c) => Some(c),
         Reading::Waiting | Reading::None => None,
@@ -106,6 +106,12 @@ fn pick(cards: &[(u32, u32)], (vendor, device, subsystem): (u32, u32, u32)) -> O
     let mut matches = cards.iter().enumerate().filter(|&(_, &(id, sub))| id == want && (subsystem == 0 || sub == 0 || sub == subsystem));
     let first = matches.next()?.0;
     matches.next().is_none().then_some(first)
+}
+
+/// The card as NVIDIA's library calls it, for whoever asks that for more than the temperature (the journal). The library stays loaded.
+pub(crate) fn card() -> Option<usize> {
+    let ids = crate::render::figures::card_ids().filter(|ids| ids.0 == NVIDIA && !super::super::f1::base::rig::on_wine())?;
+    Some(Nvml::load()?.device(ids)? as usize)
 }
 
 fn give_up(why: &str) {

@@ -433,6 +433,12 @@ fn build_launcher_presence(
             started_at,
             pid,
         },
+        Some((process::Kind::PrebuildFastStream, started_at)) => PresencePayload {
+            details: "Preparing textures".into(),
+            state: "Tequila Launcher".into(),
+            started_at,
+            pid,
+        },
         Some((process::Kind::Profile, started_at)) => PresencePayload {
             details: "Configuring GPU profile".into(),
             state: "Tequila Launcher".into(),

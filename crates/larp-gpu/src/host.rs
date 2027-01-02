@@ -3301,6 +3301,8 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
         larp_shader::emit::set_host_wine(on_wine());
+        // (The same process may have made programs for the native renderer before.)
+        larp_shader::emit::set_lane_picks_checked(false);
         larp_shader::emit::set_host_rdna2(rdna2);
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
         if amd {
@@ -3353,6 +3355,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             let native_16 = o4.Native16BitShaderOpsSupported.as_bool();
             tracing::info!(native_16, "host device: native 16-bit shader ops");
             larp_shader::emit::set_host_native_16bit(native_16);
+            crate::shader_replace::set_native_halves(native_16);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -12331,6 +12334,7 @@ impl Host {
             batch.flush(self, number);
         }
         crate::poolheap::send(self);
+        crate::hairtiled::send_maps(self);
         if !up.is_empty() {
             let mut copies: smallvec::SmallVec<[_; 16]> = up
                 .iter()
@@ -15320,6 +15324,12 @@ impl Host {
         Ok(())
     }
 
+    /// Orders `GRAPHICS` behind another queue's `fence` reaching `value`.
+    pub(crate) fn graphics_wait_behind(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our graphics queue and a live fence.
+        unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) }
+    }
+
     /// The adapter selected for this device, never the title's emulated adapter.
     pub(crate) fn nr_adapter(&self) -> Option<DXGI_ADAPTER_DESC1> {
         // SAFETY: a live DXGI adapter, queried once when NR is requested.
@@ -15994,6 +16004,7 @@ impl Host {
             copy_batch.publish(self, this_submission);
         }
         crate::poolheap::send(self);
+        crate::hairtiled::send_maps(self);
         stages.to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
         stages.clock_to(Stage::Objects);
@@ -16093,6 +16104,8 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
+        // Demand-committed tile mappings for `hair90` (`crate::hairtiled`).
+        crate::hairtiled::send(self);
         stages.to(crate::submitzones::Place::CardBefore);
         let compares = compares.unwrap_or_else(|| compare_ranges(&back));
         let mut card = self.card_before(&mut submitted, queue, compares, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
@@ -21985,6 +21998,9 @@ impl Host {
         // and pre-UI hudless capture interest between frames.
         crate::perf_flags::set_fg_active(xefg || crate::dlssfg::generated_each() != 0);
         crate::hudless::update_wanted();
+        if !xefg && !crate::streamline::owns_swap_chain() {
+            crate::antilag::end_of_frame();
+        }
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
@@ -22203,6 +22219,9 @@ impl Host {
                 let sync_interval = vblanks::effective_sync(base_sync, held);
                 if sync_interval != 0 {
                     crate::tickhold::synced_to(monitor_refresh(p.hwnd, &p.swap_chain));
+                }
+                if !xefg && !streamline {
+                    crate::antilag::frame_type(false);
                 }
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));

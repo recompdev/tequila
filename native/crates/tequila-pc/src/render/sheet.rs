@@ -32,6 +32,9 @@ const FRAMES: u32 = 8;
 const RANGES: &[u8] = include_bytes!("../../shaders/sheet_range.dxil");
 const TILES: &[u8] = include_bytes!("../../shaders/sheet_tile.dxil");
 
+#[path = "../journal/taps/sheet.rs"]
+pub(super) mod tap;
+
 static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -402,7 +405,8 @@ impl Sheets {
         let bytes = sheets * PICTURE + RANGE * all.len() as u64;
         let (on_card, back) = (buffer(device, bytes, D3D12_HEAP_TYPE_DEFAULT)?, buffer(device, bytes, D3D12_HEAP_TYPE_READBACK)?);
         let textures: Vec<Arc<Tex>> = all.into_iter().map(|(_, t)| t).collect();
-        let (whole, bytes_whole) = Whole::of(device, &textures, |id| listing.is_some_and(|l| l.whole(id)));
+        let kept = tap::whole(&textures);
+        let (whole, bytes_whole) = Whole::of(device, &textures, |id| kept.contains(&id) || listing.is_some_and(|l| l.whole(id)));
         let whole = if whole.is_empty() { None } else { Some((buffer(device, bytes_whole, D3D12_HEAP_TYPE_READBACK)?, whole)) };
         let draw = |list: &ID3D12GraphicsCommandList7| {
             let wait = D3D12_GLOBAL_BARRIER {

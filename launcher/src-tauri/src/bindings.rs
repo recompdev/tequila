@@ -600,11 +600,11 @@ pub fn format_ini(b: &Bindings) -> String {
 }
 
 pub fn load(path: &Path, compat: bool) -> Result<BindingsPayload> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(BindingsPayload {
+    match fs::read(path) {
+        Ok(bytes) => Ok(BindingsPayload {
             path: path.to_owned(),
             exists: true,
-            bindings: parse_file(&text, compat)?,
+            bindings: parse_file(&settings::text_of(bytes).with_context(|| format!("Reading {}", path.display()))?, compat)?,
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BindingsPayload {
             path: path.to_owned(),
@@ -626,9 +626,168 @@ pub fn save(path: &Path, bindings: Bindings) -> Result<BindingsPayload> {
     })
 }
 
+/// What the launchers of 0.7.0 and 0.7.1 know. Anything else, a `[section]` or a value they cannot read made them
+/// refuse the whole file.
+const KNOWN_TO_0_7_1: &[&str] = &[
+    "Enabled", "Sensitivity", "AimSensitivity", "NativeAim", "InvertY", "MenuMouse", "Prompts", "KeyboardDriving",
+    "VehicleAutoCenter", "NativeActions", "WheelWeaponSwitch", "SprintMode", "Walk", "WalkScale", "Horn", "AutoPadLayout",
+    "AircraftPitchForward", "AircraftPitchBack", "AircraftGear", "MoveUp", "MoveDown", "MoveLeft", "MoveRight", "Sprint",
+    "RT", "LT", "A", "B", "X", "Y", "LB", "RB", "LS", "RS", "Menu", "View", "DpadUp", "DpadDown", "DpadLeft", "DpadRight",
+    "Headlights", "QuickThrow", "SwitchShoulder", "Dive", "VehicleAim", "Handbrake", "AircraftYawLeft",
+    "AircraftYawRight", "Focus", "RightStickMouse", "LookUp", "LookDown", "LookLeft", "LookRight",
+];
+
+fn is_header(line: &str) -> bool {
+    line.trim_start().starts_with('[')
+}
+
+fn key_of(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.starts_with(['#', ';', '[']) {
+        return None;
+    }
+    line.split_once('=').map(|(key, _)| key.trim())
+}
+
+fn has_key(lines: &[String], key: &str) -> bool {
+    lines.iter().take_while(|line| !is_header(line)).filter_map(|line| key_of(line)).any(|k| k.eq_ignore_ascii_case(key))
+}
+
+/// A line from before the first section as 0.7.1 can read it, or None if it has to go.
+fn line_for_0_7_1(line: &str) -> Option<String> {
+    let raw = line.trim();
+    if raw.is_empty() || raw.starts_with('#') {
+        return Some(line.to_owned());
+    }
+    let key = KNOWN_TO_0_7_1.iter().find(|known| key_of(line).is_some_and(|key| key.eq_ignore_ascii_case(known)))?;
+    let (lhs, rhs) = line.split_once('=')?;
+    let value = rhs.split(['#', ';']).next().unwrap_or("").trim();
+    let readable = match *key {
+        "Enabled" => true,
+        "Sensitivity" | "AimSensitivity" => value.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0),
+        "NativeAim" | "InvertY" | "MenuMouse" | "KeyboardDriving" | "NativeActions" | "WheelWeaponSwitch" => {
+            parse_flag(value).is_some()
+        }
+        "Prompts" => normalize_prompts(value).is_some(),
+        "VehicleAutoCenter" => normalize_auto_center(value).is_some(),
+        "SprintMode" => normalize_sprint_mode(value).is_some(),
+        key if GAMES_OWN.contains(&key) => true,
+        _ => {
+            let read = |part: &&str| is_unbound(part) || normalize_key(part).is_ok();
+            let keys: Vec<&str> = value.split(',').map(str::trim).filter(read).collect();
+            if keys.is_empty() {
+                return None;
+            }
+            if keys.len() < value.split(',').count() {
+                return Some(format!("{lhs}= {}\n", keys.join(", ")));
+            }
+            true
+        }
+    };
+    let as_it_is = !rhs.split('#').next().unwrap_or("").contains(';');
+    readable.then(|| if as_it_is { line.to_owned() } else { format!("{lhs}= {value}\n") })
+}
+
+/// Each line of a `bindings.ini`, and what 0.7.1 gets of it.
+fn lines_for_0_7_1(text: &str) -> Vec<(&str, Option<String>)> {
+    let mut in_section = false;
+    let lines = text.trim_start_matches('\u{feff}').split_inclusive('\n');
+    lines
+        .map(|line| {
+            in_section |= is_header(line);
+            (line, if in_section { None } else { line_for_0_7_1(line) })
+        })
+        .collect()
+}
+
+/// `text` without what the launchers of 0.7.0 and 0.7.1 refuse. (The game only passes over such lines.)
+pub fn for_0_7_1(text: &str) -> String {
+    lines_for_0_7_1(text).into_iter().filter_map(|(_, theirs)| theirs).collect()
+}
+
+/// `now` with what [`for_0_7_1`] took out of `own`. What was changed since stays as it is.
+pub fn back_from_0_7_1(now: &str, own: &str) -> String {
+    if now == for_0_7_1(own) {
+        return own.to_owned();
+    }
+    let mut lines: Vec<String> = now.split_inclusive('\n').map(str::to_owned).collect();
+    let before = lines.clone();
+    let (mut top, mut sections) = (Vec::new(), Vec::new());
+    // Of the section at hand: whether it is missing in `now`.
+    let mut missing = None;
+    for (line, theirs) in lines_for_0_7_1(own) {
+        let whole = format!("{}\n", line.trim_end_matches(['\r', '\n']));
+        if is_header(line) {
+            missing = Some(!before.iter().any(|there| there.trim() == line.trim()));
+        }
+        match (missing, theirs) {
+            (Some(true), _) => sections.push(whole),
+            (Some(false), _) => {}
+            (None, None) => {
+                let there = match key_of(line) {
+                    Some(key) => has_key(&before, key),
+                    None => before.iter().any(|there| there.trim() == line.trim()),
+                };
+                if !there {
+                    top.push(whole);
+                }
+            }
+            (None, Some(theirs)) if theirs != line => {
+                let value = |line: &str| line.split_once('=').map(|(_, value)| value.trim().to_owned());
+                let same = |there: &&mut String| key_of(there) == key_of(line) && value(there) == value(&theirs);
+                if let Some(there) = lines.iter_mut().find(same) {
+                    *there = whole;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(last) = lines.last_mut().filter(|line| !line.ends_with('\n')) {
+        last.push('\n');
+    }
+    let at = lines.iter().position(|line| is_header(line)).unwrap_or(lines.len());
+    lines.splice(at..at, top);
+    lines.extend(sections);
+    lines.concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WITH_NEW_LINES: &str = "\u{feff}# mine\r\nSensitivity = 0.2 ; slow\r\nMoveUp = W\r\nMoveDown = S, Custom\r\nPrompts = odd\r\nHorn = N\r\nToggleOnFoot = F7\r\nScreenshot = F9\r\nAircraftThrottle = LShift\r\n; note\r\nWlak = G\r\n[TrueKeys]\r\nEnabled = 1\r\nMoveUp = Up\r\n";
+
+    #[test]
+    fn versions_0_7_0_and_0_7_1_get_only_lines_they_read() {
+        let theirs = for_0_7_1(WITH_NEW_LINES);
+        assert_eq!(theirs, "# mine\r\nSensitivity = 0.2\nMoveUp = W\r\nMoveDown = S\nHorn = N\r\n");
+        assert_eq!(for_0_7_1(&theirs), theirs);
+        assert!(parse_file(&theirs, false).is_ok());
+        // Nothing that this launcher writes by itself but the lines of new actions is taken out.
+        let own = format_ini(&Bindings::default());
+        let gone: Vec<&str> = own.lines().filter(|line| !for_0_7_1(&own).contains(line)).filter_map(key_of).collect();
+        assert_eq!(gone, ["ToggleNeuralRendering", "ToggleOnFoot", "ToggleCursorLock", "ToggleFirstPerson", "CycleAutoCenter"]);
+    }
+
+    #[test]
+    fn lines_taken_out_for_0_7_1_come_back() {
+        // Not changed there: byte for byte.
+        assert_eq!(back_from_0_7_1(&for_0_7_1(WITH_NEW_LINES), WITH_NEW_LINES), WITH_NEW_LINES);
+        // Saved there: the changes stay, and the rest is back around them.
+        let now = "MoveUp = Up\nMoveDown = S\nSensitivity = 0.3\nPrompts = xbox\nHorn = N";
+        let back = back_from_0_7_1(now, WITH_NEW_LINES);
+        assert_eq!(
+            back,
+            "MoveUp = Up\nMoveDown = S, Custom\nSensitivity = 0.3\nPrompts = xbox\nHorn = N\nToggleOnFoot = F7\nScreenshot = F9\nAircraftThrottle = LShift\n; note\nWlak = G\n[TrueKeys]\nEnabled = 1\nMoveUp = Up\n"
+        );
+        let read = parse(&back).unwrap();
+        assert_eq!((&read.keys["MoveUp"][..], &read.keys["ToggleOnFoot"][..]), (&["Up".to_owned()][..], &["F7".to_owned()][..]));
+        // Once only, and a version in between that knows the lines has the say.
+        assert_eq!(back_from_0_7_1(&back, WITH_NEW_LINES), back);
+        let between = "ToggleOnFoot = F8\n[Other]\nX = 1\n";
+        let back = back_from_0_7_1(between, "ToggleOnFoot = F7\nScreenshot = F9\n[Other]\nX = 2\n");
+        assert_eq!(back, "ToggleOnFoot = F8\nScreenshot = F9\n[Other]\nX = 1\n");
+    }
 
     fn parse(text: &str) -> Result<Bindings> {
         parse_file(text, true)
@@ -645,6 +804,20 @@ mod tests {
         assert!(saved.contains("MoveUp = Up, CustomKey\n"));
         assert!(saved.ends_with("[TrueKeys]\nEnabled = 1\nINPUT_JUMP = Space ; note\n[Other]\nINPUT_JUMP = F\n"));
         assert_eq!(format_ini(&parse(&saved).unwrap()), saved);
+    }
+
+    #[test]
+    fn a_file_saved_in_another_encoding_is_read_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bindings.ini");
+        let own = "# für größere Hände\r\nMoveUp = Up\r\n[Mod]\r\nname = é\r\n";
+        let wide = [vec![0xff, 0xfe], own.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+        for bytes in [own.chars().map(|c| c as u8).collect(), wide] {
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(load(&file, true).unwrap().bindings, parse(own).unwrap());
+        }
+        fs::write(&file, b"M\0o\0").unwrap();
+        assert!(load(&file, true).is_err());
     }
 
     #[test]

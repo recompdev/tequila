@@ -13,8 +13,9 @@ use super::store::Key as Asked;
 
 const PARTS: usize = 16;
 const ENTRIES: usize = 4096;
-/// Larger ones are not kept, and smaller ones are quicker unpacked than looked for.
-const MOST: usize = 4 << 20;
+/// Larger ones are not kept, and smaller ones are quicker unpacked than looked for. (A map's streams are 4 to 8 MiB: a part has room for ten of them and
+/// more wherever there is any by the PC's memory, [`mib`].)
+const MOST: usize = 8 << 20;
 const LEAST: usize = 4096;
 
 /// Which one it is: the place in a file, or the packed bytes themselves by their sum, for others may lie there the next time; and its size.
@@ -103,11 +104,14 @@ fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
     part.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// MiB by how many GiB of memory the PC has.
+/// MiB by how many GiB of memory the PC has. (Windows counts a little less than is in it: 31 of 32, 23 of 24.) What the game unpacks again in a few
+/// seconds of play is some 2.7 GiB, of which 256 MiB kept a tenth; so a PC with room has room for half of it and more. That is not the game's to keep:
+/// all of it goes when the PC is short of memory ([`Warm::let_go`]).
 fn mib(gib: Option<u64>) -> usize {
     match gib {
-        Some(48..) => 768,
-        Some(24..) => 256,
+        Some(46..) => 2048,
+        Some(30..) => 1280,
+        Some(22..) => 512,
         Some(15..) => 192,
         _ => 0,
     }
@@ -123,7 +127,7 @@ impl Warm {
     /// As the player says, else by the PC's memory.
     pub(super) fn asked() -> Warm {
         let said = std::env::var("LARP_INFLATE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let mib = said.unwrap_or_else(|| mib(gib())).min(2048);
+        let mib = said.unwrap_or_else(|| mib(gib())).min(4096);
         let warm = Warm::new(mib << 20);
         tracing::info!(uninit = warm.uninit, reuse = warm.reuse, "files: {mib} MiB for streams unpacked a short time ago");
         warm
@@ -216,11 +220,38 @@ mod tests {
 
     #[test]
     fn as_much_as_the_pc_has_room_for() {
-        assert_eq!([None, Some(8), Some(15), Some(23), Some(31), Some(47), Some(63)].map(mib), [0, 0, 192, 192, 256, 256, 768]);
+        // PCs of 8, 16, 24, 32, 48 and 64 GiB, as Windows counts them, and those between.
+        let pcs = [None, Some(7), Some(14), Some(15), Some(21), Some(22), Some(23), Some(29), Some(30), Some(31), Some(45), Some(47), Some(63), Some(127)];
+        assert_eq!(pcs.map(mib), [0, 0, 0, 192, 192, 512, 512, 512, 1280, 1280, 1280, 2048, 2048, 2048]);
         assert!(!Warm::new(0).takes(LEAST), "switched off");
         let warm = Warm::new(PARTS << 20);
         assert!(warm.takes(1 << 20) && !warm.takes((1 << 20) + 1) && !warm.takes(LEAST - 1));
         assert!(!Warm::new(2 << 30).takes(MOST + 1));
+        // A map's stream of 8 MiB is kept wherever a part has room for it: with 192 MiB (12 MiB a part) and more.
+        assert_eq!(MOST, 8 << 20);
+        assert_eq!([192, 512, 1280, 2048, 4096].map(|mib| Warm::new(mib << 20).takes(MOST)), [true; 5]);
+        assert!(!Warm::new(64 << 20).takes(MOST) && Warm::new(64 << 20).takes(4 << 20), "4 MiB a part: nothing larger");
+    }
+
+    /// What the larger sizes are for: a part of 80 MiB (1,280 MiB in all) holds ten streams of 8 MiB, the eleventh takes the oldest's place, and when the PC
+    /// is short of memory all of it goes at once.
+    #[test]
+    fn a_large_part_keeps_map_streams_and_still_lets_all_go() {
+        let warm = Warm::new(mib(Some(31)) << 20);
+        assert_eq!(warm.most, 80 << 20);
+        let same = |n: usize| (0u32..).map(key).filter(|k| std::ptr::eq(warm.part(k), warm.part(&key(0)))).take(n).collect::<Vec<_>>();
+        let keys = same(11);
+        for k in &keys[..10] {
+            warm.put(*k, vec![1; MOST]);
+        }
+        assert!(keys[..10].iter().all(|k| warm.has(k)));
+        assert_eq!(lock(warm.part(&keys[0])).bytes, 80 << 20);
+        warm.put(keys[10], vec![1; MOST]);
+        assert!(!warm.has(&keys[0]) && keys[1..].iter().all(|k| warm.has(k)));
+        assert_eq!(lock(warm.part(&keys[0])).bytes, 80 << 20, "never more than a part may have");
+        warm.let_go();
+        assert!(keys.iter().all(|k| !warm.has(k)));
+        assert_eq!(warm.parts.iter().map(|part| lock(part).bytes).sum::<usize>(), 0);
     }
 
     #[test]

@@ -9,15 +9,21 @@ use super::*;
 static MADE: Mutex<(Vec<u64>, u32, usize)> = Mutex::new((Vec::new(), 0, 0));
 static PICTURE: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
 static GONE: AtomicU64 = AtomicU64::new(0);
+/// The version asked for by each creation since (0: none), and which are not made.
+static ASKED: Mutex<(Vec<u64>, &[u64])> = Mutex::new((Vec::new(), &[]));
+/// Whether the library names its versions.
+static NAMES: AtomicBool = AtomicBool::new(false);
+const NAMED: [(u64, &CStr); 3] = [(0x412, c"4.1.2"), (0x315, c"3.1.5"), (0x314, c"3.1.4")];
 
 unsafe extern "C" fn create(to: *mut *mut c_void, desc: *mut Header, _: *const c_void) -> u32 {
-    let (mut kinds, mut version, mut device, mut next) = (Vec::new(), 0, 0, desc);
+    let (mut kinds, mut version, mut device, mut this, mut next) = (Vec::new(), 0, 0, 0, desc);
     while !next.is_null() {
         // SAFETY: the chain under test.
         unsafe {
             kinds.push((*next).kind);
             match (*next).kind {
                 VERSION => version = (*next.cast::<Version>()).version,
+                THIS_VERSION => this = (*next.cast::<This>()).version,
                 BACKEND => device = (*next.cast::<Backend>()).device as usize,
                 _ => assert!((*next.cast::<Create>()).message.is_some()),
             }
@@ -25,6 +31,11 @@ unsafe extern "C" fn create(to: *mut *mut c_void, desc: *mut Header, _: *const c
         }
     }
     *MADE.lock().unwrap() = (kinds, version, device);
+    let mut asked = ASKED.lock().unwrap();
+    asked.0.push(this);
+    if asked.1.contains(&this) {
+        return 3;
+    }
     // SAFETY: the place for the answer.
     unsafe { to.write(0x77 as *mut c_void) };
     0
@@ -44,6 +55,16 @@ unsafe extern "C" fn query(_: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: a question under test.
     unsafe {
         assert!((*desc).next.is_null());
+        if (*desc).kind == VERSIONS && NAMES.load(Relaxed) {
+            let ask = &*desc.cast::<Versions>();
+            assert_eq!(ask.of, CREATE);
+            ask.count.write(NAMED.len() as u64);
+            for (n, (id, name)) in NAMED.iter().enumerate().filter(|_| !ask.ids.is_null()) {
+                ask.ids.add(n).write(*id);
+                ask.names.add(n).write(name.as_ptr());
+            }
+            return 0;
+        }
         if (*desc).kind != 0x1_0004 {
             return 2;
         }
@@ -80,7 +101,7 @@ fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     let mut console = Backend { header: Header { kind: 0x99, next: &mut version.header }, device: std::ptr::null_mut() };
     let desc = Create { header: Header { kind: CREATE, next: &mut console.header }, flags: 1, most: [64, 32], output: [128, 64], message: None };
     // SAFETY: a description as the engine's.
-    let mut context = unsafe { Context::new(&gpu.device, (&raw const desc).cast()) }.unwrap();
+    let mut context = unsafe { Context::new(&gpu.device, (&raw const desc).cast(), false) }.unwrap();
     assert_eq!(*MADE.lock().unwrap(), (vec![CREATE, BACKEND, VERSION], 0x40_1000, gpu.device.as_raw() as usize));
 
     let mut count = 0i32;
@@ -102,6 +123,31 @@ fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     assert_eq!(*PICTURE.lock().unwrap(), want);
     drop(context);
     assert_eq!(GONE.load(Relaxed), 0x77);
+
+    // The version: the library's choice or 3.1, and the next one where it is not made.
+    NAMES.store(true, Relaxed);
+    let made_with = |three, refused| {
+        *ASKED.lock().unwrap() = (Vec::new(), refused);
+        // SAFETY: a description as the engine's.
+        let made = unsafe { Context::new(&gpu.device, (&raw const desc).cast(), three) }.is_ok();
+        (made, ASKED.lock().unwrap().0.clone())
+    };
+    assert_eq!(made_with(false, &[]), (true, vec![0]));
+    assert_eq!(MADE.lock().unwrap().0, [CREATE, BACKEND, VERSION]);
+    assert_eq!(made_with(true, &[]), (true, vec![0x315]));
+    assert_eq!(MADE.lock().unwrap().0, [CREATE, BACKEND, VERSION, THIS_VERSION]);
+    assert_eq!(made_with(false, &[0]), (true, vec![0, 0x315]));
+    assert_eq!(made_with(true, &[0x315]), (true, vec![0x315, 0]));
+    assert_eq!(made_with(true, &[0, 0x315, 0x314]), (false, vec![0x315, 0, 0x314]));
+}
+
+#[test]
+fn the_player_s_version_is_tried_first_and_every_fsr_3_after() {
+    let offered: Vec<_> = NAMED.iter().map(|(id, name)| (*id, name.to_str().unwrap().to_owned())).collect();
+    assert_eq!(tried(&offered, false), [None, Some(0x315), Some(0x314)]);
+    assert_eq!(tried(&offered, true), [Some(0x315), None, Some(0x314)]);
+    // (A library of the player's own with FSR 4 alone, and one that names nothing.)
+    assert_eq!([tried(&offered[..1], true), tried(&[], true)], [[None], [None]]);
 }
 
 #[test]
@@ -123,15 +169,18 @@ fn the_player_s_upscaler_takes_the_place_of_amd_s_in_a_copy() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// Alone in its process, with `LARP_FSR_PATH` for the folder with AMD's files: the library is the process's.
+/// Alone in its process, with `LARP_FSR_PATH` for the folder with AMD's files: the library is the process's. `LARP_FSR_VERSION=3.1` counts here, too.
 #[test]
 #[ignore = "needs a card and AMD's files"]
 fn the_library_draws_a_picture_larger() {
     let gpu = Gpu::get().expect("a card");
+    let three = std::env::var("LARP_FSR_VERSION").is_ok_and(|v| v == "3.1");
     install(&gpu.device);
     let create = Create { header: alone(CREATE), flags: 1 << 3, most: [640, 360], output: [1280, 720], message: None };
     // SAFETY: a description as the engine's.
-    let mut context = unsafe { Context::new(&gpu.device, (&raw const create).cast()) }.expect("a context");
+    let mut context = unsafe { Context::new(&gpu.device, (&raw const create).cast(), three) }.expect("a context");
+    println!("asked for 3.1: {three}; offered {:?}; made {:?}", versions(FSR.get().unwrap(), &gpu.device, CREATE), version());
+    assert!(!three || version().is_some_and(|made| made.starts_with("3.1")));
     let of = |size, format| texture(&gpu.device, size, format).unwrap();
     let (color, depth, vectors) = (of([640, 360], DXGI_FORMAT_R16G16B16A16_FLOAT), of([640, 360], DXGI_FORMAT_R32_FLOAT), of([640, 360], DXGI_FORMAT_R16G16_FLOAT));
     let out = of([1280, 720], DXGI_FORMAT_R16G16B16A16_FLOAT);

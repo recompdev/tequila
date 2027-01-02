@@ -41,6 +41,7 @@ fn reserved(dir: &str) -> bool {
             | "fsr"
             | "streamline"
             | "xess"
+            | "anr"
             | "mfg"
             | "marketplace-cache"
             | "runtime"

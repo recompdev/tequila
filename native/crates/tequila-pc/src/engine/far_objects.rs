@@ -1,19 +1,16 @@
 //! `LARP_RT_FAR_OBJECTS` (off by default; `1`: enabled): cars and people come into the ray-traced reflections from farther away.
 //!
-//! The engine takes a moving object into the ray-traced scene once its radius fills an angle from the camera, and all of it at once: its reflection
-//! was not there, and in the next frame it is. The angle goes by the quality of the ray-tracing structures: 2 degrees at Low, 1.5
-//! from Medium to Ultra. For a car that is about 75 and 100 m, where one sees it happen on a wet road. (A large truck fills the angle much farther
-//! away.) The engine has a fifth level with 1 degree, which is about 150 m for a car; none of its settings leads there.
+//! Two size tests can leave a moving object out. The visibility scan uses its entity kind (person or vehicle), then scene insertion has its own
+//! two thresholds. Extending insertion alone leaves the scan at 1.5 degrees from Low through Ultra, a gap visible on wet roads.
 //!
-//! Here every quality has that fifth level's angle for moving objects, and nothing else of it: the angles for all that stands still, the distances,
+//! Here every quality has the fifth level's angle for moving objects, and nothing else of it: the angles for all that stands still, the distances,
 //! the counts and the size of the pool stay as the quality says. More objects are in the scene for it, at most as many as the pool has places.
 //!
-//! The table is one of 15 angles, one for each kind of object, in the scene at [`TABLE`]; two of them are the moving objects' ([`MOVING`]). The
-//! function that fills it ([`FILL`]) is reached by one jump, at the start and whenever the player changes the quality. Scenes with numbers of their
-//! own (cutscenes, the photo mode) are filled elsewhere and stay as they are.
+//! The table has 15 angles in the scene at [`TABLE`]. The engine jumps to [`FILL`] at startup and whenever the player changes quality.
+//! Scenes with their own settings (cutscenes, photo mode) are filled elsewhere and stay as they are.
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
-use super::image;
+use super::{image, steady_reflections};
 
 /// The jump to what fills the table, and that function: `(tier)`.
 const JUMP: usize = 0x5C1_364D;
@@ -23,8 +20,8 @@ const _: () = assert!(JUMP + 5 + 0x15e == FILL);
 /// Where the engine keeps the address of its scene, and the table in it.
 const SCENE: usize = 0x852_7DC8;
 const TABLE: usize = 0x140;
-/// The moving objects' two in the table: those the engine marks as near and the others.
-const MOVING: [usize; 2] = [9, 10];
+/// The two slots read at insertion, separate from the entity kinds used by the scan.
+const INSERTION: [usize; 2] = [9, 10];
 /// The fifth level's, in degrees.
 const ANGLE: f32 = 1.0;
 
@@ -51,6 +48,27 @@ const GUARDS: &[(usize, &[u8])] = &[
     ),
 ];
 
+// The phase builder gets the requested or inserted table, then scales entries 1 and 4
+// into the visibility scan's angles at phase + 0x7a4 and + 0x7b0. Keep its scales.
+const SCAN_GUARDS: &[(usize, &[u8])] = &[
+    (
+        0x4DB_802D,
+        &[
+            0x48, 0x8d, 0x90, 0xb0, 0x02, 0x00, 0x00, 0x48, 0x05, 0x40, 0x01, 0x00, 0x00,
+        ],
+    ),
+    (0x0A1_EEDD, &[0xc5, 0xfa, 0x10, 0x57, 0x04]),
+    (
+        0x0A1_EEF7,
+        &[0xc5, 0xfa, 0x11, 0x96, 0xa4, 0x07, 0x00, 0x00],
+    ),
+    (0x0A1_EF43, &[0xc5, 0xfa, 0x10, 0x57, 0x10]),
+    (
+        0x0A1_EF5D,
+        &[0xc5, 0xfa, 0x11, 0x96, 0xb0, 0x07, 0x00, 0x00],
+    ),
+];
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
 /// The angle in the place of the engine's: never a larger one, and nothing that is no angle is touched.
@@ -58,9 +76,20 @@ fn farther(own: f32) -> f32 {
     if own > ANGLE { ANGLE } else { own }
 }
 
-unsafe extern "system" fn fill(tier: u32) {
+pub(super) fn adjust(angles: &mut [f32; 15], scan: bool) {
+    for kind in INSERTION {
+        angles[kind] = farther(angles[kind]);
+    }
+    if scan {
+        for kind in steady_reflections::MOVING {
+            angles[kind] = farther(angles[kind]);
+        }
+    }
+}
+
+unsafe extern "system" fn fill<const SCAN: bool>(tier: u32) {
     let base = BASE.load(Acquire);
-    // SAFETY: the function the jump went to, with its argument; then two numbers of the table it has just filled, on its own thread. Without a scene
+    // SAFETY: the function the jump went to, with its argument; then the 15 angles it has just filled, on its own thread. Without a scene
     // it fills nothing.
     unsafe {
         let original: unsafe extern "system" fn(u32) = std::mem::transmute(base + FILL);
@@ -69,10 +98,7 @@ unsafe extern "system" fn fill(tier: u32) {
         if scene == 0 {
             return;
         }
-        for kind in MOVING {
-            let at = (scene + TABLE + kind * 4) as *mut f32;
-            at.write(farther(at.read()));
-        }
+        adjust(&mut *((scene + TABLE) as *mut [f32; 15]), SCAN);
     }
 }
 
@@ -91,11 +117,21 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
         );
         return;
     }
+    // LARP_RT_FAR_SCAN=0 restores the insertion-only behavior.
+    let scan = super::enabled("LARP_RT_FAR_SCAN")
+        && SCAN_GUARDS
+            .iter()
+            .all(|(rva, code)| image::matches(base, *rva, code));
+    let target = if scan {
+        fill::<true> as *const ()
+    } else {
+        fill::<false> as *const ()
+    };
     BASE.store(base, Release);
     // SAFETY: by contract; a tail jump, and `fill` takes what the function it named takes.
-    match unsafe { larp_loader::jmp_site(base + JUMP, &JUMP_CODE, fill as *const () as usize) } {
+    match unsafe { larp_loader::jmp_site(base + JUMP, &JUMP_CODE, target as usize) } {
         Ok(()) => tracing::info!(
-            "ray tracing: moving objects are taken in from {ANGLE} degree on, at every quality"
+            "ray tracing: moving objects are taken in from {ANGLE} degree on, at every quality (visibility scan: {scan})"
         ),
         Err(why) => tracing::warn!("ray tracing: moving objects keep the engine's distance: {why}"),
     }
@@ -114,7 +150,26 @@ mod tests {
         assert!(farther(f32::NAN).is_nan());
     }
 
-    /// The engine's own function fills a scene of ours, with and without the change: two numbers differ, at the four qualities, and none at the fifth
+    #[test]
+    fn far_reflections_cover_both_tests_and_leave_static_kinds_alone() {
+        for scan in [false, true] {
+            let mut angles = [1.5; 15];
+            angles[9] = 2.0;
+            angles[10] = 0.75;
+            adjust(&mut angles, scan);
+            for (kind, angle) in angles.into_iter().enumerate() {
+                let expected = match kind {
+                    1 | 4 if scan => 1.0,
+                    9 => 1.0,
+                    10 => 0.75,
+                    _ => 1.5,
+                };
+                assert_eq!(angle, expected, "kind {kind}, scan {scan}");
+            }
+        }
+    }
+
+    /// The engine's own function fills a scene of ours, with and without the change: only the moving objects' angles differ, and none at the fifth
     /// level.
     #[test]
     #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
@@ -150,7 +205,15 @@ mod tests {
         for (tier, angle) in [(0, 2.0f32), (1, 1.5), (2, 1.5), (3, 1.5), (4, ANGLE)] {
             let (was, now) = (run(tier, own), run(tier, ours));
             for (i, (&was, &now)) in was.iter().zip(&now).enumerate() {
-                if MOVING.contains(&i.wrapping_sub(TABLE / 4)) {
+                let kind = i.wrapping_sub(TABLE / 4);
+                if [1, 4].contains(&kind) && super::super::enabled("LARP_RT_FAR_SCAN") {
+                    let original = if tier == 4 { ANGLE } else { 1.5 };
+                    assert_eq!(
+                        (f32::from_bits(was), f32::from_bits(now)),
+                        (original, ANGLE),
+                        "tier {tier}, kind {kind}"
+                    );
+                } else if [9, 10].contains(&kind) {
                     assert_eq!(
                         (f32::from_bits(was), f32::from_bits(now)),
                         (angle, ANGLE),

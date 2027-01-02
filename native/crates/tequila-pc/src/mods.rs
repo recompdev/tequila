@@ -44,8 +44,10 @@
 //! not start: then [`blamed`] names the proxies and the mods, and what VISE loaded from `native\plugins`.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
+use larp_modman::win_errors::error_meaning;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -58,6 +60,7 @@ pub(crate) mod vicehook;
 pub(crate) mod late_plugins;
 pub(crate) mod overlays;
 mod job_code;
+mod modhost_bridge;
 pub(crate) mod truekeys;
 pub(crate) mod truekeys_mod;
 pub(crate) mod title_watch;
@@ -582,7 +585,8 @@ fn vise_handoff(base: usize, root_dir: Option<&Path>, vise_proxy_loaded: bool) -
                     tracing::info!(path = %candidate.display(), "mods: loaded vise_core.dll directly from tequila root");
                 }
                 Err(code) => {
-                    tracing::warn!(path = %candidate.display(), error = code, "mods: failed to load vise_core.dll from tequila root");
+                    let meaning = error_meaning(code).unwrap_or("Windows says no more");
+                    tracing::warn!(path = %candidate.display(), error = code, "mods: failed to load vise_core.dll from tequila root: {meaning}");
                 }
             }
         }
@@ -653,7 +657,7 @@ fn is_external_input_mod_name(name: &str) -> bool {
 /// after it, as without a host.
 fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehook::Pending, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
         match load(&path) {
             Ok(()) => {
@@ -669,7 +673,19 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehoo
     for (order, mut files) in folders {
         larp_modman::apply_order(&order, &mut files);
         // Claim names in search order before planning either loading phase.
-        files.retain(|p| lower(p).is_some_and(|n| seen.insert(n)));
+        files.retain(|p| {
+            let Some(name) = lower(p) else { return false };
+            match seen.entry(name) {
+                Entry::Vacant(free) => {
+                    free.insert(p.clone());
+                    true
+                }
+                Entry::Occupied(kept) => {
+                    tracing::warn!(skipped = %p.display(), used = %kept.get().display(), "mods: duplicate file name, the one in the earlier folder counts");
+                    false
+                }
+            }
+        });
         let host = files.iter().find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()))).cloned();
         if host.is_none() {
             pending.plan_folder(&mut files);
@@ -699,7 +715,7 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, pending: &mut vicehoo
 /// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
 /// the disabled ones and the counts. An `all-off.txt` in any of the folders
 /// turns all of them off. Folders that are missing or empty report nothing.
-/// `homestead_first`: it is before all others of the first folder, whatever that one's load order says.
+/// `homestead_first`: it is before all others of all folders, whatever their load orders say.
 fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first: bool, early_pair: Option<usize>, load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
@@ -725,12 +741,15 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
         files
     };
     let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
-    if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
+    let home = homestead_first.then(|| dirs.iter().position(|dir| homestead::home(std::slice::from_ref(dir)).is_some())).flatten();
+    if let Some(at) = home
+        && let Some((order, _)) = folders.get_mut(at)
+    {
         homestead::first(order);
     }
     for (dir,(order,files)) in dirs.iter().zip(&mut folders) {
         let (mut profiles,_) = larp_modman::compat::profiles(dir);
-        let auto=larp_modman::catalog::detect(dir,&profiles);
+        let auto=larp_modman::catalog::detect(&detect_dir(dir),&profiles);
         profiles.extend(auto.into_iter().filter(|m| !m.off && !m.script && m.reason.is_none() && !m.profile.requires.is_empty()).map(|m|m.profile));
         if !profiles.is_empty() {
             larp_modman::apply_order(order,files);
@@ -744,6 +763,13 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
         }
     }
     for (_,files) in &mut folders { files.retain(|p| !truekeys_mod::defer(p)); }
+    // From a later folder it goes before the earlier folders too.
+    if let Some(at) = home.filter(|&at| at > 0)
+        && let Some(index) = folders[at].1.iter().position(|p| homestead::is(p))
+    {
+        let path = folders[at].1.remove(index);
+        folders.insert(0, (Vec::new(), vec![path]));
+    }
     let (mut loaded, mut failed) = early_pair.map_or((0, 0), |n| (n, FMP_FILES.len() - n));
     let (mut left, mut disabled) = (0, 0);
     load_folders(folders, pending, load, |e| {
@@ -756,7 +782,7 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
         event(e);
     });
     for dir in dirs {
-        let mut files = files_in(&dir.join(larp_modman::DISABLED_DIR));
+        let mut files: Vec<PathBuf> = [larp_modman::DISABLED_DIR, larp_modman::DOT_DISABLED_DIR].iter().flat_map(|off| files_in(&dir.join(off))).collect();
         files.sort();
         for path in files {
             disabled += 1;
@@ -768,14 +794,22 @@ fn load_from(pending: &mut vicehook::Pending, dirs: &[PathBuf], homestead_first:
     }
 }
 
-/// What the usual `LoadLibraryW` errors mean for a mod.
-fn error_meaning(code: u32) -> Option<&'static str> {
-    match code {
-        126 => Some("a DLL it depends on was not found"),
-        127 => Some("a function it needs is missing from a DLL it depends on"),
-        193 => Some("not a valid 64-bit Windows DLL"),
-        _ => None,
-    }
+/// The folder to hand the catalogue's scan for `dir`. The scan takes the folder above as Tequila's, so for `native\mods` it is given `mods`
+/// beside `tequila.exe`: hooks lying there are seen too.
+fn detect_dir(dir: &Path) -> PathBuf {
+    let named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name));
+    dir.parent()
+        .filter(|parent| named(dir, "mods") && named(parent, NATIVE))
+        .and_then(Path::parent)
+        .map_or_else(|| dir.to_owned(), |root| root.join("mods"))
+}
+
+/// `dir` as a full path: `AddDllDirectory` and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` take no other.
+fn absolute_dir(dir: PathBuf) -> PathBuf {
+    std::path::absolute(&dir)
+        .or_else(|_| dir.canonicalize())
+        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&dir)))
+        .unwrap_or(dir)
 }
 
 /// The folder of this program's parts beside `tequila.exe`.
@@ -826,20 +860,48 @@ fn load_root_proxies(program: &Path, compat: bool, compat_path: bool) -> (Vec<St
             continue;
         }
         let _path_guard = if compat_path { Some(host_name::apply_path(&root_exe)) } else { None };
-        match load_library_ex(&proxy, compat) {
-            Ok(()) => {
+        match load_library_handle(&proxy, compat) {
+            Ok(handle) => {
                 tracing::info!(path = %proxy.display(), "mods: classic root proxy beside tequila.exe loaded");
                 loaded.push((*name).to_owned());
+                // (Others than VISE ship a proxy of this name.)
                 if name.eq_ignore_ascii_case("xinput1_4.dll") {
-                    xinput_loaded = true;
+                    let image = std::fs::read(&proxy).unwrap_or_default();
+                    xinput_loaded = is_vise_proxy(exports_vise(handle), &image, root.join("vise_core.dll").is_file());
                 }
             }
             Err(code) => {
-                tracing::warn!(path = %proxy.display(), error = code, "mods: classic root proxy beside tequila.exe failed to load");
+                let meaning = error_meaning(code).unwrap_or("Windows says no more");
+                tracing::warn!(path = %proxy.display(), error = code, "mods: classic root proxy beside tequila.exe failed to load: {meaning}");
             }
         }
     }
     (loaded, xinput_loaded)
+}
+
+/// Whether a loaded library has an entry only VISE has.
+#[cfg(windows)]
+fn exports_vise(module: *mut std::ffi::c_void) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    [c"vise_core_set_game_image", c"vise_core_bootstrap"].iter().any(|name| {
+        // SAFETY: a module this process holds and a NUL-terminated name; the entry is not called.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }.is_some()
+    })
+}
+
+#[cfg(not(windows))]
+fn exports_vise(_module: *mut std::ffi::c_void) -> bool {
+    false
+}
+
+/// Whether a root `xinput1_4.dll` is VISE's: it has VISE's entries (`exports`), its `image` names `vise_core.dll`, or that lies beside it.
+fn is_vise_proxy(exports: bool, image: &[u8], core_beside: bool) -> bool {
+    if exports || core_beside {
+        return true;
+    }
+    let image = image.to_ascii_lowercase();
+    let wide: Vec<u8> = "vise_core.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    [b"vise_core.dll".as_slice(), &wide].iter().any(|marker| memchr::memmem::find(&image, marker).is_some())
 }
 
 const FMP_FILES: [&str; 2] = ["sixm_host.dll", "sixm.dll"];
@@ -1140,6 +1202,57 @@ pub(crate) fn kerosene_menu() -> bool {
     profiles::default_kerosene_key() && (LOADED.get().is_some_and(|mods| has_kerosene(&mods.mods)) || module_loaded("Kerosene.asi"))
 }
 
+/// The mods that would change the game's texture files if it started now, as far as that is known without loading any: what
+/// [`crate::engine::gdeflate_mod_guard`] finds once it runs. Empty: none.
+pub(crate) fn of_textures(game: &Path) -> Vec<String> {
+    let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
+    let root = program.as_deref().and_then(tequilas);
+    let named = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()).map(PathBuf::from);
+    let dirs = dirs_of(named.clone(), program.as_deref());
+    let on = !larp_modman::env_off() && !dirs.iter().any(|dir| larp_modman::is_all_off(dir));
+    // (VISE loads what is in its own folder whether or not mods are off.)
+    let plugins = [root, program.as_deref()].into_iter().flatten().map(|dir| dir.join("plugins"));
+    let folders = plugins.chain(dirs.iter().filter(|_| on).cloned());
+    // (The plugin stands by without texture files. VISE may read them with mods off too.)
+    let beside = [root, program.as_deref()].into_iter().flatten().flat_map(|dir| [dir.join("mods/textures"), dir.join("packages")]);
+    let textures: Vec<PathBuf> = beside.chain(named).collect();
+    let mut found = of_textures_in(folders, &textures);
+    if let Some(root) = root.filter(|_| on && compat_enabled() && !std::env::var("LARP_MOD_OVERLAYS").is_ok_and(|v| asks_off(&v))) {
+        found.extend(overlays::texture_files(root, game));
+    }
+    found
+}
+
+/// The texture plugins in `folders`, if any of the `textures` folders holds a file for them.
+fn of_textures_in(folders: impl Iterator<Item = PathBuf>, textures: &[PathBuf]) -> Vec<String> {
+    let plugins: Vec<PathBuf> = folders.map(|dir| dir.join("vise-textures.asi")).filter(|file| file.is_file()).collect();
+    if plugins.is_empty() || !has_dgtex_files(textures) {
+        return Vec::new();
+    }
+    plugins.iter().map(|file| file.display().to_string()).collect()
+}
+
+/// Whether there is a `.dgtex` file below any of `roots`. Like the scan in `system/files/dgtex.rs`, it passes over links and names that start with a dot.
+fn has_dgtex_files(roots: &[PathBuf]) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let mut pending = roots.to_vec();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & 0x400 != 0 || entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() && entry.path().extension().is_some_and(|e| e.eq_ignore_ascii_case("dgtex")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn module_loaded(name: &str) -> bool {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -1172,7 +1285,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let root_dir = program.as_deref().and_then(tequilas).map(Path::to_owned);
     let folder = |variable: &str| std::env::var_os(variable).filter(|value| !value.is_empty()).map(PathBuf::from);
-    let dirs = dirs_of(folder("LARP_MODS_DIR"), program.as_deref());
+    let dirs = dirs_of(folder("LARP_MODS_DIR").map(absolute_dir), program.as_deref());
     if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return Default::default();
@@ -1193,7 +1306,15 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
             add_dll_dir(dir);
         }
     }
+    if let Some(root) = root_dir.as_deref() {
+        for problem in installed::conflicts(root) {
+            tracing::warn!("mods: {problem}");
+        }
+    }
     let base = process_base();
+    // (Before anything of others' is loaded: the host gets the program as it is.)
+    let folders: Vec<&Path> = program.as_deref().into_iter().chain(root_dir.as_deref()).collect();
+    modhost_bridge::init(&folders, base, original_size_of_image);
     let job_code = job_code::Before::read(base);
     let title_watch = compat && title_watch::enabled();
     // (Before `LARP_HOST_NAME`: the host is told the game's path in `LARP_GAME_EXE`.)
@@ -1246,7 +1367,7 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     } else { None };
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
-    let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
+    let mut start = homestead.and_then(|_| homestead::home(&dirs)).map(|dir| homestead::Start::before(dir));
     let mut bbc = bbc::Pending::default();
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
@@ -1258,9 +1379,15 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
         } else {
             None
         };
+        let name = file_name(path);
+        if name.eq_ignore_ascii_case("ViceHook.dll") && module_loaded("ViceHook.dll") {
+            tracing::warn!(path = %path.display(), "mods: a ViceHook.dll is in the process already");
+        } else if loaded.proxies.iter().any(|proxy| proxy.eq_ignore_ascii_case(&name)) {
+            tracing::warn!(path = %path.display(), "mods: a proxy of this name is loaded from Tequila's folder already");
+        }
         let watch = title_watch::before(path, title_watch);
         let result = load_library_handle(path, compat).map(|handle| {
-            if compat && has_ext(path, "dll") {
+            if compat && (has_ext(path, "dll") || has_ext(path, "asi")) {
                 // SAFETY: this is the handle we just loaded and keep until process exit.
                 unsafe { bbc.consider(handle, path) };
             }
@@ -1281,6 +1408,18 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
                 // (The header is for Homestead only: VISE and what builds on it want the program as it is mapped.)
                 drop(_pe_size_guard.take());
             }
+        }
+        // (A library that failed to load may have written before it failed.)
+        for conflict in larp_loader::hook_guard::verify_recorded(&name) {
+            tracing::warn!(
+                site = format_args!("{:#x}", conflict.site),
+                previous_owner = %conflict.prev_owner,
+                mod_name = %conflict.new_owner,
+                kind = ?conflict.kind,
+                before = format_args!("{:02x?}", &conflict.before[..conflict.len]),
+                after = format_args!("{:02x?}", &conflict.after[..conflict.len]),
+                "mods: an inline hook was written over"
+            );
         }
         result
     };
@@ -1352,6 +1491,12 @@ pub(crate) fn load_mods(original_size_of_image: u32, original_entry_rva: u32) ->
     }
     let _ = LOADED.set(loaded);
     (pending, bbc)
+}
+
+/// Stops the optional mod host; without one this does nothing. For the program's ordinary end.
+#[allow(dead_code)] // The ending of the program does not call it yet.
+pub(crate) fn shutdown_modhost() {
+    modhost_bridge::shutdown();
 }
 
 /// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)
@@ -1511,8 +1656,51 @@ mod tests {
     use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, job_clashes, job_hooks_off, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
+    /// What [`super::of_textures_in`] reports with the plugin installed and these `files`, below a fresh folder called `name`.
+    fn texture_plugins_with(name: &str, files: &[&str]) -> usize {
+        let root = std::env::temp_dir().join(format!("tequila-textures-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["plugins", "mods/textures/real-a", "mods/textures/real-b", "packages"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        for file in ["plugins/vise-textures.asi"].iter().chain(files) {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let textures = [root.join("mods/textures"), root.join("packages")];
+        let found = super::of_textures_in([root.join("plugins")].into_iter(), &textures);
+        std::fs::remove_dir_all(&root).unwrap();
+        found.len()
+    }
+
+    #[test]
+    fn the_texture_plugin_without_texture_files_changes_nothing() {
+        assert_eq!(texture_plugins_with("none", &["mods/textures/real-a/readme.txt"]), 0);
+    }
+
+    #[test]
+    fn the_texture_plugin_counts_with_a_texture_file_in_mods() {
+        assert_eq!(texture_plugins_with("mods", &["mods/textures/real-a/one.dgtex"]), 1);
+    }
+
+    #[test]
+    fn the_texture_plugin_counts_with_a_texture_file_in_a_package() {
+        assert_eq!(texture_plugins_with("package", &["packages/id/one.DGTEX"]), 1);
+    }
+
+    #[test]
+    fn texture_files_in_hidden_folders_are_passed_over() {
+        assert_eq!(texture_plugins_with("hidden", &["mods/textures/.disabled/one.dgtex", "packages/.disabled/two.dgtex"]), 0);
+    }
+
     #[test]
     fn the_folders_are_tequilas_wherever_this_program_lies() {
+        use super::detect_dir;
+        assert_eq!(detect_dir(Path::new("root/native/mods")), Path::new("root/mods"));
+        for kept in ["root/mods", "root/native/extra", "mine"] {
+            assert_eq!(detect_dir(Path::new(kept)), Path::new(kept));
+        }
         let below = dirs_of(None, Some(Path::new("root/bin/native")));
         assert_eq!(below, ["root/bin/mods", "root/bin/native/mods"].map(PathBuf::from));
         // Where `tequila.exe` would be: beside it is its own, once.
@@ -2066,10 +2254,48 @@ mod tests {
 
     #[test]
     fn names_the_usual_load_errors() {
-        for code in [126, 127, 193] {
-            assert!(error_meaning(code).is_some());
+        for code in [5, 32, 87, 126, 127, 193, 225, 577, 998, 1114, 1260, 1455, 4551, 14001] {
+            assert!(error_meaning(code).is_some(), "{code}");
         }
-        assert_eq!(error_meaning(5), None);
+        assert_eq!(error_meaning(2), None);
+    }
+
+    #[test]
+    fn a_named_mods_folder_becomes_a_full_path() {
+        let full = super::absolute_dir("named".into());
+        assert!(full.is_absolute() && full.ends_with("named"), "{}", full.display());
+    }
+
+    #[test]
+    fn only_a_proxy_of_vise_counts_as_vise() {
+        assert!(!super::is_vise_proxy(false, b"MZ\0some other proxy\0", false));
+        assert!(!super::is_vise_proxy(false, b"", false));
+        assert!(super::is_vise_proxy(true, b"", false));
+        assert!(super::is_vise_proxy(false, b"", true));
+        assert!(super::is_vise_proxy(false, b"MZ\0VISE_Core.dll\0", false));
+        let wide: Vec<u8> = "vise_core.dll".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(super::is_vise_proxy(false, &wide, false));
+    }
+
+    #[test]
+    fn homestead_in_a_later_folder_still_goes_first() {
+        let temp = Temp::new("homestead-later");
+        let early = temp.write("named/a.dll", "");
+        let other = temp.write("mods/b.dll", "");
+        let home = temp.write("mods/homestead.dll", "");
+        let mut order = Vec::new();
+        load_from(
+            &mut Default::default(),
+            &[temp.0.join("named"), temp.0.join("mods")],
+            true,
+            None,
+            |path| {
+                order.push(path.to_owned());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(order, [home, early, other]);
     }
 
     #[test]

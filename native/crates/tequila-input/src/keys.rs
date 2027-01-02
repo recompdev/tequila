@@ -10,6 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+#[cfg(test)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -228,8 +229,7 @@ fn is_games(vk: u8) -> bool {
 
 /// What is down now, for the game.
 pub(crate) fn down() -> Keys {
-    // SAFETY: a plain query.
-    asked().down(|vk| is_games(vk) && unsafe { GetAsyncKeyState(vk.into()) } < 0)
+    asked().down(|vk| is_games(vk) && crate::host_keys::async_key_state(vk.into()) < 0)
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.

@@ -1,12 +1,12 @@
 import { invoke } from '@tauri-apps/api/core'
 import { icons } from './controls'
 import { t } from './i18n'
-import type { ReleaseEntry } from './types'
+import type { ReleaseEntry, ReleaseList } from './types'
 import { markedCandidate, rowForKey, versionRows } from './version-list.js'
 import type { VersionRow } from './version-list.js'
 
-/** A list older than this is asked for again when the menu opens. */
-const FRESH_MS = 10 * 60 * 1000
+/** Where the versions are the last known ones, in the menu and in the settings. */
+export const STALE_VERSIONS = 'Newer versions could not be looked up. These are the versions this launcher knows.'
 
 /** Goes into the header, beside the version. The menu is inside, so that Tab goes from the arrow to it and on. */
 export const versionMenuHtml = `
@@ -25,19 +25,21 @@ export interface VersionMenuHost {
   pick: (entry: ReleaseEntry) => void
   /** To the section in the settings that lists every release. */
   showAll: () => void
+  /** A list has come. */
+  listed: (list: ReleaseList) => void
 }
 
 export interface VersionMenu {
   /** Once, when the header is in the page. */
   mount: () => void
   draw: () => void
-  /** Looks for release candidates in the background, for the mark. Fails in silence. */
+  /** Brings the list up to date in the background. Fails in silence. */
   look: () => Promise<void>
 }
 
 export function createVersionMenu(host: VersionMenuHost): VersionMenu {
   let releases: ReleaseEntry[] | null = null
-  let loadedAt = 0
+  let stale = false
   let loading: Promise<void> | null = null
   let failed = false
   let open = false
@@ -47,13 +49,15 @@ export function createVersionMenu(host: VersionMenuHost): VersionMenu {
   const panel = () => byId<HTMLDivElement>('ver-menu-panel')
   const items = () => [...(panel()?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])]
 
-  function load(): Promise<void> {
-    loading ??= invoke<ReleaseEntry[]>('list_releases', { forMenu: true })
+  /** `again`: "Try again" was pressed. Else GitHub is only asked if it was not lately. */
+  function load(again = false): Promise<void> {
+    loading ??= invoke<ReleaseList>('list_releases', { forMenu: true, again })
       .then(
         list => {
-          releases = list
-          loadedAt = Date.now()
+          releases = list.releases
+          stale = !list.complete
           failed = false
+          host.listed(list)
         },
         error => {
           console.warn('Versions', error)
@@ -126,10 +130,7 @@ export function createVersionMenu(host: VersionMenuHost): VersionMenu {
       if (role) p.setAttribute('role', role)
       notes.append(p)
     }
-    if (!releases && loading) {
-      note(t('Loading…'), 'status')
-    } else if (!releases && failed) {
-      note(t('The other versions could not be loaded. Try again in a few minutes.'), 'alert')
+    const tryAgain = () => {
       const again = document.createElement('button')
       again.type = 'button'
       again.className = 'ver-row is-again'
@@ -138,10 +139,16 @@ export function createVersionMenu(host: VersionMenuHost): VersionMenu {
       again.tabIndex = -1
       again.textContent = t('Try again')
       again.addEventListener('click', () => {
-        void load()
+        void load(true)
         drawPanel()
       })
       menu.append(again)
+    }
+    if (!releases && loading) {
+      note(t('Loading…'), 'status')
+    } else if (!releases && failed) {
+      note(t('The other versions could not be loaded. Try again in a few minutes.'), 'alert')
+      tryAgain()
     } else {
       const all = document.createElement('button')
       all.type = 'button'
@@ -155,6 +162,12 @@ export function createVersionMenu(host: VersionMenuHost): VersionMenu {
         host.showAll()
       })
       menu.append(all)
+      if (stale && loading) {
+        note(t('Loading…'), 'status')
+      } else if (stale) {
+        note(t(STALE_VERSIONS), 'status')
+        tryAgain()
+      }
       if (rows.some(row => row.candidate)) note(t('Experimental: a test version (RC), not a finished release. It can have bugs or crash.'))
       note(t('Your saves, settings and mods stay. The shaders may have to be prepared again, which can take a long time.'))
     }
@@ -183,7 +196,7 @@ export function createVersionMenu(host: VersionMenuHost): VersionMenu {
 
   function show(): void {
     open = true
-    if (!releases || Date.now() - loadedAt > FRESH_MS) void load()
+    void load()
     draw()
     items()[0]?.focus()
   }

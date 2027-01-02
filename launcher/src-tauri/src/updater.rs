@@ -3,13 +3,15 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    time::{Duration, Instant},
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{
     StatusCode, Url,
     blocking::{Client, Response},
+    header::{CONTENT_RANGE, RANGE},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,7 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::{config::Config, native, notes_cache::NotesCache, process, runtimes::file_error, version_switch};
 
 /// Asked first, and the only one unless the player turned on "Allow dev updates".
 pub const OFFICIAL_REPO: &str = "recompdev/tequila";
@@ -121,16 +123,21 @@ pub struct ReleaseEntry {
     pub candidate: bool,
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
+/// GitHub gives `null` for a release without a name or a text.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(value: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or_default())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct GitHubRelease {
     tag_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     name: String,
-    #[serde(default)]
-    body: String,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub(crate) body: String,
     #[serde(default)]
     html_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     published_at: String,
     #[serde(default)]
     draft: bool,
@@ -167,7 +174,7 @@ fn experimental_updates_allowed() -> bool {
     std::env::var("TEQUILA_EXPERIMENTAL_UPDATES").is_ok_and(|v| v.trim() == "1")
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
@@ -176,11 +183,18 @@ struct GitHubAsset {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct SemVer {
+pub(crate) struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
     pre: String,
+}
+
+impl SemVer {
+    /// A version before a full one, such as a release candidate.
+    pub(crate) fn is_pre(&self) -> bool {
+        !self.pre.is_empty()
+    }
 }
 
 impl Ord for SemVer {
@@ -216,7 +230,7 @@ impl PartialOrd for SemVer {
     }
 }
 
-fn parse_semver(raw: &str) -> Option<SemVer> {
+pub(crate) fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('v')
@@ -405,7 +419,14 @@ pub fn check(allow_dev_updates: bool) -> Result<UpdateInfo> {
             source: "Local".to_owned(),
         });
     }
-    check_sources(allow_dev_updates && PINNED_REPO.is_none(), check_source)
+    let info = check_sources(allow_dev_updates && PINNED_REPO.is_none(), check_source)?;
+    *lock(&OFFERED) = info.update_available.then(|| PublishedNotes {
+        tag: info.latest_version.clone(),
+        body: info.notes.clone(),
+        url: info.release_url.clone(),
+        published_at: String::new(),
+    });
+    Ok(info)
 }
 
 fn check_sources(
@@ -561,7 +582,7 @@ fn filter_releases(
         .into_iter()
         .filter(|r| !r.draft && (experimental || !r.experimental()))
         .filter_map(|r| {
-            let parsed = parse_semver(&r.tag_name)?;
+            let parsed = parse_semver(&r.tag_name).filter(|version| !version_switch::too_old(version))?;
             let asset = r.asset(ASSET_NAME)?;
             let checksums = r.asset(CHECKSUMS_NAME)?;
             let asset_url = asset.browser_download_url.clone();
@@ -614,14 +635,35 @@ fn merge_release_entries(entries: Vec<ReleaseEntry>) -> Vec<ReleaseEntry> {
     keyed.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
-fn fetch_releases_for(source: Source) -> Result<Vec<ReleaseEntry>> {
-    let client = http_client(Duration::from_secs(20))?;
+fn fetch_github_releases(source: Source, timeout: Duration) -> Result<Vec<GitHubRelease>> {
+    let client = http_client(timeout)?;
     let response = client
         .get(source.releases_api())
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
         .with_context(|| format!("Fetching TEQUILA releases from {}", source.name))?;
+    read_github_releases(source, response)
+}
+
+/// GitHub gives no more answers for now.
+#[derive(Debug)]
+struct Limited {
+    name: &'static str,
+    status: StatusCode,
+    /// When it does again, in seconds since 1970, or 0 where it did not say.
+    until: u64,
+}
+
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} API rate limit reached (HTTP {}) — try again in a few minutes", self.name, self.status)
+    }
+}
+
+impl std::error::Error for Limited {}
+
+fn read_github_releases(source: Source, response: Response) -> Result<Vec<GitHubRelease>> {
     let status = response.status();
     if !status.is_success() {
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS)
@@ -630,10 +672,10 @@ fn fetch_releases_for(source: Source) -> Result<Vec<ReleaseEntry>> {
                 .get("x-ratelimit-remaining")
                 .is_some_and(|v| v == "0")
         {
-            bail!(
-                "{} API rate limit reached (HTTP {status}) — try again in a few minutes",
-                source.name
-            );
+            let number = |name: &str| response.headers().get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+            let wait = number("retry-after").map(|secs| crate::game_state::now_unix_secs().saturating_add(secs));
+            let until = wait.or_else(|| number("x-ratelimit-reset")).unwrap_or(0);
+            return Err(Limited { name: source.name, status, until }.into());
         }
         bail!("{} returned HTTP {status}", source.name);
     }
@@ -653,14 +695,131 @@ fn fetch_releases_for(source: Source) -> Result<Vec<ReleaseEntry>> {
         "{} release list exceeded size limit",
         source.name
     );
-    let releases: Vec<GitHubRelease> = serde_json::from_slice(&body_bytes)
-        .with_context(|| format!("Parsing {} release list", source.name))?;
-    Ok(filter_releases(
-        source,
-        releases,
-        CURRENT_VERSION,
-        experimental_updates_allowed(),
-    ))
+    serde_json::from_slice(&body_bytes)
+        .with_context(|| format!("Parsing {} release list", source.name))
+}
+
+/// What a release says of itself, for the Release notes page (release_notes.rs).
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PublishedNotes {
+    pub tag: String,
+    pub body: String,
+    pub url: String,
+    pub published_at: String,
+}
+
+/// There is what is kept or came with the launcher instead: a GitHub that is this slow is as good as none.
+const NOTES_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The update that is offered, with the text the check for updates got anyway.
+static OFFERED: Mutex<Option<PublishedNotes>> = Mutex::new(None);
+/// What each repository last gave.
+static NOTES: Mutex<NotesCache> = Mutex::new(NotesCache::new());
+/// Held while GitHub is asked: who comes meanwhile waits for that answer and does not ask for the same.
+static ASKING: Mutex<()> = Mutex::new(());
+
+/// Says once, at the start, where the notes are kept.
+pub fn open_notes_cache(file: PathBuf) {
+    *lock(&NOTES) = NotesCache::open(file);
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The notes of the update that is offered. Asks nothing of the internet.
+pub(crate) fn offered_notes() -> Option<PublishedNotes> {
+    lock(&OFFERED).clone()
+}
+
+/// How far the releases may be looked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// In what is here already.
+    Kept,
+    /// Also on GitHub, if it was not asked lately.
+    Online,
+    /// The same because the player asks for it: after it failed, or if the answer is not from just now.
+    Again,
+}
+
+impl Look {
+    /// `online`: GitHub may be asked. `again`: the player asks for it.
+    pub(crate) fn new(online: bool, again: bool) -> Self {
+        match (online, again) {
+            (false, _) => Self::Kept,
+            (true, false) => Self::Online,
+            (true, true) => Self::Again,
+        }
+    }
+}
+
+/// [`ask_due`] for real.
+fn ask_github(sources: &[Source], look: Look) {
+    if look != Look::Kept {
+        let _one = lock(&ASKING);
+        ask_due(sources, look, crate::game_state::now_unix_secs(), &NOTES, |s| fetch_github_releases(s, NOTES_TIMEOUT));
+    }
+}
+
+/// The texts of the recent releases, and whether nothing is missing of what was asked for. `dev_builds`: also of the
+/// dev repository's release candidates, never of its experimental test builds unless those are allowed.
+pub(crate) fn published_notes(dev_builds: bool, look: Look) -> (Vec<PublishedNotes>, bool) {
+    if REPO.is_empty() {
+        return (Vec::new(), true);
+    }
+    let sources = sources(dev_builds);
+    ask_github(&sources, look);
+    let cache = lock(&NOTES);
+    (kept_notes(&sources, &cache, experimental_updates_allowed()), look == Look::Kept || !sources.iter().any(|s| cache.failed(s.repo)))
+}
+
+fn sources(dev_builds: bool) -> Vec<Source> {
+    [Some(MAIN), (dev_builds && PINNED_REPO.is_none()).then_some(DEV)].into_iter().flatten().collect()
+}
+
+fn kept_notes(sources: &[Source], cache: &NotesCache, experimental: bool) -> Vec<PublishedNotes> {
+    let kept = sources.iter().flat_map(|s| cache.releases(s.repo)).filter(|r| !r.draft && (experimental || !r.experimental()));
+    kept.cloned()
+        .map(|r| PublishedNotes { tag: r.tag_name, body: r.body, url: r.html_url, published_at: r.published_at })
+        .collect()
+}
+
+/// Asks those of `sources` that were not asked lately, at the same time, so that a slow one holds the answer up once
+/// and not twice.
+fn ask_due(
+    sources: &[Source],
+    look: Look,
+    now: u64,
+    cache: &Mutex<NotesCache>,
+    fetch: impl Fn(Source) -> Result<Vec<GitHubRelease>> + Sync,
+) {
+    let due: Vec<Source> = {
+        let cache = lock(cache);
+        let asks = |s: &Source| look != Look::Kept && cache.is_due(s.repo, now, look == Look::Again);
+        sources.iter().copied().filter(asks).collect()
+    };
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let fetch = &fetch;
+        let asked: Vec<_> = due.iter().map(|&source| scope.spawn(move || fetch(source))).collect();
+        asked.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("the request broke off")))).collect()
+    });
+    let mut cache = lock(cache);
+    for (source, answer) in due.iter().zip(answers) {
+        if let Err(error) = &answer {
+            eprintln!("releases: {} could not be asked: {error:#}", source.repo);
+        }
+        let until = answer.as_ref().err().and_then(|error| error.downcast_ref::<Limited>()).map(|limit| limit.until);
+        cache.keep(source.repo, now, answer.ok());
+        if let Some(until) = until {
+            cache.limited(source.repo, until);
+        }
+    }
+    if !due.is_empty()
+        && let Err(error) = cache.save()
+    {
+        eprintln!("releases: they could not be kept: {error:#}");
+    }
 }
 
 /// Whether a release `tag` may come from [`DEV_REPO`]: with "Allow dev updates" on, or because the player picked that
@@ -669,42 +828,74 @@ fn dev_builds_open(tag: &str, allow_dev_updates: bool, from_menu: bool) -> bool 
     allow_dev_updates || (from_menu && (!experimental_tag(tag) || experimental_updates_allowed()))
 }
 
-/// Lists recent verifiable releases from `recompdev/tequila` (and `Ememas07/tequila` when dev updates are allowed, or
-/// for the version menu) that include both `tequila-win64.zip` and `SHA256SUMS.txt`.
-pub fn list_releases(allow_dev_updates: bool, for_menu: bool) -> Result<Vec<ReleaseEntry>> {
-    if REPO.is_empty() {
-        return Ok(Vec::new());
-    }
-    list_sources((allow_dev_updates || for_menu) && PINNED_REPO.is_none(), fetch_releases_for)
+/// The versions to choose from.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseList {
+    releases: Vec<ReleaseEntry>,
+    /// False: GitHub did not answer, so newer ones may be missing.
+    complete: bool,
 }
 
-fn list_sources(
-    dev_builds: bool,
-    mut fetch: impl FnMut(Source) -> Result<Vec<ReleaseEntry>>,
-) -> Result<Vec<ReleaseEntry>> {
-    let main_res = fetch(MAIN);
-    let mut combined = Vec::new();
-    let main_err = match main_res {
-        Ok(list) => {
-            combined.extend(list);
-            None
-        }
-        Err(err) => Some(err),
+/// Lists recent verifiable releases from `recompdev/tequila` (and `Ememas07/tequila` when dev updates are allowed, or
+/// for the version menu) that include both `tequila-win64.zip` and `SHA256SUMS.txt`. Without an answer from GitHub
+/// these are the ones it gave last, and the `known` ones.
+pub(crate) fn list_releases(
+    allow_dev_updates: bool,
+    for_menu: bool,
+    look: Look,
+    known: impl FnOnce() -> Vec<KnownRelease>,
+) -> ReleaseList {
+    if REPO.is_empty() {
+        return ReleaseList { complete: true, ..ReleaseList::default() };
+    }
+    let sources = sources(allow_dev_updates || for_menu);
+    // (Each on its own line: asking and `known` read what is kept as well.)
+    let look = look_past(&sources, look, &lock(&NOTES), offered_notes().as_ref());
+    ask_github(&sources, look);
+    let known = if lock(&NOTES).failed(MAIN.repo) { known() } else { Vec::new() };
+    listed(&sources, &lock(&NOTES), known, CURRENT_VERSION, experimental_updates_allowed())
+}
+
+/// A list without the update that is offered is an old one, however short a time ago it came.
+fn look_past(sources: &[Source], look: Look, cache: &NotesCache, offered: Option<&PublishedNotes>) -> Look {
+    let version = |tag: &str| tag.trim_start_matches(['v', 'V']).to_owned();
+    let misses = |offered: &PublishedNotes| {
+        let mut listed = sources.iter().flat_map(|s| cache.releases(s.repo));
+        !sources.iter().any(|s| cache.failed(s.repo)) && listed.all(|r| version(&r.tag_name) != version(&offered.tag))
     };
-    if dev_builds {
-        match fetch(DEV) {
-            Ok(list) => combined.extend(list),
-            Err(err) => {
-                eprintln!("updater: {} releases could not be listed: {err:#}", DEV.repo);
-            }
-        }
+    if look == Look::Online && offered.is_some_and(misses) { Look::Again } else { look }
+}
+
+/// A release this launcher knows of without GitHub's list (release_notes.rs).
+pub(crate) struct KnownRelease {
+    pub date: String,
+    pub files: ReleaseFiles,
+}
+
+fn listed(sources: &[Source], cache: &NotesCache, known: Vec<KnownRelease>, current: &str, experimental: bool) -> ReleaseList {
+    let mut entries: Vec<ReleaseEntry> = Vec::new();
+    for &source in sources {
+        entries.extend(filter_releases(source, cache.releases(source.repo).to_vec(), current, experimental));
     }
-    if combined.is_empty()
-        && let Some(err) = main_err
-    {
-        return Err(err);
+    // As GitHub would give them, so that they go through the same checks.
+    for KnownRelease { date, files } in known {
+        let Some(source) = sources.iter().find(|source| source.name == files.source) else { continue };
+        let asset = |name: &str, url| GitHubAsset { name: name.to_owned(), browser_download_url: url, size: 0 };
+        let release = GitHubRelease {
+            tag_name: files.tag,
+            name: String::new(),
+            body: String::new(),
+            html_url: String::new(),
+            published_at: date,
+            draft: false,
+            prerelease: false,
+            assets: vec![asset(ASSET_NAME, files.asset_url), asset(CHECKSUMS_NAME, files.checksums_url)],
+        };
+        entries.extend(filter_releases(*source, vec![release], current, experimental));
     }
-    Ok(merge_release_entries(combined))
+    // (Without the dev repository there are no candidates, and nothing else is missing.)
+    ReleaseList { releases: merge_release_entries(entries), complete: !cache.failed(MAIN.repo) }
 }
 
 fn validate_release_request(
@@ -722,7 +913,12 @@ fn validate_release_request(
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
         "Invalid release tag"
     );
-    ensure!(parse_semver(tag).is_some(), "Unsupported release tag format");
+    let version = parse_semver(tag).context("Unsupported release tag format")?;
+    ensure!(
+        !version_switch::too_old(&version),
+        "TEQUILA {tag} is too old to change to from here: the oldest is v{}",
+        version_switch::OLDEST
+    );
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -743,6 +939,43 @@ fn validate_release_request(
         })
         .context("Refusing release download outside trusted TEQUILA repositories or mismatched tag/checksum URLs")?;
     Ok((tag.trim_start_matches(['v', 'V']).to_owned(), matched_source))
+}
+
+/// Where the files of a release lie, for [`install_release`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseFiles {
+    tag: String,
+    asset_url: String,
+    checksums_url: String,
+    source: String,
+}
+
+#[cfg(test)]
+impl ReleaseFiles {
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+}
+
+/// The files of the release whose page is `page`, if it can be installed from here. Asks nothing of the internet: a
+/// release without them says so when they are downloaded.
+pub(crate) fn release_files(page: &str, allow_dev_updates: bool) -> Option<ReleaseFiles> {
+    let page = Url::parse(page).ok()?;
+    let source = [Some(MAIN), (allow_dev_updates && PINNED_REPO.is_none()).then_some(DEV)]
+        .into_iter()
+        .flatten()
+        .find(|source| github_release_tag(source.repo, &page).is_some())?;
+    let tag = github_release_tag(source.repo, &page)?;
+    let file = |name| format!("https://github.com/{}/releases/download/{tag}/{name}", source.repo);
+    let files = ReleaseFiles {
+        tag: tag.to_owned(),
+        asset_url: file(ASSET_NAME),
+        checksums_url: file(CHECKSUMS_NAME),
+        source: source.name.to_owned(),
+    };
+    validate_release_request(tag, &files.asset_url, &files.checksums_url, allow_dev_updates).ok()?;
+    Some(files)
 }
 
 fn release_info(source: Source, release: GitHubRelease, current: &str) -> UpdateInfo {
@@ -789,8 +1022,108 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes
     );
 }
 
+/// So many failures one after the other end a download.
+const DOWNLOAD_TRIES: u32 = 5;
+/// After this much more has come, the connection counts as a good one again.
+const DOWNLOAD_STEP: u64 = 1024 * 1024;
+
+/// Downloads `url` into `to`. A connection that breaks off or stalls is taken up again where it ended.
+/// `known`: the size, where it is known. `pause`: how long to wait after so many failures. `tell` gets what there is,
+/// how much there will be, and whether that was a failure. Returns the size and the SHA-256.
+fn download(
+    client: &Client,
+    url: &str,
+    to: &mut File,
+    known: Option<u64>,
+    pause: impl Fn(u32) -> Duration,
+    mut tell: impl FnMut(u64, Option<u64>, bool),
+) -> Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = known;
+    let (mut downloaded, mut failures, mut good_from) = (0u64, 0, 0);
+    loop {
+        // None: all of it is here. Else what went wrong, if another try can help.
+        let failure = 'try_once: {
+            let mut request = client.get(url);
+            if downloaded > 0 {
+                request = request.header(RANGE, format!("bytes={downloaded}-"));
+            }
+            let mut response = match request.send() {
+                Ok(response) => response,
+                Err(error) if error.is_redirect() => return Err(error).context("Downloading tequila-win64.zip"),
+                Err(error) => break 'try_once Some(anyhow!(error)),
+            };
+            let status = response.status();
+            if status.is_server_error() || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT) {
+                break 'try_once Some(anyhow!("HTTP {status}"));
+            }
+            ensure!(status.is_success(), "Update download returned HTTP {status}");
+            let goes_on = status == StatusCode::PARTIAL_CONTENT
+                && response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|range| range.to_str().ok())
+                    .is_some_and(|range| range.starts_with(&format!("bytes {downloaded}-")));
+            if !goes_on {
+                ensure!(status != StatusCode::PARTIAL_CONTENT, "The download went on at another place than asked for");
+                // The whole file again, from its beginning.
+                (downloaded, good_from) = (0, 0);
+                hasher = Sha256::new();
+                to.set_len(0)?;
+                to.seek(SeekFrom::Start(0))?;
+            }
+            total = response.content_length().map(|rest| downloaded + rest).or(total);
+            if let Some(len) = total {
+                ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
+            }
+            loop {
+                let n = match response.read(&mut buffer) {
+                    Ok(0) if total.is_some_and(|total| downloaded < total) => {
+                        break 'try_once Some(anyhow!("The connection was closed early"));
+                    }
+                    Ok(0) => break 'try_once None,
+                    Ok(n) => n,
+                    Err(error) => break 'try_once Some(anyhow!(error)),
+                };
+                downloaded += n as u64;
+                ensure!(downloaded <= MAX_RELEASE_ZIP, "Update archive exceeded size limit");
+                hasher.update(&buffer[..n]);
+                to.write_all(&buffer[..n]).context("Writing update archive")?;
+                if downloaded - good_from >= DOWNLOAD_STEP {
+                    (failures, good_from) = (0, downloaded);
+                }
+                tell(downloaded, total, false);
+            }
+        };
+        let Some(error) = failure else { break };
+        failures += 1;
+        if failures >= DOWNLOAD_TRIES {
+            return Err(error).context("The download broke off. Nothing was changed. Check the connection and try again");
+        }
+        eprintln!("updater: the download broke off at {downloaded} bytes: {error:#}");
+        tell(downloaded, total, true);
+        std::thread::sleep(pause(failures));
+    }
+    to.flush().context("Writing update archive")?;
+    Ok((downloaded, format!("{:x}", hasher.finalize())))
+}
+
+/// There is no such release.
+#[derive(Debug)]
+struct NotThere;
+
+impl std::fmt::Display for NotThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SHA256SUMS.txt download returned HTTP {}", StatusCode::NOT_FOUND)
+    }
+}
+
+impl std::error::Error for NotThere {}
+
+/// `tell` gets the stage, a text for the player, the bytes so far and how many there are.
 fn download_verified_zip(
-    app: &AppHandle,
+    tell: &dyn Fn(&str, String, u64, Option<u64>),
     client: &Client,
     info: &UpdateInfo,
     dir: &Path,
@@ -813,8 +1146,7 @@ fn download_verified_zip(
         "Refusing checksums from an unknown host"
     );
 
-    emit_progress(
-        app,
+    tell(
         "checking",
         format!("Fetching checksums for v{}…", info.latest_version),
         0,
@@ -823,7 +1155,10 @@ fn download_verified_zip(
     let sums_resp = client
         .get(checksums_url)
         .send()
-        .context("Downloading SHA256SUMS.txt")?;
+        .context("GitHub could not be reached. Nothing was changed. Downloading SHA256SUMS.txt")?;
+    if sums_resp.status() == StatusCode::NOT_FOUND {
+        bail!(NotThere);
+    }
     ensure!(
         sums_resp.status().is_success(),
         "SHA256SUMS.txt download returned HTTP {}",
@@ -848,71 +1183,44 @@ fn download_verified_zip(
     let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
         .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
 
-    emit_progress(
-        app,
+    tell(
         "downloading",
         format!("Downloading TEQUILA v{}…", info.latest_version),
         0,
         info.asset_size,
     );
-    let mut response = client
-        .get(asset_url)
-        .send()
-        .context("Downloading tequila-win64.zip")?;
-    ensure!(
-        response.status().is_success(),
-        "Update download returned HTTP {}",
-        response.status()
-    );
-    let total = response.content_length().or(info.asset_size);
-    if let Some(len) = total {
-        ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
-    }
-
-    let mut temp = NamedTempFile::new_in(dir)
+    let mut temp = tempfile::Builder::new()
+        .prefix(UNFINISHED)
+        .tempfile_in(dir)
         .or_else(|_| NamedTempFile::new())
         .context("Creating temporary download file")?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
     let mut last_emit = Instant::now();
-    loop {
-        let n = response
-            .read(&mut buffer)
-            .context("Reading update archive")?;
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        ensure!(
-            downloaded <= MAX_RELEASE_ZIP,
-            "Update archive exceeded size limit"
-        );
-        hasher.update(&buffer[..n]);
-        temp.write_all(&buffer[..n])
-            .context("Writing update archive")?;
-        if last_emit.elapsed() >= Duration::from_millis(100) {
-            emit_progress(
-                app,
-                "downloading",
-                format!("Downloading TEQUILA v{}…", info.latest_version),
-                downloaded,
-                total,
-            );
-            last_emit = Instant::now();
-        }
-    }
-    temp.flush().context("Flushing update archive")?;
+    let (downloaded, actual_hash) = download(
+        client,
+        asset_url,
+        temp.as_file_mut(),
+        info.asset_size,
+        |failures| Duration::from_secs(1 << failures.min(4)),
+        |downloaded, total, again| {
+            if again || last_emit.elapsed() >= Duration::from_millis(100) {
+                let message = match again {
+                    true => "The connection was lost. Trying again…".to_owned(),
+                    false => format!("Downloading TEQUILA v{}…", info.latest_version),
+                };
+                tell("downloading", message, downloaded, total);
+                last_emit = Instant::now();
+            }
+        },
+    )?;
+    let total = Some(downloaded);
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
 
-    emit_progress(
-        app,
+    tell(
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksum…".to_owned(),
         downloaded,
         total,
     );
-    let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(&expected_hash),
         "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
@@ -998,7 +1306,13 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             (iter.next().is_none() && update_shader_name(name)).then_some(clean)
         }
         ("scripts" | "licenses" | "docs", Some(_)) => Some(clean),
-        ("native", Some(_)) => crate::native::SHIPPED.contains(&trimmed).then_some(clean),
+        // The mod host is a release file the game starts without, so it is not in `SHIPPED`.
+        ("native", Some(_)) => (crate::native::SHIPPED.contains(&trimmed)
+            || crate::native::OPTIONAL_SHIPPED.contains(&trimmed)
+            || trimmed == "native/tequila-modhost.dll")
+            .then_some(clean),
+        ("tools", Some(_)) => (trimmed == "tools/tequila-modtool.exe").then_some(clean),
+        ("benchmark", Some(_)) => crate::runtimes::benchmark_hash(trimmed).map(|_| clean),
         _ => None,
     }
 }
@@ -1033,16 +1347,52 @@ fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+/// How the name of a file begins that is still being written.
+const UNFINISHED: &str = ".tequila-new-";
+
+/// Removes what an installation that was cut short had begun to write into `dir`.
+fn remove_unfinished(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(UNFINISHED) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// At the start: downloads and copies of a while ago that a sudden end left in the folder. (Another launcher may be
+/// at work on newer ones.)
+fn sweep(root: &Path, now: SystemTime) {
+    const LEFT_OVER: Duration = Duration::from_secs(60 * 60);
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = [UNFINISHED, ".tequila-backup-", ".tequila-done-"]
+            .iter()
+            .any(|start| name.to_string_lossy().starts_with(start));
+        let changed = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if ours && changed.is_some_and(|at| now.duration_since(at).is_ok_and(|age| age > LEFT_OVER)) {
+            let _ = match entry.path().is_dir() {
+                true => fs::remove_dir_all(entry.path()),
+                false => fs::remove_file(entry.path()),
+            };
+        }
+    }
+}
+
+pub(crate) fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest
         .parent()
         .context("Missing destination parent directory")?;
     fs::create_dir_all(parent)
-        .with_context(|| format!("Creating folder {}", parent.display()))?;
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
+        .map_err(file_error(parent))
+        .context("Creating a folder")?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(UNFINISHED)
+        .tempfile_in(parent)
+        .map_err(file_error(parent))
+        .context("Creating a temp file")?;
     temp.write_all(bytes)
-        .with_context(|| format!("Writing {}", dest.display()))?;
+        .map_err(file_error(dest))
+        .context("Writing a file")?;
     temp.flush()?;
     temp.as_file().sync_all()?;
     match temp.persist(dest) {
@@ -1051,23 +1401,21 @@ fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
             // On Windows `persist` fails if destination is read-only or locked; try explicit replace.
             let file = err.file;
             if dest.exists() {
-                fs::remove_file(dest).with_context(|| {
-                    format!(
-                        "Could not replace {} — close TEQUILA / the game before updating",
-                        dest.display()
-                    )
-                })?;
+                fs::remove_file(dest)
+                    .map_err(file_error(dest))
+                    .context("Could not replace a file — close TEQUILA, the Mod Tool and the game before updating")?;
             }
             file.persist(dest)
                 .map(|_| ())
-                .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
+                .map_err(|e| file_error(dest)(e.error))
+                .context("Replacing a file")
         }
     }
 }
 
 // Keep the previous package until the new launcher actually starts.
 // Publish the rollback directory with one rename, before the first live write.
-const JOURNAL: &str = ".tequila-rollback";
+pub(crate) const JOURNAL: &str = ".tequila-rollback";
 #[derive(Serialize, Deserialize)]
 struct Journal {
     launcher_sha: String,
@@ -1075,18 +1423,18 @@ struct Journal {
     files: Vec<(PathBuf, Option<String>)>,
 }
 
-fn install_lock(root: &Path) -> Result<File> {
+pub(crate) fn install_lock(root: &Path) -> Result<File> {
     let file = File::options().read(true).write(true).create(true).truncate(false)
         .open(root.join(".tequila-install.lock"))?;
     file.try_lock().context("Another TEQUILA installation is running")?;
     Ok(file)
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn plan_rollback(root: &Path, launcher_sha: &str, paths: &[PathBuf]) -> Result<()> {
+pub(crate) fn plan_rollback(root: &Path, launcher_sha: &str, paths: &[PathBuf]) -> Result<()> {
     let temp = tempfile::Builder::new().prefix(".tequila-backup-").tempdir_in(root)?;
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1110,11 +1458,12 @@ fn plan_rollback(root: &Path, launcher_sha: &str, paths: &[PathBuf]) -> Result<(
     serde_json::to_writer(&mut manifest, &journal)?;
     manifest.sync_all()?;
     drop(manifest);
-    fs::rename(temp.path(), root.join(JOURNAL))?;
+    let journal_dir = root.join(JOURNAL);
+    fs::rename(temp.path(), &journal_dir).map_err(file_error(&journal_dir))?;
     Ok(())
 }
 
-fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
+pub(crate) fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
     let dir = root.join(JOURNAL);
     if !dir.try_exists()? { return Ok(()); }
     let info: Journal = serde_json::from_slice(&fs::read(dir.join("index.json"))?)?;
@@ -1154,6 +1503,9 @@ fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
                 fs::remove_file(dest)?;
             }
         }
+        for dir in info.files.iter().filter_map(|(path, _)| path.parent()).collect::<std::collections::BTreeSet<_>>() {
+            remove_unfinished(&root.join(dir));
+        }
     }
     // A second interruption during cleanup can only leave an inert temp dir.
     let retired = tempfile::Builder::new().prefix(".tequila-done-").tempdir_in(root)?;
@@ -1168,8 +1520,24 @@ pub fn recover_installation() -> Result<()> {
         let _lock = install_lock(root)?;
         recover(root, Some(&exe)).context("Restoring an interrupted TEQUILA update")?;
     }
-    Ok(())
+    sweep(root, SystemTime::now());
+    version_switch::settle(root, &exe)
 }
+fn is_written(path: &Path, bytes: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|there| there == bytes)
+}
+
+/// A virus scanner may hold a program that was just written for a moment.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..10 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fs::rename(from, to)
+}
+
 fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     let parent = current_exe
         .parent()
@@ -1179,28 +1547,45 @@ fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 
     {
         let mut f = File::create(&staged)
-            .with_context(|| format!("Staging {}", staged.display()))?;
+            .map_err(file_error(&staged))
+            .context("Staging the new launcher")?;
         f.write_all(new_bytes)
-            .with_context(|| format!("Writing {}", staged.display()))?;
+            .map_err(file_error(&staged))
+            .context("Writing the new launcher")?;
         f.sync_all()?;
+    }
+    if !is_written(&staged, new_bytes) {
+        let _ = fs::remove_file(&staged);
+        bail!("{} was not written as it came", staged.display());
     }
 
     if backup.exists() {
         let _ = fs::remove_file(&backup);
     }
 
-    // Windows allows renaming a running executable on the same volume.
-    fs::rename(current_exe, &backup).with_context(|| {
-        format!(
-            "Backing up running launcher in {} before replacement",
-            parent.display()
-        )
-    })?;
+    // With a second name for the running program, Windows lets the new one take the first in one step: there is a
+    // launcher at every moment, also if the PC goes off now.
+    if fs::hard_link(current_exe, &backup).is_ok() {
+        if rename_patiently(&staged, current_exe).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&backup);
+    }
 
-    if let Err(err) = fs::rename(&staged, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
+    // Where files cannot have two names (exFAT), in two steps: a running executable can be renamed.
+    fs::rename(current_exe, &backup)
+        .map_err(file_error(current_exe))
+        .with_context(|| {
+            format!(
+                "Backing up running launcher in {} before replacement",
+                parent.display()
+            )
+        })?;
+
+    if let Err(err) = rename_patiently(&staged, current_exe) {
+        let _ = rename_patiently(&backup, current_exe);
         let _ = fs::remove_file(&staged);
-        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
+        return Err(file_error(current_exe)(err)).context("Installing the updated launcher");
     }
 
     Ok(())
@@ -1255,6 +1640,17 @@ fn collect_retired_shaders(
         }
     }
     Ok(())
+}
+
+/// Whether another program keeps `path` from being replaced.
+fn is_in_use(path: &Path) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    cfg!(windows)
+        && File::options()
+            .write(true)
+            .open(path)
+            .is_err_and(|error| matches!(error.raw_os_error(), Some(SHARING_VIOLATION | LOCK_VIOLATION)))
 }
 
 /// Extract validated payload entries from `archive_file` into `install_dir`.
@@ -1314,6 +1710,16 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             total_extracted <= MAX_RELEASE_EXTRACTED,
             "Release archive total extracted size exceeded limit"
         );
+        if rel.starts_with("benchmark") {
+            let name = rel.to_string_lossy().replace('\\', "/");
+            let hash = crate::runtimes::benchmark_hash(&name).context("Unknown VIrage file")?;
+            ensure!(format!("{:x}", Sha256::digest(&bytes)) == hash, "Invalid VIrage file {name}");
+            // An existing benchmark may have custom routes or settings. Do not mix it with a new one.
+            ensure_no_symlink_components(install_dir, &rel)?;
+            if install_dir.join("benchmark/VIrage.asi").is_file() || install_dir.join(&rel).try_exists()? {
+                continue;
+            }
+        }
         if rel == Path::new("tequila-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
@@ -1367,6 +1773,11 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         )?;
     }
 
+    // Found out now, nothing has to be undone.
+    if let Some(name) = destinations.iter().find(|rel| is_in_use(&install_dir.join(rel))) {
+        bail!("{} is in use. Close the game and other programs that use it, and try again", name.display());
+    }
+
     // The journal names the launcher that must start for the update to count: the new
     // one, or the running one when the archive carries none.
     let launcher_sha = match &launcher_bytes {
@@ -1374,12 +1785,17 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         None => sha_hex(&fs::read(std::env::current_exe()?)?),
     };
     plan_rollback(install_dir, &launcher_sha, &destinations)?;
-    for (rel, bytes) in entries {
-        ensure_no_symlink_components(install_dir, &rel)?;
-        write_atomic_file(&install_dir.join(rel), &bytes)?;
+    for (rel, bytes) in &entries {
+        ensure_no_symlink_components(install_dir, rel)?;
+        write_atomic_file(&install_dir.join(rel), bytes)?;
     }
     for rel in &destinations[retained..] {
-        fs::remove_file(install_dir.join(rel))?;
+        let retired = install_dir.join(rel);
+        fs::remove_file(&retired).map_err(file_error(&retired))?;
+    }
+    // Read once more from the folder: a scanner may have taken a file away, or the disk not have kept it.
+    for (rel, bytes) in &entries {
+        ensure!(is_written(&install_dir.join(rel), bytes), "{} is not as the release has it", rel.display());
     }
     File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
     Ok((launcher_bytes, installed_tequila_exe))
@@ -1429,6 +1845,15 @@ pub fn install_release(
     install_verified_info(app, base, core_exe, info)
 }
 
+/// The folder of the release: where the game's `tequila.exe` is, else this launcher's.
+fn install_folder(core_exe: &Path, current_exe: &Path) -> Result<PathBuf> {
+    [core_exe, current_exe]
+        .into_iter()
+        .filter(|exe| !exe.as_os_str().is_empty())
+        .find_map(|exe| exe.parent().map(Path::to_owned))
+        .context("Could not determine TEQUILA install directory")
+}
+
 fn install_verified_info(
     app: &AppHandle,
     base: &Path,
@@ -1436,21 +1861,13 @@ fn install_verified_info(
     info: UpdateInfo,
 ) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = if !core_exe.as_os_str().is_empty() {
-        core_exe
-            .parent()
-            .map(Path::to_owned)
-            .or_else(|| current_exe.parent().map(Path::to_owned))
-            .context("Could not determine TEQUILA install directory")?
-    } else {
-        current_exe
-            .parent()
-            .map(Path::to_owned)
-            .context("Could not determine TEQUILA install directory")?
-    };
+    let install_dir = install_folder(core_exe, &current_exe)?;
 
-    let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    ensure_ready(&install_dir)?;
+    // (For one read, not for the whole download.)
+    let client = http_client(Duration::from_secs(30))?;
+    let tell = |stage: &str, message: String, bytes, total| emit_progress(app, stage, message, bytes, total);
+    let temp = download_verified_zip(&tell, &client, &info, &install_dir)?;
 
     emit_progress(
         app,
@@ -1460,44 +1877,10 @@ fn install_verified_info(
         None,
     );
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
-    let lock = install_lock(&install_dir)?;
-    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
-    let applied = apply_archive(archive_file, &install_dir).and_then(|(launcher_bytes, installed)| {
-        if let Some(new_launcher) = &launcher_bytes {
-            self_replace_executable(&current_exe, new_launcher)?;
-        }
-        Ok((launcher_bytes, installed))
-    });
-    let (launcher_bytes, installed_tequila_exe) = match applied {
-        Ok(done) => done,
-        Err(error) => {
-            if let Err(rec_err) = recover(&install_dir, None) {
-                return Err(anyhow!(
-                    "Update failed ({error:#}); automatic rollback also failed ({rec_err:#}) — restart TEQUILA to recover"
-                ));
-            }
-            return Err(error);
-        }
-    };
+    // (Mostly over by now: the download took its time.)
+    version_switch::wait_for_watch(&install_dir, version_switch::LONGEST)?;
+    let relaunch_target = install_archive(archive_file, &install_dir, &current_exe, base, &info.latest_version)?;
     drop(temp);
-    drop(lock);
-
-    if installed_tequila_exe {
-        if let Ok(mut cfg) = Config::load(base) {
-            if crate::config::migrate_core_exe(&mut cfg.paths, Some(&install_dir)) {
-                let _ = cfg.save(base);
-            }
-        }
-    }
-
-    let mut relaunch_target = current_exe.clone();
-    if let Some(new_launcher) = launcher_bytes {
-        let canonical_launcher = install_dir.join("tequila-launcher.exe");
-        if canonical_launcher != current_exe {
-            let _ = write_atomic_file(&canonical_launcher, &new_launcher);
-            relaunch_target = canonical_launcher;
-        }
-    }
 
     emit_progress(
         app,
@@ -1507,11 +1890,216 @@ fn install_verified_info(
         None,
     );
 
-    process::command(&relaunch_target)
-        .spawn()
-        .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
+    let replaced = append_suffix(&current_exe, ".old");
+    if let Err(error) =
+        version_switch::start_watched(&replaced, &current_exe, &install_dir, &relaunch_target, base, &info.latest_version)
+    {
+        eprintln!("updater: {error:#}");
+        process::command(&relaunch_target)
+            .spawn()
+            .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
+    }
     app.exit(0);
     Ok(info)
+}
+
+/// Files of this release that launchers up to 1.1.0 leave out when they install it: they do not know them yet.
+const LEFT_OUT: [&str; 4] = [
+    "native/dstorage.dll",
+    "native/dstoragecore.dll",
+    "native/tequila-modhost.dll",
+    "tools/tequila-modtool.exe",
+];
+/// In the release's folder: the version whose files were all looked at. What is missing after that was taken away by
+/// the player or a virus scanner, and is not downloaded at every start.
+const LOOKED_AT: &str = ".tequila-files-checked";
+
+/// The release this launcher came from. 2.0.0-legacy has a tag that no launcher reads as a version.
+fn own_tag(version: &str) -> String {
+    let prefix = if version.ends_with("-legacy") { "manual-" } else { "v" };
+    format!("{prefix}{version}")
+}
+
+fn lacks_files(root: &Path) -> bool {
+    // (Not in a developer's build folder.)
+    ["tequila.exe", "native/tequila_native.dll"].iter().all(|name| root.join(name).is_file())
+        && LEFT_OUT.iter().any(|name| !root.join(name).exists())
+        && !fs::read_to_string(root.join(LOOKED_AT)).is_ok_and(|version| version == CURRENT_VERSION)
+}
+
+/// The ZIP of the release this launcher came from.
+fn download_own_release(dir: &Path) -> Result<NamedTempFile> {
+    let client = http_client(Duration::from_secs(30))?;
+    let tag = own_tag(CURRENT_VERSION);
+    let mut result = Err(anyhow!(NotThere));
+    // A release candidate is only in the other repository. Whatever comes has to be this very build, see `add_left_out`.
+    for source in sources(true) {
+        let asset = |name: &str| format!("https://github.com/{}/releases/download/{tag}/{name}", source.repo);
+        let info = UpdateInfo {
+            current_version: CURRENT_VERSION.to_owned(),
+            latest_version: CURRENT_VERSION.to_owned(),
+            update_available: false,
+            release_name: tag.clone(),
+            release_url: format!("https://github.com/{}/releases/tag/{tag}", source.repo),
+            notes: String::new(),
+            asset_url: Some(asset(ASSET_NAME)),
+            asset_size: None,
+            checksums_url: Some(asset(CHECKSUMS_NAME)),
+            source: source.name.to_owned(),
+        };
+        result = download_verified_zip(&|_, _, _, _| {}, &client, &info, dir);
+        if !result.as_ref().is_err_and(|error| error.is::<NotThere>()) {
+            break;
+        }
+    }
+    result
+}
+
+/// Adds the files of this release that the launcher before left out. Nothing that is there is changed. Returns whether
+/// files were added.
+pub fn complete_release(core_exe: &Path) -> Result<bool> {
+    let root = install_folder(core_exe, &std::env::current_exe().context("Locating current launcher executable")?)?;
+    if !lacks_files(&root) {
+        return Ok(false);
+    }
+    ensure_ready(&root)?;
+    let zip = download_own_release(&root)?;
+    // The launcher before may still take this version back.
+    version_switch::wait_for_watch(&root, version_switch::LONGEST)?;
+    let added = add_left_out(zip.reopen().context("Reopening the downloaded release")?, &root)?;
+    write_atomic_file(&root.join(LOOKED_AT), CURRENT_VERSION.as_bytes())?;
+    Ok(added)
+}
+
+fn add_left_out(archive: File, root: &Path) -> Result<bool> {
+    let _lock = install_lock(root)?;
+    ensure!(!root.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    let mut archive = ZipArchive::new(archive).context("Opening downloaded ZIP archive")?;
+    let read = |member: &mut zip::read::ZipFile<'_, File>| -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        member.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= MAX_RELEASE_MEMBER, "Archive member exceeded size limit");
+        Ok(bytes)
+    };
+    // The same version can have been built twice: files of another build are not mixed in.
+    let game = read(&mut archive.by_name("tequila.exe").context("The release has no tequila.exe")?)?;
+    if fs::read(root.join("tequila.exe"))? != game {
+        eprintln!("updater: the installed tequila.exe is not the released one, so its missing files are not added");
+        return Ok(false);
+    }
+    drop(game);
+    // An existing benchmark may have custom routes or settings. Do not mix it with a new one.
+    let benchmark = !root.join("benchmark/VIrage.asi").exists();
+    let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for i in 0..archive.len() {
+        let mut member = archive.by_index(i).context("Reading ZIP entry")?;
+        let Some(rel) = allowed_release_entry(member.name()) else { continue };
+        let name = rel.to_string_lossy().replace('\\', "/");
+        if !LEFT_OUT.contains(&name.as_str()) && !(benchmark && rel.starts_with("benchmark")) {
+            continue;
+        }
+        ensure!(!member.is_symlink(), "Archive contains unsupported symlink entry {name}");
+        ensure_no_symlink_components(root, &rel)?;
+        if root.join(&rel).try_exists()? {
+            continue;
+        }
+        let bytes = read(&mut member).with_context(|| format!("Extracting {name}"))?;
+        if rel.starts_with("benchmark") {
+            ensure!(crate::runtimes::benchmark_hash(&name) == Some(sha_hex(&bytes).as_str()), "Invalid VIrage file {name}");
+        }
+        files.push((rel, bytes));
+    }
+    // Last the ones that are looked for at the next start, should this be cut short.
+    files.sort_by_key(|(rel, _)| !rel.starts_with("benchmark"));
+    for (rel, bytes) in &files {
+        write_atomic_file(&root.join(rel), bytes)?;
+    }
+    Ok(!files.is_empty())
+}
+
+/// The ZIP, what is in it and the copies of what it replaces: about 500 MB for 1.0.0.
+const INSTALL_ROOM: u64 = 768 * 1024 * 1024;
+
+/// What would end an installation is found out before the download.
+fn ensure_ready(install_dir: &Path) -> Result<()> {
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    NamedTempFile::new_in(install_dir)
+        .with_context(|| format!("TEQUILA cannot write to its folder {}", install_dir.display()))?;
+    ensure_room(install_dir, native::free(install_dir))
+}
+
+/// `free`: None where it is not known. Then a full disk shows while writing, and is undone.
+fn ensure_room(install_dir: &Path, free: Option<u64>) -> Result<()> {
+    if let Some(free) = free.filter(|free| *free < INSTALL_ROOM) {
+        bail!(
+            "Not enough free space in {}: {} MB are needed, {} MB are free",
+            install_dir.display(),
+            INSTALL_ROOM >> 20,
+            free >> 20
+        );
+    }
+    Ok(())
+}
+
+/// A release has both programs. One without them was not packed right, and is not begun with.
+fn ensure_whole_package(archive: &File) -> Result<()> {
+    let archive = ZipArchive::new(archive.try_clone()?).context("Opening downloaded ZIP archive")?;
+    for name in ["tequila.exe", "tequila-launcher.exe"] {
+        ensure!(archive.index_for_name(name).is_some(), "The release has no {name}");
+    }
+    Ok(())
+}
+
+/// Installs `archive` over the release in `install_dir`, whose launcher is this program at `current_exe`, or changes
+/// nothing. Returns the launcher to start.
+fn install_archive(
+    archive: File,
+    install_dir: &Path,
+    current_exe: &Path,
+    base: &Path,
+    version: &str,
+) -> Result<PathBuf> {
+    ensure_whole_package(&archive)?;
+    let _lock = install_lock(install_dir)?;
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    // The launcher that is started is the one in the release's folder. This one may run from another.
+    let launcher = install_dir.join("tequila-launcher.exe");
+    let is_there = matches!((fs::canonicalize(&launcher), fs::canonicalize(current_exe)), (Ok(a), Ok(b)) if a == b);
+    let before = if is_there { None } else { fs::read(&launcher).ok() };
+
+    let left = std::cell::Cell::new(false);
+    let applied = apply_archive(archive, install_dir).and_then(|(launcher_bytes, _)| {
+        let new_launcher = launcher_bytes.context("The release has no tequila-launcher.exe")?;
+        if let Ok(mut cfg) = Config::load(base)
+            && crate::config::migrate_core_exe(&mut cfg.paths, Some(install_dir))
+        {
+            let _ = cfg.save(base);
+        }
+        version_switch::keep_previous(install_dir, current_exe)?;
+        left.set(true);
+        version_switch::leave(base, version)?;
+        if !is_there {
+            write_atomic_file(&launcher, &new_launcher)?;
+        }
+        // Last of all: from here on the new launcher finishes the journal.
+        self_replace_executable(current_exe, &new_launcher)
+    });
+    let Err(error) = applied else { return Ok(launcher) };
+    if left.get() {
+        version_switch::undo_leave(base);
+    }
+    let undone = recover(install_dir, None).and_then(|()| match (is_there, before) {
+        (true, _) => Ok(()),
+        (false, Some(bytes)) => write_atomic_file(&launcher, &bytes),
+        (false, None) if launcher.is_file() => Ok(fs::remove_file(&launcher)?),
+        (false, None) => Ok(()),
+    });
+    match undone.and_then(|()| version_switch::settle(install_dir, current_exe)) {
+        Ok(()) => Err(error),
+        Err(undone) => Err(anyhow!(
+            "Update failed ({error:#}); automatic rollback also failed ({undone:#}) — restart TEQUILA to recover"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1531,6 +2119,116 @@ mod tests {
         assert!(allowed_release_entry("shader-replace/other/0123456789abcdef.compute.dxil").is_none());
         assert!(allowed_release_entry("shader-replace/raw/x/0123456789abcdef.compute.dxil").is_none());
     }
+    #[test]
+    fn notes_come_from_the_dev_repository_only_when_asked_for() {
+        let release = |tag: &str, draft: bool, prerelease: bool| serde_json::json!({
+            "tag_name": tag, "name": null, "body": null, "html_url": "", "published_at": "", "draft": draft, "prerelease": prerelease,
+        });
+        let collect = |dev_builds: bool, experimental: bool, main_up: bool| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let (sources, cache) = (sources(dev_builds), Mutex::default());
+            ask_due(&sources, Look::Online, 1, &cache, |source| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let list = match source == MAIN {
+                    true if !main_up => bail!("offline"),
+                    true => serde_json::json!([release("v1.0.0", false, false), release("v2.0.0", true, false)]),
+                    false => serde_json::json!([release("v1.0.1-rc1", false, false), release("v1.0.1-rc1.exp", false, true)]),
+                };
+                Ok(serde_json::from_value(list).unwrap())
+            });
+            let cache = lock(&cache);
+            let (notes, complete) = (kept_notes(&sources, &cache, experimental), !sources.iter().any(|s| cache.failed(s.repo)));
+            (notes.into_iter().map(|n| n.tag).collect::<Vec<_>>().join(" "), complete, asked.into_inner())
+        };
+        assert_eq!(collect(false, false, true), ("v1.0.0".to_owned(), true, 1));
+        assert_eq!(collect(true, false, true), ("v1.0.0 v1.0.1-rc1".to_owned(), true, 2));
+        assert_eq!(collect(true, true, true), ("v1.0.0 v1.0.1-rc1 v1.0.1-rc1.exp".to_owned(), true, 2));
+        // One of the two is shown, and it is said that something is missing.
+        assert_eq!(collect(true, false, false), ("v1.0.1-rc1".to_owned(), false, 2));
+        assert_eq!(collect(false, false, false), (String::new(), false, 1));
+    }
+
+    #[test]
+    fn a_release_list_that_is_no_list_is_an_error_and_ends_in_time() {
+        // One answer, then nothing more while the connection stays open.
+        let ask = |answer: String| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}/", server.local_addr().unwrap());
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                stream.write_all(answer.as_bytes()).unwrap();
+                let _ = wait.recv();
+            });
+            let client = Client::builder().no_proxy().timeout(Duration::from_millis(500)).build().unwrap();
+            let started = Instant::now();
+            let list = client.get(address).send().map_err(Into::into).and_then(|r| read_github_releases(MAIN, r));
+            drop(done);
+            thread.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            list.map(|list| list.len())
+        };
+        let whole = |status: &str, body: &str| format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_eq!(ask(whole("200 OK", r#"[{"tag_name":"v1.0.0","body":null}]"#)).unwrap(), 1);
+        for answer in [
+            whole("500 Internal Server Error", "[]"),
+            whole("503 Service Unavailable", "<html>Unicorn!</html>"),
+            whole("403 rate limit exceeded", "{}"),
+            whole("429 Too Many Requests", "{}"),
+            whole("200 OK", "<html>Sign in to this Wi-Fi</html>"),
+            whole("200 OK", r#"{"message":"no list"}"#),
+            whole("200 OK", ""),
+            // The text stops in the middle, and no answer at all.
+            "HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n[{\"tag_name\":".to_owned(),
+            String::new(),
+        ] {
+            assert!(ask(answer.clone()).is_err(), "{answer}");
+        }
+        // When it answers again is taken from what GitHub says.
+        let until = |head: &str| {
+            let error = ask(format!("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n{head}\r\n")).unwrap_err();
+            error.downcast_ref::<Limited>().unwrap().until
+        };
+        assert_eq!(until("x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1798742234\r\n"), 1_798_742_234);
+        assert_eq!((until(""), until("x-ratelimit-reset: soon\r\n")), (0, 0));
+        let now = crate::game_state::now_unix_secs();
+        assert!((now + 90..now + 100).contains(&until("retry-after: 90\r\nx-ratelimit-reset: 1\r\n")));
+    }
+
+    #[test]
+    fn notes_that_came_once_stay_and_github_is_not_asked_each_time() {
+        let cache = Mutex::default();
+        let collect = |look: Look, now: u64, up: bool| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let sources = [MAIN, DEV];
+            ask_due(&sources, look, now, &cache, |source| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match (up, source == MAIN) {
+                    (true, main) => {
+                        let tag = if main { "v1.0.0" } else { "v1.0.1-rc1" };
+                        Ok(serde_json::from_value(serde_json::json!([{ "tag_name": tag, "published_at": null }])).unwrap())
+                    }
+                    (false, true) => bail!("offline"),
+                    (false, false) => panic!("a request that breaks off"),
+                }
+            });
+            let cache = lock(&cache);
+            let tags: Vec<_> = kept_notes(&sources, &cache, false).into_iter().map(|n| n.tag).collect();
+            (tags.join(" "), !cache.failed(MAIN.repo) && !cache.failed(DEV.repo), asked.into_inner())
+        };
+        let both = || "v1.0.0 v1.0.1-rc1".to_owned();
+        assert_eq!(collect(Look::Kept, 1000, true), (String::new(), true, 0));
+        assert_eq!(collect(Look::Online, 1000, false), (String::new(), false, 2));
+        assert_eq!(collect(Look::Online, 1001, true), (String::new(), false, 0));
+        assert_eq!(collect(Look::Again, 1002, true), (both(), true, 2));
+        assert_eq!(collect(Look::Online, 1003, true), (both(), true, 0));
+        assert_eq!(collect(Look::Again, 1003, true), (both(), true, 0));
+        assert_eq!(collect(Look::Again, 1100, true), (both(), true, 2));
+        assert_eq!(collect(Look::Online, 90_000, false), (both(), false, 2));
+        assert_eq!(collect(Look::Kept, 90_001, false), (both(), false, 0));
+    }
+
     #[test]
     fn latest_redirect_extracts_the_original_version_segment() {
         for (suffix, tag) in [
@@ -1945,6 +2643,424 @@ mod tests {
         assert!(install_lock(root).is_err());
     }
 
+    /// A server for one file, which answers each request as `answer` says, given its number and what it asks for.
+    fn serve(answer: impl Fn(usize, Option<usize>, &mut std::net::TcpStream) + Send + 'static) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/file.zip", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                let from = request.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()?.parse().ok());
+                answer(number, from, &mut stream);
+            }
+        });
+        address
+    }
+
+    fn send(stream: &mut std::net::TcpStream, head: &str, length: usize, body: &[u8]) {
+        let head = format!("HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
+    }
+
+    fn some_file() -> Vec<u8> {
+        (0..300_000_u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    fn fetched(url: &str) -> (Result<(u64, String)>, Vec<u8>, u32) {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut failures = 0;
+        let client = http_client(Duration::from_millis(700)).unwrap();
+        let result = download(&client, url, &mut file, None, |_| Duration::ZERO, |_, _, again| failures += u32::from(again));
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        (result, bytes, failures)
+    }
+
+    #[test]
+    fn a_download_goes_on_where_the_connection_broke_off() {
+        let url = serve(|number, from, stream| {
+            let all = some_file();
+            let rest = &all[from.unwrap_or(0)..];
+            let range = format!("206 Partial Content\r\nContent-Range: bytes {}-{}/{}", from.unwrap_or(0), all.len() - 1, all.len());
+            match number {
+                0 => send(stream, "200 OK", all.len(), &all[..100_000]),
+                1 => send(stream, "503 Service Unavailable", 0, b""),
+                // It stalls, for longer than is waited.
+                2 => {
+                    send(stream, &range, rest.len(), &rest[..50_000]);
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+                _ => send(stream, &range, rest.len(), rest),
+            }
+        });
+        let (result, bytes, failures) = fetched(&url);
+        assert_eq!(result.unwrap(), (300_000, sha_hex(&some_file())));
+        assert!(bytes == some_file());
+        assert_eq!(failures, 3);
+    }
+
+    #[test]
+    fn a_download_starts_anew_where_the_server_has_no_ranges() {
+        let url = serve(|number, _, stream| {
+            let all = some_file();
+            send(stream, "200 OK", all.len(), if number == 0 { &all[..200_000] } else { &all });
+        });
+        let (result, bytes, _) = fetched(&url);
+        assert_eq!(result.unwrap(), (300_000, sha_hex(&some_file())));
+        assert!(bytes == some_file());
+    }
+
+    #[test]
+    fn a_download_that_cannot_succeed_ends() {
+        let dead = serve(|_, _, stream| send(stream, "200 OK", 1000, b""));
+        let (result, _, failures) = fetched(&dead);
+        assert!(format!("{:#}", result.unwrap_err()).contains("Nothing was changed"));
+        assert_eq!(failures, DOWNLOAD_TRIES - 1);
+        // There is no such release: asked once.
+        let missing = serve(|_, _, stream| send(stream, "404 Not Found", 0, b""));
+        let (result, _, failures) = fetched(&missing);
+        assert!(result.unwrap_err().to_string().contains("404") && failures == 0);
+        let elsewhere = serve(|number, _, stream| match number {
+            0 => send(stream, "200 OK", 300_000, &some_file()[..100_000]),
+            _ => send(stream, "206 Partial Content\r\nContent-Range: bytes 5-299999/300000", 299_995, &some_file()[5..]),
+        });
+        assert!(fetched(&elsewhere).0.unwrap_err().to_string().contains("another place"));
+        let huge = serve(|_, _, stream| send(stream, "200 OK", MAX_RELEASE_ZIP as usize + 1, b"PK"));
+        assert!(fetched(&huge).0.unwrap_err().to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn the_files_of_a_release_are_known_from_its_page() {
+        let page = |repo: &str, tag: &str| format!("https://github.com/{repo}/releases/tag/{tag}");
+        let files = release_files(&page("recompdev/tequila", "v0.8.2"), false).unwrap();
+        assert_eq!(files.tag, "v0.8.2");
+        assert_eq!(files.asset_url, "https://github.com/recompdev/tequila/releases/download/v0.8.2/tequila-win64.zip");
+        assert_eq!(files.checksums_url, "https://github.com/recompdev/tequila/releases/download/v0.8.2/SHA256SUMS.txt");
+        assert!(release_files(&page("Ememas07/tequila", "v1.0.1-rc2"), true).is_some());
+        for (page, allow) in [
+            (page("Ememas07/tequila", "v1.0.1-rc2"), false),
+            (page("recompdev/tequila", "v0.6.0"), true),
+            (page("someone/tequila", "v0.8.2"), true),
+            (page("recompdev/tequila", "v0.8.2?x=1").replace("github.com", "github.com.evil.example"), true),
+            (String::new(), true),
+        ] {
+            assert_eq!(release_files(&page, allow), None, "{page}");
+        }
+    }
+
+    /// A release of `version`, as a ZIP and as the files it installs.
+    fn package(version: &str) -> (File, Vec<(String, Vec<u8>)>) {
+        let mut files: Vec<(String, Vec<u8>)> = ["tequila.exe", "tequila-launcher.exe", "LICENSE"]
+            .into_iter()
+            .chain(native::SHIPPED)
+            .map(|name| (name.to_owned(), format!("{name} {version}").repeat(3000).into_bytes()))
+            .collect();
+        // Some shaders are in every release, and some in this one alone.
+        for n in 0..30 {
+            files.push((format!("shader-replace/{n:016x}.pixel.dxil"), format!("{version} {n}").into_bytes()));
+            let own = version.bytes().map(usize::from).sum::<usize>() * 100 + n;
+            files.push((format!("shader-replace/{own:016x}.compute.dxil"), b"own".to_vec()));
+        }
+        let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        for (name, bytes) in &files {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        files.sort();
+        (zip.finish().unwrap(), files)
+    }
+
+    /// What is in the folder of a release, without what is the player's or the updater's own.
+    fn installed_files(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.path().strip_prefix(root).unwrap().to_str().unwrap().replace('\\', "/");
+                if entry.path().is_dir() && !name.starts_with('.') && name != "base" {
+                    walk(root, &entry.path(), found);
+                } else if entry.path().is_file() && !name.starts_with('.') && !name.ends_with(".old") && !name.ends_with(".new") {
+                    found.push((name, fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(root, root, &mut found);
+        found.sort();
+        found
+    }
+
+    /// Installs a release into a folder, as the launcher at `launcher` would.
+    fn install(root: &Path, zip: &File, version: &str) -> Result<PathBuf> {
+        fs::create_dir_all(root.join("base")).unwrap();
+        install_archive(zip.try_clone().unwrap(), root, &root.join("tequila-launcher.exe"), &root.join("base"), version)
+    }
+
+    /// What the launcher in the folder does first when it is started.
+    fn start(root: &Path) {
+        let launcher = root.join("tequila-launcher.exe");
+        recover(root, Some(&launcher)).unwrap();
+        version_switch::settle(root, &launcher).unwrap();
+        assert!(!root.join(JOURNAL).exists());
+    }
+
+    fn fresh(version: &str) -> (tempfile::TempDir, Vec<(String, Vec<u8>)>) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = package(version).1;
+        for (name, bytes) in &files {
+            write_atomic_file(&dir.path().join(name), bytes).unwrap();
+        }
+        (dir, files)
+    }
+
+    #[test]
+    fn jumps_between_releases_leave_each_as_if_it_were_new() {
+        let (dir, files) = fresh("1.0.0");
+        let root = dir.path();
+        assert!(installed_files(root) == files);
+        for version in ["0.7.0", "1.0.0", "0.8.2", "0.8.0", "999.0.0", "0.7.2", "0.7.1"] {
+            let (zip, files) = package(version);
+            assert_eq!(install(root, &zip, version).unwrap(), root.join("tequila-launcher.exe"));
+            start(root);
+            assert!(installed_files(root) == files, "{version}");
+            assert!(!version_switch::is_watched(root));
+        }
+        assert!(fs::read_dir(root).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".tequila-") || e.path().is_file()));
+    }
+
+    #[test]
+    fn a_release_that_cannot_be_installed_changes_nothing() {
+        let (dir, files) = fresh("1.0.0");
+        let root = dir.path();
+        let whole = package("0.8.2").0;
+        let unchanged = |what: &str| {
+            start(root);
+            assert!(installed_files(root) == files, "{what}");
+        };
+
+        // Cut off, or without one of the programs.
+        let mut cut = tempfile::tempfile().unwrap();
+        let mut bytes = Vec::new();
+        let mut reader = whole.try_clone().unwrap();
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_to_end(&mut bytes).unwrap();
+        cut.write_all(&bytes[..bytes.len() / 2]).unwrap();
+        assert!(install(root, &cut, "0.8.2").is_err());
+        unchanged("cut off");
+        for missing in ["tequila.exe", "tequila-launcher.exe"] {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in ["tequila.exe", "tequila-launcher.exe"].into_iter().filter(|n| *n != missing) {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"MZ").unwrap();
+            }
+            let error = install(root, &zip.finish().unwrap(), "0.8.2").unwrap_err();
+            assert!(error.to_string().contains(missing));
+            unchanged(missing);
+        }
+
+        // A file another program has open, found out before the first write.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = File::options().read(true).share_mode(1).open(root.join("native/tequila_native.dll")).unwrap();
+            let error = install(root, &whole, "0.8.2").unwrap_err();
+            assert!(error.to_string().contains("is in use"), "{error:#}");
+            assert!(!root.join(JOURNAL).exists());
+            drop(held);
+            unchanged("in use");
+            // The launcher itself, which comes last.
+            let held = File::options().read(true).share_mode(1).open(root.join("tequila-launcher.exe")).unwrap();
+            assert!(install(root, &whole, "0.8.2").is_err());
+            drop(held);
+            unchanged("launcher in use");
+        }
+        // The settings cannot be kept: a file lies where their folder should be.
+        fs::remove_dir_all(root.join("base/version-switch")).unwrap();
+        fs::write(root.join("base/version-switch"), b"").unwrap();
+        fs::write(root.join("base/launcher-config.json"), b"{}").unwrap();
+        assert!(install(root, &whole, "0.8.2").is_err());
+        unchanged("settings");
+        fs::remove_file(root.join("base/version-switch")).unwrap();
+        install(root, &whole, "0.8.2").unwrap();
+        start(root);
+        assert!(installed_files(root) == package("0.8.2").1);
+    }
+
+    /// The process that installs is ended at any moment, as when the PC goes off. After the next start the folder has
+    /// the one release or the other, whole. With `TEQUILA_RELEASES` (folders named by tag with the ZIP of each), real ones.
+    #[test]
+    fn an_installation_can_be_cut_short_at_any_moment() {
+        const NAME: &str = "updater::tests::an_installation_can_be_cut_short_at_any_moment";
+        if let Some(root) = std::env::var_os("TEQUILA_CUT_ROOT") {
+            let root = PathBuf::from(root);
+            let zip = File::open(root.join(".next.zip")).unwrap();
+            install(&root, &zip, &std::env::var("TEQUILA_CUT_VERSION").unwrap()).unwrap();
+            return;
+        }
+        let real = std::env::var_os("TEQUILA_RELEASES").map(PathBuf::from);
+        let release = |version: &str| match &real {
+            None => package(version),
+            Some(folder) => {
+                let zip = folder.join(format!("v{version}")).join(ASSET_NAME);
+                let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+                let mut files = Vec::new();
+                for i in 0..archive.len() {
+                    let mut member = archive.by_index(i).unwrap();
+                    let mut bytes = Vec::new();
+                    member.read_to_end(&mut bytes).unwrap();
+                    files.push((member.name().to_owned(), bytes));
+                }
+                files.sort();
+                (File::open(zip).unwrap(), files)
+            }
+        };
+        let releases: Vec<_> = ["0.7.2", "1.1.0"].into_iter().map(|version| (version, release(version))).collect();
+        // (Texts of licences only the newer one has may stay.)
+        let same = |now: &[(String, Vec<u8>)], files: &[(String, Vec<u8>)]| {
+            now.iter().filter(|f| files.contains(f)).count() == files.len()
+                && now.iter().all(|f| files.contains(f) || f.0.starts_with("licenses/"))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        install_first(root, &releases[1].1.1);
+        let run = |version: &str| {
+            let mut child = process::command(std::env::current_exe().unwrap());
+            child.args(["--exact", NAME]).env("TEQUILA_CUT_ROOT", root).env("TEQUILA_CUT_VERSION", version);
+            child.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            child.spawn().unwrap()
+        };
+        // How long a whole one takes.
+        let (mut at, mut results) = (1, [0; 2]);
+        let mut whole = Duration::ZERO;
+        let rounds = if real.is_some() { 40 } else { 25 };
+        for round in 0..rounds {
+            let next = 1 - at;
+            let (version, (zip, files)) = &releases[next];
+            let mut copy = File::create(root.join(".next.zip")).unwrap();
+            let mut zip = zip.try_clone().unwrap();
+            zip.seek(SeekFrom::Start(0)).unwrap();
+            std::io::copy(&mut zip, &mut copy).unwrap();
+            drop(copy);
+            let mut child = run(version);
+            let since = Instant::now();
+            if round < 2 {
+                assert!(child.wait().unwrap().success());
+                whole = since.elapsed();
+            } else {
+                std::thread::sleep(whole.mul_f64(f64::from(round - 1) / f64::from(rounds - 2)));
+                let _ = child.kill();
+                child.wait().unwrap();
+            }
+            assert!(root.join("tequila-launcher.exe").is_file(), "there is a launcher at every moment");
+            start(root);
+            let now = installed_files(root);
+            if same(&now, files) {
+                at = next;
+                results[0] += 1;
+            } else {
+                let old = &releases[at].1.1;
+                let odd = || now.iter().filter(|f| !old.contains(f)).map(|f| &f.0).collect::<Vec<_>>();
+                assert!(same(&now, old), "mixed after round {round}: {:?}", odd());
+                results[1] += 1;
+            }
+        }
+        println!("{} went through, {} were undone; a whole one takes {whole:?}", results[0], results[1]);
+        assert!(results[0] >= 2 && results[1] >= 1);
+    }
+
+    #[test]
+    fn what_would_end_an_installation_is_found_out_before_the_download() {
+        let (dir, _) = fresh("1.0.0");
+        let root = dir.path();
+        ensure_ready(root).unwrap();
+        assert!(ensure_room(root, Some(INSTALL_ROOM)).is_ok() && ensure_room(root, None).is_ok());
+        let error = ensure_room(root, Some(100 << 20)).unwrap_err().to_string();
+        assert!(error.contains("768 MB are needed, 100 MB are free"), "{error}");
+        assert!(ensure_ready(&root.join("none")).is_err());
+        fs::create_dir(root.join(JOURNAL)).unwrap();
+        assert!(ensure_ready(root).unwrap_err().to_string().contains("previous update"));
+        assert_eq!(fs::read_dir(root).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".t")).count(), 1);
+    }
+
+    #[test]
+    fn what_a_sudden_end_left_behind_is_swept_up_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = |name: &str| dir.path().join(name).exists();
+        for name in [".tequila-backup-a", ".tequila-done-a", "mods"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("0"), b"copy").unwrap();
+        }
+        for name in [".tequila-new-a", ".tequila-install.lock", "tequila.exe"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        sweep(dir.path(), SystemTime::now());
+        assert!(there(".tequila-backup-a") && there(".tequila-new-a"));
+        sweep(dir.path(), SystemTime::now() + Duration::from_secs(2 * 60 * 60));
+        assert!(!there(".tequila-backup-a") && !there(".tequila-done-a") && !there(".tequila-new-a"));
+        assert!(there("mods/0") && there(".tequila-install.lock") && there("tequila.exe"));
+    }
+
+    fn install_first(root: &Path, files: &[(String, Vec<u8>)]) {
+        for (name, bytes) in files {
+            write_atomic_file(&root.join(name), bytes).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the published releases (TEQUILA_RELEASES)"]
+    fn every_published_release_replaces_every_other() {
+        let folder = PathBuf::from(std::env::var_os("TEQUILA_RELEASES").expect("TEQUILA_RELEASES"));
+        let versions = ["0.7.0", "0.7.1", "0.7.2", "0.8.0", "0.8.1", "0.8.2", "1.0.0", "1.1.0"];
+        let digests = |files: Vec<(String, Vec<u8>)>| -> std::collections::BTreeMap<String, String> {
+            files.into_iter().map(|(name, bytes)| (name, sha_hex(&bytes))).collect()
+        };
+        let releases = versions.map(|version| {
+            let zip = folder.join(format!("v{version}")).join(ASSET_NAME);
+            let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+            let mut files = Vec::new();
+            for i in 0..archive.len() {
+                let mut member = archive.by_index(i).unwrap();
+                let mut bytes = Vec::new();
+                member.read_to_end(&mut bytes).unwrap();
+                files.push((member.name().to_owned(), bytes));
+            }
+            (zip, digests(files))
+        });
+        // Each version against those after it, in a folder of its own.
+        let pairs = &|a: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join("tequila-launcher.exe"), b"MZ").unwrap();
+            let (mut last, mut jumps) = (None, 0);
+            let mut go = |to: usize| {
+                install(root, &File::open(&releases[to].0).unwrap(), versions[to]).unwrap();
+                start(root);
+                let mut now = digests(installed_files(root));
+                now.retain(|name, sha| releases[to].1.get(name) == Some(sha) || !name.starts_with("licenses/"));
+                assert_eq!(now, releases[to].1, "{last:?} -> {}", versions[to]);
+                let ids = ["tequila.exe", "tequila-launcher.exe"].map(|name| installed_build_id(&root.join(name)));
+                assert!(ids[0].is_some() && ids[0] == ids[1]);
+                last = Some(versions[to]);
+                jumps += 1;
+            };
+            for b in a + 1..versions.len() {
+                go(a);
+                go(b);
+            }
+            jumps
+        };
+        let jumps: i32 = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..versions.len()).map(|a| scope.spawn(move || pairs(a))).collect();
+            running.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        println!("{jumps} installations");
+    }
+
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
@@ -2057,8 +3173,110 @@ mod tests {
         assert!(!dir.join(format!("nvidia-od/{stem}.dxil")).exists());
     }
 
-    /// A package as scripts/build-release.ps1 made it, over an older install: everything in it arrives, what it no longer
-    /// has goes, and what is the player's stays. TEQUILA_TEST_ZIP names the package.
+    #[test]
+    fn a_release_finds_its_own_files() {
+        assert_eq!(own_tag("2.0.0"), "v2.0.0");
+        assert_eq!(own_tag("2.0.0-rc2"), "v2.0.0-rc2");
+        assert_eq!(own_tag("2.0.0-legacy"), "manual-2.0.0-legacy");
+        for name in LEFT_OUT {
+            assert!(allowed_release_entry(name).is_some(), "{name}");
+        }
+    }
+
+    /// An install as a launcher before 2.0 leaves it, and the ZIP of its release.
+    fn cut_install(root: &Path, game: &[u8], extra: &[(&str, &[u8])]) -> File {
+        for (name, bytes) in [("tequila.exe", &b"game"[..]), ("native/tequila_native.dll", b"native"), ("native/dstorage.dll", b"the player's")] {
+            write_atomic_file(&root.join(name), bytes).unwrap();
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(&mut file);
+        let shipped = LEFT_OUT.map(|name| (name, &b"new"[..]));
+        for (name, bytes) in shipped.into_iter().chain([("tequila.exe", game), ("README.md", b"new"), ("native/other.dll", b"new")]).chain(extra.iter().copied()) {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file
+    }
+
+    #[test]
+    fn files_the_old_launcher_left_out_are_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!lacks_files(root), "no release here");
+        let zip = cut_install(root, b"game", &[]);
+        assert!(lacks_files(root));
+        assert!(add_left_out(zip, root).unwrap());
+        assert_eq!(fs::read(root.join("native/dstorage.dll")).unwrap(), b"the player's", "what is there stays");
+        for name in &LEFT_OUT[1..] {
+            assert_eq!(fs::read(root.join(name)).unwrap(), b"new", "{name}");
+        }
+        for name in ["README.md", "native/other.dll"] {
+            assert!(!root.join(name).exists(), "{name}");
+        }
+        assert!(!lacks_files(root));
+    }
+
+    #[test]
+    fn files_of_another_build_are_not_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!add_left_out(cut_install(root, b"another build", &[]), root).unwrap());
+        assert!(!root.join("tools").exists() && !root.join("native/tequila-modhost.dll").exists());
+        // Looked at once: not downloaded again at the next start, but again for the next version.
+        fs::write(root.join(LOOKED_AT), CURRENT_VERSION).unwrap();
+        assert!(!lacks_files(root));
+        fs::write(root.join(LOOKED_AT), "1.9.0").unwrap();
+        assert!(lacks_files(root));
+    }
+
+    #[test]
+    fn only_the_pinned_benchmark_is_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let zip = cut_install(root, b"game", &[("benchmark/VIrage.ini", b"something else")]);
+        assert!(add_left_out(zip, root).is_err());
+        assert!(!root.join("benchmark").exists() && !root.join("tools").exists());
+        // The player's own benchmark is not looked at.
+        write_atomic_file(&root.join("benchmark/VIrage.asi"), b"custom").unwrap();
+        let zip = cut_install(root, b"game", &[("benchmark/VIrage.ini", b"something else")]);
+        assert!(add_left_out(zip, root).unwrap());
+        assert!(!root.join("benchmark/VIrage.ini").exists());
+    }
+
+    /// The package of this version, after an update by a launcher before 2.0. TEQUILA_TEST_ZIP names the package.
+    #[test]
+    #[ignore = "needs a built package"]
+    fn a_built_package_is_completed() {
+        let zip = std::env::var_os("TEQUILA_TEST_ZIP").expect("TEQUILA_TEST_ZIP");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut expected, mut cut) = (Vec::new(), Vec::new());
+        let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        for i in 0..archive.len() {
+            let mut member = archive.by_index(i).unwrap();
+            let (name, mut bytes) = (member.name().to_owned(), Vec::new());
+            member.read_to_end(&mut bytes).unwrap();
+            if LEFT_OUT.contains(&name.as_str()) || name.starts_with("benchmark/") {
+                cut.push(name.clone());
+            } else {
+                write_atomic_file(&root.join(&name), &bytes).unwrap();
+            }
+            expected.push((name, bytes));
+        }
+        assert!(lacks_files(root));
+        assert!(add_left_out(File::open(&zip).unwrap(), root).unwrap());
+        assert!(!lacks_files(root));
+        for (name, bytes) in &expected {
+            assert!(fs::read(root.join(name)).is_ok_and(|there| there == *bytes), "{name}");
+        }
+        println!("added {cut:?}");
+        assert!(LEFT_OUT.iter().all(|name| cut.iter().any(|there| there == name)));
+    }
+
+    /// Install a Native-only package over an older install, then roll back. The player's files and
+    /// the old shader pack stay intact. TEQUILA_TEST_ZIP names the package.
     #[test]
     #[ignore = "needs a built package"]
     fn a_built_package_updates_an_older_install() {
@@ -2086,12 +3304,47 @@ mod tests {
             if fs::read(root.join(&name)).is_ok_and(|there| there == bytes) { arrived += 1 } else { left_out.push(name) }
         }
         assert_eq!(left_out, ["tequila-launcher.exe"], "(that one is replaced on its own)");
-        assert!(arrived > 400, "{arrived}");
-        assert!(retired.iter().all(|name| !root.join(name).exists()));
+        assert_eq!(arrived + 1, archive.len());
+        // Check the actual payload instead of counting the hundreds of Classic shader files it replaced.
+        assert!(!archive.file_names().any(|name| name.starts_with("shader-replace/")));
+        for name in shipped.into_iter().chain(["tequila.exe", "native/tequila-modhost.dll", "tools/tequila-modtool.exe", "ATTRIBUTION.md"]) {
+            assert!(archive.by_name(name).is_ok_and(|entry| entry.size() > 0), "missing or empty {name}");
+        }
+        assert!(retired.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
         assert!(mine.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
         recover(root, None).unwrap();
         assert!(retired.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
         assert!(shipped.iter().all(|name| fs::read(root.join(name)).unwrap() == b"old"));
+        if archive.by_name("benchmark/VIrage.asi").is_ok() {
+            assert!(!root.join("benchmark/VIrage.asi").exists());
+            put("benchmark/VIrage.asi", b"custom build");
+            put("benchmark/VIrage.ini", b"custom settings");
+            put("benchmark/VIrage/results/run_01.txt", b"result");
+            apply_archive(File::open(&zip).unwrap(), root).unwrap();
+            assert_eq!(fs::read(root.join("benchmark/VIrage.asi")).unwrap(), b"custom build");
+            assert_eq!(fs::read(root.join("benchmark/VIrage.ini")).unwrap(), b"custom settings");
+            assert_eq!(fs::read(root.join("benchmark/VIrage/results/run_01.txt")).unwrap(), b"result");
+            assert!(!root.join("benchmark/routes/city_60s.flight").exists());
+            recover(root, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn benchmark_updates_only_accept_the_pinned_runtime() {
+        for name in ["benchmark/VIrage.asi", "benchmark/VIrage.ini", "benchmark/LICENSE", "benchmark/routes/city_60s.flight"] {
+            assert!(allowed_release_entry(name).is_some(), "{name}");
+        }
+        for name in ["benchmark/Other.asi", "benchmark/results/run.txt", "benchmark/routes/other.flight", "benchmark/../VIrage.ini"] {
+            assert!(allowed_release_entry(name).is_none(), "{name}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("benchmark/VIrage.asi", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"unexpected").unwrap();
+        let err = apply_archive(zip.finish().unwrap(), dir.path()).unwrap_err();
+        assert!(err.to_string().contains("Invalid VIrage file"), "{err}");
+        assert!(!dir.path().join("benchmark").exists());
     }
 
     #[test]
@@ -2157,6 +3410,16 @@ mod tests {
         // User data untouched!
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn only_the_shipped_mod_tool_and_mod_host_are_allowed() {
+        for entry in ["tools/tequila-modtool.exe", "native/tequila-modhost.dll"] {
+            assert!(allowed_release_entry(entry).is_some(), "{entry}");
+        }
+        for entry in ["tools/evil.exe", "tools/x/tequila-modtool.exe", "native/tequila_modhost.dll"] {
+            assert!(allowed_release_entry(entry).is_none(), "{entry}");
+        }
     }
 
     #[test]
@@ -2237,32 +3500,103 @@ mod tests {
         assert_eq!(list("0.9.0"), [(true, true, false), (true, true, false), (false, true, false), (false, false, false)]);
     }
 
+    /// What `source` answers with `tags`.
+    fn answer(source: Source, tags: &[&str]) -> Vec<GitHubRelease> {
+        serde_json::from_value(tags.iter().map(|tag| release(source, tag)).collect::<Vec<_>>().into()).unwrap()
+    }
+
+    fn tags_of(list: &ReleaseList) -> String {
+        list.releases.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
     #[test]
     fn only_the_menu_lists_dev_builds_without_dev_updates() {
-        let entries = |source, tags: &[&str]| {
-            let raw = tags.iter().map(|tag| release(source, tag)).collect::<Vec<_>>();
-            filter_releases(source, serde_json::from_value(raw.into()).unwrap(), "1.0.0", false)
-        };
-        let listed = |dev_builds: bool, main_up: bool, dev_up: bool| {
-            let mut asked = Vec::new();
-            let list = list_sources(dev_builds, |source| {
-                asked.push(source.repo);
-                match (source == MAIN, main_up, dev_up) {
-                    (true, true, _) => Ok(entries(MAIN, &["v1.0.0"])),
-                    (false, _, true) => Ok(entries(DEV, &["v1.0.1-rc2"])),
-                    _ => bail!("offline"),
-                }
+        let listing = |dev_builds: bool, main_up: bool, dev_up: bool| {
+            let cache = Mutex::default();
+            let sources = sources(dev_builds);
+            ask_due(&sources, Look::Online, 1000, &cache, |source| match (source == MAIN, main_up, dev_up) {
+                (true, true, _) => Ok(answer(MAIN, &["v1.0.0"])),
+                (false, _, true) => Ok(answer(DEV, &["v1.0.1-rc2"])),
+                _ => bail!("offline"),
             });
-            (list.map(|list| list.into_iter().map(|r| r.tag).collect::<Vec<_>>()).ok(), asked)
+            let list = listed(&sources, &lock(&cache), Vec::new(), "1.0.0", false);
+            (tags_of(&list), list.complete)
         };
-        let tags = |tags: &[&str]| Some(tags.iter().map(|tag| (*tag).to_owned()).collect::<Vec<_>>());
-        assert_eq!(listed(false, true, true), (tags(&["v1.0.0"]), vec![MAIN.repo]));
-        assert_eq!(listed(true, true, true), (tags(&["v1.0.1-rc2", "v1.0.0"]), vec![MAIN.repo, DEV.repo]));
-        // One of the two is enough; without both it is an error and not an empty list.
-        assert_eq!(listed(true, true, false).0, tags(&["v1.0.0"]));
-        assert_eq!(listed(true, false, true).0, tags(&["v1.0.1-rc2"]));
-        assert_eq!(listed(true, false, false).0, None);
-        assert_eq!(listed(false, false, true), (None, vec![MAIN.repo]));
+        let is = |tags: &str, complete: bool| (tags.to_owned(), complete);
+        assert_eq!(listing(false, true, true), is("v1.0.0", true));
+        assert_eq!(listing(true, true, true), is("v1.0.1-rc2 v1.0.0", true));
+        assert_eq!(listing(true, true, false), is("v1.0.0", true));
+        assert_eq!(listing(true, false, true), is("v1.0.1-rc2", false));
+        assert_eq!(listing(true, false, false), is("", false));
+    }
+
+    #[test]
+    fn versions_are_listed_without_an_answer_from_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("release-notes.json");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let known = || {
+            let file = |name: &str| format!("https://github.com/{REPO}/releases/download/v0.8.0/{name}");
+            let files = |tag: &str, source: Source| ReleaseFiles {
+                tag: tag.into(),
+                asset_url: file(ASSET_NAME),
+                checksums_url: file(CHECKSUMS_NAME),
+                source: source.name.into(),
+            };
+            // (The second one's addresses are not its own, and the third one's repository was not asked for.)
+            [files("v0.8.0", MAIN), files("v0.8.1", MAIN), files("v0.8.0", DEV)].map(|files| KnownRelease { date: "2026-12-28".into(), files }).into()
+        };
+        // Each time as if the launcher had been started again.
+        let start = |look: Look, now: u64, reply: Option<&[&str]>, current: &str| {
+            let cache = Mutex::new(NotesCache::open(file.clone()));
+            ask_due(&[MAIN], look, now, &cache, |source| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                reply.map(|tags| answer(source, tags)).context("limited")
+            });
+            let cache = lock(&cache);
+            let known = if cache.failed(MAIN.repo) { known() } else { Vec::new() };
+            let list = listed(&[MAIN], &cache, known, current, false);
+            (tags_of(&list), list.complete, asked.swap(0, std::sync::atomic::Ordering::Relaxed), list)
+        };
+        // Limited from the first start on: the versions this launcher knows.
+        let (tags, complete, count, list) = start(Look::Online, 1000, None, "1.0.0");
+        assert_eq!((tags.as_str(), complete, count), ("v0.8.0", false, 1));
+        assert_eq!((list.releases[0].published_at.as_str(), list.releases[0].is_newer), ("2026-12-28", false));
+        // One answer, and it is good for all starts of half an hour and for the time GitHub is away after that.
+        assert_eq!(start(Look::Again, 1010, Some(&["v1.0.0", "v0.8.2"]), "1.0.0").2, 1);
+        for (now, count, complete) in [(1011, 0, true), (2800, 0, true), (2811, 1, false), (2900, 0, false), (9000, 1, false)] {
+            let (tags, came, times, list) = start(Look::Online, now, None, "0.8.2");
+            let expected = if complete { "v1.0.0 v0.8.2" } else { "v1.0.0 v0.8.2 v0.8.0" };
+            assert_eq!((tags.as_str(), came, times), (expected, complete, count), "{now}");
+            // What is newer or installed is of the version that asks, not of the one that kept the list.
+            assert!(list.releases[0].is_newer && list.releases[1].is_current);
+            let entry = &list.releases[0];
+            assert!(validate_release_request(&entry.tag, &entry.asset_url, &entry.checksums_url, false).is_ok());
+        }
+        // A list that was changed on the disk has no other addresses.
+        let text = fs::read_to_string(&file).unwrap().replace(&format!("{REPO}/releases/download/v1.0.0"), "someone/else/releases/download/v1.0.0");
+        fs::write(&file, text).unwrap();
+        assert_eq!(start(Look::Kept, 9001, None, "0.8.2").0, "v0.8.2 v0.8.0");
+        fs::write(&file, "{ damaged").unwrap();
+        assert_eq!(start(Look::Online, 9002, None, "0.8.2").0, "v0.8.0");
+    }
+
+    #[test]
+    fn a_list_without_the_offered_update_is_asked_for_again() {
+        let mut cache = NotesCache::new();
+        let offered = |tag: &str| PublishedNotes { tag: tag.into(), body: String::new(), url: String::new(), published_at: String::new() };
+        let mut check = |failed: bool, look: Look, tag: Option<&str>| {
+            cache.keep(MAIN.repo, 1000, Some(answer(MAIN, &["v1.0.0"])));
+            if failed {
+                cache.keep(MAIN.repo, 1001, None);
+            }
+            look_past(&[MAIN], look, &cache, tag.map(offered).as_ref()) == Look::Again
+        };
+        assert!(check(false, Look::Online, Some("1.1.0")));
+        assert!(!check(false, Look::Online, Some("1.0.0")) && !check(false, Look::Online, None));
+        assert!(!check(false, Look::Kept, Some("1.1.0")));
+        // (Without an answer the pause counts.)
+        assert!(!check(true, Look::Online, Some("1.1.0")));
     }
 
     #[test]

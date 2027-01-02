@@ -1,0 +1,243 @@
+/* The Release notes page (release-notes-page.ts): the versions on the left, what the chosen one brought on the right.
+   The list stays in sight while the notes scroll with the page. */
+
+.notes-page {
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.notes-side {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 104px);
+  padding: 8px;
+}
+
+.notes-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 120px;
+  padding: 2px;
+  overflow-y: auto;
+}
+
+.notes-item {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 9px;
+  background: none;
+  color: var(--text-2);
+  font: 600 13px/1.35 var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.notes-item:hover {
+  background: var(--surface-hover);
+  color: var(--fg);
+}
+
+.notes-item[aria-selected="true"] {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  color: var(--fg);
+}
+
+.notes-date {
+  color: var(--text-3);
+  font: 500 11.5px/1.4 var(--font-mono);
+}
+
+.notes-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.notes-item .notes-tags {
+  flex: 1 0 100%;
+}
+
+.notes-tags:empty {
+  display: none;
+}
+
+.notes-tag {
+  padding: 2px 7px;
+  border-radius: 99px;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  color: var(--text-2);
+  font: 700 10.5px/1.3 var(--font-sans);
+}
+
+.notes-tag.is-new {
+  background: var(--main);
+  box-shadow: none;
+  color: var(--main-fg);
+}
+
+.notes-tag.is-available {
+  box-shadow: inset 0 0 0 1px var(--accent-ink);
+  color: var(--accent-ink);
+}
+
+.notes-status {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 10px 6px;
+}
+
+.notes-others {
+  flex: none;
+  margin: 8px 2px 2px;
+}
+
+.notes-status[hidden] {
+  display: none;
+}
+
+.notes-status p {
+  margin: 0;
+  color: var(--text-3);
+  font: 450 12px/1.45 var(--font-sans);
+}
+
+.notes-sheet {
+  min-width: 0;
+  scroll-margin-top: 16px;
+  padding: 20px 26px 24px;
+  overflow-wrap: anywhere;
+}
+
+.notes-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.notes-head h2 {
+  margin: 0;
+  color: var(--fg);
+  font: 800 19px/1.3 var(--font-display);
+}
+
+.notes-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.notes-body {
+  max-width: 84ch;
+  margin-top: 16px;
+  user-select: text;
+}
+
+.notes-body :is(p, ul, ol) {
+  margin: 0 0 12px;
+  color: var(--text-2);
+  font: 400 14px/1.6 var(--font-sans);
+}
+
+.notes-body .notes-title {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.notes-body :is(ul, ol) {
+  padding-left: 20px;
+}
+
+.notes-body ul {
+  list-style: disc;
+}
+
+.notes-body ol {
+  list-style: decimal;
+}
+
+.notes-body li {
+  margin-bottom: 7px;
+}
+
+.notes-body :is(h3, h4) {
+  margin: 22px 0 9px;
+  color: var(--fg);
+  font: 700 15.5px/1.4 var(--font-sans);
+}
+
+.notes-body h4 {
+  font-size: 14.5px;
+}
+
+.notes-body strong {
+  color: var(--fg);
+  font-weight: 650;
+}
+
+.notes-body code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--well-hi);
+  color: var(--fg);
+  font: 500 12px/1.4 var(--font-mono);
+}
+
+.notes-body pre {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--track);
+}
+
+.notes-body pre code {
+  padding: 0;
+  background: none;
+  line-height: 1.5;
+}
+
+.notes-body hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.notes-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-ink);
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.notes-remark {
+  margin: 14px 0 0;
+  color: var(--text-3);
+  font: 450 13.5px/1.5 var(--font-sans);
+}

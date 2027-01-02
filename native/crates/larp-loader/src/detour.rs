@@ -154,6 +154,7 @@ pub unsafe fn detour(
         VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
+    watch(target);
     tracing::trace!(
         target = format_args!("{target:#x}"),
         relay = format_args!("{relay:#x}"),
@@ -161,6 +162,13 @@ pub unsafe fn detour(
         "detour: placed"
     );
     Ok(())
+}
+
+/// Has the entry just written watched for being written over.
+fn watch(target: usize) {
+    if let Some(bytes) = crate::crash::diagnostic_bytes::<{ crate::hook_guard::SNAPSHOT }>(target) {
+        crate::hook_guard::record_detour(target, "tequila", &bytes);
+    }
 }
 
 /// The 32-bit displacement that takes a five-byte jump or call at `target`
@@ -246,6 +254,7 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         VirtualProtect(target as *const _, len, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
+    watch(target);
     tracing::trace!(
         target = format_args!("{target:#x}"),
         hook = format_args!("{hook:#x}"),

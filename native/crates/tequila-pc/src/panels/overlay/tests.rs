@@ -98,7 +98,7 @@ fn what_is_counted_is_said_for_each_frame() {
 #[test]
 fn what_says_the_same_is_not_painted_again() {
     let mut overlay = Overlay::default();
-    let mut paint = |says: &Says, picture, scale, right| overlay.painted(says.clone(), Look::default(), picture, scale, right).unwrap();
+    let mut paint = |says: &Says, picture, scale, right| overlay.painted(says.clone(), Look::default(), picture, scale, [right, false]).unwrap();
     let all = Says::All(facts().stats(&Look::default()));
     let first = paint(&all, [2560, 1440], 1.0, false);
     assert!(Arc::ptr_eq(&first, &paint(&all, [2560, 1440], 1.0, false)));
@@ -222,7 +222,7 @@ fn pictures_of_both_sizes() {
     let little = Says::Little(Said::of(&few, &Look::default()));
     for (name, says) in [("small", little), ("full", Says::All(facts().stats(&Look::default())))] {
         for picture in [[1920, 1080], [2560, 1440], [3840, 2160]] {
-            let pane = overlay.painted(says.clone(), Look::default(), picture, 1.0, false).unwrap();
+            let pane = overlay.painted(says.clone(), Look::default(), picture, 1.0, [false; 2]).unwrap();
             // (Of the picture only the corner.)
             let size = [0, 1].map(|i| (pane.at[i] * 2 + pane.size[i]).min(picture[i]));
             let mut texels: Vec<u8> = (0..size[0] * size[1]).flat_map(|i| [70 + (i % size[0] * 120 / size[0]) as u8, 110, 90 + (i / size[0] * 100 / size[1]) as u8]).collect();

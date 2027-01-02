@@ -201,6 +201,11 @@ fn map(program: &Program) -> (usize, usize) {
     (base, size)
 }
 
+/// The program mapped for a test of one place of it: where it is, and how large.
+pub(crate) fn mapped() -> (usize, usize) {
+    map(&Program::read())
+}
+
 /// Where the program mapped at `base` is no longer what its file has: each place's beginning and end, those less than 16 bytes apart as one.
 fn changed(program: &Program, base: usize) -> Vec<(usize, usize)> {
     const PAGE: usize = 4096;
@@ -228,12 +233,18 @@ fn changed(program: &Program, base: usize) -> Vec<(usize, usize)> {
 fn everything_finds_its_place_in_the_program() {
     let ini = std::env::temp_dir().join(format!("tequila-program-{}.ini", std::process::id()));
     let this = concat!(module_path!(), "::everything_finds_its_place_in_the_program");
-    let ours = |speaker: &str| {
-        let asked: [(&str, &dyn AsRef<std::ffi::OsStr>); 5] =
-            [("LARP_MNK", &"1"), ("LARP_MNK_BINDINGS", &ini), ("LARP_DS_TRIGGERS", &"1"), ("LARP_DS_PS5_FEEL", &"1"), ("LARP_DS_SPEAKER", &speaker)];
+    let ours = |(speaker, style): (&str, &str)| {
+        let asked: [(&str, &dyn AsRef<std::ffi::OsStr>); 6] = [
+            ("LARP_MNK", &"1"),
+            ("LARP_MNK_BINDINGS", &ini),
+            ("LARP_DS_TRIGGERS", &"1"),
+            ("LARP_DS_PS5_FEEL", &"1"),
+            ("LARP_DS_SPEAKER", &speaker),
+            ("LARP_DS_TRIGGER_STYLE", &style),
+        ];
         alone(this, &asked)
     };
-    if !["1", "police"].into_iter().any(ours) {
+    if ![("1", "ps5"), ("police", "ps5"), ("1", "enhanced")].into_iter().any(ours) {
         std::fs::remove_file(ini).unwrap();
         return;
     }
@@ -263,6 +274,9 @@ fn everything_finds_its_place_in_the_program() {
     if std::env::var("LARP_DS_SPEAKER").unwrap() == "police" {
         wanted.retain(|&(rva, ..)| rva != 0x4DE_6BC0);
         wanted.extend(RADIO_ALONE);
+    }
+    if larp_triggers::enhanced() {
+        wanted.push((larp_triggers::WEAPON_CALL, 5, "the weapon in hand, for the triggers"));
     }
     wanted.sort_unstable();
     let changed = changed(&program, base);

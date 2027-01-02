@@ -12,8 +12,8 @@
 //! - `tequila.exe`, the game's program, is made by `tequila-native.exe` at every start that finds another version of it;
 //! - what this card's driver makes of the pipelines goes into the cache folder before the first play ([`prepare`]).
 //!
-//! `LARP_ENGINE` (`native`, `classic` or `auto`) chooses; with `auto`, or without it, `engine` in the native menu's file (`menu_style.ini` beside
-//! `settings.ini`), and without that [`DEFAULT`]. Where the native version cannot be, the start is the classic one, with the reason in a line.
+//! It is the only version there is since 2.0. Where it cannot be, nothing starts, and a line says why ([`NOT_USED`]); the launcher then names the last
+//! version with Classic (2.0.0-legacy) to the player.
 //!
 //! This process stays while the game runs ([`follow`]): the launcher takes its end for the game's, and ends it to stop the game.
 
@@ -28,13 +28,13 @@ mod programs;
 #[cfg(feature = "native-pack")]
 mod modpacks;
 mod rr;
-mod saves;
+mod title;
 mod window;
 
 mod preflight {
     //! Whether a card of this PC can draw what the native program asks of it, before anything is made for it: the same questions as the program's own
-    //! (`native/`'s `render/card.rs`), asked in a process of its own (`tequila native-card`), so that the classic start has no device of ours in it and a
-    //! driver that fails here ends nobody else. From Darner's `native/card.rs` (GPL-3.0-or-later).
+    //! (`native/`'s `render/card.rs`), asked in a process of its own (`tequila native-card`), so that a driver that fails here
+    //! ends nobody else. From Darner's `native/card.rs` (GPL-3.0-or-later).
 
     use super::card::{self, NVIDIA};
     use std::io::Read;
@@ -90,7 +90,7 @@ mod preflight {
     }
 
     /// The kind of a card, as `larp_pack::Card` reads and writes it: its maker, the most lanes of a wave it runs, and what else the translator asks of a
-    /// card (`larp-gpu`'s `host.rs` tells it the same for the classic renderer).
+    /// card.
     fn kind_of(said: &DXGI_ADAPTER_DESC1, name: &str, device: &ID3D12Device, traces: bool) -> String {
         let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
@@ -103,10 +103,10 @@ mod preflight {
         let mut kind = format!("{maker}-{}", if known { waves.WaveLaneCountMax } else { 32 });
         let also = [
             (small.Native16BitShaderOpsSupported.as_bool(), "+half"),
-            (larp_gpu::is_blackwell_adapter(nvidia, name), "+blackwell"),
+            (crate::host::is_blackwell_adapter(nvidia, name), "+blackwell"),
             (amd && larp_shader::emit::rdna2_device(said.DeviceId), "+rdna2"),
             (said.VendorId == 0x1002 && matches!(said.DeviceId, 0x7550 | 0x7590), "+rx9000"),
-            (larp_gpu::on_wine(), "+wine"),
+            (crate::host::on_wine(), "+wine"),
             // Darner f45d664 (GPL-3.0-or-later). Keep existing DXR pack identities.
             (!traces, "+without-rays"),
         ];
@@ -200,7 +200,6 @@ mod preflight {
     }
 }
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -208,18 +207,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 pub(crate) use list::run as pipeline_list;
-pub(crate) use saves::alone as alone_with_the_saves;
 use window::{Look, Outcome};
-
-/// Which version starts where nobody says which.
-const DEFAULT: Engine = Engine::Classic;
-const ENGINE: &str = "LARP_ENGINE";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Engine {
-    Native,
-    Classic,
-}
 
 /// The build of the game `native/` is for: the BLAKE3 of its executable (`native/`'s `title::BUILD`).
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -230,10 +218,10 @@ const PROGRAM: &str = "tequila.exe";
 /// What the program's log says once all of ours is in place, and how long a start may take to get there.
 const BEGINS: &str = "everything is in place; the game begins";
 const START: Duration = Duration::from_secs(90);
-/// Behind it the program is watched for so long: one that ends badly within it leaves the start to the classic version.
+/// Behind it the program is watched for so long: one that ends badly within it has not started, and the player is told why.
 const WATCHED: Duration = Duration::from_secs(10);
-/// Said where the classic version starts because the player wants it, not because the native one cannot: the launcher tells the two apart by this line.
-const CHOSEN: &str = "native: classic chosen by the player";
+/// What goes before the reason where the game does not start. (The launcher reads it: its `native.rs`.)
+const NOT_USED: &str = "native: not used:";
 /// What the folder needs beside the pack: the parts, and the game's program (115 MB) twice while a new one is written.
 const PROGRAMS: u64 = 512 << 20;
 /// So much of a disk is left alone unless the player says otherwise ([`spare`]).
@@ -261,26 +249,20 @@ pub(crate) struct Run<'a> {
     pub(crate) arguments: &'a [String],
 }
 
-/// What became of the start.
-pub(crate) enum Start {
-    /// There is nothing left to do: the game ran, or the player did not want it to. With this process' exit code.
-    Over(i32),
-    /// The classic start goes on. (Why was said.)
-    Classic,
-}
-
 static MAKING: Look = Look {
     title: "Preparing the game",
     about: "Made once from your own game files. It all stays on this PC.",
-    play: "Start classic",
-    play_about: "Start classic keeps what is made and starts the classic version this time.",
+    play: "",
+    play_about: "",
+    then_plays: true,
 };
 /// The same where no list of pipelines is there yet.
 static MAKING_FIRST: Look = Look {
     title: "Preparing the game",
     about: "Made once from your own game files. This first session may stutter; later ones less.",
-    play: "Start classic",
-    play_about: "Start classic keeps what is made and starts the classic version this time.",
+    play: "",
+    play_about: "",
+    then_plays: true,
 };
 /// The same where a file of an earlier Tequila is there, which will do.
 static UPDATING: Look = Look {
@@ -288,12 +270,14 @@ static UPDATING: Look = Look {
     about: "The game's shaders here were made by another Tequila. This one makes its own.",
     play: "Play now",
     play_about: "Play now keeps what is made and uses the old shaders; the next start goes on.",
+    then_plays: true,
 };
 static PREPARING: Look = Look {
     title: "Preparing the game",
     about: "Built once, so the game does not stop to make them while you play.",
     play: "Play now",
     play_about: "Play now keeps what is built; the rest is built after you close the game.",
+    then_plays: true,
 };
 
 /// Standalone shader/pipeline preparation (without launching the game afterward).
@@ -302,12 +286,14 @@ static PREPARE_MAKING: Look = Look {
     about: "Made once from your own game files. It all stays on this PC.",
     play: "",
     play_about: "",
+    then_plays: false,
 };
 static PREPARE_PIPELINES: Look = Look {
     title: "Preparing native shaders",
     about: "Built once, so the game does not stop to make them while you play.",
     play: "",
     play_about: "",
+    then_plays: false,
 };
 
 // Native preparation from Ememas07/tequila (GPL-3.0-or-later). Share the preflight,
@@ -325,9 +311,47 @@ pub(crate) fn prepare_shaders(paths: &[PathBuf], jobs: Option<usize>) -> Result<
     let result = choose(&run, &config, Action::Prepare(jobs));
     window::clear_embed();
     match result? {
-        Start::Over(0) => Ok(()),
+        0 => Ok(()),
         _ => bail!("native shader preparation did not finish"),
     }
+}
+
+/// Fills the native version's Fast-Stream Cache from the game's texture files, without the game: the work is `tequila-native.exe`'s
+/// (`native/`'s `render::gdeflate_prebuild`), which tells the launcher how far it is and stops when that says so. Answers its exit code.
+pub(crate) fn prebuild_fast_stream(paths: &[PathBuf], only: Option<&str>, most: Option<usize>) -> Result<i32> {
+    let config = larp_core::Config::load()?;
+    let game = resolve_game_exe(paths, config.game_dir.as_deref())?;
+    let title = game.parent().context("the game's folder")?;
+    let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
+    let folder = beside.join("native");
+    if runs(&folder.join(PROGRAM)) {
+        bail!("the native game is running, close it before pre-building the Fast-Stream Cache");
+    }
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    parts::write(&folder, parts::PARTS)?;
+    parts::cpp_runtime(&folder, title, &system)?;
+    let mut work = Command::new(folder.join(parts::MAKER));
+    work.arg("prebuild-fast-stream");
+    if let Some(only) = only {
+        work.args(["--store", only]);
+    }
+    if let Some(most) = most {
+        work.args(["--max-stores", &most.to_string()]);
+    }
+    // (The same folders as this process has, and no log file: that is this process' own.)
+    work.current_dir(&folder)
+        .env("LARP_GAME_DIR", title)
+        .env("LARP_DATA_DIR", &config.data_dir)
+        .env("LARP_CACHE_DIR", &config.cache_dir)
+        .env_remove("LARP_LOG_FILE")
+        .stdin(Stdio::null());
+    let mut work = work.spawn().context("starting tequila-native.exe")?;
+    // Whoever ends this process ends the work with it. What it had written by then is whole.
+    let _bound = follow::Bound::new(&work).inspect_err(|why| println!("native         the work goes on if this process is ended: {why}"));
+    // (Ctrl+C in a console is for both: the work ends in good order by itself, and this process waits for that.)
+    // SAFETY: a plain call.
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1) };
+    Ok(work.wait()?.code().unwrap_or(1))
 }
 
 fn resolve_game_exe(paths: &[PathBuf], fallback_dir: Option<&Path>) -> Result<PathBuf> {
@@ -338,36 +362,25 @@ fn resolve_game_exe(paths: &[PathBuf], fallback_dir: Option<&Path>) -> Result<Pa
     }
 }
 
-/// Starts the game's Windows program and stays until the game is over, or says why the classic version starts.
-pub(crate) fn start(run: &Run) -> Start {
-    // (The classic version begins anew by itself, and stays what it is.)
-    let anew = std::env::var_os("LARP_RELAUNCHED_FROM").is_some();
-    let came = if anew { Ok(Start::Classic) } else { larp_core::Config::load().and_then(|config| choose(run, &config, Action::Play)) };
-    match came {
-        Ok(Start::Over(code)) => return Start::Over(code),
-        Ok(Start::Classic) => {}
-        Err(why) => println!("engine         native: not used: {why:#}"),
-    }
-    if !anew {
-        println!("engine         classic");
-    }
-    // SAFETY: only this thread runs yet that reads or writes the environment.
-    unsafe { std::env::set_var(ENGINE, "classic") };
-    Start::Classic
+/// Starts the game's Windows program and stays until the game is over: this process' exit code. Where the game cannot start, it is 1, and a line says why.
+pub(crate) fn start(run: &Run) -> i32 {
+    larp_core::Config::load().and_then(|config| choose(run, &config, Action::Play)).unwrap_or_else(|why| {
+        window::clear_embed();
+        println!("engine         {NOT_USED} {why:#}");
+        1
+    })
 }
 
-fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start> {
+/// The exit code. 0: there is nothing left to do: the game ran, or the player did not want it to.
+fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<i32> {
     let beside = std::env::current_exe()?.parent().context("the folder of tequila.exe")?.to_owned();
     let folder = beside.join("native");
-    // (Also before a classic start: what goes on behind the last game would take the card and the processor from this one.)
+    // (What goes on behind the last game would take the card and the processor from this one.)
     prepare::stop_later(&folder);
     let title = run.game.parent().context("the game's folder")?;
-    let settings = crate::translate::settings_path(config, &[title.to_owned()]);
+    let settings = title::settings_path(config, Some(title));
     let menu = settings.with_file_name("menu_style.ini");
     let standalone = matches!(action, Action::Prepare(_));
-    if !standalone && chosen(std::env::var(ENGINE).ok().as_deref(), kept(&menu, "engine").as_deref()) == Engine::Classic {
-        return Ok(Start::Classic);
-    }
     if parts::PARTS.is_empty() && !folder.is_dir() {
         bail!("this tequila.exe does not carry it, and there is no {}", folder.display());
     }
@@ -385,20 +398,10 @@ fn choose(run: &Run, config: &larp_core::Config, action: Action) -> Result<Start
         // (Two games would write over each other's saves.)
         Err(why) if !standalone && runs(&folder.join(PROGRAM)) => {
             println!("native         the game is running already ({why:#})");
-            Ok(Start::Over(1))
+            Ok(1)
         }
         came => came,
     }
-}
-
-/// The environment goes first, then what the menu keeps.
-fn chosen(asked: Option<&str>, kept: Option<&str>) -> Engine {
-    let of = |text: Option<&str>| match text?.trim().to_ascii_lowercase().as_str() {
-        "native" => Some(Engine::Native),
-        "classic" => Some(Engine::Classic),
-        _ => None,
-    };
-    of(asked).or_else(|| of(kept)).unwrap_or(DEFAULT)
 }
 
 /// What a file of `key = value` lines says of a key. The last line counts, as for whoever else reads these files.
@@ -497,8 +500,16 @@ fn configure_fastermp(
     Ok(())
 }
 
+// The child resolves a relative LARP_MODS_DIR from its working directory.
+fn mods_off(root: &Path, native: &Path, named: Option<&Path>) -> bool {
+    larp_modman::env_off()
+        || larp_modman::is_all_off(&root.join("mods"))
+        || larp_modman::is_all_off(&native.join("mods"))
+        || named.filter(|dir| !dir.as_os_str().is_empty()).is_some_and(|dir| larp_modman::is_all_off(&native.join(dir)))
+}
+
 impl Native<'_> {
-    fn go(&self, standalone: bool) -> Result<Start> {
+    fn go(&self, standalone: bool) -> Result<i32> {
         let (game, folder, config) = (self.run.game, self.folder, self.config);
         let program = folder.join(PROGRAM);
         let build = blake3::hash(&std::fs::read(game).with_context(|| format!("reading {}", game.display()))?).to_hex();
@@ -539,14 +550,9 @@ impl Native<'_> {
             make_list(folder, game, &list::lists_in(&config.cache_dir.join("pipelines")));
             match make(game, folder, &source, &job, standalone)? {
                 Next::On(made) => steps = made,
-                Next::Skip => {
-                    window::clear_embed();
-                    println!("{CHOSEN}");
-                    return Ok(Start::Classic);
-                }
                 Next::Quit => {
                     window::clear_embed();
-                    return Ok(Start::Over(0));
+                    return Ok(0);
                 }
             }
             self.make_program(&program)?;
@@ -578,7 +584,7 @@ impl Native<'_> {
                     Outcome::PlayNow => later = Some(true),
                     Outcome::Quit => {
                         window::clear_embed();
-                        return Ok(Start::Over(0));
+                        return Ok(0);
                     }
                 }
             }
@@ -589,7 +595,7 @@ impl Native<'_> {
         let overlays=String::new();
         if standalone {
             println!("native         shader preparation finished");
-            return Ok(Start::Over(0));
+            return Ok(0);
         }
         self.play(&program, &job, later, luid, &overlays)
     }
@@ -620,13 +626,13 @@ impl Native<'_> {
             .env("LARP_CACHE_DIR", &self.config.cache_dir);
         // (What the launcher names anyway; for a start without it.)
         let unset = |variable: &str| std::env::var_os(variable).is_none_or(|value| value.is_empty());
-        for (variable, name) in [("LARP_DLSS_PATH", "dlss"), ("LARP_FSR_PATH", "fsr"), ("LARP_XESS_PATH", "xess"), ("LARP_STREAMLINE_DIR", "streamline")] {
+        for (variable, name) in [("LARP_DLSS_PATH", "dlss"), ("LARP_FSR_PATH", "fsr"), ("LARP_XESS_PATH", "xess"), ("LARP_ANR_PATH", "anr"), ("LARP_STREAMLINE_DIR", "streamline")] {
             let models = self.beside.join(name);
             if unset(variable) && models.is_dir() {
                 run.env(variable, models);
             }
         }
-        // One file of keys for both engines: the one beside `tequila.exe`, where there is one.
+        // The file of keys beside `tequila.exe`, where there is one.
         let keys = self.beside.join("bindings.ini");
         if unset("LARP_MNK_BINDINGS") && keys.is_file() {
             run.env("LARP_MNK_BINDINGS", keys);
@@ -645,16 +651,15 @@ impl Native<'_> {
         }
     }
 
-    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<Start> {
+    fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<i32> {
+        let named = std::env::var_os("LARP_MODS_DIR").map(PathBuf::from);
         let mut run = Command::new(program);
         self.around(&mut run, luid);
         run.env("TEQUILA_MOD_OVERLAYS",overlays);
         configure_fastermp(
-            &mut run, self.run.game, self.beside, self.folder, &self.logs.log,
-            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+            &mut run, self.run.game, self.beside, self.folder, &self.logs.log, named.clone(), larp_modman::env_off(),
         )?;
-        // (What it was started by is settled. Left there, its menu could not choose another one for the next start.)
-        run.args(self.run.arguments).env_remove(ENGINE);
+        run.args(self.run.arguments);
         if later.is_some() && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none() {
             // (It would open the same window once more.)
             run.env("LARP_PC_RENDER_PREPARE", "0");
@@ -667,6 +672,10 @@ impl Native<'_> {
         }
         let tether = follow::Tether::new()?;
         tether.tie(&mut run);
+        // Keep both guards across the game's own restarts. Preparation and
+        // helper processes never mount vehicles or record profile identities.
+        let disabled = mods_off(self.beside, self.folder, named.as_deref());
+        let vehicles = crate::vehicles::start(self.beside, self.config, disabled)?;
         let mut running = run.spawn().with_context(|| format!("starting {}", program.display()))?;
         println!("native         {} (its log: {})", program.display(), log.display());
         if self.beside.join("dxgi.dll").is_file() && !self.folder.join("dxgi.dll").is_file() {
@@ -676,11 +685,7 @@ impl Native<'_> {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,
         };
-        if tether.wants_classic() {
-            window::clear_embed();
-            println!("{CHOSEN}");
-            return Ok(Start::Classic);
-        }
+        drop(vehicles);
         if later == Some(true) {
             let mut other = job.command("native-later")?;
             self.around(&mut other, luid);
@@ -691,7 +696,7 @@ impl Native<'_> {
             }
         }
         println!("title exited with {code}");
-        Ok(Start::Over(code))
+        Ok(code)
     }
 }
 
@@ -748,7 +753,6 @@ fn cannot(log: &str) -> Option<String> {
 enum Next {
     /// So many files were made for it now.
     On(usize),
-    Skip,
     Quit,
 }
 
@@ -803,10 +807,9 @@ fn make(game: &Path, folder: &Path, source: &making::Source, job: &prepare::Job,
             Next::On(0)
         }
         Outcome::Finished(ended) => bail!("the files were not made: {}", failed(ended)),
-        Outcome::PlayNow if standalone => Next::Quit,
         Outcome::PlayNow if will_do => Next::On(0),
-        Outcome::PlayNow => Next::Skip,
-        Outcome::Quit => Next::Quit,
+        // (Without these files there is nothing to play with, and so no such button.)
+        Outcome::PlayNow | Outcome::Quit => Next::Quit,
     })
 }
 
@@ -890,28 +893,6 @@ pub(crate) fn helper() -> Option<i32> {
     });
     larp_core::logging::flush();
     Some(code)
-}
-
-/// The command line of this start. Usually its own; but the native program, asked by the player for the classic version, starts `tequila.exe` with
-/// nothing but the game's own arguments (`native/`'s `system::ending`). `None`: a start that still waits for that game takes it from here.
-pub(crate) fn arguments() -> Option<Vec<OsString>> {
-    let own: Vec<OsString> = std::env::args_os().collect();
-    if std::env::var_os(follow::CLASSIC).is_none() {
-        return Some(own);
-    }
-    // SAFETY: the process' first thread, before any other.
-    unsafe { std::env::remove_var(follow::CLASSIC) };
-    if follow::somebody_waits() {
-        return None;
-    }
-    let game = PathBuf::from(std::env::var_os("LARP_GAME_DIR").unwrap_or_default()).join(GAME);
-    Some(classic_arguments(own, game))
-}
-
-fn classic_arguments(own: Vec<OsString>, game: PathBuf) -> Vec<OsString> {
-    let mut own = own.into_iter();
-    let program = own.next().unwrap_or_else(|| PROGRAM.into());
-    [program, "run".into(), game.into(), "--execute".into(), "--".into()].into_iter().chain(own).collect()
 }
 
 /// Reads an existing `.pcdata` `Kept::name` string from `program` if it is readable and carries a valid
@@ -1067,16 +1048,6 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_goes_before_the_menu_and_the_default_comes_last() {
-        use Engine::*;
-        assert_eq!(chosen(None, None), DEFAULT);
-        assert_eq!(chosen(Some("auto"), None), DEFAULT);
-        assert_eq!([chosen(Some("auto"), Some("native")), chosen(Some(""), Some("classic"))], [Native, Classic]);
-        assert_eq!([chosen(Some("native"), Some("classic")), chosen(Some(" Classic "), Some("native"))], [Native, Classic]);
-        assert_eq!([chosen(Some("what"), Some("classic")), chosen(None, Some("NATIVE"))], [Classic, Native]);
-    }
-
-    #[test]
     fn a_key_is_read_as_the_menu_writes_it() {
         let at = Scratch::new("kept");
         let file = at.0.join("menu_style.ini");
@@ -1103,6 +1074,25 @@ mod tests {
     fn one_worker_is_not_taken_for_all_of_them() {
         assert_eq!([None, Some(""), Some("0"), Some("1"), Some("8")].map(threads), [1, 1, 1, 2, 8]);
         assert_eq!([None, Some("default"), Some("off"), Some("On"), Some("1")].map(|v| card::options("", v, None).cvv), [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn mod_markers_follow_the_native_working_directory() {
+        let Scratch(ref root) = Scratch::new("mod-markers");
+        let native = root.join("native");
+        let extra = native.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join(larp_modman::OFF_MARKER), []).unwrap();
+        assert_eq!(mods_off(root, &native, None), larp_modman::env_off());
+        assert!(mods_off(root, &native, Some(Path::new("extra"))));
+        assert!(mods_off(root, &native, Some(&extra)));
+        for dir in [native.join("mods"), root.join("mods")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join(larp_modman::OFF_MARKER);
+            std::fs::write(&marker, []).unwrap();
+            assert!(mods_off(root, &native, None));
+            std::fs::remove_file(marker).unwrap();
+        }
     }
 
     #[test]
@@ -1200,12 +1190,6 @@ mod tests {
             assert_eq!(read_by(&format!("{MADE_BY}{one}")).as_ref(), Some(&one));
             assert!(one != other && one == programs::by("nvidia-32").unwrap() && programs::by("").is_err());
         }
-    }
-
-    #[test]
-    fn a_classic_start_asked_for_in_the_game_is_a_run() {
-        let own = ["tequila.exe", "-skipToIIS"].map(OsString::from).to_vec();
-        assert_eq!(classic_arguments(own, "g.exe".into()), ["tequila.exe", "run", "g.exe", "--execute", "--", "-skipToIIS"].map(OsString::from));
     }
 
     #[test]

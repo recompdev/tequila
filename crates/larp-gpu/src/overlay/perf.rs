@@ -510,36 +510,14 @@ mod sampler {
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
     const GRAPH: usize = COLUMNS as usize * 4;
-    /// How often the legacy monospace panel is made anew (4 Hz).
-    const REFRESH_LEGACY: Duration = Duration::from_millis(250);
-    /// How often the Tequila Glassmorphism HUD is painted anew (2 Hz: crisp
-    /// readability + minimal 1–2 MB/s background VRAM copy bandwidth).
-    const REFRESH_TEQUILA: Duration = Duration::from_millis(500);
+    /// How often the panels are painted anew (4 Hz), off the present thread.
+    const REFRESH: Duration = Duration::from_millis(250);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
     /// The samples of the presents' count the presented rate is over (~1 s).
-    const PRESENT_SAMPLES_LEGACY: usize = 5;
-    const PRESENT_SAMPLES_TEQUILA: usize = 3;
-
-    #[inline]
-    fn refresh_interval() -> Duration {
-        if legacy_menu_forced() {
-            REFRESH_LEGACY
-        } else {
-            REFRESH_TEQUILA
-        }
-    }
-
-    #[inline]
-    fn present_samples_cap() -> usize {
-        if legacy_menu_forced() {
-            PRESENT_SAMPLES_LEGACY
-        } else {
-            PRESENT_SAMPLES_TEQUILA
-        }
-    }
+    const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
@@ -575,7 +553,7 @@ mod sampler {
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES_LEGACY + 1),
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 lows: VecDeque::new(),
                 lows_ms: 0.0,
                 stalls: StallFilter::default(),
@@ -599,8 +577,7 @@ mod sampler {
         pub(super) fn switch_session(&mut self, toggles: u32) {
             self.toggles = toggles;
             // Force refresh on the very next present without discarding samples.
-            let refresh = refresh_interval();
-            self.refreshed = Some(self.last.checked_sub(refresh).unwrap_or(self.last));
+            self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -817,12 +794,12 @@ mod sampler {
             s.drawn = crate::draw::drawn();
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < refresh_interval()) {
+        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        while s.presents.len() > present_samples_cap() {
+        while s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
         if start_worker() {
@@ -1286,11 +1263,12 @@ mod sampler {
                     Some(crate::xess::version().map_or_else(|| "XeSS".to_owned(), |v| format!("XeSS {v}"))),
                     None,
                 ),
+                crate::dlss::ANR => (Some("ANR".to_owned()), None),
                 _ => (None, None),
             };
             let adv_sample = super::super::advisor::latest_sample();
             let ray_reconstruction = adv_sample.is_some_and(|s| s.ray_reconstruction)
-                || (upscaler_id == crate::dlss::DLSS && crate::rr::ready());
+                || (matches!(upscaler_id, crate::dlss::DLSS | crate::dlss::ANR) && crate::rr::ready());
             let neural_rendering = adv_sample.is_some_and(|s| s.neural_rendering)
                 || crate::dlss::nr::epoch() != 0;
             let account = crate::hostmem::now();
@@ -1384,6 +1362,8 @@ mod sampler {
                 ray_reconstruction,
                 neural_rendering,
                 rt_active,
+                path_tracing: crate::rr::paths(),
+                max_ray_tracing: crate::rr::max_rays(),
                 hdr_active,
                 reflex_label,
                 console_profile,

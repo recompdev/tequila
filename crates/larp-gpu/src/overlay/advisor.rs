@@ -896,7 +896,27 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
         Cause::Vram { .. } => crate::host::host().map_or(0, |h| h.adapter_memory()),
         _ => 0,
     };
-    alert_lines_for_card(cause, physical)
+    with_hint(alert_lines_for_card(cause, physical), cause, *VRAM_HINT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// What a full card's alert says in place of its keys, for whoever has a key of its own for that ([`set_vram_hint`]). Empty: nobody.
+static VRAM_HINT: Mutex<&str> = Mutex::new("");
+
+/// Has the alert of a full card say `hint` in place of its keys.
+pub fn set_vram_hint(hint: &'static str) {
+    *VRAM_HINT.lock().unwrap_or_else(|e| e.into_inner()) = hint;
+}
+
+/// Whether the alert of a full card is on the screen.
+pub fn shows_vram() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).alerts.shown == Some(AlertKind::Vram)
+}
+
+fn with_hint(mut lines: [String; 3], cause: Cause, hint: &str) -> [String; 3] {
+    if !hint.is_empty() && matches!(cause, Cause::Vram { .. }) {
+        lines[2] = format!("{hint}  |  F10 -> HDR & FX -> Perf Alerts to disable");
+    }
+    lines
 }
 
 fn alert_lines_for_card(cause: Cause, physical: u64) -> [String; 3] {
@@ -2003,6 +2023,19 @@ mod tests {
                 assert!(line.is_ascii(), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn a_hint_is_only_in_the_alert_of_a_full_card() {
+        let usage = Usage { used: 146 * GB / 10, budget: 148 * GB / 10 };
+        let vram = Cause::Vram { usage, fix: VramFix::TextureDetail };
+        let hint = "F11 dismiss, Shift+F11 free VRAM";
+        let lines = with_hint(alert_lines(vram), vram, hint);
+        assert!(lines[2].starts_with(hint) && lines[2].len() <= usize::from(ALERT_COLUMNS), "{}", lines[2]);
+        assert_eq!(lines[..2], alert_lines(vram)[..2]);
+        assert_eq!(with_hint(alert_lines(vram), vram, ""), alert_lines(vram));
+        let low = Cause::LowCommit { left: GB };
+        assert_eq!(with_hint(alert_lines(low), low, hint), alert_lines(low));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
-mod convert;
+pub(crate) mod convert;
 pub(crate) mod gbuffer;
 pub(crate) mod water;
 
@@ -94,6 +94,15 @@ pub fn asked() -> bool {
             *ENV.get_or_init(|| env_flag("LARP_RR").or_else(|| env_flag("DARNER_RR")).unwrap_or(false))
         }
     }
+}
+
+/// For F9: whether Max Ray Tracing made the last pictures, and whether paths did (there are none here).
+pub(crate) fn max_rays() -> bool {
+    crate::rrraw::state::boot_running()
+}
+
+pub(crate) fn paths() -> bool {
+    false
 }
 
 pub(crate) fn ready() -> bool {
@@ -414,13 +423,13 @@ impl Map {
             || self.pass.get(self.albedo).is_some_and(|&f| srgb(f))
     }
 
-    fn plain_normals_refused(&self, format: u32) -> Option<String> {
+    pub(crate) fn plain_normals_refused(&self, format: u32) -> Option<String> {
         (self.normals_kind == Normals::Plain && !matches!(format, 2 | 6 | 10))
             .then(|| format!("format {format} is not RGB16F, RGBA16F or RGBA32F"))
     }
 }
 
-fn map() -> Option<Result<&'static Map, &'static str>> {
+pub(crate) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -557,6 +566,14 @@ fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &m
 
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+}
+
+pub(crate) fn latest_hit_distance(now: u64) -> Option<usize> {
+    if hit_off() {
+        return None;
+    }
+    let (resource, frame) = (*HIT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (now.saturating_sub(frame) <= fresh_frames()).then_some(resource)
 }
 
 /// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the

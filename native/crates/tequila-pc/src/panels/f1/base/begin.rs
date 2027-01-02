@@ -1,6 +1,9 @@
 //! Rows of the menu's own file that a part of this program reads when it begins, from the variable that is its switch: the menu's file says it unless
 //! somebody has said it outside. They count from the next start on.
+use std::collections::BTreeMap;
 use std::path::Path;
+
+use crate::settings;
 
 /// The rows, the variables, and what the variable gets for a value of the row where that is another text.
 const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
@@ -101,7 +104,20 @@ pub(crate) fn rows(settings: &Path) {
         give("LARP_MNK", "0", "mouse and keyboard are off");
     }
     super::at_once::begins(&kept);
-    crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
+    move_cutscene_gate(settings, kept);
+}
+
+/// "Frame gen paused in cutscenes" was only in this file before it was a setting: what the player had goes over to settings.ini, once. A choice that
+/// stands there comes before it, and a variable from outside before both (the old line waits then).
+fn move_cutscene_gate(settings: &Path, mut kept: BTreeMap<String, String>) {
+    const KEY: &str = "cutscene_gate";
+    let Some(old) = kept.remove(KEY) else { return };
+    let Some(now) = settings::shown().into_iter().find(|o| o.def.key == KEY).filter(|o| o.fixed.is_none()) else { return };
+    let moved = if now.pick.is_none() && old == "1" { settings::named(KEY, "on").and_then(|on| settings::choose(KEY, on)) } else { Ok(()) };
+    let text: String = kept.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+    if let Err(e) = moved.and_then(|()| super::super::save(&super::super::menu_path(settings), &text).map_err(|e| e.to_string())) {
+        tracing::warn!("menu: {KEY} stays in menu_style.ini: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +141,59 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_old_row_for_cutscenes_moves_to_the_setting_once() {
+        use crate::render::generate::rests_in_cutscenes;
+        const VARIABLE: &str = "LARP_CUTSCENE_GATE";
+        let _alone = settings::alone();
+        // SAFETY: `alone` keeps the other tests of the settings away, and Windows has a lock of its own for these.
+        let outside = |value: Option<&str>| unsafe { value.map_or_else(|| std::env::remove_var(VARIABLE), |value| std::env::set_var(VARIABLE, value)) };
+        let before = std::env::var(VARIABLE).ok();
+        outside(None);
+        let folder = std::env::temp_dir().join(format!("tequila-cutscene-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [file, old] = ["settings.ini", "menu_style.ini"].map(|name| folder.join(name));
+        let start = || {
+            settings::load(file.clone());
+            move_cutscene_gate(&file, super::super::super::menu_values(&file));
+            rests_in_cutscenes()
+        };
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let begin = |ini: &str, menu: &str| {
+            std::fs::write(&file, ini).unwrap();
+            std::fs::write(&old, menu).unwrap();
+            start()
+        };
+        // Nothing chosen anywhere: off, and neither file is touched.
+        assert!(!begin("hdr = off\n", "language = en\n"));
+        assert_eq!((read(&file), read(&old)), ("hdr = off\n".into(), "language = en\n".into()));
+        // The old choice counts and moves; the other rows stay.
+        assert!(begin("hdr = off\n", "cutscene_gate = 1\nlanguage = en\n"));
+        assert!(read(&file).contains("cutscene_gate = on") && read(&file).contains("hdr = off"), "{}", read(&file));
+        assert_eq!(read(&old), "language = en\n");
+        assert!(start());
+        // Back to the default: it does not come back.
+        settings::choose("cutscene_gate", None).unwrap();
+        assert!(!rests_in_cutscenes() && !start());
+        // F1's row is the same setting, at once.
+        for (value, rests) in [("1", true), ("0", false)] {
+            super::super::ours::set("cutscene_gate", value).unwrap().unwrap();
+            assert_eq!((rests_in_cutscenes(), start()), (rests, rests), "{value}");
+        }
+        // What settings.ini says comes first.
+        assert!(!begin("cutscene_gate = off\n", "cutscene_gate = 1\n"));
+        assert_eq!((read(&file), read(&old)), ("cutscene_gate = off\n".into(), String::new()));
+        // A variable comes before both, and they stay as they are.
+        for (value, rests) in [("0", false), ("1", true)] {
+            outside(Some(value));
+            assert_eq!(begin("hdr = off\n", "cutscene_gate = 1\n"), rests, "{value}");
+            assert_eq!((read(&file), read(&old)), ("hdr = off\n".into(), "cutscene_gate = 1\n".into()));
+        }
+        outside(before.as_deref());
+        crate::render::generate::rest_in_cutscenes(false);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

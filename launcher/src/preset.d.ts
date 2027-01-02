@@ -10,8 +10,12 @@ export function allowsNative(
   upscaler: string,
   nvidia: boolean,
   ultrawide?: boolean,
-  nativeRenderer?: boolean,
   amd?: boolean,
+): boolean
+
+export function presetMatches(
+  values: Record<string, string | undefined> | null | undefined,
+  preset: Record<string, string> | null | undefined,
 ): boolean
 
 export function upscalerModeChoices(choices: string[], saved: string, native: boolean): string[]

@@ -22,6 +22,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::recorder::Open;
 use crate::d3d::err;
 
+#[path = "../journal/taps/work.rs"]
+pub(crate) mod tap;
+
 /// Lists that have a clock, by their number: the engine's, then the window's.
 const LISTS: usize = 2048;
 const WINDOWS: usize = 64;
@@ -122,6 +125,7 @@ impl Sums {
         let known = self.newest.saturating_sub((KNOWN * self.rate) as u64);
         while let Some(&Reverse((from, to))) = self.ran.peek().filter(|ran| ran.0.1 <= known) {
             self.ran.pop();
+            tap::ran(from, to, self.last, self.rate);
             self.busy += to.saturating_sub(from.max(self.last));
             self.last = self.last.max(to);
         }

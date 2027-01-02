@@ -94,6 +94,7 @@ impl Resets {
 }
 
 pub(super) fn watch(p: &Picture) {
+    crate::journal::upscaled(p.frame, p.last, p.asked, p.supplied != p.sound);
     let lines = RESETS.lock().unwrap_or_else(|e| e.into_inner()).picture(p, std::thread::current().id());
     for (odd, line) in lines {
         if odd {

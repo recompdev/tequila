@@ -24,7 +24,7 @@ use super::{Map, Normals, Roughness, Specular};
 use crate::barriers::{Texture, record_textures, srv_to_uav_around};
 use crate::host::HostList;
 
-pub(super) const NOV: f32 = 0.5;
+pub(crate) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
@@ -32,7 +32,7 @@ const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Kinds {
+pub(crate) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
     pub gloss: bool,
@@ -44,7 +44,7 @@ pub(super) struct Kinds {
 }
 
 impl Kinds {
-    pub(super) fn of(map: &Map) -> Kinds {
+    pub(crate) fn of(map: &Map) -> Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
@@ -59,7 +59,7 @@ impl Kinds {
         }
     }
 
-    fn defines(&self) -> String {
+    pub(crate) fn defines(&self) -> String {
         format!(
             "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n\
              #define FOLD_CLEAN {}\n#define WATER {}\n{}",
@@ -512,7 +512,7 @@ pub(super) fn make_ahead(kinds: Kinds) {
     }
 }
 
-pub(super) struct Input<'a> {
+pub(crate) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
     pub view_format: u32,
 }
@@ -533,7 +533,7 @@ pub(super) struct DepthInput<'a> {
     pub inverted: bool,
 }
 
-pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
+pub(crate) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     // SAFETY: live D3D12 resource.
     let own = unsafe { input.texture.GetDesc() }.Format;
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
@@ -747,7 +747,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {

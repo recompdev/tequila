@@ -16,7 +16,7 @@ use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
-use super::generate::MOST;
+use super::generate::{MOST, MOST_BY_DLSS};
 
 /// The player's own library is there.
 static UNLOCKER: AtomicBool = AtomicBool::new(false);
@@ -49,8 +49,30 @@ pub(super) fn xemfg_makes() -> bool {
 
 /// Whether OptiScaler v10 + `dlssg-to-xefg` Multi-Frame Generation is active for this launch.
 /// While true, MFG-Unlocker is strictly suppressed so the two frame-gen layers never conflict.
-pub(super) fn optiscaler_xefg_active() -> bool {
+pub(crate) fn optiscaler_xefg_active() -> bool {
     var("LARP_OPTISCALER_XEFG").as_deref() == Some("1")
+}
+
+/// How many times the engine's frames the launcher has set OptiScaler to, by what `LARP_OPTISCALER_XEFG_MULT` says. Not what it shows.
+pub(super) fn optiscaler_set_to() -> Option<u32> {
+    times_of(var("LARP_OPTISCALER_XEFG_MULT").as_deref())
+}
+
+/// With what OptiScaler makes its pictures, as the launcher has set it up (`LARP_OPTISCALER_FG`: `xess`, `dlss` or `fsr`). Without a word it is Intel's.
+pub(super) fn optiscaler_makes_with() -> &'static str {
+    makes_with(var("LARP_OPTISCALER_FG").as_deref())
+}
+
+fn makes_with(said: Option<&str>) -> &'static str {
+    match said {
+        Some(v) if v.eq_ignore_ascii_case("dlss") => "NVIDIA DLSS",
+        Some(v) if v.eq_ignore_ascii_case("fsr") => "AMD FSR",
+        _ => "Intel XeSS",
+    }
+}
+
+fn times_of(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse().ok().filter(|n| (2..=6).contains(n))
 }
 
 fn optiscaler_allows_unlocker(optiscaler_xefg: bool) -> bool {
@@ -373,7 +395,7 @@ pub(super) fn before_the_device() {
     let optiscaler_xefg = optiscaler_xefg_active();
     if optiscaler_xefg {
         let mult = var("LARP_OPTISCALER_XEFG_MULT").unwrap_or_else(|| "auto".into());
-        tracing::info!("OptiScaler + dlssg-to-xefg MFG is active ({mult}x); MFG-Unlocker is suppressed for this launch");
+        tracing::info!("OptiScaler is active ({mult}x with {}); MFG-Unlocker is suppressed for this launch", optiscaler_makes_with());
     }
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
     let allow_unlocker = optiscaler_allows_unlocker(optiscaler_xefg);
@@ -446,6 +468,16 @@ fn most_with(helped: bool, said: Option<&str>, most: u32) -> u32 {
     if helped && said != Some("1") { MOST } else { most }
 }
 
+/// The most pictures to a frame there may ever be of DLSS's: the player's library and the package have 4x, and DLSS by itself has 6x. What the card
+/// makes is asked for elsewhere.
+pub(super) fn cap() -> u32 {
+    cap_with(UNLOCKER.load(Relaxed) || INT8_MAKES.load(Relaxed))
+}
+
+fn cap_with(helped: bool) -> u32 {
+    if helped { MOST } else { MOST_BY_DLSS }
+}
+
 /// Whether pictures beyond what the card is offered, or all of them, are somebody else's work: `each` to a frame.
 pub(super) fn at_work(each: u32, offered: u32) -> bool {
     INT8_MAKES.load(Relaxed) || UNLOCKER.load(Relaxed) && each > offered
@@ -461,6 +493,20 @@ mod tests {
     use super::*;
 
     /// Alone in its process, with `LARP_STREAMLINE_DIR` for the folder with NVIDIA's file, and any of the options above.
+    #[test]
+    fn what_optiscaler_is_set_to_is_a_number_of_its_own() {
+        assert_eq!([Some("2"), Some(" 5 "), Some("6")].map(times_of), [Some(2), Some(5), Some(6)]);
+        assert_eq!([None, Some(""), Some("auto"), Some("1"), Some("7"), Some("5x")].map(times_of), [None; 6]);
+        assert_eq!([None, Some("xess"), Some("DLSS"), Some("fsr"), Some("?")].map(makes_with), ["Intel XeSS", "Intel XeSS", "NVIDIA DLSS", "AMD FSR", "Intel XeSS"]);
+    }
+
+    #[test]
+    fn a_players_library_has_4x_and_the_card_by_itself_what_it_says() {
+        assert_eq!([cap_with(true), cap_with(false)], [3, 5]);
+        // An RTX 50 that says 6x, alone and with a library beside it; an RTX 30 with one; and one that is held to what the card is offered.
+        assert_eq!([most_with(false, None, 5), most_with(true, None, 5), most_with(true, None, 1), most_with(true, Some("1"), 1)], [5, 3, 3, 1]);
+    }
+
     #[test]
     #[ignore = "needs a card and a driver that have it, and NVIDIA's files"]
     fn as_many_pictures_as_are_offered_come_at_even_steps() {

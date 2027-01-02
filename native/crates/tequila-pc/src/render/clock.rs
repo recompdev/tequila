@@ -7,7 +7,10 @@
 //!
 //! With work on more than one queue the report also says how long each of them worked and how long two did at once ([`beside`]), and with
 //! `LARP_PC_RENDER_TIMELINE=<folder>` the last lists before each report are written there, one a line: the queue, when it began and ended, and what
-//! was in it. (The timings across queues assume their timestamps can be compared directly; the clock does not calibrate individual queues.)
+//! was in it. (The timings across queues assume their timestamps can be compared directly.)
+//!
+//! The report splits the gaps in the card's work by whether work had been handed over ([`record_submit`]): each time of handing over is converted
+//! to the card's ticks with its queue's clock calibration. Where there is none, the gap is reported as unknown.
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -17,6 +20,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::recorder::Open;
 use super::submit::CARDS;
 use crate::d3d::err;
+
+#[path = "../journal/taps/clock.rs"]
+pub(crate) mod tap;
 
 /// Timestamps of a list at most: what comes behind the last but one counts for the kind before. (With 64, long lists of dispatches gave their second half
 /// to one program, and the structures for rays had no line.)
@@ -52,6 +58,9 @@ pub(crate) fn ours_kind(at: &std::panic::Location<'_>) -> u64 {
 
 /// What the work of ours recorded from `at` is called: `of our own: render/pt/gpu.rs:812`.
 pub(crate) fn ours_name(at: &std::panic::Location<'_>) -> String {
+    if tap::lasting() {
+        return tap::name(at);
+    }
     let file = at.file().replace('\\', "/");
     let short = file.rsplit_once("/src/").map_or(file.as_str(), |(_, rest)| rest);
     format!("of our own: {short}:{}", at.line())
@@ -83,8 +92,11 @@ pub(crate) struct Clock {
     names: Mutex<HashMap<u64, String>>,
     /// For timelines: the names of lists that are closed, by their numbers.
     called: Mutex<HashMap<usize, u64>>,
+    /// When lists that are not through yet were handed over, in the card's ticks, by their numbers.
+    submitted: Mutex<HashMap<usize, Option<u64>>>,
     /// Where timelines go, how many there are, and the lists of the next one.
     lined: Option<(PathBuf, Mutex<(u32, VecDeque<Lined>)>)>,
+    journal: tap::Journal,
 }
 
 /// Since the last report.
@@ -97,6 +109,8 @@ struct Sums {
     without: u64,
     /// When each list ran, and on which of the card's queues.
     spans: Vec<Span>,
+    /// ... and when each was handed over.
+    handed: Vec<Handed>,
     /// ... and what keeps the card awake, on a queue of its own.
     counts: Vec<[u64; 2]>,
 }
@@ -184,6 +198,92 @@ fn idle(spans: &mut [Span], least: u64) -> (u64, u64) {
     (times, ticks)
 }
 
+/// Work of the card's, and when the processor handed it over, all in ticks of the card's timestamps.
+///
+/// The time of submission is [`record_submit`]'s; `None` where it was not told of the list or the queue's clock could not be calibrated.
+#[derive(Clone, Copy, Debug)]
+struct Handed {
+    from: u64,
+    to: u64,
+    submitted: Option<u64>,
+}
+
+/// The time between pieces of work, in which no queue worked, in nanoseconds, by why.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct IdleSplit {
+    /// Nothing that was still to run had been submitted: the card waited for the processor.
+    starved_ns: u64,
+    /// Work that was still to run had been submitted, and the card had not begun it.
+    backlog_ns: u64,
+    /// Either of the two: a time of submission is missing.
+    unknown_ns: u64,
+}
+
+/// Splits the gaps in the card's work (as [`idle`] finds them, of any length) at the earliest submission of all the work that begins behind each.
+/// Work that overlaps, on one queue or several, leaves no gap. Nothing before the first beginning is counted; for the gap between two frames, the
+/// last work of the earlier one belongs to `work`. Work that ends before it begins is left out. Without a frequency nothing is counted.
+fn idle_split(mut work: Vec<Handed>, ticks_per_second: u64) -> IdleSplit {
+    if ticks_per_second == 0 {
+        return IdleSplit::default();
+    }
+    work.retain(|w| w.to >= w.from);
+    work.sort_unstable_by_key(|w| w.from);
+    // For each piece, of it and all behind it: the earliest submission that is known, and whether all are.
+    let mut pending = vec![(u64::MAX, true); work.len()];
+    let (mut earliest, mut all) = (u64::MAX, true);
+    for (w, p) in work.iter().zip(&mut pending).rev() {
+        match w.submitted {
+            Some(at) => earliest = earliest.min(at),
+            None => all = false,
+        }
+        *p = (earliest, all);
+    }
+    let mut until = work.first().map_or(0, |w| w.from);
+    let (mut starved, mut backlog, mut unknown) = (0u64, 0u64, 0u64);
+    for (w, &(earliest, all)) in work.iter().zip(&pending) {
+        if w.from > until {
+            // (Where none is known, `earliest` is the largest number, and the whole gap is before it.)
+            let at = earliest.clamp(until, w.from);
+            backlog = backlog.saturating_add(w.from - at);
+            let before = if all { &mut starved } else { &mut unknown };
+            *before = before.saturating_add(at - until);
+        }
+        until = until.max(w.to);
+    }
+    let ns = |ticks: u64| u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(ticks_per_second)).unwrap_or(u64::MAX);
+    IdleSplit { starved_ns: ns(starved), backlog_ns: ns(backlog), unknown_ns: ns(unknown) }
+}
+
+/// The card's tick at the processor's count `at`, from a calibration that read `card` and `here` at one moment. `at` may be before or behind
+/// `here`, by a second at most. `None` for a calibration that is empty, too far from `at`, or gives a tick out of range.
+fn card_tick(card: u64, here: u64, at: u64, card_per_second: u64, here_per_second: u64) -> Option<u64> {
+    if card == 0 || here == 0 || at == 0 || card_per_second == 0 || here_per_second == 0 {
+        return None;
+    }
+    let apart = at.abs_diff(here);
+    if apart > here_per_second {
+        return None;
+    }
+    let ticks = u64::try_from(u128::from(apart) * u128::from(card_per_second) / u128::from(here_per_second)).ok()?;
+    if at >= here { card.checked_add(ticks) } else { card.checked_sub(ticks) }
+}
+
+/// Now, in the ticks of `queue`'s timestamps. `None` where the queue or the system cannot say.
+fn now_on_card(queue: &ID3D12CommandQueue) -> Option<u64> {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut at, mut a_second) = (0i64, 0i64);
+    let (mut card, mut here) = (0u64, 0u64);
+    // SAFETY: a live queue; plain questions with places for the answers.
+    let card_per_second = unsafe {
+        if QueryPerformanceCounter(&mut at) == 0 || QueryPerformanceFrequency(&mut a_second) == 0 {
+            return None;
+        }
+        queue.GetClockCalibration(&mut card, &mut here).ok()?;
+        queue.GetTimestampFrequency().ok()?
+    };
+    card_tick(card, here, u64::try_from(at).ok()?, card_per_second, u64::try_from(a_second).ok()?)
+}
+
 #[derive(Default, Clone, Copy)]
 struct Queue {
     first: u64,
@@ -238,7 +338,7 @@ impl Clock {
             let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), lined: lined() })
+            Ok(Clock { heap, answers, seen: seen as usize, rate, sums: Mutex::default(), names: Mutex::default(), called: Mutex::default(), submitted: Mutex::default(), lined: lined(), journal: Default::default() })
         }
     }
 
@@ -270,9 +370,24 @@ impl Clock {
         }
     }
 
+    /// The lists of these numbers are handed to `queue` next. A list that was told of before and is not through yet keeps its first time.
+    pub(crate) fn record_submit(&self, queue: &ID3D12CommandQueue, numbers: impl IntoIterator<Item = usize>) {
+        let mut submitted = lock(&self.submitted);
+        // (One calibration for all the lists of a call, and none where all were told of before.)
+        let mut now = None;
+        for number in numbers.into_iter().filter(|&n| n < LISTS) {
+            submitted.entry(number).or_insert_with(|| *now.get_or_insert_with(|| now_on_card(queue)));
+        }
+    }
+
     /// The card is through with list `number`, which ran on its queue `which` behind those that were told of before.
     pub(crate) fn landed(&self, which: usize, number: usize, marks: &[u64]) {
+        if !self.tells(which, number, marks) {
+            return;
+        }
         let queue = usize::from(which != 0);
+        // (Taken whether or not the list is counted: its number is used again.)
+        let submitted = lock(&self.submitted).remove(&number).flatten();
         let mut s = lock(&self.sums);
         if number >= LISTS || marks.is_empty() {
             s.without += 1;
@@ -287,6 +402,7 @@ impl Clock {
         }
         let (from, to) = (at[0], at[marks.len()]);
         s.spans.push(Span { from, to, queue: which });
+        s.handed.push(Handed { from, to, submitted });
         if let Some((_, lists)) = &self.lined {
             let lists = &mut lock(lists).1;
             if lists.len() == LINED {
@@ -299,6 +415,9 @@ impl Clock {
 
     /// What keeps the card awake ran from then until then.
     pub(crate) fn counted(&self, ran: [u64; 2]) {
+        if self.journal.alone {
+            return;
+        }
         lock(&self.sums).counts.push(ran);
         if let Some((_, lists)) = &self.lined {
             lock(&self.names).entry(AWAKE).or_insert_with(|| "keeps the card awake".into());
@@ -311,6 +430,7 @@ impl Clock {
     }
 
     pub(crate) fn frame(&self) {
+        self.journal.frame();
         lock(&self.sums).frames += 1;
     }
 
@@ -373,6 +493,8 @@ impl Clock {
         }
         // (What puts the picture on the screen has no clock: 0.35 to 0.55 ms at a frame's end look like a gap.)
         text.push_str(&format!(" no queue had work {times} times for 1 ms or longer, {:.1} ms in all;", ticks as f64 / self.rate));
+        let IdleSplit { starved_ns, backlog_ns, unknown_ns } = idle_split(std::mem::take(&mut s.handed), (self.rate * 1000.0) as u64);
+        text.push_str(&format!(" in gaps of any length: starved_ns={starved_ns} backlog_ns={backlog_ns} unknown_ns={unknown_ns};"));
         if !s.counts.is_empty() {
             let all = |t: u64| t as f64 / self.rate;
             let took = |c: &[u64; 2]| c[1].saturating_sub(c[0]);
@@ -430,11 +552,18 @@ fn named(queue: usize) -> usize {
 /// Starts the clock, if one is wanted.
 pub(crate) fn start(device: &ID3D12Device) {
     CLOCK.get_or_init(|| {
-        if wanted() == 0 {
+        if wanted() == 0 && !tap::asked() {
             return None;
         }
-        Clock::new(device).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()
+        Clock::new(device).and_then(|clock| clock.for_journal(device, wanted() == 0, tap::asked())).inspect_err(|why| tracing::warn!(why, "PC renderer: no clock of the card's")).ok()
     });
+}
+
+/// [`Clock::record_submit`] of the clock, if it runs; else nothing is done.
+pub(crate) fn record_submit(queue: &ID3D12CommandQueue, numbers: impl IntoIterator<Item = usize>) {
+    if let Some(clock) = running() {
+        clock.record_submit(queue, numbers);
+    }
 }
 
 /// The clock, if it runs.
@@ -560,6 +689,84 @@ mod tests {
         assert_eq!(idle(&mut [], 9), (0, 0));
     }
 
+    fn handed(from: u64, to: u64, submitted: u64) -> Handed {
+        Handed { from, to, submitted: Some(submitted) }
+    }
+
+    fn split(starved_ns: u64, backlog_ns: u64, unknown_ns: u64) -> IdleSplit {
+        IdleSplit { starved_ns, backlog_ns, unknown_ns }
+    }
+
+    /// A tick a nanosecond.
+    const GHZ: u64 = 1_000_000_000;
+
+    #[test]
+    fn a_gap_is_split_where_the_next_work_was_submitted() {
+        for (submitted, expected) in [(150, split(50, 0, 0)), (100, split(0, 50, 0)), (80, split(0, 50, 0)), (120, split(20, 30, 0)), (170, split(50, 0, 0))] {
+            let work = vec![handed(150, 200, submitted), handed(0, 100, 0)];
+            assert_eq!(idle_split(work, GHZ), expected, "submitted at {submitted}");
+        }
+        assert_eq!(idle_split(Vec::new(), GHZ), IdleSplit::default());
+    }
+
+    #[test]
+    fn work_that_overlaps_leaves_no_gap() {
+        let work = vec![handed(0, 100, 0), handed(50, 80, 40), handed(90, 200, 60), handed(200, 210, 190), handed(240, 300, 220)];
+        assert_eq!(idle_split(work, GHZ), split(10, 20, 0));
+    }
+
+    /// Work that begins later may have been submitted earlier, on another queue: then something was waiting.
+    #[test]
+    fn any_submitted_work_still_to_run_is_backlog() {
+        let work = vec![handed(0, 100, 0), handed(150, 160, 140), handed(170, 180, 110)];
+        assert_eq!(idle_split(work, GHZ), split(10, 50, 0));
+    }
+
+    #[test]
+    fn a_missing_submission_is_not_guessed() {
+        let unknown = |from, to| Handed { from, to, submitted: None };
+        assert_eq!(idle_split(vec![handed(0, 100, 0), unknown(150, 200)], GHZ), split(0, 0, 50));
+        let work = vec![handed(0, 100, 0), unknown(150, 160), handed(170, 180, 120)];
+        assert_eq!(idle_split(work, GHZ), split(0, 40, 20));
+    }
+
+    #[test]
+    fn the_split_is_in_whole_nanoseconds_and_saturates() {
+        // (Three gaps of a third of a second each are summed before they are rounded.)
+        let work = vec![handed(0, 1, 0), handed(2, 3, 2), handed(4, 5, 4), handed(6, 7, 6)];
+        assert_eq!(idle_split(work.clone(), 3), split(GHZ, 0, 0));
+        assert_eq!(idle_split(work, 0), IdleSplit::default());
+        let far = vec![handed(0, 0, 0), handed(u64::MAX, u64::MAX, 0)];
+        assert_eq!(idle_split(far.clone(), GHZ), split(0, u64::MAX, 0));
+        assert_eq!(idle_split(far, 1), split(0, u64::MAX, 0));
+        // (The one that ends before it begins counts neither as work nor as waiting.)
+        assert_eq!(idle_split(vec![handed(0, 100, 0), handed(120, 110, 0), handed(150, 200, 150)], GHZ), split(50, 0, 0));
+    }
+
+    #[test]
+    fn a_processor_time_is_converted_to_the_cards_ticks() {
+        // (The card ticks twice for each count of the processor's.)
+        assert_eq!(card_tick(1000, 500, 500, 2000, 1000), Some(1000));
+        assert_eq!(card_tick(1000, 500, 600, 2000, 1000), Some(1200));
+        // (The time was read before the calibration: the difference is not to wrap around.)
+        assert_eq!(card_tick(1000, 500, 400, 2000, 1000), Some(800));
+        // (No overflow on the way where the result fits.)
+        assert_eq!(card_tick(1, 1, 1 + GHZ, u64::MAX / 2, GHZ), Some(1 + u64::MAX / 2));
+    }
+
+    #[test]
+    fn a_calibration_out_of_range_gives_no_time() {
+        for (card, here, at, card_rate, here_rate) in [(0, 500, 500, 1, 1), (1, 0, 500, 1, 1), (1, 500, 0, 1, 1), (1, 500, 500, 0, 1), (1, 500, 500, 1, 0)] {
+            assert_eq!(card_tick(card, here, at, card_rate, here_rate), None);
+        }
+        // (More than a second apart, either way.)
+        assert_eq!(card_tick(5000, 500, 1501, 1000, 1000), None);
+        assert_eq!(card_tick(5000, 1501, 500, 1000, 1000), None);
+        // (Below zero, and above the largest tick.)
+        assert_eq!(card_tick(100, 500, 300, 1000, 1000), None);
+        assert_eq!(card_tick(u64::MAX, 500, 501, 1000, 1000), None);
+    }
+
     /// Lists with work of two kinds: each has its time, the queue's is no more than from the first list's beginning to the last one's end, and a report
     /// begins anew.
     #[test]
@@ -584,8 +791,10 @@ mod tests {
                 marks = open.marks;
             });
             assert_eq!(marks, [11, 12]);
+            clock.record_submit(&gpu.queue, [number]);
             clock.landed(0, number, &marks);
         }
+        assert!(lock(&clock.submitted).is_empty() && lock(&clock.sums).handed.len() == 2);
         clock.landed(1, LISTS, &[11]);
         (0..2).for_each(|_| clock.frame());
         {
@@ -598,6 +807,7 @@ mod tests {
         }
         let line = clock.line();
         assert!(line.contains("over 2 frames") && line.contains("a large copy") && line.contains("a small one"), "{line}");
+        assert!(line.contains("starved_ns=") && line.contains("backlog_ns=") && line.contains("unknown_ns="), "{line}");
         assert!(clock.line().contains("over 0 frames") && lock(&clock.sums).kinds.is_empty());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));

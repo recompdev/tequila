@@ -5,18 +5,23 @@
 //! device is written down here, whoever makes it, with the calls that led there, and struck out when it goes: each piece carries an object of ours
 //! that Direct3D lets go of together with it. DXGI local usage minus tracked local allocations is an unattributed difference, not measured driver
 //! memory. The log has the sums by library and changes in that difference; the file has every live allocation site, largest first.
+//!
+//! The journal (`crate::journal`) has it write along as well, and takes the sums by library ([`makers`]) for itself.
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+
+#[path = "../journal/taps/ledger.rs"]
+pub(crate) mod tap;
 
 /// Callers that are kept of one place.
 const DEEP: usize = 24;
@@ -34,6 +39,8 @@ struct Sum {
 /// One way to where memory is made, and what was made there: on the card and beside it.
 struct By {
     callers: Vec<usize>,
+    /// Who that is, once somebody asked.
+    library: Option<Arc<str>>,
     now: [Sum; 2],
     most: u64,
 }
@@ -50,7 +57,7 @@ impl Books {
         let n = match self.known.get(callers) {
             Some(&n) => n,
             None => {
-                self.by.push(By { callers: callers.to_vec(), now: Default::default(), most: 0 });
+                self.by.push(By { callers: callers.to_vec(), library: None, now: Default::default(), most: 0 });
                 self.known.insert(callers.to_vec(), self.by.len() - 1);
                 self.by.len() - 1
             }
@@ -74,6 +81,8 @@ impl Books {
 
 static BOOKS: OnceLock<Mutex<Books>> = OnceLock::new();
 static FILE: OnceLock<PathBuf> = OnceLock::new();
+/// The log is to have it, and not the journal alone.
+static TOLD: AtomicBool = AtomicBool::new(false);
 
 fn books() -> Option<MutexGuard<'static, Books>> {
     BOOKS.get().map(|b| b.lock().unwrap_or_else(PoisonError::into_inner))
@@ -223,12 +232,13 @@ before! {
 
 /// Begins with it if that is asked for: the device was made just now.
 pub(super) fn start(device: &ID3D12Device) {
-    let Some(asked) = std::env::var("LARP_PC_RENDER_MEMORY").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && v != "0") else { return };
-    if BOOKS.set(Mutex::default()).is_err() {
+    let asked = std::env::var("LARP_PC_RENDER_MEMORY").ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty() && v != "0");
+    if asked.is_none() && !crate::journal::asks_who_makes_memory() || BOOKS.set(Mutex::default()).is_err() {
         return;
     }
-    if asked != "1" {
-        let _ = FILE.set(asked.into());
+    let told = asked.is_some();
+    if let Some(file) = asked.filter(|asked| asked != "1") {
+        let _ = FILE.set(file.into());
     }
     let begun = device.cast::<ID3D12Device10>().and_then(|device| {
         // SAFETY: it was made just now.
@@ -237,7 +247,10 @@ pub(super) fn start(device: &ID3D12Device) {
     match begun {
         Ok(()) => {
             tracing::info!("the card's memory: who makes it is written down from here on");
-            let _ = std::thread::Builder::new().name("pc-ledger".into()).spawn(watch);
+            if told {
+                TOLD.store(true, Relaxed);
+                let _ = std::thread::Builder::new().name("pc-ledger".into()).spawn(watch);
+            }
         }
         Err(why) => tracing::warn!("the card's memory: who makes it is not written down: {why}"),
     }
@@ -304,6 +317,9 @@ fn library(callers: &[usize]) -> String {
 
 /// The sums by library for the log, and all places into the file.
 pub(super) fn line() -> Option<String> {
+    if !TOLD.load(Relaxed) {
+        return None;
+    }
     let (all, places) = {
         let b = books()?;
         let places: Vec<_> = b.by.iter().filter(|by| by.now[0].pieces + by.now[1].pieces != 0).map(|by| (by.callers.clone(), by.now, by.most)).collect();

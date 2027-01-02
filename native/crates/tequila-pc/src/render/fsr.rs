@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::fsrfg::This;
+
 const LIBRARY: &str = "amd_fidelityfx_loader_dx12.dll";
 const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
 const GENERATOR: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -22,6 +24,29 @@ static OWN: AtomicBool = AtomicBool::new(false);
 /// The player wants an upscaler of their own in the place of AMD's. Counts at the start.
 pub(crate) fn ask_own(on: bool) {
     OWN.store(on, Relaxed);
+}
+
+/// FSR 3.1 is to upscale, not the version the library picks (FSR 4 where the card has it).
+static THREE: AtomicBool = AtomicBool::new(false);
+
+/// Counts from the engine's next reset ([`super::upscaler`]). Frame generation keeps its own choice.
+pub(crate) fn ask_3_1(on: bool) {
+    THREE.store(on, Relaxed);
+}
+
+pub(super) fn asked_3_1() -> bool {
+    THREE.load(Relaxed)
+}
+
+/// Which versions are tried, one after the other: the newest 3.1 if the player wants that one, then as in frame generation the library's own choice and
+/// each of FSR 3. A player's own library (`fsr4_int8`) may have no 3.1: then it is as if nobody had asked.
+fn tried(offered: &[(u64, String)], three: bool) -> Vec<Option<u64>> {
+    let mut all = super::fsrfg::tried(offered);
+    let newest = offered.iter().find(|(_, name)| three && name.starts_with("3.1")).map(|(id, _)| Some(*id));
+    if let Some(at) = newest.and_then(|newest| all.iter().position(|&one| one == newest)) {
+        all[..=at].rotate_right(1);
+    }
+    all
 }
 
 /// AMD's folder with the player's upscaler (`home`\fsr4-int8) in the place of AMD's: a copy, `home`\amd-fidelityfx-int8, as in Darner.
@@ -359,7 +384,7 @@ impl Context {
     ///
     /// # Safety
     /// `desc` is the engine's description of an upscaler, with its chain.
-    pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
+    pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8, three: bool) -> Result<Context, String> {
         let fsr = FSR.get().ok_or("it is not there")?;
         // SAFETY: by contract.
         let mut engine = unsafe { desc.cast::<Create>().read_unaligned() };
@@ -367,7 +392,7 @@ impl Context {
             engine.flags &= !FINDS_EXPOSURE;
         }
         // (The headers its descriptions are from: in the chain, beside the console's device.)
-        let (mut next, mut version) = (engine.header.next, None);
+        let (mut next, mut version) = (engine.header.next, None::<u32>);
         for _ in 0..8 {
             if next.is_null() {
                 break;
@@ -381,19 +406,32 @@ impl Context {
                 next = header.next;
             }
         }
-        let mut version = version.map(|version| Version { header: alone(VERSION), version });
-        let mut backend = Backend { header: alone(BACKEND), device: device.as_raw() };
-        if let Some(version) = &mut version {
-            backend.header.next = &mut version.header;
+        let offered = versions(fsr, device, CREATE);
+        if three && !offered.iter().any(|(_, name)| name.starts_with("3.1")) {
+            tracing::warn!("FSR: 3.1 is asked for, but the library has only {:?}; it picks one itself", offered.iter().map(|o| o.1.as_str()).collect::<Vec<_>>());
         }
-        let mut create = Create { header: Header { kind: CREATE, next: &mut backend.header }, message: Some(message), ..engine };
-        let mut made = std::ptr::null_mut();
-        // SAFETY: a chain of our descriptions, there for the call.
-        let said = unsafe { (fsr.create)(&mut made, &mut create.header, std::ptr::null()) };
-        if said != 0 || made.is_null() {
-            return Err(format!("{:?} to {:?} is refused ({said})", engine.most, engine.output));
+        let mut answer = Err(String::new());
+        // (The library may name a version and then not make it, for want of a driver, a card or memory. FSR 3 runs on every card.)
+        for this in tried(&offered, three) {
+            let mut this_one = This { header: alone(THIS_VERSION), version: this.unwrap_or(0) };
+            let after = if this.is_some() { &raw mut this_one.header } else { std::ptr::null_mut() };
+            let mut version = version.map(|version| Version { header: Header { kind: VERSION, next: after }, version });
+            let next = version.as_mut().map_or(after, |version| &raw mut version.header);
+            let mut backend = Backend { header: Header { kind: BACKEND, next }, device: device.as_raw() };
+            let mut create = Create { header: Header { kind: CREATE, next: &mut backend.header }, message: Some(message), ..engine };
+            let mut made = std::ptr::null_mut();
+            // SAFETY: a chain of our descriptions, there for the call.
+            let said = unsafe { (fsr.create)(&mut made, &mut create.header, std::ptr::null()) };
+            if said == 0 && !made.is_null() {
+                answer = Ok(Context(made));
+                break;
+            }
+            let name = this.and_then(|this| offered.iter().find(|o| o.0 == this)).map_or("the library's choice", |o| o.1.as_str());
+            let why = format!("{:?} to {:?} is refused ({said})", engine.most, engine.output);
+            tracing::warn!("FSR: {name}: {why}");
+            answer = Err(why);
         }
-        let mut context = Context(made);
+        let mut context = answer?;
         let version = provider(fsr, &mut context.0);
         tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {version}", engine.most, engine.output, engine.flags);
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some(version);

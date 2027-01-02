@@ -14,6 +14,7 @@ mod band;
 mod chord_gate;
 mod controls_ini;
 mod create_tap;
+mod driving;
 mod ds4_audio;
 mod engine;
 mod feedback;
@@ -24,6 +25,7 @@ mod gameinput_shim;
 mod generic;
 mod gin_feel;
 mod haptics;
+mod host_keys;
 pub mod hotkeys;
 pub mod impulse;
 mod joined;
@@ -279,6 +281,7 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     unsafe {
         if !truekeys() { prompts::install(&image); }
         playstation::install_hook(base, image.info().size_of_image as usize);
+        driving::install(base, image.info().size_of_image as usize);
         haptics::install(base, image.info().size_of_image as usize);
         mapmark::install(base);
         if !truekeys() {
@@ -325,6 +328,17 @@ pub fn pads_now() -> pad::PadState {
 /// the game.
 pub fn shown_now() -> pad::PadState {
     frame::shown().pad
+}
+
+/// A panel of the host's that keeps the input from the game ([`Host::held_out`]) flies a camera with the mouse: from now on its way is
+/// counted for it and the pointer is hidden and kept in the window, or no longer. (From Xiaohu 4.3.0, GPL-3.0-or-later.)
+pub fn panel_mouse(on: bool) {
+    mouselook::for_panel(on);
+}
+
+/// How far the mouse went since this was last asked, in its own counts: to the right, down. Nought without [`panel_mouse`].
+pub fn panel_mouse_moved() -> (i32, i32) {
+    mouselook::panel_moved()
 }
 
 /// How long ago the player last did something in the game's window with a pad, a key or the mouse, in a panel of ours too; `None`: nothing yet. What a script of inputs or a scene presses is nobody's hand.

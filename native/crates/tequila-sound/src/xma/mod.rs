@@ -104,8 +104,10 @@ pub struct Request {
 /// The engine's function that writes into a ring: ring, samples, bytes, which reader's part, whether they count at once. The bytes it wrote.
 pub type WriteRing = unsafe extern "system" fn(*mut Ring, *const i16, u32, u32, u8) -> u32;
 
-/// With fewer samples than this in the engine's ring, and none of ours, a frame is decoded on the engine's own thread: four steps of its mixer.
-const LOW: usize = 1024;
+/// Samples in one step of the mixer at 48 kHz.
+const MIX_STEP: usize = 256;
+/// Below four steps in the engine's ring, the mixer can help a late decoder.
+const LOW: usize = 4 * MIX_STEP;
 
 impl Decoder {
     fn held(&self) -> usize {
@@ -197,9 +199,19 @@ impl Decoder {
             // SAFETY: by contract.
             unsafe {
                 self.bring(sound, write, place);
-                if self.held() < LOW {
+                let before = self.held();
+                if before < LOW {
                     sound.decode_in_place(number);
                     self.bring(sound, write, place);
+                    // A seek or loop boundary can leave just one sample of a 512-sample
+                    // frame. Try one more frame only if we made progress but still
+                    // cannot fill this step. Never spin on a busy decoder.
+                    let held = self.held();
+                    let wave = &self.waves[place];
+                    if held > before && held < MIX_STEP && (wave.again != 0 || wave.heard < wave.end) {
+                        sound.decode_in_place(number);
+                        self.bring(sound, write, place);
+                    }
                 }
             }
             sound.seen_voice(number, self.held() == 0);
@@ -468,6 +480,28 @@ mod tests {
         assert_eq!(silent, 0);
         assert!(engine.heard == whole);
         assert_eq!(sound.counts.in_place.load(std::sync::atomic::Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn a_late_worker_and_a_partial_first_frame_still_give_a_full_mixer_step() {
+        let data = stream(6, 24);
+        let whole = linear(&data);
+        for begin in [0, 256, 257, 511, 1023] {
+            let sound = Sound::new(None);
+            let mut engine = Engine::new();
+            engine.queue(&sound, Request { begin, ..request(&data) });
+            engine.update(&sound);
+            assert!(engine.heard.is_empty());
+            // No worker runs. Only the final step may be shorter than 256 samples.
+            let mut left = whole.len() - begin as usize;
+            while left > 0 {
+                engine.update(&sound);
+                let taken = engine.mix(256) as usize;
+                assert_eq!(taken, left.min(256), "from {begin}, {left} left");
+                left -= taken;
+            }
+            assert!(engine.heard == whole[begin as usize..]);
+        }
     }
 
     /// With "Low", two frames ahead: every wave that did not begin with a frame's first sample cost the mixer a frame.

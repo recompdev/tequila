@@ -1,0 +1,30 @@
+[package]
+name = "tequila-ssa-decompiler"
+description = "Console shader programs to a clean SSA program, and that to DXIL or HLSL for a target chosen at run time."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Ported from EngineHook's `enginehook-decompiler` (GPL-3.0-or-later, commit a0f91fc).
+# No features on purpose: the driver and the width of its waves are arguments of each
+# call, so one binary serves every card. `tests/borders.rs` holds the list of crates.
+[dependencies]
+thiserror.workspace = true
+zlib-rs.workspace = true
+
+# Only for the tests that run a program on Windows' software adapter.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

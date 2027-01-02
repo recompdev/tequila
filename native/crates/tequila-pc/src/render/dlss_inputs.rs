@@ -159,7 +159,7 @@ pub(super) fn mask_format(tex: &Tex, render: [u32; 2]) -> Option<DXGI_FORMAT> {
 // ---- Our programs and textures -------------------------------------------------------------------------------------------------------------
 
 /// A format that can hold a number that is none, as it is read and written.
-fn of_numbers(format: u32) -> Option<DXGI_FORMAT> {
+pub(super) fn of_numbers(format: u32) -> Option<DXGI_FORMAT> {
     let format = plain(DXGI_FORMAT(format as i32));
     let can = matches!(
         format,

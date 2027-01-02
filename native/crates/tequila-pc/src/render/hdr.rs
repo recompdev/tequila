@@ -56,7 +56,7 @@ pub fn mode() -> Mode {
 }
 
 /// Whether the window should have HDR10, whichever way the picture is graded.
-fn wanted() -> bool {
+pub(crate) fn wanted() -> bool {
     mode() != Mode::Off
 }
 
@@ -153,9 +153,9 @@ pub(super) fn dress(swap: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
         WINDOW.store(SHOWS, Relaxed);
         send_metadata(swap, range, true);
     }
-    if let Some(ui) = renodx_ui() {
+    if is_renodx() {
         let words = layer_constants();
-        tracing::info!("RenoDX.4 mapper {}: PQ BT.2020, scene white {} nits, peak {} nits, HUD {} nits", crate::reno4::mapper(), f32::from_bits(words[2]), f32::from_bits(words[1]), ui);
+        tracing::info!("RenoDX.4 mapper {}: PQ BT.2020, scene white {} nits, peak {} nits, HUD {} nits", crate::reno4::mapper(), f32::from_bits(words[2]), f32::from_bits(words[1]), f32::from_bits(words[13]));
     } else {
         tracing::info!("HDR: the window shows HDR10 (PQ, BT.2020), white of the interface at {} nits", white());
     }
@@ -244,7 +244,8 @@ pub(crate) fn set_ui_nits(nits: f32) {
 }
 
 pub(super) fn renodx_ui() -> Option<f32> {
-    is_renodx().then(|| f32::from_bits(UI_NITS.load(Relaxed)))
+    // Pass::draw gives this value precedence over laid_as_light for RenoDX.
+    is_renodx().then(|| ui_blend().shines(f32::from_bits(UI_NITS.load(Relaxed))))
 }
 
 // The title's display probe selected the same screen as the output range.
@@ -354,13 +355,44 @@ fn title_white() -> Option<f32> {
     (70..=1200).contains(&nits).then_some(nits as f32)
 }
 
-/// `LARP_HDR_UI_LIGHT` (on by itself; 0: off): the interface is laid over the picture as light, which is how the
-/// engine does it where the interface has no picture of its own. How bright its white is then: as asked for, else as the engine has it, else 150 nits.
-/// None: its colours are mixed as the numbers the screen gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiBlend {
+    Encoded,
+    Legacy,
+    Linear,
+}
+
+impl UiBlend {
+    fn select(light: Option<&str>, linear: Option<&str>) -> Self {
+        if light.and_then(yes_or_no) == Some(false) {
+            Self::Encoded
+        } else if linear.and_then(yes_or_no) == Some(false) {
+            Self::Legacy
+        } else {
+            Self::Linear
+        }
+    }
+
+    // The existing screen.hlsl root constant has a spare sign bit: UI white is always positive.
+    // Tag only the presentation copy. Scene grading and calibration always use positive nits.
+    fn shines(self, nits: f32) -> f32 {
+        if self == Self::Linear { -nits } else { nits }
+    }
+}
+
+fn ui_blend() -> UiBlend {
+    static BLEND: OnceLock<UiBlend> = OnceLock::new();
+    *BLEND.get_or_init(|| {
+        UiBlend::select(std::env::var("LARP_HDR_UI_LIGHT").ok().as_deref(), std::env::var("LARP_PC_HDR_LINEAR_UI").ok().as_deref())
+    })
+}
+
+/// HDR10 UI white for screen.hlsl. RenoDX has its own calibration. Otherwise use the player's
+/// paper white, then the title's white, then 150 nits. `LARP_PC_HDR_LINEAR_UI=0` restores the
+/// engine's coverage curve. `LARP_HDR_UI_LIGHT=0` still selects blending of encoded colours.
 pub(super) fn laid_as_light(shows: bool) -> Option<f32> {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| yes_or_no(&std::env::var("LARP_HDR_UI_LIGHT").ok()?));
-    if !shows || !asked.unwrap_or(true) {
+    let blend = ui_blend();
+    if !shows || blend == UiBlend::Encoded {
         return None;
     }
     if let Some(ui) = renodx_ui() {
@@ -372,7 +404,7 @@ pub(super) fn laid_as_light(shows: bool) -> Option<f32> {
     if SAID.swap(white.to_bits(), Relaxed) != white.to_bits() {
         tracing::info!("HDR: the interface is laid over the picture as light, its white at {white} nits (asked for: {wish:?}, the engine's own: {title:?})");
     }
-    Some(white)
+    Some(blend.shines(white))
 }
 
 fn yes_or_no(text: &str) -> Option<bool> {
@@ -412,16 +444,15 @@ fn place(r: RECT) -> Place {
     [r.left, r.top, r.right, r.bottom]
 }
 
-/// The screen with most of the window; before there is one, the first screen, where it will be.
+/// The screen with most of the window; before there is one, the screen it will come on (`LARP_DISPLAY`, or else the primary one).
+/// (The engine asks for HDR before it makes its window.)
 fn its_screen() -> Result<DXGI_OUTPUT_DESC1, String> {
-    let mut at = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 1, bottom: 1 };
-    if let Some(window) = window::handle() {
-        let mut its = at;
+    let its = window::handle().and_then(|window| {
+        let mut its = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // SAFETY: a plain question; Windows takes any number for a window.
-        if unsafe { GetWindowRect(HWND(window as *mut _).0, &mut its) } != 0 {
-            at = its;
-        }
-    }
+        (unsafe { GetWindowRect(HWND(window as *mut _).0, &mut its) } != 0).then_some(its)
+    });
+    let at = its.unwrap_or_else(window::coming_on);
     let mut all = Vec::new();
     // SAFETY: plain questions about what is plugged in.
     unsafe {
@@ -466,8 +497,8 @@ mod tests {
         assert_eq!([[100, 100, 1000, 900], [1500, 100, 2900, 900], [1500, 100, 2300, 900]].map(on), [Some(0), Some(1), Some(0)]);
         // As much on either; on none.
         assert_eq!([[1420, 0, 2420, 1080], [4000, 0, 4100, 100], [-500, 0, -400, 100]].map(on), [Some(0), Some(1), Some(0)]);
-        // Before there is a window: the first screen, wherever it stands in the list.
-        assert_eq!((pick([0, 0, 1, 1], &[B, A]), pick(A, &[])), (Some(1), None));
+        // Before there is a window: the whole screen it will come on, wherever that stands in the list.
+        assert_eq!((pick(A, &[B, A]), pick(B, &[A, B]), pick(A, &[])), (Some(1), Some(1), None));
     }
 
     #[test]
@@ -538,11 +569,203 @@ mod tests {
         assert_eq!([None, Some("x"), Some(" 250 "), Some("20"), Some("9000")].map(of), [None, None, Some(250.0), Some(80.0), Some(500.0)]);
     }
 
-    /// (Nothing in the tests turns it off.)
+    #[test]
+    fn linear_ui_defaults_on_and_respects_both_rollbacks() {
+        for value in [None, Some("1"), Some("auto")] {
+            assert_eq!(UiBlend::select(None, value), UiBlend::Linear);
+        }
+        for value in ["0", " off ", "false", "no"] {
+            assert_eq!(UiBlend::select(Some("1"), Some(value)), UiBlend::Legacy);
+            assert_eq!(UiBlend::select(Some(value), Some("1")), UiBlend::Encoded);
+            assert_eq!(UiBlend::select(Some(value), Some("0")), UiBlend::Encoded);
+        }
+        for white in [48.0, 150.0, 203.0, 500.0, 1200.0] {
+            assert_eq!(UiBlend::Linear.shines(white), -white);
+            assert_eq!(UiBlend::Legacy.shines(white), white);
+            assert_eq!(UiBlend::Encoded.shines(white), white);
+        }
+    }
+
     #[test]
     fn the_interface_is_laid_as_light_only_on_a_screen_in_hdr() {
-        assert!(laid_as_light(true).is_some_and(|white| white >= 48.0));
+        match ui_blend() {
+            UiBlend::Encoded => assert_eq!(laid_as_light(true), None),
+            UiBlend::Legacy => assert!(laid_as_light(true).is_some_and(|white| white >= 48.0)),
+            UiBlend::Linear => assert!(laid_as_light(true).is_some_and(|white| white <= -48.0)),
+        }
         assert_eq!(laid_as_light(false), None);
+    }
+
+    /// Run the shipped pixel shader on WARP, without a window or an HDR display.
+    #[test]
+    fn hdr10_glyph_coverage_matches_linear_bt2020() {
+        use crate::render::screen::tests::presentation_test_gpu;
+
+        let Some(gpu) = presentation_test_gpu() else {
+            eprintln!("skipped: no D3D12 WARP device");
+            return;
+        };
+        // Midtone red, zero green and bright blue. Include stale RGB at zero
+        // coverage, a thin white edge, greys, a coloured glyph and opaque white.
+        let scene = [520, 0, 769];
+        let ui = [0, 0x0000_00ff, 0x0101_0101, 0x4040_4040, 0x8040_4040, 0x8000_8000, 0x8000_0000, 0xffff_ffff];
+        let decode = |code| {
+            let p = (f64::from(code) / 1023.0).powf(1.0 / 78.84375);
+            10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+        };
+        let encode = |nits: f64| {
+            let p = (nits / 10000.0).powf(0.1593017578125);
+            (1023.0 * ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)).round() as u32
+        };
+        let matrix = [[0.6274039, 0.3292830, 0.0433131], [0.0690973, 0.9195404, 0.0113623], [0.0163914, 0.0880133, 0.8955953]];
+        const RENODX: u32 = 64;
+        const LUT_GRADED: u32 = 128;
+        for (white, grading) in [(80.0, 0), (240.0, 0), (203.0, RENODX | LUT_GRADED)] {
+            let pixels = compose_row(&gpu, scene, ui, UiBlend::Linear.shines(white), grading);
+            for (x, pixel) in ui.into_iter().enumerate() {
+                let coverage = f64::from(pixel >> 24);
+                if coverage == 0.0 {
+                    assert_eq!(pixels[x], scene);
+                    continue;
+                }
+                let a = coverage / 255.0;
+                let rgb = [0, 8, 16].map(|shift| (f64::from((pixel >> shift) & 255u32) / coverage).powf(2.2));
+                for (i, row) in matrix.iter().enumerate() {
+                    let light = row.iter().zip(rgb).map(|(m, c)| m * c).sum::<f64>() * f64::from(white);
+                    let want = encode(decode(scene[i]) * (1.0 - a) + light * a);
+                    assert!(pixels[x][i].abs_diff(want) <= 1, "{white} nits, pixel {x}, channel {i}: {} vs {want}", pixels[x][i]);
+                }
+            }
+        }
+        let legacy = compose_row(&gpu, scene, ui, UiBlend::Legacy.shines(203.0), 0);
+        let through = 1.0 - (128.0f64 / 255.0).powf(0.65);
+        assert!(legacy[6][0].abs_diff(encode(decode(scene[0]) * through)) <= 1);
+
+        // With the presentation DRT active, only partial coverage should change.
+        let old = compose_row(&gpu, scene, ui, UiBlend::Legacy.shines(203.0), RENODX);
+        let new = compose_row(&gpu, scene, ui, UiBlend::Linear.shines(203.0), RENODX);
+        assert_eq!(new[0], old[0]);
+        assert_eq!(new[1], old[0]);
+        assert_eq!(new[7], old[7]);
+        assert_ne!(new[3], old[3]);
+        let errors = gpu.complaints();
+        assert!(errors.is_empty(), "{}", errors.join(" | "));
+    }
+
+    fn compose_row(gpu: &crate::render::testgpu::Gpu, scene: [u32; 3], ui: [u32; 8], shines: f32, grading: u32) -> [[u32; 3]; 8] {
+        use std::mem::ManuallyDrop;
+
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        use crate::d3d::tests::transition;
+        use crate::render::testgpu::committed;
+
+        const HDR: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let device = &gpu.device;
+        let constants = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 23, ..Default::default() } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1, pParameters: &constants, NumStaticSamplers: 1, pStaticSamplers: &sampler,
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        // SAFETY: all views, textures and pipeline state outlive the synchronous draw and copies.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+            let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+            let mut pipeline = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: ManuallyDrop::new(Some(root.clone())),
+                VS: code(include_bytes!("../../shaders/screen_laid_corner.dxil")),
+                PS: code(include_bytes!("../../shaders/screen_texel.dxil")),
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            pipeline.RTVFormats[0] = HDR;
+            pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let state = device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pipeline);
+            ManuallyDrop::drop(&mut pipeline.pRootSignature);
+            let state = state.unwrap();
+            let heap = |kind, count, flags| -> ID3D12DescriptorHeap {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: flags, NodeMask: 0 }).unwrap()
+            };
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+            let targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let target = targets.GetCPUDescriptorHandleForHeapStart();
+            let texture = |format, initial| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 8, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: format, SampleDesc: pipeline.SampleDesc, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+                };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let mut resource: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut resource).unwrap();
+                resource.unwrap()
+            };
+            let out = texture(HDR, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            device.CreateRenderTargetView(&out, None, target);
+            let buffer = committed(device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+            let mut view = views.GetCPUDescriptorHandleForHeapStart();
+            let mut plane = |format, pixels: [u32; 8]| {
+                let t = texture(format, D3D12_RESOURCE_STATE_COPY_DEST);
+                gpu.write_buffer(&buffer, 0, &pixels.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+                gpu.copy_rows(&t, &buffer, format, [8, 1], 256, true);
+                device.CreateShaderResourceView(&t, None, view);
+                view.ptr += device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                t
+            };
+            let base = plane(HDR, [scene[0] | scene[1] << 10 | scene[2] << 20 | 3 << 30; 8]);
+            let over = plane(DXGI_FORMAT_R8G8B8A8_UNORM, ui);
+            gpu.run(|list| {
+                list.ResourceBarrier(&[&base, &over].map(|t| transition(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)));
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&state);
+                // screen.hlsl C: texel-for-texel, no tint, exposure or lift.
+                let mut words = [
+                    0.0f32, 0.0, 0.0, 150.0, 8.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                    1.0, 0.0, 0.0, ORDINARY, shines, 1.0, 1.0, 1.0, 1000.0, 0.0, 1.0,
+                ].map(f32::to_bits);
+                words[1] = 1; // UI descriptor
+                words[2] = 1 | 32 | grading; // COVERED | IN_LIGHT
+                list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 8.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 8, bottom: 1 }]);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            });
+            gpu.copy_rows(&out, &buffer, HDR, [8, 1], 256, false);
+            let bytes = gpu.read_buffer(&buffer, 0, 32);
+            std::array::from_fn(|x| {
+                let pixel = u32::from_le_bytes(bytes[4 * x..4 * x + 4].try_into().unwrap());
+                [0, 10, 20].map(|shift| (pixel >> shift) & 1023u32)
+            })
+        }
     }
 
     /// (Nothing in the tests turns it on.)

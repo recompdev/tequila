@@ -520,10 +520,14 @@ pub fn open_saves_folder(data: &Path) -> Result<()> {
     let path = live(&data);
     directory(&path)?;
     fs::create_dir_all(&path)?;
+    open_in_explorer(&path)
+}
+
+pub(crate) fn open_in_explorer(folder: &Path) -> Result<()> {
     let explorer = PathBuf::from(std::env::var_os("WINDIR").context("Windows folder not found")?)
         .join("explorer.exe");
     crate::process::command(explorer)
-        .arg(display(&path.canonicalize()?))
+        .arg(display(&folder.canonicalize()?))
         .spawn()?;
     Ok(())
 }

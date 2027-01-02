@@ -394,11 +394,33 @@ pub(super) fn triggers() -> Triggers {
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    let raw = off_the_map(lock_triggers(&HOOKED), crate::mouselook::map_active());
+    // (What the car does is scaled with the title's effects, so a trigger that is off stays off.)
+    let raw = off_the_map(crate::driving::over(in_style(lock_triggers(&HOOKED))), crate::mouselook::map_active());
     Triggers {
         left: crate::ps5_trigger::scale_encoded(raw.left, side_intensity(TriggerRow::L2)),
         right: crate::ps5_trigger::scale_encoded(raw.right, side_intensity(TriggerRow::R2)),
     }
+}
+
+/// Whether a remapper (DS4Windows, Steam Input) works on the same pad: it writes reports of its own, with its trigger effects and its motors,
+/// and those would end ours.
+static BESIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn beside_remapper(there: bool) {
+    if BESIDE.swap(there, std::sync::atomic::Ordering::Relaxed) != there && there {
+        tracing::info!("PlayStation pad: a remapper (DS4Windows, Steam Input) works on it too; triggers and haptics are sent again and again");
+    }
+}
+
+/// Whether a DualSense that plays haptics is told all again, `since` the last report.
+fn told_again(beside: bool, streams: bool, since: std::time::Duration) -> bool {
+    beside && streams && since >= std::time::Duration::from_millis(250)
+}
+
+/// The title's effects in the style the player asks for (`LARP_DS_TRIGGER_STYLE`).
+fn in_style(title: Triggers) -> Triggers {
+    let [left, right] = larp_triggers::effects([title.left, title.right]);
+    Triggers { left, right }
 }
 
 /// No trigger effect while the title's map is open: the triggers zoom it, and the
@@ -447,7 +469,7 @@ pub(super) const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
 /// it builds and then runs the original, and installs the PS5 R2 vehicle notch
 /// and rumble curve (ported from larpcity/larp #1525/#1380/#1672). Placed unless `LARP_DS_TRIGGERS=0` (or `LARP_DUALSENSE=0`
-/// in auto mode), and only when the slot still holds the expected function.
+/// in auto mode), and only when the slot holds the expected function or another module's hook, which is then run as the original.
 /// Hooks activate automatically when a PlayStation pad is present at startup or
 /// connects later, leaving Xbox controllers untouched while none is connected.
 ///
@@ -465,27 +487,51 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     let active = enabled();
     let original = base + APPLY_RVA;
     let ours = apply_hook as *const () as usize;
-    ORIGINAL.store(original, Ordering::Release);
-    // SAFETY: the slot is in the mapped image's read-only data; the original is known before it is replaced.
-    let placed = unsafe { larp_loader::patch(base + APPLY_SLOT_RVA, &original.to_le_bytes(), &ours.to_le_bytes()) };
-    if let Err(error) = placed {
-        let slot = base + APPLY_SLOT_RVA;
-        let actual = if APPLY_SLOT_RVA + 8 <= size {
-            // SAFETY: inside the mapped image bounds checked above.
-            let raw = unsafe { std::ptr::read_unaligned(slot as *const usize) };
-            format!("{raw:#x}")
-        } else {
-            "out-of-bounds".to_owned()
-        };
+    let slot = base + APPLY_SLOT_RVA;
+    if APPLY_SLOT_RVA + 8 > size {
         tracing::warn!(
-            %error,
+            slot = format_args!("{slot:#x}"),
+            base = format_args!("{base:#x}"),
+            "adaptive triggers: none, the pad apply slot is outside the image"
+        );
+        return;
+    }
+    // SAFETY: inside the mapped image bounds checked above.
+    let raw = unsafe { std::ptr::read_unaligned(slot as *const usize) };
+    if raw == ours {
+        return;
+    }
+    let unexpected = |error: Option<larp_loader::DetourError>| {
+        tracing::warn!(
+            error = error.map(tracing::field::display),
             slot = format_args!("{slot:#x}"),
             expected = format_args!("{original:#x}"),
-            actual = %actual,
+            actual = format_args!("{raw:#x}"),
+            owner = %larp_loader::locate(raw),
             base = format_args!("{base:#x}"),
             "adaptive triggers: none, the pad apply slot is not as expected"
         );
+    };
+    // Another hook already in the slot is kept: ours runs it as the original.
+    let target = if raw == original || foreign_code(raw, base, size) {
+        raw
+    } else {
+        unexpected(None);
         return;
+    };
+    BASE.store(base, Ordering::Release);
+    ORIGINAL.store(target, Ordering::Release);
+    // SAFETY: the slot is in the mapped image's read-only data; the original is known before it is replaced.
+    let placed = unsafe { larp_loader::patch(slot, &target.to_le_bytes(), &ours.to_le_bytes()) };
+    if let Err(error) = placed {
+        unexpected(Some(error));
+        return;
+    }
+    if target != original {
+        tracing::info!(
+            "adaptive triggers: chained to {}",
+            larp_loader::locate(target)
+        );
     }
     if !hooks_enabled() {
         return;
@@ -502,10 +548,43 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     unsafe {
         larp_loader::vehicle_notch::install(base, size, env_flag("LARP_PAD_EFFECTS_LOG"), active);
         larp_loader::ps5_rumble::install(base, size, active);
+        larp_triggers::install(base, size, |call, is, hook| larp_loader::call_site(call, is, hook).map_err(|error| error.to_string()));
     }
 }
 
 static ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The title's image, for [`capture`]: [`ORIGINAL`] may be another module's hook.
+static BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether `raw` is code of another loaded module, which is then pinned so that it stays.
+fn foreign_code(raw: usize, base: usize, size: usize) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    };
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery,
+    };
+
+    if raw >= base && raw < base.saturating_add(size) {
+        return false;
+    }
+    // SAFETY: a structure of numbers and pointers.
+    let mut about: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: any address may be asked about; room for the answer.
+    let answered =
+        unsafe { VirtualQuery(raw as *const _, &mut about, std::mem::size_of_val(&about)) };
+    if answered == 0
+        || about.State != MEM_COMMIT
+        || about.Type != MEM_IMAGE
+        || about.Protect & 0xF0 == 0
+    {
+        return false;
+    }
+    let mut module = std::ptr::null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
+    // SAFETY: looks up the module containing the address.
+    unsafe { GetModuleHandleExW(flags, raw as *const u16, &mut module) != 0 }
+}
 
 unsafe extern "system" fn apply_hook(
     pad: *mut std::ffi::c_void,
@@ -526,7 +605,7 @@ unsafe extern "system" fn apply_hook(
     // SAFETY: forwarded from the title's call.
     let result = unsafe { apply(pad, list) };
     if (triggers_active || xbox_led::enabled()) && !RELEASING.load(Ordering::Acquire) {
-        let base = original - APPLY_RVA;
+        let base = BASE.load(Ordering::Acquire);
         // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(base, list, triggers_active) };
     }
@@ -955,6 +1034,25 @@ pub(super) fn output_report(
 /// at 3 kHz, left first.
 pub(super) const HAPTICS_SAMPLES: usize = 64;
 
+/// How much a DualSense stores before it plays, in the control packet of every
+/// Bluetooth haptics and speaker report. 255, the longest, was measured to come
+/// about 140 ms later than over USB (issue 596); 64 is the default of
+/// StuartVoid's dualsense-ps5, which had the same delay.
+const BT_BUFFER: u8 = 0x40;
+
+/// `LARP_DS_BT_BUFFER`, 16 to 255 (64 by itself): raise it if a DualSense's haptics
+/// or speaker stutter over Bluetooth, lower it if they come late, 255 is how it was.
+fn parse_bluetooth_buffer(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).map_or(BT_BUFFER, |n| n.clamp(16, 255) as u8)
+}
+
+fn bluetooth_buffer() -> u8 {
+    static BUFFER: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        parse_bluetooth_buffer(std::env::var("LARP_DS_BT_BUFFER").ok().as_deref())
+    });
+    *BUFFER
+}
+
 /// The Bluetooth DualSense haptics report (0x32, 142 bytes ending in its
 /// CRC): a control packet with a running `counter`, then the samples; padded
 /// to `length`. The layout is Sdore's SAxense research.
@@ -962,7 +1060,7 @@ pub(super) fn haptics_report(counter: u8, samples: &[i8; HAPTICS_SAMPLES], lengt
     let mut r = vec![0u8; 142];
     r[0] = 0x32;
     r[1] = counter << 4;
-    r[2..11].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, counter]);
+    r[2..11].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, bluetooth_buffer(), counter]);
     r[11] = 0x92;
     r[12] = HAPTICS_SAMPLES as u8;
     for (to, &sample) in r[13..].iter_mut().zip(samples) {
@@ -1105,7 +1203,7 @@ pub(super) fn bluetooth_audio_report(
     r[0] = report_id;
     r[1] = seq << 4;
     let mut pos = 2;
-    r[pos..pos + 9].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, counter]);
+    r[pos..pos + 9].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, bluetooth_buffer(), counter]);
     pos += 9;
     if let Some(samples) = haptics {
         r[pos] = 0x92;
@@ -2254,6 +2352,7 @@ mod host {
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        let mut told_at = Instant::now();
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -2296,6 +2395,7 @@ mod host {
                 crate::haptics::set_motors((0, 0));
             }
             let need_mode = sent_haptics_mode != Some(haptics_mode);
+            let repeat = super::told_again(super::BESIDE.load(Ordering::Relaxed), haptics_mode, told_at.elapsed());
             let sending = output.check();
             let mut failed = sending == Sending::Failed;
             if on_its_way && sending == Sending::Free {
@@ -2317,6 +2417,7 @@ mod host {
                 || need_lightbar
                 || need_path
                 || need_mode
+                || repeat
                 || ds4_audio.due(wanted_audio)
                 || again)
                 && Instant::now() >= not_before
@@ -2326,6 +2427,7 @@ mod host {
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 sent = wanted;
+                told_at = Instant::now();
                 sent_triggers = wanted_triggers;
                 sent_lightbar = lightbar;
                 light_again = false;
@@ -2571,6 +2673,13 @@ mod host {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: plain query.
+            if unsafe { GetLastError() } == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!("a PlayStation pad is there, but another program keeps it for itself (HidHide, or DS4Windows' exclusive mode): no adaptive triggers, and no haptics over Bluetooth");
+                });
+            }
             return None;
         }
         let mut attributes = HIDD_ATTRIBUTES {
@@ -3186,6 +3295,30 @@ mod tests {
     }
 
     #[test]
+    fn beside_a_remapper_a_dualsense_is_told_again_while_it_plays_haptics() {
+        let (soon, late) = (std::time::Duration::from_millis(100), std::time::Duration::from_millis(300));
+        assert!(told_again(true, true, late) && !told_again(true, true, soon));
+        // Alone nothing is repeated; without haptics a report would stop the remapper's motors.
+        assert!(!told_again(false, true, late) && !told_again(true, false, late));
+    }
+
+    #[test]
+    fn the_enhanced_style_reaches_the_pad() {
+        if !crate::alone(concat!(module_path!(), "::the_enhanced_style_reaches_the_pad"), &[("LARP_DS_TRIGGER_STYLE", &"enhanced")]) {
+            return;
+        }
+        CONNECTED_NOW.store(true, std::sync::atomic::Ordering::Release);
+        let wall = |start, end, strength| crate::ps5_trigger::encode(crate::ps5_trigger::Trigger::Weapon { start, end, strength });
+        *HOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers { left: [0; 11], right: wall(2, 6, 8) };
+        assert_eq!(triggers().right, wall(2, 6, 8), "nothing is known of the weapon yet");
+        larp_triggers::holds(0x18d5_fa97);
+        assert_eq!(triggers().right, wall(3, 5, 5), "a pistol");
+        // The player's strength goes for these too.
+        set_trigger_strength(TriggerRow::Both, "weak");
+        assert!(triggers().right[3] < wall(3, 5, 5)[3]);
+    }
+
+    #[test]
     fn haptics_mode_output_report_clears_vibration_bits() {
         let r = output_report(Sony::DualSense, false, 48, None, Triggers::default(), None);
         assert_eq!(r[0], 0x02);
@@ -3200,6 +3333,17 @@ mod tests {
     }
 
     #[test]
+    fn the_bluetooth_buffer_is_short_and_never_out_of_range() {
+        for (raw, want) in [
+            (None, 64), (Some(""), 64), (Some("abc"), 64), (Some("0x10"), 64), (Some("64.5"), 64),
+            (Some(" 32 "), 32), (Some("255"), 255), (Some("256"), 255), (Some("99999999999"), 255),
+            (Some("0"), 16), (Some("-1"), 16), (Some("99999999999999999999999"), 64),
+        ] {
+            assert_eq!(parse_bluetooth_buffer(raw), want, "{raw:?}");
+        }
+    }
+
+    #[test]
     fn bluetooth_haptics_report_encodes_header_samples_and_crc() {
         let mut samples = [0i8; HAPTICS_SAMPLES];
         samples[0] = 42;
@@ -3208,7 +3352,7 @@ mod tests {
         assert_eq!(r.len(), 142);
         assert_eq!(r[0], 0x32);
         assert_eq!(r[1], 5 << 4);
-        assert_eq!(&r[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 5]);
+        assert_eq!(&r[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, BT_BUFFER, 5]);
         assert_eq!(r[11], 0x92);
         assert_eq!(r[12], HAPTICS_SAMPLES as u8);
         assert_eq!(r[13], 42u8);
@@ -3329,7 +3473,7 @@ mod tests {
         assert_eq!(r35.len(), 547);
         assert_eq!(r35[0], 0x35);
         assert_eq!(r35[1], 0xA0);
-        assert_eq!(&r35[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 7]);
+        assert_eq!(&r35[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, BT_BUFFER, 7]);
         assert_eq!(r35[11], 0x93);
         assert_eq!(r35[12], 0xC8);
         assert_eq!(&r35[13..213], opus.as_slice());
@@ -3347,7 +3491,7 @@ mod tests {
             assert_eq!(r.len(), 547);
             assert_eq!(r[0], report_id);
             assert_eq!(r[1], 0x30);
-            assert_eq!(&r[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 9]);
+            assert_eq!(&r[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, BT_BUFFER, 9]);
             assert_eq!(r[11], 0x92);
             assert_eq!(r[12], 0x40);
             assert_eq!(r[13], 33u8);

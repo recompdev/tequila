@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::blocking::Client;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -65,6 +65,10 @@ enum Source {
     Files {
         base: &'static str,
     },
+    /// Its makers do not allow others to pass it on (apex-compute/ANR#9), so Tequila does not fetch or ship it: the player downloads it from `page` and imports it.
+    ByHand {
+        page: &'static str,
+    },
 }
 
 struct Package {
@@ -82,7 +86,14 @@ impl Package {
     }
 
     fn is_optional(&self) -> bool {
-        self.is_nr() || matches!(self.id, "virage" | "optiscaler" | "dlssg-to-xefg")
+        self.is_nr() || self.by_hand().is_some() || matches!(self.id, "virage" | "optiscaler" | "optiscaler-f5" | "dlssg-to-xefg")
+    }
+
+    fn by_hand(&self) -> Option<&'static str> {
+        match self.source {
+            Source::ByHand { page } => Some(page),
+            _ => None,
+        }
     }
 
     fn download_limit(&self) -> u64 {
@@ -93,6 +104,68 @@ impl Package {
         }
     }
 }
+
+/// ANR 0.2.0: all of the `bin` folder of its SDK zip but D3D12Core.dll (Tequila has its own). The player brings it.
+macro_rules! anr {
+    ($name:literal, $sha256:literal) => {
+        Member::new($name, concat!("anr-sdk-windows-x64-0.2.0/bin/", $name), $sha256)
+    };
+}
+const ANR_MEMBERS: &[Member] = &[
+    anr!("adapters/pack.nrx", "c3e921cff62c8c6b39b7eb0ca33f18e75aeef5f894956e9098159921713922f1"),
+    anr!("anr.dll", "0faa2e94de14fb200ca7e30bff7765d2bb9b44dc79099d47a71b9a5f5a67937a"),
+    anr!("bridge/pack.nrx", "83ebf5ab60f8be9d17f2d4b8882f328720f90cab78fa47737b9d10653e309471"),
+    anr!("kernels-d3d12/pack.nrx", "fd3a3f200aad77efb877a69ef50178b54496092e5ddc614b2a555232218d0bee"),
+    anr!("kernels-portable/pack.nrx", "1910d51bcedfbe8aca53093aaf0f735026916361d2091ddd0803ae2d63853478"),
+    anr!("kernels/pack.nrx", "f999b3758135686f4286433a8ce5d646a1a03d95b749da1b6f0fb6f798e0489f"),
+    anr!("path_table.json", "18f9c1b27fd31770171e8c7c306fd87f4c835ba043f742e922ba24bfb1de163b"),
+    anr!("programs/fg-lite-3840x2160-coopmat-nvidia-blackwell-pq10/pack.nrx", "7dad4ae9ca78604cbcd83b22201c99227cd7938d2652188a1c2a22698ac5c9bc"),
+    anr!("programs/fg-lite-3840x2160-coopmat-nvidia-blackwell-scrgb16/pack.nrx", "cd413229e760913c3b9a42f41bcf2f969e0fd12325520a95c447fa5a4871394a"),
+    anr!("programs/fg-lite-3840x2160-coopmat-nvidia-blackwell-srgb8/pack.nrx", "ae74f27d9bab04b2b04ca6c9e0926382db308b0aacc45f82b8cd245ae987a31d"),
+    anr!("programs/fg-lite-any-coopmat-nvidia-blackwell-pq10/pack.nrx", "4ccf939a10fa30de7c1c33004a3e048695ecd7daad8e67c245854a8c35d8d82f"),
+    anr!("programs/fg-lite-any-coopmat-nvidia-blackwell-scrgb16/pack.nrx", "8c8872319893f188934d9a9087f0d51004a923859be9e5ca5cc5cf6adefe1ccc"),
+    anr!("programs/fg-lite-any-coopmat-nvidia-blackwell-srgb8/pack.nrx", "855b402167f1377732fa7a517431dc6ba1deac28d0dcd349e2f9f093018ef2d4"),
+    anr!("programs/fg-lite-any-coopmat-pq10/pack.nrx", "fb1d5eefbeb84bbaebac3f64bb3b2a649ae36d94ed28fd34e313d845c5952e58"),
+    anr!("programs/fg-lite-any-coopmat-scrgb16/pack.nrx", "512613d42b2fa27e6bd9339e952f12640d4f7a4d8a7aadd92e8a4cc4ef71d41b"),
+    anr!("programs/fg-lite-any-coopmat-srgb8/pack.nrx", "c48873c42ba2c60b74809f80843b9814f22ae8743708756b9ee86eb9416604e4"),
+    anr!("programs/fg-lite-any-cuda-pq10/pack.nrx", "1a64e47c39c111586e5f317e1d2cadb4fc76fbc38a3bfecff5962c2c4f06aedd"),
+    anr!("programs/fg-lite-any-cuda-scrgb16/pack.nrx", "69115f54c76fb62d64220afdadb68f5eed909d6bf34636cc85ebb22cada66331"),
+    anr!("programs/fg-lite-any-cuda-srgb8/pack.nrx", "47f8bf42ba1d629b7adfea28ee7d3c93307ad397d419e58876f1bc600d16ff7e"),
+    anr!("programs/fg-lite-any-d3d12-linalg-pq10/pack.nrx", "6a3ff82395d4ad4021a13e6951295572c7907a9a3b0f67bba2d3af168ba7bf86"),
+    anr!("programs/fg-lite-any-d3d12-linalg-scrgb16/pack.nrx", "1df4989384074b478bd91bb0ec41733dfcd1e165511ff657cbd7dbdd72a9e44b"),
+    anr!("programs/fg-lite-any-d3d12-linalg-srgb8/pack.nrx", "f00642b638feabec5f99d5f42eb9d9f398b09f76418ae44485d7cdd1d774fa66"),
+    anr!("programs/fg-lite-any-packed-pq10/pack.nrx", "3e82fde55c01c18010e11c3dab53c9e5c39fad38f87de8bdab77675ef60ba1a1"),
+    anr!("programs/fg-lite-any-packed-scrgb16/pack.nrx", "5f1bed543b94648c643709b62930797fb69a740554ea108dfeda2db0b59dd5ed"),
+    anr!("programs/fg-lite-any-packed-srgb8/pack.nrx", "70af7a94f5f3f6b536232f8e8566cce3603a419e42e1d47493ff33de8ff614e3"),
+    anr!("programs/fg-lite-any-portable-amd-rdna4-pq10/pack.nrx", "52f3ed21cbb93481a9ed416c53c79fa0c1bb82847e7e4191ffbdd87a2a38e93f"),
+    anr!("programs/fg-lite-any-portable-amd-rdna4-scrgb16/pack.nrx", "1cd185d86b859ecc46777a82279e5ffe143f231185a2d4c088ed21d2e03383b7"),
+    anr!("programs/fg-lite-any-portable-amd-rdna4-srgb8/pack.nrx", "19284ef4b77ae99035f15ab6c816b804a8f1dc8cda69251a8e299c233f9d46d5"),
+    anr!("programs/fg-lite-any-portable-linalg-pq10/pack.nrx", "02a673e827240dc9585be50b3451e82b934b045a1fa299f2c33668d43c7e690a"),
+    anr!("programs/fg-lite-any-portable-linalg-scrgb16/pack.nrx", "0140a3ef7adee3a6a9cb0d879edce370eec6551372afb07163763c0593335ef5"),
+    anr!("programs/fg-lite-any-portable-linalg-srgb8/pack.nrx", "d5d2b756cf3ed85effa0d6c3286456b5dac296c65489c2a0242fb34bb100163e"),
+    anr!("programs/fg-lite-any-portable-pq10/pack.nrx", "256952b905be6109f24dee0b2a4c8e27e9d25ed453ac704d87b51ad17006ed38"),
+    anr!("programs/fg-lite-any-portable-scrgb16/pack.nrx", "a08df8e531511a4b0b787578475ddd6dffab50ae62cac67276308ca718064d12"),
+    anr!("programs/fg-lite-any-portable-srgb8/pack.nrx", "59a5fdb902452c52b5cf53784411730fa8e949a223edebea903d960b600a12ab"),
+    anr!("programs/fg-lite-any-portable-xmx-pq10/pack.nrx", "b08fd17ff7cd5d8cfc8c992b47a827ba1433d234a871b5b79907785661a75aeb"),
+    anr!("programs/fg-lite-any-portable-xmx-scrgb16/pack.nrx", "de35628343b4b779a65d0fd2b36c98552395efd5003332f4453353141baa986a"),
+    anr!("programs/fg-lite-any-portable-xmx-srgb8/pack.nrx", "2a750a78247749bf4f808af5f9375f8fba64141acc76950335509f4b042015a2"),
+    anr!("programs/fg-lite-any-portable-xmx8-pq10/pack.nrx", "b49a260b89ccd74a494f22bb1afb0ebe349b65f2fed5696dd2a7bd54227f1271"),
+    anr!("programs/fg-lite-any-portable-xmx8-scrgb16/pack.nrx", "7a11d623af984d8064c3ecfbe76e7c9da6bee942d2ac319788f6ff1085402909"),
+    anr!("programs/fg-lite-any-portable-xmx8-srgb8/pack.nrx", "f9ad0c1dfc705cae1ffe1a9ee50e4aed36ad9aaa013264e1ca0cf0246a20f423"),
+    anr!("programs/rr-anr-rr-cuda-any/pack.nrx", "1cd9e442d129e4ae939353a31ebb906614bf225c84d8c879cbf4cde63430d674"),
+    anr!("programs/rr-anr-rr-e4m3-khr-any/pack.nrx", "1a55c8358ed4ed9aa667703f21b788f0040aa8ea5bd458a857e2bf16cf3a401c"),
+    anr!("programs/rr-anr-rr-e4m3-khr-k32-any/pack.nrx", "3bad51d3c0a002d4daff7c2a124a42d96c54e8e869ce4da3e79539ca1f4eb304"),
+    anr!("programs/rr-anr-rr-linalg-any/pack.nrx", "8c614db10142f4182b42ecbdf30cfb206ff520a29f24b99df9324abe11e6677f"),
+    anr!("programs/rr-anr-rr-xmx-any/pack.nrx", "adcc7d4ef6e752a11eaf4c78a3a00efb312722788f42a882c60f910fad927e4f"),
+    anr!("programs/rr-anr-rr-xmx8-any/pack.nrx", "10c39d1d59e70eaca37839063315f469ab57175ddd89d283f16468f2cdb0631a"),
+    anr!("programs/sr-anr-sr-cuda-any/pack.nrx", "e7a94f449a89368e00e9de6c260e5f50d6fb34c5a048657e8db79d30090bcaa5"),
+    anr!("programs/sr-anr-sr-e4m3-khr-any/pack.nrx", "e3f051d26e342c077022ab2b935bf82984be2753a369b73d7851ce0655b7609f"),
+    anr!("programs/sr-anr-sr-e4m3-khr-k32-any/pack.nrx", "f1590981c56727b24d3cf6d04194febfe46eda049c0442f4750b73716fab59f7"),
+    anr!("programs/sr-anr-sr-linalg-any/pack.nrx", "8400d258a3c8bb76437a63511f81c0a9e1463222b67d1cad7889c8a71a41ebb4"),
+    anr!("programs/sr-anr-sr-xmx-any/pack.nrx", "a46cc3820db82e97ba4bea34d1580cd93f455bbbd7e8dc98a9a00dcccc30f438"),
+    anr!("programs/sr-anr-sr-xmx8-any/pack.nrx", "6a61dfb8118f9958740bcd6faf604c7441e88cd91d78775ac8331972462f1264"),
+    anr!("size_table.json", "3552904c0ec0a8394191d91a5eb44a64c517b6f11b2bd4087246e4a4e1967621"),
+];
 
 const PACKAGES: &[Package] = &[
     Package {
@@ -407,6 +480,33 @@ const PACKAGES: &[Package] = &[
         )],
     },
     Package {
+        id: "optiscaler-f5",
+        title: "OptiScaler-F5 v0.1.43 (Neural Rendering)",
+        detail: "Experimental. OptiScaler with DLSS 5 Neural Rendering and its own menu (janblade/OptiScaler-F5-DLSSNR-Multipass), in place of OptiScaler v10. GeForce RTX only; also needs the DLSS 5 Neural Rendering runtime for your card.",
+        folder: crate::optiscaler_xefg::F5_RUNTIME_FOLDER,
+        source: Source::Archive {
+            url: "https://github.com/janblade/OptiScaler-F5-DLSSNR-Multipass/releases/download/v0.1.43/v0.1.43-Optiscaler-F5.zip",
+            pin: Some("405646d9a7d931cc841d3906ae92b15e2496edd0e3fdfaaf880fbe21b0edcbb5"),
+        },
+        members: &[
+            Member::new(
+                "OptiScaler.dll",
+                "OptiScaler.dll",
+                "eba329aadc20b72131cf80e414d832694aa279afceea41ac242217675bf23b26",
+            ),
+            Member::new(
+                "nvngx.dll_dlssnr.dll",
+                "nvngx.dll_dlssnr.dll",
+                "49ed73826b844b900d7f5cf93098ce0801bbabb5dc417e4db4745ce7fe69d8a0",
+            ),
+            Member::new(
+                "LICENSE",
+                "LICENSE",
+                "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
+            ),
+        ],
+    },
+    Package {
         id: "dlssg-to-xefg",
         title: "dlssg-to-xefg build-37",
         detail: "Custom OptiScaler plugin translating DLSS Frame Generation to Intel XeSS Multi-Frame Generation (2×–6×) across NVIDIA, AMD, and Intel GPUs (FakeMichau/dlssg-to-xefg).",
@@ -490,6 +590,14 @@ const PACKAGES: &[Package] = &[
             ),
         ],
     },
+    Package {
+        id: "anr",
+        title: "ANR 0.2.0 (Apex Neural Rendering)",
+        detail: "Neural upscaling, ray reconstruction and frame generation by Apex Compute.",
+        folder: "anr",
+        source: Source::ByHand { page: "https://github.com/apex-compute/ANR/releases/tag/v0.2.0" },
+        members: ANR_MEMBERS,
+    },
 ];
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -506,6 +614,10 @@ pub struct Status {
     detail: &'static str,
     folder: &'static str,
     status: State,
+    /// Tequila never downloads it: the page offers where to get it instead of Install.
+    by_hand: bool,
+    /// How many files the package needs.
+    files: usize,
     missing: Vec<&'static str>,
     mismatched: Vec<&'static str>,
     /// Files only an option needs that are not there.
@@ -577,6 +689,8 @@ fn status(root: &Path, package: &Package) -> Status {
         detail: package.detail,
         folder: package.folder,
         status,
+        by_hand: package.by_hand().is_some(),
+        files: package.members.iter().filter(|file| !file.optional).count(),
         missing,
         mismatched,
         extras,
@@ -596,6 +710,8 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     detail: package.detail,
                     folder: package.folder,
                     status: State::Missing,
+                    by_hand: package.by_hand().is_some(),
+                    files: package.members.iter().filter(|file| !file.optional).count(),
                     missing: package.members.iter().filter(|file| !file.optional).map(|file| file.name).collect(),
                     mismatched: Vec::new(),
                     extras: package.members.iter().filter(|file| file.optional).map(|file| file.name).collect(),
@@ -603,6 +719,68 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
             }
         })
         .collect()
+}
+
+const NETWORK_HINT: &str = "Check your firewall, DNS, VPN, or proxy settings and try again.";
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+
+/// A download failure that another attempt may get past.
+#[derive(Debug)]
+struct Transient(String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+/// Runs `attempt` up to three times while it fails with [`Transient`].
+fn with_retry<T>(mut pause: impl FnMut(Duration), mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay in RETRY_DELAYS {
+        match attempt() {
+            Err(error) if error.is::<Transient>() => pause(delay),
+            done => return done,
+        }
+    }
+    attempt().map_err(|error| {
+        if error.is::<Transient>() {
+            anyhow!("{error}. {NETWORK_HINT}")
+        } else {
+            error
+        }
+    })
+}
+
+fn request_error(error: reqwest::Error, name: &str) -> anyhow::Error {
+    let transient = error.is_connect()
+        || error.is_timeout()
+        || error.is_request()
+        || error.is_body()
+        || error.status().is_some_and(|status| status.is_server_error());
+    let error = anyhow::Error::new(error).context(format!("Downloading {name}"));
+    if transient {
+        Transient(format!("{error:#}")).into()
+    } else {
+        error
+    }
+}
+
+/// Turns a failed file operation on `path` into an error that names it.
+pub(crate) fn file_error(path: &Path) -> impl FnOnce(std::io::Error) -> anyhow::Error {
+    move |error| anyhow!(describe_access_denied(path, &error))
+}
+
+pub(crate) fn describe_access_denied(path: &Path, err: &std::io::Error) -> String {
+    if err.raw_os_error() == Some(5) || err.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "Access denied: {} ({err}). Close the game if it is running, check your antivirus quarantine/exclusions, and verify folder permissions.",
+            path.display()
+        )
+    } else {
+        format!("{}: {err}", path.display())
+    }
 }
 
 fn download(
@@ -613,31 +791,43 @@ fn download(
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
+    with_retry(std::thread::sleep, || fetch(app, client, package, dir, url, name))
+}
+
+fn fetch(
+    app: &AppHandle,
+    client: &Client,
+    package: &Package,
+    dir: &Path,
+    url: &str,
+    name: &str,
+) -> Result<NamedTempFile> {
     let mut response = client
         .get(url)
         .send()
-        .with_context(|| format!("Downloading {name}"))?
-        .error_for_status()
-        .with_context(|| format!("Downloading {name}"))?;
+        .and_then(|response| response.error_for_status())
+        .map_err(|error| request_error(error, name))?;
     let limit = package.download_limit();
     let total = response.content_length();
     ensure!(
         total.is_none_or(|bytes| bytes <= limit),
         "{name} exceeds the download size limit"
     );
-    let mut file = NamedTempFile::new_in(dir)?;
+    let mut file = NamedTempFile::new_in(dir).map_err(file_error(dir))?;
     let mut buffer = vec![0u8; 128 * 1024];
     let mut bytes = 0;
     let mut last = Instant::now();
     progress(app, package, name, 0, total);
     loop {
-        let read = response.read(&mut buffer)?;
+        let read = response
+            .read(&mut buffer)
+            .map_err(|error| Transient(format!("Downloading {name}: {error}")))?;
         if read == 0 {
             break;
         }
         bytes += read as u64;
         ensure!(bytes <= limit, "{name} exceeds the download size limit");
-        file.write_all(&buffer[..read])?;
+        file.write_all(&buffer[..read]).map_err(file_error(dir))?;
         if last.elapsed() >= Duration::from_millis(100) {
             progress(app, package, name, bytes, total);
             last = Instant::now();
@@ -650,7 +840,7 @@ fn download(
 
 fn stage(mut source: impl Read, parent: &Path, member: &Member) -> Result<NamedTempFile> {
     // Stage on the runtime filesystem so persisting into a subdirectory is atomic.
-    let mut output = NamedTempFile::new_in(parent)?;
+    let mut output = NamedTempFile::new_in(parent).map_err(file_error(parent))?;
     let limit = member.size_limit();
     let bytes = std::io::copy(&mut source.by_ref().take(limit + 1), &mut output)?;
     ensure!(
@@ -737,12 +927,20 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
     for (member, file) in staged {
         let destination = dir.join(member.name);
         if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(file_error(parent))?;
         }
         file.persist(&destination)
-            .with_context(|| format!("Installing {}", destination.display()))?;
+            .map_err(|error| error.error)
+            .map_err(file_error(&destination))
+            .context("Installing a runtime file")?;
     }
     Ok(())
+}
+
+/// Reuse the runtime manifest for test packages. No other plug-ins or player results belong in an update.
+pub(crate) fn benchmark_hash(name: &str) -> Option<&'static str> {
+    let relative = name.strip_prefix("benchmark/")?;
+    lookup("virage").ok()?.members.iter().find(|file| file.name == relative).map(|file| file.sha256)
 }
 
 fn lookup(id: &str) -> Result<&'static Package> {
@@ -756,7 +954,7 @@ fn lookup(id: &str) -> Result<&'static Package> {
 // other. Deny directory renames but allow staging and renaming files inside.
 fn prepare_dir(root: &Path, package: &Package) -> Result<(PathBuf, Option<File>)> {
     let dir = root.join(package.folder);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).map_err(file_error(&dir))?;
     #[cfg(windows)]
     if package.is_nr() {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -832,6 +1030,7 @@ fn install_one(
             }
             staged
         }
+        Source::ByHand { .. } => return check_download_allowed(package),
     };
     progress(app, package, "Installing verified files", 0, None);
     commit(&dir, staged)
@@ -856,6 +1055,16 @@ fn check_mfg_allowed(id: &str, optiscaler_xefg_active: bool) -> Result<()> {
     Ok(())
 }
 
+fn check_download_allowed(package: &Package) -> Result<()> {
+    if let Some(page) = package.by_hand() {
+        bail!(
+            "Tequila does not download {}. Get it yourself at {page}, then press Import.",
+            package.title
+        );
+    }
+    Ok(())
+}
+
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_active: bool) -> Result<()> {
     let client = Client::builder()
         .https_only(true)
@@ -866,6 +1075,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, optiscaler_xefg_a
     if let Some(id) = id {
         check_mfg_allowed(id, optiscaler_xefg_active)?;
         let package = lookup(id)?;
+        check_download_allowed(package)?;
         let current = status(root, package);
         if current.status != State::Verified || !current.extras.is_empty() {
             install_one(app, &client, root, package, &current)?;
@@ -905,7 +1115,7 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             .find(|member| actual.eq_ignore_ascii_case(member.sha256))
         {
             staged.push((member, stage(source, &dir, member)?));
-        } else if matches!(package.source, Source::Archive { .. }) {
+        } else if matches!(package.source, Source::Archive { .. } | Source::ByHand { .. }) {
             staged.extend(extract(source, &dir, package).with_context(|| {
                 format!(
                     "{} is not a verified file or archive for {}",
@@ -1025,7 +1235,7 @@ mod tests {
                     Some("b8cd74e4aed75478e0a93e81e66c26fcb3e4ee22ea4533e3d95df4b2f16c1a35")
                 );
             }
-            Source::Files { .. } => panic!("expected archive source for mfg"),
+            _ => panic!("expected archive source for mfg"),
         }
         assert_eq!(package.members.len(), 1);
         let member = &package.members[0];
@@ -1057,7 +1267,7 @@ mod tests {
                     Some("6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0")
                 );
             }
-            Source::Files { .. } => panic!("expected archive source for virage"),
+            _ => panic!("expected archive source for virage"),
         }
         assert_eq!(package.members.len(), 10);
         assert!(package.members.iter().any(|m| {
@@ -1136,6 +1346,48 @@ mod tests {
     }
 
     #[test]
+    fn transient_downloads_are_retried_and_then_explained() {
+        for succeeds_on in [2, 3] {
+            let mut calls = 0;
+            let mut pauses = Vec::new();
+            let done = with_retry(
+                |delay| pauses.push(delay),
+                || {
+                    calls += 1;
+                    if calls < succeeds_on { Err(Transient("reset".into()).into()) } else { Ok(calls) }
+                },
+            );
+            assert_eq!(done.unwrap(), succeeds_on);
+            assert_eq!(pauses, RETRY_DELAYS[..succeeds_on - 1]);
+        }
+        let mut calls = 0;
+        let error = with_retry(|_| {}, || -> Result<()> {
+            calls += 1;
+            Err(Transient("reset".into()).into())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 3);
+        assert_eq!(error.to_string(), format!("reset. {NETWORK_HINT}"));
+        calls = 0;
+        let error = with_retry(|_| {}, || -> Result<()> {
+            calls += 1;
+            bail!("not found")
+        })
+        .unwrap_err();
+        assert_eq!((calls, error.to_string().as_str()), (1, "not found"));
+    }
+
+    #[test]
+    fn access_denied_names_the_path_and_what_to_do() {
+        let path = Path::new("runtimes").join("library.dll");
+        let message = describe_access_denied(&path, &std::io::Error::from_raw_os_error(5));
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Close the game if it is running, check your antivirus quarantine/exclusions, and verify folder permissions."));
+        let other = describe_access_denied(&path, &std::io::Error::other("disk full"));
+        assert_eq!(other, format!("{}: disk full", path.display()));
+    }
+
+    #[test]
     fn invalid_runtime_file_never_replaces_an_installed_file() {
         let temp = tempfile::tempdir().unwrap();
         let old = temp.path().join("sample.dll");
@@ -1163,6 +1415,13 @@ mod tests {
         assert!(check_mfg_allowed("mfg", true).is_err());
         assert!(check_mfg_allowed("mfg", false).is_ok());
         assert!(check_mfg_allowed("optiscaler", true).is_ok());
+        // OptiScaler-F5 is a download of its own, and is taken only when chosen.
+        let f5 = lookup("optiscaler-f5").unwrap();
+        assert!(f5.is_optional() && !is_7z_archive(f5) && f5.folder != opti.folder);
+        assert!(!bulk_packages_for(true).any(|p| p.id == "optiscaler-f5"));
+        for name in [crate::optiscaler_xefg::OPTI_DLL_NAME, crate::optiscaler_xefg::F5_FORWARDER] {
+            assert!(f5.members.iter().any(|m| m.name == name), "{name}");
+        }
         assert!(check_mfg_allowed("dlssg-to-xefg", true).is_ok());
         assert!(check_mfg_allowed("xess", true).is_ok());
         // The build in the title, the address and the hashes move together.
@@ -1212,5 +1471,79 @@ mod tests {
         )];
         let bad_pkg = Package { members: &BAD, ..package };
         assert!(extract(File::open(&archive_path).unwrap(), temp.path(), &bad_pkg).is_err());
+    }
+
+    #[test]
+    fn anr_is_brought_by_the_player_and_never_downloaded() {
+        let anr = lookup("anr").unwrap();
+        assert!(anr.is_optional() && anr.by_hand().is_some());
+        assert_eq!(anr.folder, "anr");
+        assert!(!bulk_packages_for(false).any(|p| p.id == "anr"));
+        assert!(!bulk_packages_for(true).any(|p| p.id == "anr"));
+        let error = check_download_allowed(anr).unwrap_err().to_string();
+        assert!(error.contains("does not download ANR") && error.contains("releases/tag/v0.2.0"), "{error}");
+        assert!(PACKAGES.iter().filter(|p| p.id != "anr").all(|p| check_download_allowed(p).is_ok()));
+    }
+
+    #[test]
+    fn anr_members_are_the_bin_folder_and_stay_inside_it() {
+        let anr = lookup("anr").unwrap();
+        assert_eq!(anr.members.len(), 53);
+        assert!(anr.members.iter().any(|m| m.name == "anr.dll"));
+        let mut names = std::collections::HashSet::new();
+        for member in anr.members {
+            assert!(names.insert(member.name.to_ascii_lowercase()), "{}", member.name);
+            assert!(
+                Path::new(member.name).components().all(|part| matches!(part, std::path::Component::Normal(_)))
+                    && !member.name.contains(['\\', ':']),
+                "{}",
+                member.name
+            );
+            assert_eq!(member.in_archive, format!("anr-sdk-windows-x64-0.2.0/bin/{}", member.name));
+            assert!(member.sha256.len() == 64 && member.sha256.bytes().all(|c| c.is_ascii_hexdigit()), "{}", member.name);
+            assert!(!member.name.starts_with("D3D12/") && !member.optional);
+        }
+        let status = list(None).into_iter().find(|p| p.id == "anr").unwrap();
+        assert!(status.by_hand && status.files == 53 && status.missing.len() == 53);
+    }
+
+    #[test]
+    fn a_by_hand_zip_is_unpacked_with_its_nested_folders_or_not_at_all() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        const FILES: [Member; 2] = [
+            Member::new("anr.dll", "sdk/bin/anr.dll", ABC),
+            Member::new("programs/sr/pack.nrx", "sdk/bin/programs/sr/pack.nrx", ABC),
+        ];
+        let package = Package { id: "t", title: "Fixture", detail: "", folder: "anr", source: Source::ByHand { page: "" }, members: &FILES };
+        let zip = |second: &str| {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, text) in [("sdk/bin/anr.dll", "abc"), ("sdk/bin/programs/sr/pack.nrx", second), ("sdk/README.md", "other")] {
+                writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                writer.write_all(text.as_bytes()).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, _guard) = prepare_dir(temp.path(), &package).unwrap();
+        // Another version: nothing is left behind.
+        assert!(extract(zip("changed"), &dir, &package).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        commit(&dir, extract(zip("abc"), &dir, &package).unwrap()).unwrap();
+        assert!(status(temp.path(), &package).status == State::Verified);
+    }
+
+    /// With the real download: `ANR_ZIP=<zip> cargo test the_real_anr_zip -- --ignored`
+    #[test]
+    #[ignore = "needs the ANR SDK zip, which the repository does not carry"]
+    fn the_real_anr_zip_imports_as_verified() {
+        let zip = std::env::var_os("ANR_ZIP").expect("ANR_ZIP names the SDK zip");
+        let anr = lookup("anr").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let (dir, _guard) = prepare_dir(temp.path(), anr).unwrap();
+        commit(&dir, extract(File::open(zip).unwrap(), &dir, anr).unwrap()).unwrap();
+        let status = status(temp.path(), anr);
+        assert!(status.status == State::Verified, "missing {:?}, differs {:?}", status.missing, status.mismatched);
+        assert!(!dir.join("D3D12").exists());
+        println!("{} files Verified", status.files);
     }
 }

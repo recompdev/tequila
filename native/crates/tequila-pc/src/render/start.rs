@@ -43,6 +43,9 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
+/// The same where little is set aside for good (`LARP_PC_FIXED_ROOM_SMALL`, from Xiaohu v4.2.3, GPL-3.0-or-later). The views' words take 4.7 MiB. Of the
+/// 64 KiB pieces behind them 110 in a frame were the most in any log of Xiaohu's, and five frames' have to be there at once: here are 565.
+const SMALL_TABLES: u64 = 40 << 20;
 /// Threads that make pipelines.
 const PIPELINE_THREADS: usize = 8;
 /// So many of them on this PC: more help only where a first start has nothing prepared, and all but two sleep otherwise.
@@ -81,8 +84,9 @@ impl Standing {
     }
 }
 
-/// The threads first and the driver last: asked about a card that hangs, it may never answer.
-fn tell_standing(stacks: bool, threads: impl FnOnce(), card: impl FnOnce() -> String, mut say: impl FnMut(&str)) {
+/// The queues first, which only asks fences, then the threads, and the driver last: asked about a card that hangs, it may never answer.
+fn tell_standing(stacks: bool, queues: impl FnOnce() -> String, threads: impl FnOnce(), card: impl FnOnce() -> String, mut say: impl FnMut(&str)) {
+    say(&format!("while the game stands still {}", queues()));
     if stacks {
         say("the game stands still, and this is where its threads are (LARP_STALL_STACKS=0: not told):");
         threads();
@@ -209,7 +213,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .with_profiles(&places.programs));
     let mapped = Instant::now();
     super::theirs::says(&pack);
+    super::renewed::normals::settle(&pack);
     super::hdr::use_pack(&pack);
+    super::map_resolution::install(&pack);
     // SAFETY: the caller's.
     unsafe { raw::install(base, &pack, &device) }?;
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| super::pipelines::roomier(kept_here(), super::pipelines::memory_here()));
@@ -232,13 +238,14 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         .compute_stays(super::pipelines::compute_stays_asked())
         .without(broken(&device, folder.as_deref()));
     let workers = Instant::now();
+    super::limit::reserve();
     let space = Arc::new(Space::new(&device)?);
     // SAFETY: the image and its tracker globals stay mapped for the renderer's lifetime.
     let engine = unsafe { Engine::at(base) };
     let near = rest_near(crate::engine::threads::expanded(), card::radeon().is_some(), std::env::var("LARP_PC_RENDER_NEAR").ok().as_deref());
     tracing::info!("PC renderer: targets and depth rest in {}", if near { "the graphics queue's own layout" } else { "COMMON" });
     let textures = Arc::new(unsafe { Textures::with_trackers(&device, engine.trackers) }?.on_one_queue(near));
-    let tables = Arc::new(space.near(TABLES)?);
+    let tables = Arc::new(space.near(if super::limit::in_pack(super::limit::SMALL_ROOMS) { SMALL_TABLES } else { TABLES })?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     let viewed = Instant::now();
@@ -363,7 +370,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 if let Some(waiting) = stands {
                     let stacks = standing.stacks(waiting);
                     // (On a thread of its own: this one still has its turns to do if the driver does not answer.)
-                    let tell = move || tell_standing(stacks, larp_loader::dump_stacks, card::standing, |line| tracing::warn!("PC renderer: {line}"));
+                    let lists = lists.clone();
+                    let queues = move || format!("{}; {}", lists.standing(), super::cardawake::standing());
+                    let tell = move || tell_standing(stacks, queues, larp_loader::dump_stacks, card::standing, |line| tracing::warn!("PC renderer: {line}"));
                     if let Err(e) = std::thread::Builder::new().name("pc-stall".into()).spawn(tell) {
                         tracing::warn!("PC renderer: no thread to look at the others: {e}");
                     }
@@ -541,13 +550,18 @@ mod tests {
                 told.borrow_mut().push("driver".to_owned());
                 "it hangs".to_owned()
             };
-            tell_standing(stacks, threads, card, |line| told.borrow_mut().push(line.to_owned()));
+            let queues = || {
+                told.borrow_mut().push("queues".to_owned());
+                "they wait".to_owned()
+            };
+            tell_standing(stacks, queues, threads, card, |line| told.borrow_mut().push(line.to_owned()));
             told.take()
         };
         let all = tell(true);
-        assert_eq!(all.len(), 4);
-        assert!(all[0].contains("where its threads are") && all[1..3] == ["threads", "driver"] && all[3].ends_with("it hangs"), "{all:?}");
-        assert_eq!(tell(false), ["driver", "while the game stands still it hangs"]);
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[..2], ["queues", "while the game stands still they wait"]);
+        assert!(all[2].contains("where its threads are") && all[3..5] == ["threads", "driver"] && all[5].ends_with("it hangs"), "{all:?}");
+        assert_eq!(tell(false), ["queues", "while the game stands still they wait", "driver", "while the game stands still it hangs"]);
     }
 
     #[test]

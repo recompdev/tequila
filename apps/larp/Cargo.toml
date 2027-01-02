@@ -1,6 +1,6 @@
 [package]
 name = "larp"
-description = "Command-line front end: inspect, census, convert, run."
+description = "Command-line front end: prepare the game's shaders, run it, inspect files."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,22 +16,15 @@ tequila-vehicles = { path = "../../crates/tequila-vehicles" }
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
-larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
-# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
-larp-gpu.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
-larp-tracy.workspace = true
-larp-ultrawide.workspace = true
-larp-wide.workspace = true
 larp-modman.workspace = true
-larp-recomp.workspace = true
 # What converts the game's programs for the native version (feature `native-pack`).
 larp-pack = { workspace = true, optional = true }
 tracing.workspace = true
@@ -48,26 +41,8 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # A native start makes `render.pack` from the game's files. Without it, only a pack that
 # is there already is used (`src/native/making.rs`).
 native-pack = ["dep:larp-pack"]
-replay = ["larp-gpu/replay"]
-# Debug-level logs and the debugging switches (frame capture, stack dumps,
-# the host debug layer, scripted keys). Off in a plain release build.
-diagnostics = [
-    "larp-core/diagnostics",
-    "larp-gpu/diagnostics",
-    "larp-hle/diagnostics",
-    "larp-loader/diagnostics",
-    "larp-shader/diagnostics",
-]
-# A Tracy profiler client (`larp-tracy`): zones, frame marks, plots and
-# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
-# release and diag builds.
-tracy = ["larp-tracy/tracy"]
-# The same zones without a profiler: the slow ones as lines in the file
-# `LARP_SLOW_ZONES` names. Off in the release and diag builds.
-slow-zones = ["larp-tracy/slow"]
-# NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
-# when asked for (`--features aftermath`).
-aftermath = ["larp-hle/aftermath"]
+# Debug-level logs and the debugging switches. Off in a plain release build.
+diagnostics = ["larp-core/diagnostics", "larp-loader/diagnostics", "larp-shader/diagnostics"]
 
 [lints]
 workspace = true

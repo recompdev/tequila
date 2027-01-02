@@ -72,6 +72,9 @@ pub(super) fn should_forget(policy: CachePolicy, has_place: bool) -> bool {
     should_disable(policy, has_place)
 }
 
+/// `1`: the process that compiles asks a second device first whether Windows keeps finished code, as 0.8.0 to 1.0.0 did.
+const PROBE: &str = "LARP_PC_PREPARE_PROBE_DEV";
+
 /// D3D12CreateDevice returns the process singleton for this LUID. Waking that
 /// device would open the driver's file before the compiler could disable it.
 fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
@@ -97,10 +100,15 @@ fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
     }
 }
 
-/// Only auto needs evidence before the first sampler PSO. Without a separate
-/// device (including rollback), keep the driver's cache to protect #116.
+/// Whether Windows is known to keep finished code, before the compiler's device makes its first pipeline. Unasked nobody looks, and the answer is no:
+/// with a second device made and woken ahead of it, Windows kept nothing of what the compiler's device made then. Its file stayed at 4,096 bytes after
+/// 92,811 pipelines instead of growing to 982 MB, so each was finished in play, and every start after an update went through all of them again.
+/// (Tried with 4,000 small programs in a program at a new path, twice: 55 KB with the second device, 18 MB without. RTX 4080, driver 621.14.)
+///
+/// No for an answer keeps the driver's own file while everything is compiled, which a PC without Windows' cache needs (#116). Where Windows has its file
+/// all the same, [`super::prepare`] sees that behind the compiler, deletes the driver's ([`forget`]), and the game does without it.
 pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
-    probe_if(cache_policy(), super::dlss_inputs::says("LARP_PC_PREPARE_PROBE_DEV"), || {
+    probe_if(cache_policy(), super::dlss_inputs::asks(PROBE), || {
         let probe = probe_device(compiler)?;
         let own = |on: bool| {
             its_own(&probe, on);

@@ -1287,6 +1287,19 @@ impl Shader {
             {
                 self.m.share_texture_handles(view_heap_limit());
             }
+            // Rules by hash that need the finished form (`bitcode/edits.rs`). One that finds another program than it knows leaves it as it is.
+            let rules = super::by_hash::current_lowering();
+            for (of, wanted, rule) in [
+                ("water cells", rules.water_cells, super::bitcode::Module::water_rule as fn(&mut super::bitcode::Module) -> Result<(), &'static str>),
+                ("tower windows", rules.steady_windows, super::bitcode::Module::window_rule),
+                ("holes for rays", rules.ray_holes, super::bitcode::Module::holes_rule),
+                ("the width of rain", rules.rain_width, super::bitcode::Module::rain_width_rule),
+                ("the fading of rain", rules.rain_fade, super::bitcode::Module::rain_fade_rule),
+            ] {
+                if wanted && let Err(why) = rule(&mut self.m) {
+                    eprintln!("RULE {:016x}: {of} left as they were: {why}", super::by_hash::current_hash());
+                }
+            }
             static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
                 self.m.report_pass(self.lds_dwords * 4);

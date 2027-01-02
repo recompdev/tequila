@@ -250,7 +250,7 @@ pub(crate) fn so_far() -> u64 {
 }
 
 /// Sleeps until it has shown more than `shown`, for `time` at the most; how many then (none: no more than that).
-pub(super) fn next(shown: u64, time: Duration) -> Option<u64> {
+pub(crate) fn next(shown: u64, time: Duration) -> Option<u64> {
     let until = Instant::now() + time;
     loop {
         let now = so_far();
@@ -344,6 +344,7 @@ impl Steps {
 pub(super) fn given(generated: bool) {
     // (The panels count them as they come.)
     if generated { tequila_overlay::generated_frame() } else { tequila_overlay::frame(DRAWN.load(Relaxed)) }
+    crate::journal::given(u32::from(!generated), u32::from(generated));
     let now = Instant::now();
     GIVEN.lock().unwrap_or_else(PoisonError::into_inner).one(now, generated);
     let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -358,6 +359,7 @@ pub(super) fn given_with(count: u32) {
         return given(false);
     }
     (0..count).for_each(|_| tequila_overlay::generated_frame());
+    crate::journal::given(1, count);
     tequila_overlay::frame(DRAWN.load(Relaxed));
     let now = Instant::now();
     let mut given = GIVEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -376,7 +378,7 @@ pub fn with_generated() -> Option<u32> {
 }
 
 /// How long one takes lately (nought: nobody knows yet).
-pub(super) fn usual() -> Duration {
+pub(crate) fn usual() -> Duration {
     SHOWN.usual()
 }
 
@@ -397,6 +399,7 @@ pub(super) fn shown() {
         });
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
+        crate::engine::guards::say_stops();
         if world_drawn() {
             super::sides::shown(took, usual);
             super::pressure::presented(took.as_micros().min(u128::from(u32::MAX)) as u32);
@@ -428,6 +431,13 @@ pub(super) fn shown() {
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
     }
+}
+
+/// For tests of who goes along with the frames: one of the world is over and shown.
+#[cfg(test)]
+pub(crate) fn pretend() {
+    ends(DRAWN.load(Relaxed) + 2 * WORLD);
+    shown();
 }
 
 /// `LARP_FRAME_TIMES=<file>`: how long each frame took goes there, in microseconds and in their order, a line for the frames of some seconds, behind the

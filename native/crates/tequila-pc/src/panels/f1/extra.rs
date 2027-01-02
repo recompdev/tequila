@@ -96,6 +96,32 @@ const VIBRATION_STRENGTHS: &[(&str, &str)] = &[
     ("0", "0%"),
 ];
 
+/// The same for the grips, which go up to 200%. Those above full come after 0: a list
+/// starts anew at its end, so one step up from 100% is 101%.
+const GRIP_STRENGTHS: &[(&str, &str)] = &[
+    ("100", "100%"), ("99", "99%"), ("98", "98%"), ("97", "97%"), ("96", "96%"), ("95", "95%"), ("94", "94%"), ("93", "93%"), ("92", "92%"), ("91", "91%"),
+    ("90", "90%"), ("89", "89%"), ("88", "88%"), ("87", "87%"), ("86", "86%"), ("85", "85%"), ("84", "84%"), ("83", "83%"), ("82", "82%"), ("81", "81%"),
+    ("80", "80%"), ("79", "79%"), ("78", "78%"), ("77", "77%"), ("76", "76%"), ("75", "75%"), ("74", "74%"), ("73", "73%"), ("72", "72%"), ("71", "71%"),
+    ("70", "70%"), ("69", "69%"), ("68", "68%"), ("67", "67%"), ("66", "66%"), ("65", "65%"), ("64", "64%"), ("63", "63%"), ("62", "62%"), ("61", "61%"),
+    ("60", "60%"), ("59", "59%"), ("58", "58%"), ("57", "57%"), ("56", "56%"), ("55", "55%"), ("54", "54%"), ("53", "53%"), ("52", "52%"), ("51", "51%"),
+    ("50", "50%"), ("49", "49%"), ("48", "48%"), ("47", "47%"), ("46", "46%"), ("45", "45%"), ("44", "44%"), ("43", "43%"), ("42", "42%"), ("41", "41%"),
+    ("40", "40%"), ("39", "39%"), ("38", "38%"), ("37", "37%"), ("36", "36%"), ("35", "35%"), ("34", "34%"), ("33", "33%"), ("32", "32%"), ("31", "31%"),
+    ("30", "30%"), ("29", "29%"), ("28", "28%"), ("27", "27%"), ("26", "26%"), ("25", "25%"), ("24", "24%"), ("23", "23%"), ("22", "22%"), ("21", "21%"),
+    ("20", "20%"), ("19", "19%"), ("18", "18%"), ("17", "17%"), ("16", "16%"), ("15", "15%"), ("14", "14%"), ("13", "13%"), ("12", "12%"), ("11", "11%"),
+    ("10", "10%"), ("9", "9%"), ("8", "8%"), ("7", "7%"), ("6", "6%"), ("5", "5%"), ("4", "4%"), ("3", "3%"), ("2", "2%"), ("1", "1%"),
+    ("0", "0%"),
+    ("200", "200%"), ("199", "199%"), ("198", "198%"), ("197", "197%"), ("196", "196%"), ("195", "195%"), ("194", "194%"), ("193", "193%"), ("192", "192%"), ("191", "191%"),
+    ("190", "190%"), ("189", "189%"), ("188", "188%"), ("187", "187%"), ("186", "186%"), ("185", "185%"), ("184", "184%"), ("183", "183%"), ("182", "182%"), ("181", "181%"),
+    ("180", "180%"), ("179", "179%"), ("178", "178%"), ("177", "177%"), ("176", "176%"), ("175", "175%"), ("174", "174%"), ("173", "173%"), ("172", "172%"), ("171", "171%"),
+    ("170", "170%"), ("169", "169%"), ("168", "168%"), ("167", "167%"), ("166", "166%"), ("165", "165%"), ("164", "164%"), ("163", "163%"), ("162", "162%"), ("161", "161%"),
+    ("160", "160%"), ("159", "159%"), ("158", "158%"), ("157", "157%"), ("156", "156%"), ("155", "155%"), ("154", "154%"), ("153", "153%"), ("152", "152%"), ("151", "151%"),
+    ("150", "150%"), ("149", "149%"), ("148", "148%"), ("147", "147%"), ("146", "146%"), ("145", "145%"), ("144", "144%"), ("143", "143%"), ("142", "142%"), ("141", "141%"),
+    ("140", "140%"), ("139", "139%"), ("138", "138%"), ("137", "137%"), ("136", "136%"), ("135", "135%"), ("134", "134%"), ("133", "133%"), ("132", "132%"), ("131", "131%"),
+    ("130", "130%"), ("129", "129%"), ("128", "128%"), ("127", "127%"), ("126", "126%"), ("125", "125%"), ("124", "124%"), ("123", "123%"), ("122", "122%"), ("121", "121%"),
+    ("120", "120%"), ("119", "119%"), ("118", "118%"), ("117", "117%"), ("116", "116%"), ("115", "115%"), ("114", "114%"), ("113", "113%"), ("112", "112%"), ("111", "111%"),
+    ("110", "110%"), ("109", "109%"), ("108", "108%"), ("107", "107%"), ("106", "106%"), ("105", "105%"), ("104", "104%"), ("103", "103%"), ("102", "102%"), ("101", "101%"),
+];
+
 /// The step keys' steps: 5 % (the default) first.
 const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"), ("10", "10%"), ("20", "20%"), ("25", "25%")];
 
@@ -184,7 +210,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "strength_step", store: Store::Controls, values: STRENGTH_STEPS, first: None },
     // VIBRATION (live, kept in `controls.ini`): the motors' strengths and the
     // switches of what makes the pads vibrate (`gameinput::vibration`).
-    Start { key: "vibration_strength", store: Store::Controls, values: VIBRATION_STRENGTHS, first: None },
+    Start { key: "vibration_strength", store: Store::Controls, values: GRIP_STRENGTHS, first: None },
     Start { key: "trigger_vibration_strength", store: Store::Controls, values: VIBRATION_STRENGTHS, first: None },
     Start { key: "vibration_game", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_braking", store: Store::Controls, values: ON_OFF, first: None },
@@ -498,13 +524,6 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "audio_heap_lock", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_HEAP_LOCK") },
     // Darner's PRECOMPILE WORKERS (Tools): the workers of the next shader preload
     // (`darner preload`, `LARP_PRELOAD_JOBS`); auto is each step's own default.
-    // Which program the game is at the next start: this one, or the console's in Darner. `darner` reads it before anything else.
-    Start {
-        key: "engine",
-        store: Store::Menu,
-        values: &[("native", "look.start.engine.native"), ("classic", "look.start.engine.classic")],
-        first: Some("LARP_ENGINE"),
-    },
     Start { key: "preload_workers", store: Store::Menu, values: PRELOAD_WORKERS, first: Some("LARP_PRELOAD_JOBS") },
     // Darner's F1 Lighting rows and its ray tracing rows (`super::lighting`).
     Start { key: "light_estimate", store: Store::Menu, values: super::lighting::LIGHT_ESTIMATE, first: Some("LARP_AMBIENT") },
@@ -705,6 +724,10 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
     Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
     Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
+    // VIPT by noasden, GPL-3.0-or-later. No variable stands for these.
+    Start { key: "vipt", store: Store::Menu, values: OFF_ON, first: None },
+    Start { key: "vipt_profile", store: Store::Menu, values: &[("normal", "Normal"), ("light", "Light"), ("high", "High"), ("max", "Max")], first: None },
+    Start { key: "vipt_split", store: Store::Menu, values: OFF_ON, first: None },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
     Start {
         key: "ray_reconstruction",
@@ -716,7 +739,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("auto", "Auto (E · Perf: F)"), ("f", "F"), ("e", "E"), ("d", "D")],
+        values: &[("auto", "Auto (D)"), ("f", "F"), ("e", "E"), ("d", "D")],
         first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
@@ -965,6 +988,8 @@ fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
         assert_eq!(row.values[shown_of(&classic, Some(value), usize::MAX)].0, token);
     }
     assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "f", "e", "d"]);
+    // The row names the model that Auto takes. (It said E for long after Auto was D, so players picked E to have what Auto has.)
+    assert_eq!(row.values[0].1, format!("Auto ({})", crate::render::dlss::auto_rays_letter()));
 }
 
 /// The row token a launcher's `value` for the row's variable means.
@@ -1098,6 +1123,9 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "audio_speakers",
     "audio_latency",
     "hdr_paper_white",
+    "vipt",
+    "vipt_profile",
+    "vipt_split",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only
@@ -1283,10 +1311,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "cutscene_bars" {
         // (The part keeps nothing but what is drawn now; the menu's file is read at the start.)
         crate::engine::cutscene_bars::show(value == "1");
-        return;
-    }
-    if o.key == "cutscene_gate" {
-        crate::render::generate::rest_in_cutscenes(value == "1");
         return;
     }
     if live_row(o.key) {

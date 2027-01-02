@@ -53,9 +53,11 @@ pub mod nvprofile;
 pub(crate) mod pacing;
 #[allow(dead_code)]
 pub(crate) mod present_queue;
+pub(crate) mod fgqueue;
 #[allow(dead_code)]
 pub(crate) mod ramtrim;
 mod leaf_shadows;
+mod fogsmooth;
 pub(crate) mod raw_shadows;
 #[allow(dead_code)]
 pub(crate) mod rrdecode;
@@ -68,6 +70,7 @@ pub use rrhit::set_full_res_reflections;
 // not wired in Tequila, so parts of the module stay unused.
 #[allow(dead_code)]
 pub mod rrraw;
+pub mod rayregen;
 mod pix;
 mod made;
 mod heaps;
@@ -85,6 +88,7 @@ pub(crate) mod pagetable;
 #[allow(dead_code)]
 pub(crate) mod tonemap;
 pub mod heapfeed;
+pub mod hairtiled;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -156,6 +160,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod antilag;
 pub mod streamline;
 pub mod regions;
 mod residency;

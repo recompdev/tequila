@@ -15,6 +15,9 @@ use std::time::Instant;
 
 use super::{image, patch_pair::SavedPatch, title_code::Site};
 
+#[path = "../journal/taps/gradient.rs"]
+pub(crate) mod tap;
+
 const SHARE: f32 = 0.25;
 const DURATION_MS: u16 = 400;
 const SLACK: f32 = 0.03;

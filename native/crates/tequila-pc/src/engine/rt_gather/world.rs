@@ -30,6 +30,8 @@ pub struct World {
     pub height_step: f32,
     /// The title's switch for the pieces' bit 5 mask (0 or 1).
     pub piece_switch: u8,
+    /// Each strand is asked for itself whether it is posed (`parts::poses`).
+    pub own_poses: bool,
     /// Addresses of the title's table of heights and of the count of its
     /// entries (read when a call needs them, not at the walk's entry).
     pub heights: u64,
@@ -100,6 +102,7 @@ impl World {
             one: 1.0,
             height_step: 4.0,
             piece_switch: 1,
+            own_poses: true,
             heights: 0xC_0000,
             heights_count: 0xC_1000,
             cell_weights: [4096.0, 4096.0, 0.0, 0.0],

@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 use super::image;
 
+#[path = "../journal/taps/steady_reflections.rs"]
+pub(crate) mod tap;
+
 /// The test: `(phase, batch, distances, groups of four)`. It sets the phase's bit for each object of the batch that is too small.
 const TEST: usize = 0x55A_B4F0;
 /// Its two calls, both in the scan: with the distance from the camera, and with the way through the openings of an interior.
@@ -63,7 +66,7 @@ const KIND_BIT: u32 = 12;
 const KIND_MASK: u32 = 0x7FF_F000;
 const KINDS: usize = KIND_MASK.count_ones() as usize;
 /// People and vehicles, as their constructors number them.
-const MOVING: [usize; 2] = [1, 4];
+pub(super) const MOVING: [usize; 2] = [1, 4];
 
 /// How much of the engine's angle is enough to stay: 15 percent less, about 18 percent farther away. The sway needs 4 percent.
 const STAY: f32 = 0.85;
@@ -452,6 +455,7 @@ impl Lists {
             (object != 0).then(|| Who::new(object, call, self.phase_bit))
         }
     }
+
 }
 
 /// The engine's test, and then those back in that may stay.
@@ -473,6 +477,7 @@ unsafe fn hold(
     let (mut edge, mut n) = ([(0usize, Who(0), false); MOST], 0);
     // SAFETY: by contract, and each `i` is one of the entries.
     unsafe {
+        crate::journal::scanned(false, |tell| lists.each(tell));
         for i in 0..lists.entries {
             let Some(kind) = lists.kind(i) else { continue };
             let edges = *of_kinds[kind]
@@ -509,6 +514,7 @@ unsafe fn hold(
             }
             memory.is_there(who, now);
         }
+        crate::journal::scanned(true, |tell| lists.each(tell));
     }
 }
 
@@ -1166,6 +1172,19 @@ mod tests {
                 );
             }
         };
+        // First sight of a 2.3 m radius at 110 m falls between 1 and 1.5 degrees.
+        // Exercise the retail scan before any history can keep the objects in it.
+        for scan in [false, true] {
+            let mut world = World::new(base, Form::Lists, 1 << 18);
+            let mut angles = [1.5f32; 15];
+            super::super::far_objects::adjust(&mut angles, scan);
+            world.phase.set(PHASE_ANGLES, angles);
+            (0..World::OBJECTS).for_each(|number| world.put(number, 0, 100_000.0));
+            world.put(World::CAR, 4, 110.0);
+            world.put(World::PERSON, 1, 110.0);
+            world.put(World::HOUSE, 0, 110.0);
+            assert_eq!(world.run(), if scan { MOVING } else { NONE });
+        }
         run_engines("the engine alone");
         // SAFETY: nothing of the image runs.
         unsafe { install("another build", base) };
