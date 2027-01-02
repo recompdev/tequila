@@ -800,7 +800,12 @@ impl Pack {
         if stage == Stage::Compute || self.marked(hash, stage) || self.overlay(hash,stage).is_some() || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
-        let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
+        let ready = || {
+            let translated = self.entry((hash, stage, PACKED)).map(|e| self.code(e));
+            // (The packed pixel program reads the corners of its values where the translation has them.)
+            let in_place = |ours: &Code| translated.as_ref().is_none_or(|t| super::values::in_the_same_places(ours, t));
+            self.native(hash, stage, NATIVE_PACKED).filter(in_place).or(translated)
+        };
         self.other(hash, stage, "-packed").or_else(ready)
     }
 

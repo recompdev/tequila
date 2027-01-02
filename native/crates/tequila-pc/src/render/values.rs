@@ -68,6 +68,16 @@ pub fn misfit(handed: &[Value], taken: &[Value], behind_mesh: bool) -> Option<St
     })
 }
 
+/// Whether two programs hand on the same values in the same rows and columns. (Programs that do not read, or hand on nothing, are not told apart.)
+pub fn in_the_same_places(one: &[u8], other: &[u8]) -> bool {
+    let places = |code| {
+        let mut all: Vec<_> = handed_on(code).unwrap_or_default().into_iter().filter(|v| v.system == 0).map(|v| (v.name, v.index, v.row, v.columns)).collect();
+        all.sort();
+        all
+    };
+    places(one) == places(other)
+}
+
 fn values(code: &[u8], part: &[u8; 4]) -> Result<Vec<Value>, String> {
     read(code, part).ok_or_else(|| format!("a program whose {} part does not read", String::from_utf8_lossy(part)))
 }
@@ -158,6 +168,18 @@ mod tests {
             let _ = taken(&wild);
             wild.copy_from_slice(&whole);
         }
+    }
+
+    #[test]
+    fn values_moved_to_other_places_are_told_apart() {
+        let of = |all: &[Value]| container(b"OSG1", all);
+        let (at, a, b) = (Value { system: 1, ..value("sv_position", 0, 0, 0xf) }, value("texcoord", 3, 1, 0b0011), value("color", 1, 2, 0b0011));
+        let translated = of(&[at.clone(), a.clone(), b.clone()]);
+        // (In whatever order they are named, and wherever the place on the screen is.)
+        assert!(in_the_same_places(&of(&[b.clone(), a.clone(), Value { row: 5, ..at.clone() }]), &translated));
+        assert!(!in_the_same_places(&of(&[at.clone(), a.clone(), Value { columns: 0b1100, ..b.clone() }]), &translated));
+        assert!(!in_the_same_places(&of(&[at.clone(), a.clone(), Value { row: 3, ..b }]), &translated));
+        assert!(!in_the_same_places(&of(&[at, a]), &translated));
     }
 
     #[test]
