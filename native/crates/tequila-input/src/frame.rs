@@ -401,14 +401,10 @@ impl Reader {
 
     /// The pads' part of a frame, after the Xbox pads were read; `read` reads the PlayStation pads.
     fn pads(&mut self, mode: playstation::Mode, focused: bool, now: u64, read: impl FnOnce(&mut Vec<(u64, PadState)>)) -> Pads {
-        let mut sony = PadState::REST;
-        self.auto.sample(mode, &self.pads, now, &mut self.reports, |reports| {
-            read(reports);
-            // Auto mode can suppress translated presses for gameplay. The prompt still needs their physical origin.
-            if focused && let Some(&(_, pad)) = reports.first() {
-                sony = pad;
-            }
-        });
+        self.auto.sample(mode, &self.pads, now, &mut self.reports, read);
+        // Auto mode can suppress translated presses for gameplay. The prompt still needs the physical origin of what
+        // the pad itself did.
+        let sony = if focused { self.auto.physical() } else { PadState::REST };
         self.auto.streams = crate::haptics::streams();
         playstation::beside_remapper(self.auto.twins.any());
         let mut pads = self.pads;
