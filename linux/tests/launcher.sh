@@ -104,6 +104,11 @@ reject 'separate directories' env LARP_LINUX_CACHE="$LARP_LINUX_DATA/cache" bash
 reject 'absolute Linux path' env WINEPREFIX=relative bash "$setup"
 truncate -s 0 "$package"/shader-replace/*.dxil
 reject 'compiled shaders' bash "$setup"
+# The ZIP of 2.0.0 and later has no such folder, and starts.
+mv "$package/shader-replace" "$scratch/shader-replace"
+bash "$setup" --check
+bash "$run" --print-env "$game" > /dev/null
+mv "$scratch/shader-replace" "$package/"
 printf shader > "$package/shader-replace/0123456789abcdef.pixel.dxil"
 [[ ! -e $RECORD && ! -e $LARP_LINUX_DATA && ! -e $WINEPREFIX && ! -e $LARP_LINUX_CACHE ]]
 

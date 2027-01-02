@@ -162,7 +162,8 @@ preflight() {
     if [[ -r /proc/cpuinfo ]] && ! grep -qw avx2 /proc/cpuinfo; then
         die 'The portable build requires an x86-64-v3 processor with AVX2.'
     fi
-    for dxil in "$shaders"/*.dxil; do
+    # (A release has had no such folder since 2.0.0. One that is there has to be whole.)
+    [[ ! -d $shaders ]] || for dxil in "$shaders"/*.dxil; do
         [[ -f $dxil && -s $dxil ]] || die "Missing or empty compiled shaders in $shaders. Extract the full ZIP."
     done
     runner_paths
