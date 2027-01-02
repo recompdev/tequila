@@ -473,9 +473,14 @@ impl State {
             (_, true) => Hands::Streamlines,
             _ => Hands::Windows,
         };
-        // Streamline's VALID_UNTIL_PRESENT tags rely on this ordering on the engine direct queue:
-        // generate::copied, the window list and Present, then the next frame's writes.
-        let wanted = Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked());
+        // Streamline's VALID_UNTIL_PRESENT tags require generate::copied, the window list,
+        // and Present to run before the next frame's writes. With overlap on Streamline,
+        // cards[LAST] hosts the swapchain and defers lists.is_over(reads) until after Present.
+        let wanted = if hands == Hands::Streamlines && overlap::with_streamline() && overlap::wanted() && !super::neural::asked() {
+            Whose::Ends
+        } else {
+            Whose::is_to_be((self.apart)() && hands == Hands::Windows, request.0 > 0 || super::neural::asked())
+        };
         let another = |c: &Chain| c.intel.is_some() != intel || c.streamline.is_some() != proxied || c.too_many(dlss) || intel && (c.size, c.format) != (size, shown);
         // The frame's end stays beside the next frame, unless the window changes.
         let resize = |c: &Chain| (c.size, c.format) != (size, shown) || c.targets.len() != c.count as usize;
@@ -536,6 +541,7 @@ impl State {
         }
         self.generated.worked = None;
         if as_ever && self.overlaps(request) { self.goes_on_showing()? } else { self.catch_up()? }
+        let window_queue = self.windows();
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if resize(chain) {
             let _its = lock(&turn);
@@ -556,8 +562,8 @@ impl State {
         let panes = match (&mut chain.streamline, &self.sheets.growth) {
             _ if self.shots.bare(frame) => Vec::new(),
             (Some(through), Some(growth)) => {
-                // A proxy always uses the engine queue. Only complete sets of panels are published.
-                match through.panels.ready(&mut self.sheets.all, growth, self.air.done(By::Engine), || (self.over)(size)) {
+                // Follow the queue that actually presents (By::Window when Streamline uses Whose::Ends).
+                match through.panels.ready(&mut self.sheets.all, growth, self.air.done(window_queue), || (self.over)(size)) {
                     Ok(panes) => panes,
                     Err(why) => {
                         // Let the normal device-lost handling report a removed device. If
@@ -700,6 +706,8 @@ impl State {
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
         let sent = Instant::now();
+        let is_ended = ended.is_some();
+        let mut deferred_end = None;
         match (&self.presents, ended) {
             (None, _) => {
                 self.air.after(&self.queue, By::Beside)?;
@@ -708,7 +716,11 @@ impl State {
             (Some(presents), Some(lists)) => {
                 self.air.after(presents, By::Beside)?;
                 self.air.fly(n, presents, By::Window)?;
-                lists.is_over(reads);
+                if chain.streamline.is_some() {
+                    deferred_end = Some(lists);
+                } else {
+                    lists.is_over(reads);
+                }
             }
             (Some(presents), None) => {
                 // The engine's picture is finished before this reads it, and what the engine draws next comes behind this. (Neural rendering goes from
@@ -721,7 +733,7 @@ impl State {
         }
         self.generated.plain = self.air.last[whose as usize];
         // (What may stand without work is the engine's queue: it is through with this frame where the end of it began.)
-        let number = if ended.is_some() { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
+        let number = if is_ended { tickhold::last() } else { tickhold::sent(&self.queue, sent) };
         self.sheets.sent(self.air.n);
         if let Some((bytes, footprint)) = read {
             self.air.settle([Some(&self.queue), self.presents.as_ref(), self.beside.as_ref(), self.ends.as_ref()])?;
@@ -752,6 +764,9 @@ impl State {
             Some(intel) => intel.proxy.presenting(|| out.present(paced, false)),
             None => (out.present(paced, false), 0),
         };
+        if let Some(lists) = deferred_end {
+            lists.is_over(reads);
+        }
         let took = began.elapsed().as_micros() as u64;
         tickhold::blocked(marked, took);
         reflex::present_end(marked, took);

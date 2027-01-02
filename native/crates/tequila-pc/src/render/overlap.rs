@@ -161,10 +161,16 @@ fn with_neural() -> bool {
     *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_NEURAL", true))
 }
 
-/// Lists are to say what they touch. (Where the window's buffers are Streamline's, which belong to the engine's queue, nothing runs beside it.)
+/// `LARP_PC_RENDER_OVERLAP_STREAMLINE=0`: keep a Streamline window on the engine queue without end-of-frame overlap.
+pub(super) fn with_streamline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| is_on("LARP_PC_RENDER_OVERLAP_STREAMLINE", true))
+}
+
+/// Lists are to say what they touch.
 #[inline]
 pub(super) fn watches() -> bool {
-    wanted() && !super::streamline::has_window() && !super::listing::on()
+    wanted() && (with_streamline() || !super::streamline::has_window()) && !super::listing::on()
 }
 
 /// A program is to read a copy that cannot be shown the way the texture is.
