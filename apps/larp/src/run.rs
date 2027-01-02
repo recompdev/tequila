@@ -548,6 +548,7 @@ pub fn run(
     }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::sun_shadow_layers(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::color_filter::install(&hash, image.base()) };

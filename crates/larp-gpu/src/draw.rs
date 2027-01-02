@@ -32,6 +32,7 @@ use crate::tablefill::Described;
 use picks::{Picked, Picks, ResolvedSlot};
 
 mod picks;
+mod estimate;
 mod water;
 
 /// A missing copy may have a defined fallback. A refused upload must
@@ -8678,8 +8679,10 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
-            // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            // (`LARP_DROP_UNBUILT_RT=0` runs it). One whose rays all miss walks nothing.
+            if stage.rays_miss {
+                crate::rt::rays_missed(&stage.shader.hash);
+            } else if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             // What the shader can store to buffers: the translator's flags,
@@ -10289,6 +10292,7 @@ impl State {
             self.raw_dispatched(list, p);
         }
         if x != 0 && y != 0 && z != 0 {
+            self.estimate_after(list, p);
             self.smooth_fog(list, p);
         }
     }
@@ -15660,6 +15664,7 @@ impl State {
             if p.stages.first().is_some_and(|s| crate::rr::water::wanted(list, &s.shader.hash)) {
                 self.keep_water(list, (bounded, at));
             }
+            self.estimate_after(list, p);
             self.smooth_fog(list, p);
         } else {
             inc_drawn();

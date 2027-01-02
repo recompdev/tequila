@@ -70,6 +70,8 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Builds or consumes data in the title's culling chain.
     cull: bool,
+    /// What of ours follows a dispatch of it ([`Shader::followed`]).
+    followed: OnceLock<Option<crate::estimate::Role>>,
     container: Vec<u8>,
     /// Cached [`Shader::is_builder_spilled`] result (#1700).
     builder_spilled: OnceLock<bool>,
@@ -313,6 +315,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes),
+                followed: OnceLock::new(),
                 container: bytes.into_owned(),
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
@@ -370,6 +373,13 @@ impl Translated {
 }
 
 impl Shader {
+    /// What of ours follows a dispatch of this program (`crate::estimate`), by its hash: looked
+    /// up at the first.
+    #[inline]
+    pub(crate) fn followed(&self) -> Option<crate::estimate::Role> {
+        *self.followed.get_or_init(|| (self.stage == "compute").then(|| crate::estimate::role_of(&self.hash)).flatten())
+    }
+
     /// Returns whether this compute shader has a spilled user-data table
     /// (console ray-tracing structure builder), caching the result (#1700).
     pub(crate) fn is_builder_spilled(&self) -> bool {
@@ -936,6 +946,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
+        followed: OnceLock::from(None),
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
@@ -2074,7 +2085,7 @@ mod shed_tests {
         let _ = translated.set(normal.map(Arc::new));
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad.map(Arc::new));
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), quad_unpromoted: OnceLock::new(), rr_raw: OnceLock::new() }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, followed: OnceLock::new(), container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), quad_unpromoted: OnceLock::new(), rr_raw: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {
@@ -2409,6 +2420,7 @@ mod rr_raw_gate_tests {
             stage: "compute",
             hash: hash.to_owned(),
             cull: false,
+            followed: OnceLock::new(),
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),

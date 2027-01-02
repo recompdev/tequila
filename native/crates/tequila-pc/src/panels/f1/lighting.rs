@@ -32,6 +32,13 @@ pub(super) const SHADOW_LIFT: &[(&str, &str)] = &[
 /// Neutral probe light (`LARP_PROBE_NEUTRAL`): off unless set, as Darner runs it.
 pub(super) const NEUTRAL_PROBE: &[(&str, &str)] = &[("0", "menu.choice.off"), ("0.3", "look.start.neutral_probe.on")];
 
+/// Outdoor reflections (`LARP_AMBIENT_SPECULAR_OUTDOORS`): the title's sky first.
+pub(super) const OUTDOORS: &[(&str, &str)] = &[("0", "look.start.reflection_estimate_outdoors.sky"), ("1", "look.start.reflection_estimate_outdoors.as_indoors")];
+
+/// Sky in street glass (`LARP_AMBIENT_GLASS_SKY`): all of it first.
+pub(super) const GLASS_SKY: &[(&str, &str)] =
+    &[("1", "100%"), ("0.75", "75%"), ("0.5", "50%"), ("0.35", "35%"), ("0.25", "25%"), ("0.15", "15%"), ("0", "0%")];
+
 /// Fog cap (`LARP_AMBIENT_AIR`): Darner's play default 1 first.
 pub(super) const FOG_CAP: &[(&str, &str)] =
     &[("1", "1"), ("0.5", "0.5"), ("0.6", "0.6"), ("0.75", "0.75"), ("1.5", "1.5"), ("2", "2"), ("0", "look.start.fog_cap.none")];
@@ -76,8 +83,10 @@ const NOT_HERE: &[&str] = &["repainted_textures"];
 /// nothing, so F1 dims them while the Ray tracing row reads HARDWARE or SOFTWARE. The row's
 /// shown value decides, not the running mode: set ray tracing OFF and they can be changed at
 /// once; they apply at once, but act only once ray tracing is off, which takes a start.
-const RAYS_OFF_ONLY: &[&str] =
-    &["light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+const RAYS_OFF_ONLY: &[&str] = &[
+    "light_estimate", "light_estimate_probes", "neutral_probe", "reflection_estimate", "reflection_estimate_outdoors", "reflection_estimate_glass_sky",
+    "fog_cap", "chroma_scrub", "mirror_light", "sun_shadow_layers",
+];
 
 /// Whether `key` is dimmed for `ray_tracing`, the Ray tracing row's value. Light estimate
 /// stays open with `LARP_AMBIENT_RT` (`band`), which keeps it at work with rays too.
@@ -102,8 +111,10 @@ pub(super) fn rays_note(s: &super::State, key: &str) -> Option<&'static str> {
 /// Rows that apply at once: the gray shadow lift (`planes`), and the rows whose
 /// readers in `darner-gpu` read their variable again when F1 sets it
 /// (`crate::panels::f1::base::core::live`: root constants and per-draw levels, no pipeline).
-const LIVE: &[&str] =
-    &["shadow_lift", "light_estimate", "neutral_probe", "reflection_estimate", "fog_cap", "chroma_scrub", "mirror_light"];
+const LIVE: &[&str] = &[
+    "shadow_lift", "light_estimate", "light_estimate_probes", "neutral_probe", "reflection_estimate", "reflection_estimate_outdoors",
+    "reflection_estimate_glass_sky", "fog_cap", "chroma_scrub", "mirror_light",
+];
 
 /// Whether the row's value cannot be changed here ([`BASE_WAY`], [`NOT_HERE`]).
 pub(super) fn locked(key: &str) -> bool {
@@ -150,14 +161,18 @@ pub(super) fn set_live(key: &str, value: &str) -> bool {
 const VARIABLES: &[(&str, &str)] = &[
     ("light_estimate", "LARP_AMBIENT"),
     ("shadow_lift", "LARP_SHADOW_LIFT"),
+    ("light_estimate_probes", "LARP_AMBIENT_PROBES"),
     ("neutral_probe", "LARP_PROBE_NEUTRAL"),
     ("reflection_estimate", "LARP_AMBIENT_SPECULAR"),
+    ("reflection_estimate_outdoors", "LARP_AMBIENT_SPECULAR_OUTDOORS"),
+    ("reflection_estimate_glass_sky", "LARP_AMBIENT_GLASS_SKY"),
     ("fog_cap", "LARP_AMBIENT_AIR"),
     ("water_light", "LARP_WATER_LIGHT"),
     ("leave_out", "LARP_LEAVE_OUT"),
     ("distant_rt_shadows", "LARP_DISTANT_RT_SHADOWS"),
     ("chroma_scrub", "LARP_AMBIENT_CHROMA_SCRUB"),
     ("mirror_light", "LARP_MIRROR_AMBIENT"),
+    ("sun_shadow_layers", "LARP_SUN_SHADOWS_FAR"),
     ("ray_tracing", "LARP_MENU_RT"),
 ];
 

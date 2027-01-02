@@ -141,7 +141,8 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         // 4. Ray Tracing
         "ray_tracing" | "ray_reconstruction" | "rr_preset" | "beer_rr" | "water_steady" | "water_brightness" | "water_sharpness" | "path_tracing"
         | "standalone_rtao" | "vipt" | "vipt_profile" | "vipt_split" | "distant_rt_shadows" | "hw_rt_host" | "hw_rt_positions"
-        | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "light_estimate"
+        | "hw_rt_compact" | "full_reflections" | "reflection_estimate" | "reflection_estimate_outdoors" | "reflection_estimate_glass_sky"
+        | "light_estimate" | "light_estimate_probes" | "sun_shadow_layers"
         | "mirror_light" | "water_light" | "neutral_probe" | "fog_cap" | "shadow_lift"
         | "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows"
         | "rt_dynamic_shadows" | "steady_indirect_light" => RAY_TRACING_PAGE,
@@ -228,7 +229,8 @@ const FRAME_GEN_ORDER: &[&str] = &["frame_generator", "frame_generation", "cutsc
 const RAY_TRACING_ORDER: &[&str] = &[
     "ray_tracing", "ray_reconstruction", "rr_preset", "beer_rr", "water_steady", "water_brightness", "water_sharpness",
     "vipt", "vipt_profile", "vipt_split", "standalone_rtao", "path_tracing", "distant_rt_shadows", "hw_rt_host", "hw_rt_positions",
-    "hw_rt_compact", "full_reflections", "reflection_estimate", "light_estimate",
+    "hw_rt_compact", "full_reflections", "reflection_estimate", "reflection_estimate_outdoors", "reflection_estimate_glass_sky",
+    "light_estimate", "light_estimate_probes", "sun_shadow_layers",
     "mirror_light", "water_light", "neutral_probe", "fog_cap", "shadow_lift",
     "rt_directional_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows",
     "steady_indirect_light",

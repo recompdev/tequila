@@ -327,7 +327,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::Pace) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PreloadWorkers) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
         Target::Ours(Ours::PauseIdle) if text.parse::<u32>().is_ok() => text.parse().ok(),
-        Target::Light(Light::Estimate | Light::Neutral | Light::Reflections | Light::Air | Light::Mirror) if text.parse::<f64>().is_ok() => {
+        Target::Light(Light::Estimate | Light::Neutral | Light::Reflections | Light::Air | Light::Mirror | Light::GlassSky) if text.parse::<f64>().is_ok() => {
             text.parse().ok().filter(|n| (0.0..=16.0).contains(n))
         }
         Target::Ours(Ours::SpeakerVolume) => part(text, 0.0, 8.0),

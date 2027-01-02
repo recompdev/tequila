@@ -213,6 +213,7 @@ mod tests {
             promoted_table_uavs: vec![],
             promoted_uav_bundle: None,
             walks_listed: false,
+            rays_miss: false,
             heap_structures: false,
             quad: false,
             fallback: false,

@@ -960,8 +960,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WRITERS",
 ];
 /// Nor do those with these prefixes.
-/// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`.)
-const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
+/// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`. `LARP_ESTIMATE` and `LARP_REFLECTION_SHOW_ROOMS`: `crate::estimate`'s, whose passes are pipelines of its own.)
+const RUNTIME_ONLY_PREFIXES: [&str; 6] =
+    ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_", "LARP_ESTIMATE", "LARP_REFLECTION_SHOW_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1478,6 +1479,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&float_bits.to_le_bytes());
     crate::shader_cache::hash_amd_settings(&mut hash);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    if larp_shader::emit::ray_query_stub() {
+        hash.update(b"rays miss");
+    }
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());

@@ -5480,6 +5480,20 @@ mod tests {
     // using the same controlled descriptor and result sink as rayquery's test.
     #[test]
     fn fixed_binding_programs_emit_inline_queries() {
+        fixed_binding_programs(false);
+    }
+
+    /// Every supported site again on a card without inline ray queries: no query, no
+    /// structure asked for, and valid programs (`lower::set_ray_query_stub`).
+    #[test]
+    fn without_inline_queries_every_program_is_whole_and_asks_for_no_structure() {
+        use crate::emit::lower::TEST_RAY_QUERY_STUB;
+        TEST_RAY_QUERY_STUB.set(Some(true));
+        fixed_binding_programs(true);
+        TEST_RAY_QUERY_STUB.set(None);
+    }
+
+    fn fixed_binding_programs(stub: bool) {
         use crate::emit::lower::{self, int_image_load_tests::dxil_names};
         use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
         use crate::emit::validator::Validator;
@@ -5518,11 +5532,15 @@ mod tests {
             let st = crate::structure::structure(&q).unwrap();
             let res = crate::resource::track(&q, &native.layout, native.stage, Some(&st)).unwrap();
             let io = crate::io::raise(&q, &native).unwrap();
-            let mut dxil = lower::lower(&lower::Parts {
+            let made = lower::lower(&lower::Parts {
                 native: &native, p: &q, st: &st, io: &io, res: &res,
                 inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
-            }).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash)).dxil;
-            assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.rayQuery_TraceRayInline"), "{:016x}", e.hash);
+            }).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
+            assert_eq!(made.root_srvs.iter().any(|&s| is_rtas_slot(s)), !stub, "{:016x}", e.hash);
+            let mut dxil = made.dxil;
+            let names = dxil_names(&dxil);
+            assert_eq!(names.iter().any(|n| n == "dx.op.rayQuery_TraceRayInline"), !stub, "{:016x}", e.hash);
+            assert!(!stub || !names.iter().any(|n| n.contains("ayQuery")), "{:016x}: {names:?}", e.hash);
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut dxil).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
             }

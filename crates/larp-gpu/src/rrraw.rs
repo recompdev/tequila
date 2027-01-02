@@ -317,7 +317,7 @@ fn read_constants<const N: usize>(address: u64, size: u64) -> Option<[u8; N]> {
     crate::host::read_into(address as *const u8, &mut bytes).then_some(bytes)
 }
 
-fn constants<const N: usize>(view: Option<View>) -> Option<[u8; N]> {
+pub(crate) fn constants<const N: usize>(view: Option<View>) -> Option<[u8; N]> {
     let (address, size) = constant_range(&view?)?;
     read_constants(address, size)
 }

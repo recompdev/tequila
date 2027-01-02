@@ -172,6 +172,8 @@ mod rt;
 mod rtmiss;
 mod sampler;
 pub mod shader_cache;
+/// Light in the place of what rays would find, while they find nothing.
+pub mod estimate;
 pub mod shader_links;
 pub mod shader_replace;
 pub mod sharpen;

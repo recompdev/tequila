@@ -1,8 +1,8 @@
 //! The small changes: one function, one jump, one number each.
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
-use larp_game::hooks::Hooks;
-use larp_game::settings::ScreenEffect;
+use larp_game::hooks::{Hooks, Load};
+use larp_game::settings::{Light, ScreenEffect, Target};
 
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
@@ -81,11 +81,37 @@ mod probes {
     pub(super) const GETS: [u8; 7] = [0x41, 0xBF, 32, 0, 0, 0, 0x90];
 }
 
+/// Whether the sun's shadows end where the profile has them end: with rays they do, and without them not, as long as the player wants it so
+/// (`sun_shadow_layers`, `LARP_SUN_SHADOWS_FAR`).
+fn ends_near(rays: bool, wanted: Option<f64>) -> bool {
+    rays || wanted == Some(0.0)
+}
+
+/// The sun's shadows are drawn in four layers around the camera, which end some 3, 11, 40 and 160 metres from it. The hour and the weather ask for all
+/// four, but the consoles' profiles (both) allow three. Buildings were not drawn into the last one then, and whatever was more than 40 metres away
+/// stood in the sun: the shadow of a tall building ended in a line across the road. Without rays, which have distant shadows of their own, there are
+/// all four now. Where a mod has changed the place, its change stays. (Darner, `engine/small.rs` at 738fa445, GPL-3.0-or-later.)
+///
+/// # Safety
+/// See [`super::install`].
+unsafe fn sun_layers(base: usize, profiles: &Load, near: bool) {
+    if near {
+        return;
+    }
+    const WHAT: &str = "how far the sun's shadows reach";
+    // SAFETY: by contract; the bytes are compared.
+    match unsafe { super::change(base, profiles.rva, profiles.old, profiles.new, WHAT) } {
+        Ok(()) => tracing::info!("the engine: the sun's shadows have all their layers, for ray tracing is off (sun_shadow_layers)"),
+        Err(why) => tracing::warn!("{why}; it stays as it is"),
+    }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
     let band = super::known(hooks.stream_band, "the textures' levels")?;
     let turn = super::known(hooks.turn_limit, "the camera's turn")?;
+    let layers = super::known(hooks.sun_shadow_layers.as_ref(), "how far the sun's shadows reach")?;
     // SAFETY: by contract.
     unsafe {
         larp_loader::replace(base + band.rva, band.entry, level as *const () as usize)
@@ -97,6 +123,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         } else {
             super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
         }
+        sun_layers(base, layers, ends_near(crate::render::finds_with_rays(), crate::settings::wanted(Target::Light(Light::SunLayers))));
         reflections(base)?;
         super::change(base, probes::LIMIT_READ, &probes::HAS, &probes::GETS, "how far apart the light's probes are")?;
     }
@@ -196,6 +223,32 @@ mod tests {
         leave_out_levels(1);
         assert_eq!(levels(1.0), [2, 2, 1, 0, 0, 0]);
         leave_out_levels(0);
+    }
+
+    #[test]
+    fn the_suns_shadows_have_all_their_layers_without_rays_as_long_as_they_are_wanted() {
+        // (A stand-in for the program, with the jump a little way in.)
+        let known = super::super::places().unwrap().sun_shadow_layers.as_ref().unwrap();
+        let jump = Load { rva: 0x20, ..*known };
+        let mut image = vec![0x90u8; 0x100];
+        image[0x20..0x22].copy_from_slice(jump.old);
+        let (before, base) = (image.clone(), image.as_mut_ptr() as usize);
+        // SAFETY: this test's own memory.
+        unsafe { sun_layers(base, &jump, true) };
+        assert!(image == before, "with rays the profile's number stays");
+        assert!(ends_near(true, None) && ends_near(true, Some(1.0)), "with rays in any case");
+        assert!(!ends_near(false, None) && !ends_near(false, Some(1.0)) && ends_near(false, Some(0.0)));
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) };
+        assert_eq!(image[0x20..0x22], *jump.new);
+        image[0x20..0x22].copy_from_slice(jump.old);
+        assert!(image == before, "nothing else changes");
+        // What a mod has put there stays, and the game starts.
+        image[0x21] = 0x10;
+        let theirs = image.clone();
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) };
+        assert!(image == theirs);
     }
 
     #[test]

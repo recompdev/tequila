@@ -4812,6 +4812,36 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host cannot run inline ray queries ([`set_ray_query_stub`]).
+static RAY_QUERY_STUB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host cannot run inline ray queries (ray-tracing tier below
+/// 1.1: GTX 16 and 10 cards, RX 5000), where the driver refuses every pipeline whose program
+/// has one. The query sites of [`super::sites`] then trace nothing and every ray misses, as with
+/// ray tracing off, so the programs around them run and write what they write for a miss.
+/// (VODKA's pull request 1407; Darner does the same with `shaders/replace/no_rays.hlsli`.)
+///
+/// Told before the first translation. It is part of the key of the programs it changes
+/// alone ([`super::rules_for`]).
+pub fn set_ray_query_stub(on: bool) {
+    RAY_QUERY_STUB.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`ray_query_stub`], whatever [`set_ray_query_stub`] said.
+    pub(super) static TEST_RAY_QUERY_STUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`set_ray_query_stub`] said so.
+pub fn ray_query_stub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAY_QUERY_STUB.get() {
+        return on;
+    }
+    RAY_QUERY_STUB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero

@@ -6640,6 +6640,7 @@ mod tests {
             stage,
             hash: hash.to_owned(),
             cull: false,
+            followed: OnceLock::new(),
             container: Vec::new(),
             builder_spilled: OnceLock::new(),
             compile_started: Default::default(),

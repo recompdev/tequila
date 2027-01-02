@@ -181,6 +181,10 @@ The rows players change most (each is in its own tab too), then the pinned rows 
 | Gamma | `gamma` | works |
 | Neutral probe light | menu `neutral_probe` | works |
 | Reflection estimate | menu `reflection_estimate` | works |
+| Light by the game's probes | menu `light_estimate_probes` | works |
+| Reflections outdoors | menu `reflection_estimate_outdoors` | works |
+| Sky in glass outdoors | menu `reflection_estimate_glass_sky` | works |
+| Full sun shadows | menu `sun_shadow_layers` | works, from the next start on |
 | Fog cap | menu `fog_cap` | works |
 | Water light | menu `water_light` | works |
 | Heap defrag and heat haze | menu `leave_out` | works |

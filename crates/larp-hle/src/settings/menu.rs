@@ -69,17 +69,20 @@ const EFFECT_ROWS: usize = 2;
 const DISPLAY_PAGE: usize = 0;
 const UPSCALING_PAGE: usize = 1;
 const RAY_TRACING_PAGE: usize = 2;
-const HDR_FX_PAGE: usize = 3;
-const CAMERA_WORLD_PAGE: usize = 4;
-const QUALITY_PAGE: usize = 5;
-const TEXTURES_LOD_PAGE: usize = 6;
-const INTERFACE_PAGE: usize = 7;
-const CONTROLS_PAGE: usize = 8;
-const PAGE_COUNT: usize = 9;
+/// The light and reflection estimates (`larp_gpu::estimate`).
+const LIGHT_PAGE: usize = 3;
+const HDR_FX_PAGE: usize = 4;
+const CAMERA_WORLD_PAGE: usize = 5;
+const QUALITY_PAGE: usize = 6;
+const TEXTURES_LOD_PAGE: usize = 7;
+const INTERFACE_PAGE: usize = 8;
+const CONTROLS_PAGE: usize = 9;
+const PAGE_COUNT: usize = 10;
 const PAGE_NAMES: [&str; PAGE_COUNT] = [
     "Display",
     "Upscaling",
     "Ray Tracing",
+    "Advanced Lighting",
     "HDR & FX",
     "Camera & World",
     "Quality",
@@ -307,6 +310,12 @@ fn category_of_key(key: &str) -> Option<usize> {
         | "gamma" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges" | "heat_haze"
         | "yellow_filter" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" | "taa"
         | "rain_fix" => HDR_FX_PAGE,
+        // Advanced Lighting
+        "advanced_lighting" | "light_estimate" | "light_estimate_intensity" | "light_estimate_probes" | "light_estimate_stability"
+        | "light_estimate_lamps" | "reflection_estimate" | "reflection_estimate_intensity"
+        | "reflection_estimate_indoors" | "reflection_estimate_outdoors" | "reflection_estimate_fill"
+        | "reflection_estimate_glass" | "reflection_estimate_glass_sky" | "reflection_estimate_misses" | "reflection_estimate_sky"
+        | "light_limit_smoke" | "light_limit_fog" | "light_limit_dark_rooms" | "sun_shadow_layers" => LIGHT_PAGE,
         // Camera & World
         "first_person" | "first_person_fov" | "third_person_fov" | "draw_scale" | "crowd_density" | "traffic_density"
         | "texture_detail" => CAMERA_WORLD_PAGE,
@@ -344,7 +353,7 @@ fn category_of_key(key: &str) -> Option<usize> {
     })
 }
 
-/// Split settings across the 9 Classic F10 categories. Unknown future keys default to Display.
+/// Split settings across the 10 Classic F10 categories. Unknown future keys default to Display.
 fn category_page(key: &str) -> usize {
     category_of_key(key).unwrap_or(DISPLAY_PAGE)
 }
@@ -754,7 +763,7 @@ fn cancel_preview(menu: &mut Menu) {
 }
 
 /// Insert session controls beside their related settings without changing
-/// the title's option indices or the four-page navigation model.
+/// the title's option indices or the pages' navigation model.
 fn on_page(s: &State, page: usize) -> Vec<Entry> {
     let mut rows = Vec::with_capacity(s.opts.len());
     for (i, opt) in s.opts.iter().enumerate() {
@@ -1960,6 +1969,7 @@ fn show(s: &mut State) {
         DISPLAY_PAGE => "Window mode, frame rate, and display scaling.",
         UPSCALING_PAGE => "Upscalers, frame generation, latency, and neural rendering.",
         RAY_TRACING_PAGE => "Ray reconstruction, full reflections, and ray-traced shadows.",
+        LIGHT_PAGE => "Light, reflections, smoke and fog on a card without ray tracing.",
         HDR_FX_PAGE => "HDR tone mapping, gamma, and screen effects.",
         CAMERA_WORLD_PAGE => "Camera views, draw distance, and world density.",
         QUALITY_PAGE => "Engine lighting, shadows, reflections, water, and volumetrics.",
@@ -2210,7 +2220,7 @@ mod tests {
     fn absent_renderer_controls_leave_saved_effects_and_title_rows_alone() {
         let s = menu_with_options();
         assert!(matches!(s.menu.vignette, Vignette::LaunchOnly));
-        for page in [DISPLAY_PAGE, UPSCALING_PAGE, RAY_TRACING_PAGE, HDR_FX_PAGE, CAMERA_WORLD_PAGE, INTERFACE_PAGE] {
+        for page in [DISPLAY_PAGE, UPSCALING_PAGE, RAY_TRACING_PAGE, LIGHT_PAGE, HDR_FX_PAGE, CAMERA_WORLD_PAGE, INTERFACE_PAGE] {
             assert!(
                 on_page(&s, page)
                     .iter()
@@ -2268,6 +2278,12 @@ mod tests {
         assert!(keys(TEXTURES_LOD_PAGE).contains(&"texture_streaming_quality"));
         assert!(keys(INTERFACE_PAGE).contains(&"f10_style"));
         assert_eq!(category_page("future_picture_option"), DISPLAY_PAGE);
+        // The estimates' page has all of theirs, in the table's order, and nothing else.
+        let estimates: Vec<&str> =
+            larp_game::settings::SETTINGS.iter().filter(|s| matches!(s.target, Target::Estimate(_))).map(|s| s.key).collect();
+        let light = keys(LIGHT_PAGE);
+        assert_eq!(light, estimates);
+        assert_eq!(light.len(), 19);
     }
 
     fn visual_controls_fit_beside_their_saved_settings() {
@@ -3292,6 +3308,78 @@ mod tests {
             let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
             assert_eq!(reread[i].running, pick);
         }
+        std::fs::remove_file(s.path).unwrap();
+    }
+
+    /// Every choice of the lighting page reaches `larp_gpu::estimate`, changes something there, and is in the file for the next start.
+    #[test]
+    fn each_choice_of_the_lighting_page_counts_and_is_kept() {
+        use crate::settings::{ours, sun_shadow_layers};
+        let mut s = open_menu();
+        s.path = std::env::temp_dir().join(format!("larp-light-menu-{}.ini", std::process::id()));
+        // As the first ports of the estimates leave them.
+        let contents = "[picture]\nlight_estimate = 1.0\nreflection_estimate = 1.0\nlight_limit_smoke = 5x\n; keep\n";
+        std::fs::write(&s.path, contents).unwrap();
+        s.file = file::File::parse(contents);
+        s.opts = crate::settings::options(&s.path, &s.file);
+        for o in s.opts.iter().filter(|o| matches!(o.def.target, Target::Estimate(_))) {
+            ours(o.def.target, o.written());
+        }
+        let now = || (larp_gpu::estimate::chosen(), sun_shadow_layers());
+        let usual = now();
+        assert_eq!(usual, ([1.0, 1.0, 1.0, 0.5, 3.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5.0, 5.0, 1.0], true));
+        for entry in on_page(&s, LIGHT_PAGE) {
+            let Entry::Saved(i) = entry else { panic!("{entry:?}") };
+            let def = s.opts[i].def;
+            let mut seen = Vec::new();
+            for pick in 0..def.choices.len() {
+                let was = now();
+                change(&mut s, i, Some(pick));
+                if matches!(def.when, larp_game::settings::When::Start(_)) {
+                    // Not in this run: as the next start reads it.
+                    assert_eq!(now(), was, "{} is changed at once", def.key);
+                    ours(def.target, s.opts[i].written().or(Some(def.choices[pick].value)));
+                }
+                let is = now();
+                assert!(!seen.contains(&is), "{} = {} changes nothing", def.key, def.choices[pick].text);
+                seen.push(is);
+                let saved = std::fs::read_to_string(&s.path).unwrap();
+                assert!(saved.contains(&format!("{} = {}\n", def.key, def.choices[pick].text)) && saved.contains("; keep"), "{saved}");
+                assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].written(), Some(def.choices[pick].value));
+            }
+            assert!(seen.contains(&usual), "{}: none is as it was", def.key);
+            change(&mut s, i, None);
+            if matches!(def.when, larp_game::settings::When::Start(_)) {
+                ours(def.target, None);
+            }
+            assert_eq!(now(), usual, "{} = default", def.key);
+        }
+        // Off is off whatever the share, and the share is there again after it.
+        let find = |of| s.opts.iter().position(|o| o.def.target == Target::Estimate(of)).unwrap();
+        use larp_game::settings::EstimateOption;
+        let (on, share) = (find(EstimateOption::Light), find(EstimateOption::LightIntensity));
+        let (all, smoke) = (find(EstimateOption::All), find(EstimateOption::Smoke));
+        change(&mut s, on, Some(0));
+        change(&mut s, share, Some(4));
+        assert_eq!(larp_gpu::estimate::chosen()[1], 0.0);
+        change(&mut s, on, Some(1));
+        assert_eq!(larp_gpu::estimate::chosen()[1], 0.8);
+        change(&mut s, share, None);
+        change(&mut s, on, None);
+        assert_eq!(now(), usual);
+        // The switch over all of them: nothing is left while it is off, what is chosen meanwhile is kept, and counts after it.
+        change(&mut s, all, Some(0));
+        assert!(larp_gpu::estimate::nothing_runs() && !sun_shadow_layers());
+        change(&mut s, share, Some(4));
+        change(&mut s, smoke, Some(3));
+        assert!(larp_gpu::estimate::nothing_runs());
+        change(&mut s, all, Some(1));
+        let (chosen, layers) = now();
+        assert_eq!((chosen[0], chosen[1], chosen[13], layers), (1.0, 0.8, 2.0, true));
+        change(&mut s, share, None);
+        change(&mut s, smoke, None);
+        change(&mut s, all, None);
+        assert_eq!(now(), usual);
         std::fs::remove_file(s.path).unwrap();
     }
 

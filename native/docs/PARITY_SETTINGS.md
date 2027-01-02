@@ -774,6 +774,10 @@ Classic does not install this menu. F1 is just a key name in C/larp-game/src/pro
 | `F1 / gamma` | F1 Lighting | — | P/panels/f1/look.rs:281, N/larp-game/src/settings.rs:1111 | differs — uses gamma (see main row) |
 | `F1 / neutral_probe` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:282, N/larp-game/src/settings.rs:1463 | differs — additional native setting, live · LARP_PROBE_NEUTRAL |
 | `F1 / reflection_estimate` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:283, N/larp-game/src/settings.rs:1473 | differs — additional native setting, live · LARP_AMBIENT_SPECULAR |
+| `F1 / light_estimate_probes` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:279, N/larp-game/src/settings.rs:2085 | differs — additional native setting, live · LARP_AMBIENT_PROBES |
+| `F1 / reflection_estimate_outdoors` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:286, N/larp-game/src/settings.rs:2115 | differs — additional native setting, live · LARP_AMBIENT_SPECULAR_OUTDOORS |
+| `F1 / reflection_estimate_glass_sky` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:287, N/larp-game/src/settings.rs:2125 | differs — additional native setting, live · LARP_AMBIENT_GLASS_SKY |
+| `F1 / sun_shadow_layers` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:294, N/larp-game/src/settings.rs:2155 | differs — additional native setting, start · LARP_SUN_SHADOWS_FAR |
 | `F1 / fog_cap` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:284, N/larp-game/src/settings.rs:1483 | differs — additional native setting, live · LARP_AMBIENT_AIR |
 | `F1 / water_light` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:285, N/larp-game/src/settings.rs:1433 | differs — additional native setting, live · LARP_WATER_LIGHT |
 | `F1 / leave_out` | F10 Native · F1 Lighting | — | P/panels/f1/look.rs:286, N/larp-game/src/settings.rs:1443 | differs — additional native setting, live · LARP_LEAVE_OUT |

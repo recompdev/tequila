@@ -1291,6 +1291,10 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// The jump past where the console's profile limits the layers the sun's shadows have (to three of the four that the hour and
+    /// the weather ask for): always taken, they have all of them. (Darner, native/crates/darner-game/src/hooks.rs at 738fa445,
+    /// GPL-3.0-or-later.)
+    pub sun_shadow_layers: Option<Load>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2098,6 +2102,8 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // `cmp byte ptr [rcx+18Dh], 1` stands before: jne +1Eh becomes jmp +1Eh.
+    sun_shadow_layers: Some(Load { rva: 0x98_0666, old: &[0x75, 0x1E], new: &[0xEB, 0x1E] }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2549,6 +2555,15 @@ mod tests {
             assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
             assert_eq!(rva + bytes.len() - 2, jump);
         }
+    }
+
+    /// The way without the profile's own number is taken always, and goes where it went.
+    #[test]
+    fn the_sun_shadow_layers_jne_becomes_a_jmp_to_the_same_place() {
+        let mut known = HOOKS.iter().filter_map(|h| h.sun_shadow_layers);
+        let l = known.next().expect("1.0.2.1 sun_shadow_layers entry");
+        assert_eq!((l.rva, l.old, l.new), (0x98_0666, &[0x75, 0x1E][..], &[0xEB, 0x1E][..]));
+        assert!(known.next().is_none());
     }
 
     /// The turn limit is one `ja rel32` made nops of the same length: the way

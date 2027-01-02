@@ -4,7 +4,7 @@ use larp_game::settings::Light;
 use super::super::super::card::{Radeon, TEST_RADEON};
 use super::super::super::records;
 use super::super::super::views::Writer;
-use super::super::estimate::{ROLES, Role, Wanted, set};
+use super::super::estimate::{ROLES, Role, Sky, Wanted, set};
 use super::*;
 
 const SCENE: u8 = 0;
@@ -110,10 +110,13 @@ impl Room {
 
         let scene = d.layout(127, &[(4, 80), (4, 125), (6, 0), (8, 1), (10, 2)], &[], &[]);
         let written = d.layout(23, &[], &[(2, 22), (4, 2), (6, 13), (8, 4), (10, 3)], &[]);
+        // (What resolves the light has the camera beside it, and what rays miss a word for each of them.)
+        let lit = d.layout(28, &[], &[(2, 22)], &[(4, 27)]);
+        let missed = d.layout(23, &[(14, 11)], &[(6, 13)], &[]);
         let programs = (1..=count)
             .map(|object| {
                 let p = d.m.take(0x130);
-                put(p + 0xe8, [scene, written]);
+                put(p + 0xe8, [scene, [written, lit, missed][usize::from(object == 2) + 2 * usize::from(object == 3)]]);
                 put(p + 0x108, [SCENE, WRITTEN, 0xff, 0xff]);
                 put(p + 0x112, [4u8, 1]);
                 put(p + 0x120, object);
@@ -127,6 +130,8 @@ impl Room {
             d.bind(1, slot, d.record(record));
         }
         d.set(Pipe::Compute.values().3, RESULTS);
+        d.write(CAMERA, &camera_words());
+        d.constants(4, CAMERA, 480);
         // All of the picture at one depth: 0.02 of it, five metres away.
         let tracker = d.m.take(0x200);
         put(tracker + 0x84, 0.02f32);
@@ -146,6 +151,16 @@ impl Room {
         self.d.raise(engine::table_bits(0) | engine::table_bits(1));
         // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
         unsafe { self.d.rec.dispatch([1, 1, 1], None) };
+    }
+
+    /// What is reflected where rays from `of` found nothing, with the light's bits as the words of the rays.
+    fn reflects(&mut self, of: u32) -> [f32; 3] {
+        let words = self.pictures[LIGHT_BITS];
+        self.d.bind(0, 14, self.d.record(40));
+        self.d.rec.texture_barrier([3, 6], words, [u32::MAX, 0, 0, 0, 0, 0]);
+        self.run(2, of);
+        self.d.rec.texture_barrier([6, 3], words, [u32::MAX, 0, 0, 0, 0, 0]);
+        self.shows(REFLECTED).1
     }
 
     /// The light's bits, and the picture `of`, at a texel in the middle.
@@ -244,7 +259,19 @@ fn unpacked(v: u32) -> [f32; 3] {
     [0, 9, 18].map(|at| (v >> at & 511) as f32 * by)
 }
 
-const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
+const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0, probes: true, sky: Sky { kept: true, in_glass: 1.0 } };
+
+/// The engine's constants of a camera at the world's middle that looks along -z.
+const CAMERA: u64 = HIGH + 0x400;
+fn camera_words() -> [u32; 120] {
+    let mut words = [0f32; 120];
+    for at in [0, 32] {
+        (0..4).for_each(|i| words[at + 5 * i] = 1.0);
+    }
+    // (Its near plane at 0.1, and depths that begin at 1 there.)
+    (words[16], words[21], words[27], words[30]) = (1.0, 1.0, -1.0, 0.1);
+    words.map(f32::to_bits)
+}
 
 struct RestoreRadeon(Option<Radeon>);
 
@@ -257,7 +284,17 @@ impl Drop for RestoreRadeon {
 static CHOICES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn choose(w: Wanted) {
-    let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror)];
+    let bit = |b: bool| f32::from(u8::from(b));
+    let of = [
+        (Light::Estimate, w.share),
+        (Light::Neutral, w.neutral),
+        (Light::Reflections, w.reflections),
+        (Light::Air, w.air),
+        (Light::Mirror, w.mirror),
+        (Light::Probes, bit(w.probes)),
+        (Light::Outdoors, bit(!w.sky.kept)),
+        (Light::GlassSky, w.sky.in_glass),
+    ];
     of.into_iter().for_each(|(l, v)| set(l, Some(v.into())));
 }
 
@@ -307,6 +344,15 @@ fn what_rays_would_find_is_estimated() {
     assert_eq!((&measured[..14], &measured[42..]), (&[0; 14][..], &[0; 14][..]), "places the view does not show");
     assert!([14, 28].iter().all(|at| measured[at + 1] >> 16 == 0 && measured[at + 2..at + 14] == [0; 12]), "{measured:x?}");
 
+    // Without the light by probes their rays are left alone, and the estimate is over the picture as ever.
+    assert!(USUAL.follows(Role::Probes) && !Wanted { probes: false, ..USUAL }.follows(Role::Probes));
+    assert!(!Wanted { share: 0.0, ..USUAL }.follows(Role::Probes));
+    choose(Wanted { probes: false, ..USUAL });
+    assert!(!Wanted::now().probes);
+    (0..5).for_each(|p| room.run(p, 0));
+    let over = unpacked(room.shows(KEPT).0);
+    assert!(over.iter().zip(light).all(|(a, b)| (a / b - 1.0).abs() < 0.05), "{over:?} for {light:?}");
+
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });
     (0..5).for_each(|p| room.run(p, 0));
@@ -340,6 +386,25 @@ fn what_rays_would_find_is_estimated() {
     room.run(2, 1);
     let seen = room.shows(REFLECTED).1;
     assert!(seen[0] > 0.5 && seen[0] < 2.1 && (seen[0] / seen[1] - 2.0).abs() < 0.1, "{seen:?}");
+    // By the engine's word for each ray (bit 28: a room's surface) the sky stays outdoors, which is 1 here, and as much of it in glass as the player
+    // wants. In a room there is none of it, and the estimate where it is wanted.
+    for (neutral, outdoors) in [(0.0, false), (1.0, true)] {
+        // (Without a share the engine's own bits stay, and they have that one; those of an even light of one have not.)
+        let words = Wanted { share: neutral, neutral, ..USUAL };
+        choose(words);
+        room.run(1, 0);
+        assert_eq!(room.shows(KEPT).0 >> 28 & 1 == 0, outdoors, "the word of the rays");
+        let sky = if outdoors { [1.0; 3] } else { [0.0; 3] };
+        assert_eq!([0, 1, 2].map(|of| room.reflects(of)), [sky, sky, [1.0; 3]], "outdoors: {outdoors}");
+        choose(Wanted { sky: Sky { kept: true, in_glass: 0.35 }, ..words });
+        assert_eq!(room.reflects(0), sky);
+        assert!(room.reflects(1).iter().zip(sky).all(|(a, b)| (a - 0.35 * b).abs() < 0.01));
+        choose(Wanted { sky: Sky { kept: false, in_glass: 1.0 }, ..words });
+        assert_eq!([0, 1, 2].map(|of| room.reflects(of)), [[0.0; 3], [0.0; 3], [1.0; 3]], "as in rooms");
+        choose(Wanted { reflections: 1.0, ..words });
+        let seen = [0, 1].map(|of| room.reflects(of));
+        assert!(seen.iter().all(|s| if outdoors { *s == sky } else { s[0] > 0.5 && (s[0] / s[1] - 2.0).abs() < 0.1 }), "outdoors: {outdoors}, {seen:?}");
+    }
     // A mirror's view gets a tenth of the light around (2, 1, 0.5) on its colours (1, 0.5, 0), where the mirror is; its alpha stays.
     choose(Wanted { share: 0.1, ..USUAL });
     let lit = mirrored(&mut room, 28);
@@ -505,8 +570,10 @@ fn amd_light_estimate_finds_heap_indexed_depth_without_touching_nvidia() {
     // The two runs of another card, the table alone and the view to write.
     {
         let mut whys = d.r.whys.lock().unwrap();
-        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert_eq!(whys.len(), 2, "{whys:?}");
         assert_eq!(whys.get("light estimate: no depth of the picture's size where the engine resolves its light"), Some(&4), "{whys:?}");
+        // (Nothing here has a camera's constants: the two estimates are over the picture.)
+        assert_eq!(whys.get("light estimate: no camera where the engine resolves its light"), Some(&2), "{whys:?}");
         whys.clear();
     }
     choose(USUAL);

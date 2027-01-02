@@ -129,6 +129,8 @@ pub enum Target {
     PerfAlerts,
     /// How the F10 menu looks: Tequila's glass, or the game's own dark menu.
     F10Style,
+    /// Of the light and reflection estimates (`larp_gpu::estimate`).
+    Estimate(EstimateOption),
 }
 
 impl Target {
@@ -169,6 +171,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::PerfAlerts => Some("auto"),
             Target::F10Style => Some("tequila"),
+            Target::Estimate(of) => Some(of.usual()),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelOpacity => Some("80%"),
             Target::PanelCorner => Some("top-left"),
@@ -217,7 +220,74 @@ impl Target {
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
-            | Target::F10Style => false,
+            | Target::F10Style
+            | Target::Estimate(_) => false,
+        }
+    }
+}
+
+/// One of the choices of the light and reflection estimates, and of the limits on the light in
+/// smoke and fog ([`Target::Estimate`], `larp_gpu::estimate::Choice`): the light for a host where
+/// rays find nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstimateOption {
+    /// All of it: 0 leaves everything here out, whatever the others say; 1 as they say.
+    All,
+    /// The light estimate: 0 off, 1 on.
+    Light,
+    /// Its share of the light of walls and floors.
+    LightIntensity,
+    /// The title's probes make the light of what was seen (1), or the estimate goes over the picture (0).
+    Probes,
+    /// How much of the frame before stays in the light: 0 to 0.9.
+    Steady,
+    /// The most a lamp counts for, as a multiple of the room's mean light.
+    Lamps,
+    /// The reflection estimate: 0 off, 1 on.
+    Reflections,
+    /// Its share in reflections.
+    ReflectionsIntensity,
+    /// On what the title marks as indoors, and on all the rest.
+    Indoors,
+    Outdoors,
+    /// The light around where the scene's depth is not to be had.
+    Fill,
+    Glass,
+    /// How much of the sky stays in glass outdoors: 1 as the title has it.
+    GlassSky,
+    /// Rays that miss get what was last seen where they go.
+    Misses,
+    /// How much of the title's own colour is kept: 1 only darkens.
+    OwnColour,
+    /// The most light in smoke, dust and glass, and in fog, as a multiple of the light around.
+    Smoke,
+    Fog,
+    /// Both limits go by the lesser of the room's light and what is seen there.
+    DarkRooms,
+    /// The sun's shadows in all their layers, to 160 metres (`apps/larp`): 0 off, 1 on.
+    SunLayers,
+}
+
+impl EstimateOption {
+    /// The text of what it is if nothing is chosen.
+    pub const fn usual(self) -> &'static str {
+        match self {
+            EstimateOption::LightIntensity | EstimateOption::ReflectionsIntensity | EstimateOption::OwnColour => "1.0",
+            EstimateOption::Steady => "50%",
+            EstimateOption::GlassSky => "100%",
+            EstimateOption::Lamps => "3x",
+            EstimateOption::Smoke | EstimateOption::Fog => "5x",
+            EstimateOption::Outdoors => "off",
+            EstimateOption::All
+            | EstimateOption::Light
+            | EstimateOption::Probes
+            | EstimateOption::Reflections
+            | EstimateOption::Indoors
+            | EstimateOption::Fill
+            | EstimateOption::Glass
+            | EstimateOption::Misses
+            | EstimateOption::DarkRooms
+            | EstimateOption::SunLayers => "on",
         }
     }
 }
@@ -492,6 +562,12 @@ impl Setting {
             let v = value.trim();
             return if v.eq_ignore_ascii_case("style 3") { "3" } else { v };
         }
+        // The first ports of the estimates had each one's switch and share in one (`light_estimate = 0.8`).
+        if matches!(self.target, Target::Estimate(EstimateOption::Light | EstimateOption::Reflections))
+            && let Ok(share) = value.trim().parse::<f64>()
+        {
+            return if share > 0.0 { "on" } else { "off" };
+        }
         // The file keeps the numbers of `DLSSNR.Hint.Render.Preset`; the names the menus show are taken too.
         if self.target == Target::NrPreset {
             return nr_preset_number(value);
@@ -518,6 +594,11 @@ impl Setting {
         false
     }
 
+    /// Whether only Classic has the option: Native answers the rays nothing looks for in its own way
+    /// (`native/crates/tequila-pc/src/render/estimate.rs`), with options of its own.
+    pub const fn classic_only(&self) -> bool {
+        matches!(self.target, Target::Estimate(_))
+    }
 
     /// Whether the option is given at the launch alone, by its environment
     /// variable: the output size, which the launcher passes through
@@ -632,6 +713,8 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
 ];
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// How many times the light around smoke and the air may get ([`EstimateOption::Smoke`]).
+const LIGHT_LIMIT: &[Choice] = &[c("off", 0.0), c("1x", 1.0), c("1.5x", 1.5), c("2x", 2.0), c("3x", 3.0), c("5x", 5.0), c("8x", 8.0)];
 /// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
 pub const RR_FORCE: &str = "force on";
 /// Neural Rendering (DLSS 5) that skips VRAM, guardrail and backoff pauses (`LARP_NR_FORCE=1`).
@@ -1508,6 +1591,197 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_F10_STYLE"),
     },
+    // The light for a host where rays find nothing (`larp_gpu::estimate`; Darner's, GPL-3.0-or-later).
+    Setting {
+        key: "advanced_lighting",
+        page: Page::Picture,
+        label: "Advanced lighting (all)",
+        about: "Off turns everything on this page off at once, at no cost to the card; the choices below are kept. Default: on.",
+        target: Target::Estimate(EstimateOption::All),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_estimate",
+        page: Page::Picture,
+        label: "Light estimate",
+        about: "Lights the shade and the rooms that are black on this card. Off: as the title leaves them. Default: on.",
+        target: Target::Estimate(EstimateOption::Light),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_estimate_intensity",
+        page: Page::Picture,
+        label: "Light: strength",
+        about: "How much of the estimated light walls and floors get. Less is darker; over 1.0 is brighter than what was worked out. Default: 1.0.",
+        target: Target::Estimate(EstimateOption::LightIntensity),
+        choices: TitleChoices::Fixed(&[c("0.25", 0.25), c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_estimate_probes",
+        page: Page::Picture,
+        label: "Light: the title's probes",
+        about: "The title's own probes spread the light: more natural, with no stains. Off: it is painted over the picture. Default: on.",
+        target: Target::Estimate(EstimateOption::Probes),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_estimate_stability",
+        page: Page::Picture,
+        label: "Light: steadiness",
+        about: "How much of the light of the frame before stays. More flickers less; less follows changes sooner. Default: 50%.",
+        target: Target::Estimate(EstimateOption::Steady),
+        choices: TitleChoices::Fixed(&[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("90%", 0.9)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_estimate_lamps",
+        page: Page::Picture,
+        label: "Light: lamp limit",
+        about: "The most a lamp on the screen lights what is around it. Lower it if the light pulses near lamps. Default: 3x.",
+        target: Target::Estimate(EstimateOption::Lamps),
+        choices: TitleChoices::Fixed(&[c("1x", 1.0), c("2x", 2.0), c("3x", 3.0), c("5x", 5.0), c("10x", 10.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate",
+        page: Page::Picture,
+        label: "Reflection estimate",
+        about: "Floors and tables mirror what is around in the place of a white sky. The choices below count while this is on. Default: on.",
+        target: Target::Estimate(EstimateOption::Reflections),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_intensity",
+        page: Page::Picture,
+        label: "Reflections: strength",
+        about: "How much of a reflection is estimated. Less keeps more of the title's own. Default: 1.0.",
+        target: Target::Estimate(EstimateOption::ReflectionsIntensity),
+        choices: TitleChoices::Fixed(&[c("0.25", 0.25), c("0.5", 0.5), c("0.6", 0.6), c("0.7", 0.7), c("0.8", 0.8), c("0.9", 0.9), c("1.0", 1.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_indoors",
+        page: Page::Picture,
+        label: "Reflections: indoors",
+        about: "Where the title itself says it is indoors: shops, houses, motels. Default: on.",
+        target: Target::Estimate(EstimateOption::Indoors),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_outdoors",
+        page: Page::Picture,
+        label: "Reflections: outdoors",
+        about: "In the street too. Off: streets, cars and water keep the sky they mirror. Default: off.",
+        target: Target::Estimate(EstimateOption::Outdoors),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_fill",
+        page: Page::Picture,
+        label: "Reflections: fill",
+        about: "The light around, where the title does not say which way a reflection goes. Off: left as they are. Default: on.",
+        target: Target::Estimate(EstimateOption::Fill),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_glass",
+        page: Page::Picture,
+        label: "Reflections: glass",
+        about: "Glass and what else is seen through, too. Off: those reflections are left as they are. Default: on.",
+        target: Target::Estimate(EstimateOption::Glass),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_glass_sky",
+        page: Page::Picture,
+        label: "Reflections: sky, street glass",
+        about: "How much of the sky glass outdoors mirrors, as car windows do. Less leaves it darker and clearer. Default: 100%.",
+        target: Target::Estimate(EstimateOption::GlassSky),
+        choices: TitleChoices::Fixed(&[c("0%", 0.0), c("15%", 0.15), c("25%", 0.25), c("35%", 0.35), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_misses",
+        page: Page::Picture,
+        label: "Reflections: rays that miss",
+        about: "A ray that leaves the screen gets what was last seen that way. Off: the light around alone. Default: on.",
+        target: Target::Estimate(EstimateOption::Misses),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "reflection_estimate_sky",
+        page: Page::Picture,
+        label: "Reflections: own colour",
+        about: "How much of the title's colour is kept. 1.0 only darkens what is too bright; less takes the estimate's colours. Default: 1.0.",
+        target: Target::Estimate(EstimateOption::OwnColour),
+        choices: TitleChoices::Fixed(&[c("0.0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1.0", 1.0)]),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_limit_smoke",
+        page: Page::Picture,
+        label: "Smoke and dust: light limit",
+        about: "Smoke of shots and explosions, and steam, get no brighter than this many times the light around. Off: no limit. Default: 5x.",
+        target: Target::Estimate(EstimateOption::Smoke),
+        choices: TitleChoices::Fixed(LIGHT_LIMIT),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_limit_fog",
+        page: Page::Picture,
+        label: "Fog: light limit",
+        about: "The air and fog get no brighter than this many times the light around. Off: no limit, a pale veil indoors. Default: 5x.",
+        target: Target::Estimate(EstimateOption::Fog),
+        choices: TitleChoices::Fixed(LIGHT_LIMIT),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "light_limit_dark_rooms",
+        page: Page::Picture,
+        label: "Limits: dark places",
+        about: "Both limits go by the darker of the place and the wall behind it: no milky veil in the dark. Default: on.",
+        target: Target::Estimate(EstimateOption::DarkRooms),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "sun_shadow_layers",
+        page: Page::Picture,
+        label: "Far sun shadows",
+        about: "Shadows of buildings and trees reach 160 metres, not 40. Costs the card a little more. Default: on.",
+        target: Target::Estimate(EstimateOption::SunLayers),
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Start("read once, when the title starts"),
+        env: None,
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -2030,6 +2304,31 @@ mod tests {
         assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
         assert!(def.choices.iter().any(|c| c.text == "125%" && c.value == 1.25));
         assert!(def.choices.iter().any(|c| c.text == "150%" && c.value == 1.50));
+    }
+
+    /// Each is live but the shadows' layers, on when nothing is chosen but for reflections outdoors, says its default in its help, and fits
+    /// the menu.
+    #[test]
+    fn the_estimates_are_on_when_nothing_is_chosen() {
+        let ours: Vec<&Setting> = SETTINGS.iter().filter(|s| matches!(s.target, Target::Estimate(_))).collect();
+        assert_eq!(ours.len(), 19);
+        assert_eq!(ours[0].key, "advanced_lighting");
+        for s in ours {
+            let usual = s.target.layer_default().unwrap();
+            assert!(s.choices.iter().any(|c| c.text == usual), "{}: {usual}", s.key);
+            assert!(s.about.ends_with(&format!("Default: {usual}.")), "{}: {}", s.key, s.about);
+            assert_eq!(usual == "off", s.key == "reflection_estimate_outdoors", "{}", s.key);
+            assert_eq!(s.when == When::Now, s.key != "sun_shadow_layers", "{}", s.key);
+            assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only() && s.page == Page::Picture, "{}", s.key);
+            assert!(s.label.chars().count() < 32 && lines(s.about, 74) <= 2, "{}: {}", s.key, s.about);
+        }
+        let find = |key| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        for (key, value, word) in [
+            ("light_estimate", "1.0", "on"), ("light_estimate", "0.8", "on"), ("light_estimate", "0", "off"), ("light_estimate", "off", "off"),
+            ("reflection_estimate", "1.0", "on"), ("reflection_estimate_sky", "1.0", "1.0"), ("light_limit_smoke", "5x", "5x"),
+        ] {
+            assert_eq!(find(key).choice_word(value), word, "{key} = {value}");
+        }
     }
 
     #[test]

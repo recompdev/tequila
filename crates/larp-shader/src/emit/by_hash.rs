@@ -1712,6 +1712,11 @@ pub(super) fn whole_places() -> bool {
     whole_places_of(current_hash())
 }
 
+/// [`rules_for`]'s tag of a program whose ray queries are left out, so that every ray misses
+/// (`super::ray_query_stub`). Fed for the programs that have any alone: every other keeps its
+/// key on such a host too.
+const RAYS_MISS_TAG: u64 = u64::from_le_bytes(*b"raysmiss");
+
 /// [`rules_for`]'s tag of a program that leaves the cautious stall guard out ([`loops_open_of`]):
 /// a number of its own, apart from every other tag and sub-tag of the digest.
 const LOOPS_OPEN_TAG: u64 = 0x6c6f_6f70_735f_6f70;
@@ -1882,6 +1887,10 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    if super::lower::ray_query_stub() && super::sites::listed(h) {
+        f.u64(RAYS_MISS_TAG);
+        any = true;
+    }
     // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
     let prof = opt_profile_of(h);
     if prof != OptProfile::Auto {

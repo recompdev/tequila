@@ -476,6 +476,12 @@ pub enum Light {
     Reflections,
     Air,
     Mirror,
+    /// The engine makes that light itself, from what its probes' rays are answered; reflections outdoors are estimated as well (they keep the
+    /// engine's sky otherwise); how much of that sky glass shows; and the sun's shadows have all their layers.
+    Probes,
+    Outdoors,
+    GlassSky,
+    SunLayers,
 }
 
 impl Light {
@@ -489,6 +495,9 @@ impl Light {
             Light::ShadowLift | Light::Neutral | Light::Reflections => "off",
             Light::Estimate => "0.8",
             Light::Air | Light::Mirror => "1",
+            Light::Probes | Light::SunLayers => "on",
+            Light::Outdoors => "sky",
+            Light::GlassSky => "100%",
         }
     }
 }
@@ -2073,6 +2082,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_AMBIENT"),
     },
     Setting {
+        key: "light_estimate_probes",
+        page: Page::Picture,
+        label: "Light estimate by probes",
+        about: "On: the game lights surfaces itself, with the light last seen in each direction. Off: the estimate is put over the picture. Needs the light estimate. Only with ray tracing off.",
+        target: Target::Light(Light::Probes),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_PROBES"),
+    },
+    Setting {
         key: "neutral_probe",
         page: Page::Picture,
         label: "Neutral probe light",
@@ -2093,6 +2112,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_AMBIENT_SPECULAR"),
     },
     Setting {
+        key: "reflection_estimate_outdoors",
+        page: Page::Picture,
+        label: "Outdoor reflections",
+        about: "Sky: streets, cars and glass outdoors mirror the sky where the screen has nothing else. Like indoors: nothing, or the reflection estimate. Only with ray tracing off.",
+        target: Target::Light(Light::Outdoors),
+        choices: &[c("sky", 0.0), c("like indoors", 1.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_SPECULAR_OUTDOORS"),
+    },
+    Setting {
+        key: "reflection_estimate_glass_sky",
+        page: Page::Picture,
+        label: "Sky in street glass",
+        about: "How much of the sky the windows of cars and shops mirror outdoors. Less is darker and clearer. Only with ray tracing off.",
+        target: Target::Light(Light::GlassSky),
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("35%", 0.35), c("25%", 0.25), c("15%", 0.15), c("0%", 0.0)],
+        when: When::Now,
+        env: Some("LARP_AMBIENT_GLASS_SKY"),
+    },
+    Setting {
         key: "fog_cap",
         page: Page::Picture,
         label: "Fog brightness cap",
@@ -2111,6 +2150,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("1", 1.0), c("off", 0.0), c("2", 2.0), c("4", 4.0)],
         when: When::Now,
         env: Some("LARP_MIRROR_AMBIENT"),
+    },
+    Setting {
+        key: "sun_shadow_layers",
+        page: Page::Picture,
+        label: "Far sun shadows",
+        about: "Shadows of buildings and trees reach 160 metres, not 40. Costs the card a little. Only with ray tracing off. Counts from the next start.",
+        target: Target::Light(Light::SunLayers),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_SUN_SHADOWS_FAR"),
     },
     // Darner 91a50d0 (GPL-3.0-or-later).
     Setting {
@@ -2718,6 +2767,11 @@ mod tests {
     #[path = "../../../../../../crates/larp-game/src/settings.rs"]
     mod tequila;
 
+    /// Its rows but those of Classic's own estimate of light, which Native's own take the place of.
+    fn shared() -> impl Iterator<Item = &'static tequila::Setting> {
+        tequila::SETTINGS.iter().filter(|s| !s.classic_only())
+    }
+
     #[test]
     fn the_menu_always_has_a_key() {
         let of = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
@@ -2738,9 +2792,9 @@ mod tests {
         // Which files are wanted (Frame Warp needs none here), that it is changed at once, and what ANR does.
         let said_otherwise =
             ["upscaler_mode", "frame_generator", "frame_warp", "frame_warp_reach", "upscaler", "ray_reconstruction", "beer_rr", "frame_generation"];
-        assert!(SETTINGS.len() > tequila::SETTINGS.len());
-        assert_eq!(TEQUILAS, tequila::SETTINGS.len());
-        for (ours, theirs) in SETTINGS.iter().zip(tequila::SETTINGS) {
+        assert!(SETTINGS.len() > shared().count());
+        assert_eq!(TEQUILAS, shared().count());
+        for (ours, theirs) in SETTINGS.iter().zip(shared()) {
             let key = theirs.key;
             assert_eq!((ours.key, ours.label, ours.env), (key, theirs.label, theirs.env));
             assert_eq!(format!("{:?}", ours.page), format!("{:?}", theirs.page), "{key}");
@@ -2772,8 +2826,8 @@ mod tests {
     /// (No value of ours could be taken for one of Tequila's.)
     #[test]
     fn the_rows_after_them_are_unknown_to_tequila() {
-        for ours in &SETTINGS[tequila::SETTINGS.len()..] {
-            assert!(tequila::SETTINGS.iter().all(|s| s.key != ours.key), "{}", ours.key);
+        for ours in &SETTINGS[TEQUILAS..] {
+            assert!(shared().all(|s| s.key != ours.key), "{}", ours.key);
         }
     }
 

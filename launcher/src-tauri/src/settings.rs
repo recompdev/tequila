@@ -81,6 +81,11 @@ const FRAME_GENERATION: &[title::Choice] = &[
     title::Choice { text: "6x", value: 5.0 },
 ];
 
+/// The title's rows but those only Classic has: its estimate of light and Native's have names in common, with other values.
+fn title_rows() -> impl Iterator<Item = &'static title::Setting> {
+    SETTINGS.iter().filter(|s| !s.classic_only())
+}
+
 fn file_settings() -> impl Iterator<Item = FileSetting> {
     use title::{Choice, TitleChoices};
     let core = [
@@ -183,8 +188,8 @@ fn file_settings() -> impl Iterator<Item = FileSetting> {
         .chain([menu_key()])
         .chain(overlay())
         .chain(sound())
-        .filter(|def| !SETTINGS.iter().any(|s| s.key == def.key));
-    SETTINGS.iter().filter(|s| !s.ini_only() && s.key != "rr_mode").map(|s| FileSetting {
+        .filter(|def| !title_rows().any(|s| s.key == def.key));
+    title_rows().filter(|s| !s.ini_only() && s.key != "rr_mode").map(|s| FileSetting {
         key: s.key, page: s.page, label: s.label, about: s.about,
         choices: match s.key {
             "depth_of_field" => TitleChoices::Fixed(DEPTH_OF_FIELD),
@@ -278,7 +283,7 @@ fn native_upscaling() -> [FileSetting; 5] {
 }
 
 /// Ray tracing & fallback lighting rows that only the native version keeps.
-fn native_ray_tracing() -> [FileSetting; 15] {
+fn native_ray_tracing() -> [FileSetting; 19] {
     use title::Choice;
     const fn c(text: &'static str, value: f64) -> Choice {
         Choice { text, value }
@@ -300,6 +305,9 @@ fn native_ray_tracing() -> [FileSetting; 15] {
     const LIGHT_ESTIMATE: &[Choice] = &[c("0.8", 0.8), c("1", 1.0), c("0.5", 0.5), c("off", 0.0)];
     const NEUTRAL_PROBE: &[Choice] = &[c("off", 0.0), c("on", 0.3)];
     const FOG_CAP: &[Choice] = &[c("1", 1.0), c("0.5", 0.5), c("0.6", 0.6), c("0.75", 0.75), c("1.5", 1.5), c("2", 2.0), c("no cap", 0.0)];
+    const ON: &[Choice] = &[c("on", 1.0), c("off", 0.0)];
+    const OUTDOORS: &[Choice] = &[c("sky", 0.0), c("like indoors", 1.0)];
+    const GLASS_SKY: &[Choice] = &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("35%", 0.35), c("25%", 0.25), c("15%", 0.15), c("0%", 0.0)];
     const MIRROR_LIGHT: &[Choice] = &[c("1", 1.0), c("off", 0.0), c("2", 2.0), c("4", 4.0)];
     [
         native(
@@ -352,6 +360,13 @@ fn native_ray_tracing() -> [FileSetting; 15] {
             "0.8",
         ),
         native(
+            "light_estimate_probes",
+            "Light estimate by probes",
+            "On: the game lights surfaces itself, with the light last seen in each direction. Off: the estimate is put over the picture. Needs the light estimate. Only with ray tracing off.",
+            ON,
+            "on",
+        ),
+        native(
             "neutral_probe",
             "Neutral probe light",
             "The same faint grey light everywhere in place of the light estimate. Only with ray tracing off.",
@@ -366,6 +381,20 @@ fn native_ray_tracing() -> [FileSetting; 15] {
             "off",
         ),
         native(
+            "reflection_estimate_outdoors",
+            "Outdoor reflections",
+            "Sky: streets, cars and glass outdoors mirror the sky where the screen has nothing else. Like indoors: nothing, or the reflection estimate. Only with ray tracing off.",
+            OUTDOORS,
+            "sky",
+        ),
+        native(
+            "reflection_estimate_glass_sky",
+            "Sky in street glass",
+            "How much of the sky the windows of cars and shops mirror outdoors. Less is darker and clearer. Only with ray tracing off.",
+            GLASS_SKY,
+            "100%",
+        ),
+        native(
             "fog_cap",
             "Fog brightness cap",
             "The most fog and haze are lit, as a multiple of the light around. Less is less glow. Needs the light estimate. Only with ray tracing off.",
@@ -378,6 +407,13 @@ fn native_ray_tracing() -> [FileSetting; 15] {
             "Lights the room in mirrors, which is black otherwise. More is brighter. Needs the light estimate. Only with ray tracing off.",
             MIRROR_LIGHT,
             "1",
+        ),
+        native(
+            "sun_shadow_layers",
+            "Far sun shadows",
+            "Shadows of buildings and trees reach 160 metres, not 40. Costs the card a little. Only with ray tracing off. Counts from the next start.",
+            ON,
+            "on",
         ),
         native(
             "water_steady",
@@ -979,7 +1015,7 @@ fn parse_value<'a>(def: &FileSetting, value: &'a str) -> Option<&'a str> {
     if let Some(free) = def.free {
         return Some(value).filter(|value| free(value));
     }
-    let value = SETTINGS.iter().find(|s| s.key == def.key).map_or(value, |s| s.choice_word(value));
+    let value = title_rows().find(|s| s.key == def.key).map_or(value, |s| s.choice_word(value));
     def.choices
         .iter()
         .find(|choice| choice.text.eq_ignore_ascii_case(value))
@@ -2770,7 +2806,11 @@ mod tests {
             ("shadow_lift", "20%"),
             ("light_estimate", "0.5"),
             ("neutral_probe", "on"),
+            ("light_estimate_probes", "off"),
             ("reflection_estimate", "on"),
+            ("reflection_estimate_outdoors", "like indoors"),
+            ("reflection_estimate_glass_sky", "35%"),
+            ("sun_shadow_layers", "off"),
             ("fog_cap", "no cap"),
             ("mirror_light", "2"),
             ("hdr_brightness_multiplier", "1.25x"),

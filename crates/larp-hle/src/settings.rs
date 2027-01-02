@@ -35,7 +35,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, EstimateOption, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, SCRIPT_BACK, input_with_pad_ids};
 pub use menu::{
@@ -443,7 +443,8 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::NrPreset
         | Target::NrStyle
         | Target::RainFix
-        | Target::PerfAlerts => None,
+        | Target::PerfAlerts
+        | Target::Estimate(_) => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(text),
@@ -565,7 +566,63 @@ fn ours(target: Target, value: Option<f64>) {
         Target::F10Style => larp_gpu::overlay::ask_menu_style(larp_gpu::overlay::MenuStyle::from_setting(value)),
         // (Asked for once, before the title runs: [`hud_at_the_edges`].)
         Target::HudPlacement => {}
+        Target::Estimate(of) => estimate(of, value),
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+    }
+}
+
+/// The estimates' switches and shares as the player last had them: each share counts while its switch is on.
+static LIGHT: Shared = Shared::new();
+static REFLECTIONS: Shared = Shared::new();
+static SUN_LAYERS: AtomicBool = AtomicBool::new(true);
+
+struct Shared(std::sync::Mutex<(bool, f64)>);
+
+impl Shared {
+    const fn new() -> Shared {
+        Shared(std::sync::Mutex::new((true, 1.0)))
+    }
+
+    fn set(&self, of: larp_gpu::estimate::Choice, change: impl FnOnce(&mut (bool, f64))) {
+        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        change(&mut kept);
+        larp_gpu::estimate::set(of, if kept.0 { kept.1 } else { 0.0 });
+    }
+}
+
+/// Whether the sun's shadows are asked for in all their layers. Read once by `apps/larp`, before the title starts.
+pub fn sun_shadow_layers() -> bool {
+    larp_gpu::estimate::on() && SUN_LAYERS.load(Ordering::Relaxed)
+}
+
+/// Gives `larp_gpu::estimate` one choice of the player's (`None`: what it is if nothing is chosen, by the option's own text).
+fn estimate(of: EstimateOption, value: Option<f64>) {
+    use larp_gpu::estimate::{Choice, set};
+    let usual = || {
+        let def = SETTINGS.iter().find(|s| s.target == Target::Estimate(of))?;
+        def.choices.iter().find(|c| c.text == of.usual()).map(|c| c.value)
+    };
+    let value = value.or_else(usual).unwrap_or(1.0);
+    match of {
+        EstimateOption::All => set(Choice::All, value),
+        EstimateOption::Light => LIGHT.set(Choice::Light, |kept| kept.0 = value != 0.0),
+        EstimateOption::LightIntensity => LIGHT.set(Choice::Light, |kept| kept.1 = value),
+        EstimateOption::Reflections => REFLECTIONS.set(Choice::Reflections, |kept| kept.0 = value != 0.0),
+        EstimateOption::ReflectionsIntensity => REFLECTIONS.set(Choice::Reflections, |kept| kept.1 = value),
+        EstimateOption::Probes => set(Choice::Probes, value),
+        EstimateOption::Steady => set(Choice::Steady, value),
+        EstimateOption::Lamps => set(Choice::Lamps, value),
+        EstimateOption::Indoors => set(Choice::Indoors, value),
+        EstimateOption::Outdoors => set(Choice::Outdoors, value),
+        EstimateOption::Fill => set(Choice::Fill, value),
+        EstimateOption::Glass => set(Choice::Glass, value),
+        EstimateOption::GlassSky => set(Choice::GlassSky, value),
+        EstimateOption::Misses => set(Choice::Remembers, value),
+        EstimateOption::OwnColour => set(Choice::OwnColour, value),
+        EstimateOption::Smoke => set(Choice::Smoke, value),
+        EstimateOption::Fog => set(Choice::Fog, value),
+        EstimateOption::DarkRooms => set(Choice::DarkRooms, value),
+        EstimateOption::SunLayers => SUN_LAYERS.store(value != 0.0, Ordering::Relaxed),
     }
 }
 
@@ -607,6 +664,8 @@ fn ours_status(def: &Setting) -> String {
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::ColorFilter => crate::color_filter::status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
+        Target::Estimate(EstimateOption::SunLayers) => String::new(),
+        Target::Estimate(_) => larp_gpu::estimate::status(),
         Target::FirstPerson
         | Target::FirstPersonFov
         | Target::ThirdPersonFov
@@ -1141,7 +1200,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
-            | Target::F10Style => None,
+            | Target::F10Style
+            | Target::Estimate(_) => None,
         }
     }
 }
@@ -1199,7 +1259,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::RainFix
             | Target::PerfAlerts
-            | Target::F10Style => {}
+            | Target::F10Style
+            | Target::Estimate(_) => {}
         }
     }
 }

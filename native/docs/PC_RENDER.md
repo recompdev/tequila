@@ -1162,14 +1162,31 @@ passes of ours follow right behind them in the same list; with rays on none of t
 | resolves the light from others | gathers the cells at 160x90 points and writes the light of each pixel in place of the engine's | `light_estimate` (0.8) |
 | the same | writes one grey light everywhere instead | `neutral_probe` (off) |
 | lights the air, and the layer one sees through | no brighter than a multiple of the light around | `fog_cap` (1; for the second always 1) |
-| gives reflections without a hit the sky | the sky is left out; with the setting, the gathered light along the reflected ray | `reflection_estimate` (off) |
+| gives reflections without a hit the sky | indoors the sky is left out; with the setting, the gathered light along the reflected ray | `reflection_estimate` (off) |
+| the same, on what the game marks as outdoors | the sky stays, in glass as much of it as is chosen; or as indoors | `reflection_estimate_outdoors` (sky), `reflection_estimate_glass_sky` (100%) |
+| gives the rays of its probes the sky's light | what was seen where each goes; then nothing is put over the light of surfaces | `light_estimate_probes` (on) |
 | measures light at places (a phone's screen has its light from there) | no less than three times the light around | |
 | makes a mirror's mask, then draws the sky into the mirror's view | the light around on the colours of what the mirror shows | `mirror_light` (1) |
 
-The settings count from the next frame on; their variables are `LARP_AMBIENT`, `LARP_PROBE_NEUTRAL`, `LARP_AMBIENT_AIR`, `LARP_AMBIENT_SPECULAR` and
-`LARP_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program
+The light of surfaces is the engine's own work: its probes on the screen send out rays, and all it does with what those find runs without rays too, where
+every ray finds the sky. So the pass of ours (from Darner #1335) goes behind the program that gives those rays the sky's light, and gives each the light of
+what is where it goes. That is known from 32x32 directions of the world around the camera, which keep the light that was seen there and how far off it was.
+Past all of it is the sky, which stays as the engine has it. When the camera has gone 0.2 metres all of it is looked at anew from its new place. The camera
+is in the constants of the engine's programs. Where that program did not run for 60 frames, or something it reads is not what we know, the light is put over
+the picture instead, as with the setting off.
+
+Whether a reflection belongs to a room or a street is the engine's own mark, not a guess from brightness: bit 28 of the word each ray of reflections has,
+which comes from the stencil of the surface. The depth and the normal of the texels around make its edge soft on one surface and keep it sharp between two.
+Where that word is not found the whole picture is as indoors, as before. Water (the layer from 2 on) keeps the sky always.
+
+The settings count from the next frame on; their variables are `LARP_AMBIENT`, `LARP_PROBE_NEUTRAL`, `LARP_AMBIENT_AIR`, `LARP_AMBIENT_SPECULAR`,
+`LARP_AMBIENT_SPECULAR_OUTDOORS` (1 as indoors), `LARP_AMBIENT_GLASS_SKY`, `LARP_AMBIENT_PROBES` and `LARP_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program
 `light estimate: follows the engine's program that Resolves, 2560x1440, at 0.8`; if something is not where it is looked for, the reason is among those
 of the line of counts and the engine's light stays.
+
+`sun_shadow_layers` (on, `LARP_SUN_SHADOWS_FAR`) is for the same cards: the engine draws the sun's shadow maps near the camera alone and has rays for what is
+farther, so without rays the far side of a street had no shade. With it all four layers are drawn (`hooks.rs`, `engine/small.rs`). It counts from the next
+start on and does nothing while rays make those shadows.
 
 ## Fog and smoke filter
 

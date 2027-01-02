@@ -195,10 +195,11 @@ impl<const N: usize> Window<N> {
 
 pub(super) const SAID_BOUND: usize = 0;
 pub(super) const SAID_UNBUILT: usize = 1;
+pub(super) const SAID_MISSED: usize = 2;
 
 thread_local! {
-    static SAID_HERE: std::cell::RefCell<[HashSet<String>; 2]> =
-        std::cell::RefCell::new([HashSet::new(), HashSet::new()]);
+    static SAID_HERE: std::cell::RefCell<[HashSet<String>; 3]> =
+        std::cell::RefCell::new([HashSet::new(), HashSet::new(), HashSet::new()]);
 }
 
 pub(super) fn said_here(which: usize, hash: &str) -> bool {

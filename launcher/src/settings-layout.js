@@ -45,7 +45,7 @@ export const settingsLayout = {
     { title: 'Ray Reconstruction', keys: ['ray_reconstruction', 'rr_preset', 'beer_rr', 'rrWater', 'water_steady', 'water_brightness', 'water_sharpness'], owns: ['rrPreset'] },
     {
       title: 'Fallback Lighting (RT Off)',
-      keys: ['light_estimate', 'neutral_probe', 'reflection_estimate', 'mirror_light', 'fog_cap', 'water_light', 'shadow_lift'],
+      keys: ['light_estimate', 'light_estimate_probes', 'neutral_probe', 'reflection_estimate', 'reflection_estimate_outdoors', 'reflection_estimate_glass_sky', 'mirror_light', 'fog_cap', 'sun_shadow_layers', 'water_light', 'shadow_lift'],
     },
     { title: 'Hardware RT & Diagnostics', keys: [], more: ['hw_rt_host', 'hw_rt_positions', 'hw_rt_compact'] },
   ],

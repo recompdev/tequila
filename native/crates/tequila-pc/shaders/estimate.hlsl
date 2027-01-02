@@ -1,10 +1,12 @@
 // Light in the place of what rays would find (src/render/estimate.rs), while nothing is built for them. From Darner's ambient.rs, mirror.rs and
-// light_records.rs (GPL-3.0-or-later), with what its own defaults leave of them.
+// light_records.rs (GPL-3.0-or-later), with what its own defaults leave of them; as of its 622bf2b2, with the engine's own probes (Darner PR 1335).
+// Added here: which surfaces are indoors by the title's own mark, and the sky that stays in what is outdoors (`sky_outdoors`, `outdoors`).
 //
 //   dxc -HV 2018 -T cs_6_6 -E <entry> -Fo estimate_<entry>.dxil estimate.hlsl
 //   (corner: vs_6_6, mirror: ps_6_6)
-#define RS "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))," \
-           "DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=24, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))," \
+           "DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE)), UAV(u1), UAV(u2)," \
+           "DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -19,10 +21,16 @@ cbuffer Set : register(b0) {
     uint width; uint height;
     uint count;
     float decode;
+    // 1: the engine's camera is known. 2: t1 has the rays of the reflections (`reflect_light`).
+    uint has;
+    // Reflections: 1: outdoors what the title's program gave a ray that found nothing stays. From bit 8 on, of 255: how much of that goes from glass.
+    uint how;
+    // The camera: its axes in the world (it looks along -back), its near plane, half the picture's width and height at a distance of one, where it is.
+    float3 right; float near_plane;
+    float3 up; float half_x;
+    float3 back; float half_y;
+    float3 eye; float unused_too;
 };
-// The engine's view: its near plane, and half its height at a distance of one.
-static const float near = 0.1;
-static const float tan_y = 0.45;
 // Of the shade in creases, and how far it reaches (metres).
 static const float strength = 1.0;
 static const float radius = 0.6;
@@ -39,6 +47,17 @@ Texture2D<float> depth : register(t0);
 // The slow mean of the light before `keep` held the lamps down (and, in w, the luminance of the
 // last frame's own mean), then from WHOLE + 1 on that light, one a cell.
 #define WHOLE (DEPTHS + 75 * CELLS)
+// The camera as `place` was told it, for the passes that are not: right and the near plane, up and half the width, back and half the
+// height, and where it is (w: 1 once it is known); then the place that what is around was last seen from (`MOVES`).
+#define VIEW (WHOLE + 1 + CELLS)
+#define WAS_AT (VIEW + 4)
+// What is around, from every direction in the world, as the last seconds saw it: the light from each of SIDES x SIDES directions of an
+// octahedron and how sure it is, then how far off what sent it was.
+#define SIDES 32
+#define SENT (VIEW + 5)
+#define FAR_OFF (SENT + SIDES * SIDES)
+// Both as the frame before had them, this much farther on.
+#define OLDER (2 * SIDES * SIDES)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -65,14 +84,111 @@ static const float LAMP_MOST = 3.0;
 // leaving the view does not darken the room at once.
 static const float MEAN_SHARE = 0.5;
 
+// The engine's near plane, and half the picture's width and height at a distance of one: a guess until its camera is known.
+bool has_view() { return cells[VIEW + 3].w > 0.0; }
+float near_of() { return has_view() ? cells[VIEW].w : 0.1; }
+float2 half_of(float2 size) { return has_view() ? float2(cells[VIEW + 1].w, cells[VIEW + 2].w) : float2(0.45 * size.x / size.y, 0.45); }
+// Between the camera's axes, as `seen` has them, and the world's.
+float3 to_view(float3 v) { return float3(dot(v, cells[VIEW].xyz), dot(v, cells[VIEW + 1].xyz), -dot(v, cells[VIEW + 2].xyz)); }
+float3 to_world(float3 v) { return v.x * cells[VIEW].xyz + v.y * cells[VIEW + 1].xyz - v.z * cells[VIEW + 2].xyz; }
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
-    float z = min(near / max(d, 1e-7), 1000.0);
+    float z = min(near_of() / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
-    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+    return float3(ndc * float2(1.0, -1.0) * half_of(size) * z, z);
 }
 
+// The engine's normals: 12 bits a number, an octahedron (as in guides.hlsl).
+float3 unfold(float2 e) {
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return normalize(n);
+}
+float3 oct24(uint p) { return unfold(float2(p & 0xfff, p >> 12 & 0xfff) / 2047.5 - 1.0); }
+
+// A direction's place in the octahedron, from 0 to SIDES.
+float2 folded(float3 d) {
+    d /= abs(d.x) + abs(d.y) + abs(d.z);
+    float2 e = d.z >= 0.0 ? d.xy : (1.0 - abs(d.yx)) * float2(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0);
+    return (e * 0.5 + 0.5) * SIDES;
+}
+// The element of a place that may lie one step over the edge, where the octahedron goes on mirrored.
+uint element(int2 q) {
+    if (q.x < 0 || q.x >= SIDES) { q.x = clamp(q.x, 0, SIDES - 1); q.y = SIDES - 1 - q.y; }
+    if (q.y < 0 || q.y >= SIDES) { q.y = clamp(q.y, 0, SIDES - 1); q.x = SIDES - 1 - q.x; }
+    return uint(q.y) * SIDES + uint(q.x);
+}
+// The light from a direction and how sure it is, and how far off. (`older`: OLDER for what was known in the frame before.)
+static uint older = 0;
+// Something hides what is this much farther off than it is; and what is nearer than `nearest` does not count beside what is not.
+static const float HIDES = 1.12;
+static float nearest = 0.0;
+float4 sent_from(float3 d, out float distance) {
+    float2 at = folded(d) - 0.5;
+    int2 first = int2(floor(at));
+    float2 f = at - float2(first);
+    float4 sum = 0.0;
+    float count = 0.0;
+    distance = 0.0;
+    for (int k = 0; k < 4; k++) {
+        uint i = element(first + int2(k & 1, k >> 1));
+        float w = (k & 1 ? f.x : 1.0 - f.x) * (k >> 1 ? f.y : 1.0 - f.y);
+        float4 one = cells[SENT + older + i];
+        if (cells[FAR_OFF + older + i].x < nearest) w *= 1e-3;
+        // (Where nobody has looked: what is beside it.)
+        sum += w * float4(one.rgb * (one.w + 1e-3), one.w);
+        distance += w * cells[FAR_OFF + older + i].x;
+        count += w;
+    }
+    distance /= count;
+    return float4(sum.rgb / (sum.w + 1e-3 * count), sum.w / count);
+}
+// What was seen where a ray goes: along it until it is behind that as seen from the eye, then between the last two steps (`t`: how far that is).
+// (What is remembered was seen from where the eye was, and by few directions: a surface may be behind it that is not hidden. Its rays go on until
+// they are before it, and only then can they end.)
+// Whether that went out of sight behind something much nearer than it was itself, and than where it began: how the ray ends nobody has seen.
+static bool out_of_sight = false;
+float4 along_ray(float3 from, float3 way, inout float t, out float away) {
+    float before = 0.0;
+    sent_from(from, away);
+    bool out_of_it = length(from) <= away * 1.03 + 0.03, ends = false;
+    for (uint i = 0; i < 20; i++) {
+        float3 q = from + way * t;
+        sent_from(q, away);
+        bool behind = length(q) > away * 1.03 + 0.03;
+        ends = behind && out_of_it;
+        if (ends) break;
+        out_of_it = out_of_it || !behind;
+        before = t;
+        t *= 1.4;
+    }
+    for (uint j = 0; j < 4 && ends; j++) {
+        float middle = 0.5 * (before + t);
+        float3 q = from + way * middle;
+        sent_from(q, away);
+        if (length(q) > away * 1.03 + 0.03) t = middle; else before = middle;
+    }
+    // (Between something near and what is far behind it the ray has not come to either, but goes behind the near one, as behind the wall beside a
+    // door: into the room of the far one.)
+    // (Nor does one know of a ray that never came out from behind: it is where it began.)
+    float3 at = from + way * (out_of_it ? t : 0.0);
+    // (Some way on: right at the edge of what hides it that is mixed with what is far behind.)
+    out_of_sight = false;
+    for (uint k = 1; k < 5 && ends && !out_of_sight; k++) {
+        float3 q = from + way * (t + 0.15 * k * length(at));
+        float hides;
+        sent_from(q, hides);
+        out_of_sight = hides * 1.5 < min(length(q), length(from));
+    }
+    if (ends || !out_of_it) nearest = length(at) / HIDES - 0.1;
+    float4 sent = sent_from(at, away);
+    nearest = 0.0;
+    return sent;
+}
 // The light the lamps were held down by, the same everywhere.
 float3 evenly() {
     return max(cells[WHOLE].rgb - cells[CELLS].rgb, 0.0);
@@ -113,6 +229,8 @@ void keep(uint3 at : SV_GroupID, uint3 part : SV_GroupThreadID, uint one : SV_Gr
     for (uint ty = a.y; ty < b.y; ty++) {
         float down = (float(ty) + 0.5) * spots.y - first.y;
         float3 row = down < 1.0 ? away[0] : down < 2.0 ? away[1] : away[2];
+        // Lamps and glints count, but not for everything. Where the light is: by the depth of its own texel and its own frame. Each texel counts by
+        // its light, and by 1/z, so that the sky behind a lamp does not pull it away. The small part is for a cell without light.
         uint tx = a.x;
         for (; tx + 4u <= b.x; tx += 4u) {
             float3 raw[4];
@@ -163,7 +281,7 @@ void keep(uint3 at : SV_GroupID, uint3 part : SV_GroupThreadID, uint one : SV_Gr
     cells[at.y * CX + at.x] = float4(was.a > 0.0 && all(isfinite(was.rgb)) ? lerp(was.rgb, now, KEEP_NEW) : now, 1.0);
     // From the texels' sums to the directions'.
     float2 ndc = (place_sum.xy + 0.5 * place_sum.z) * 2.0 / float2(w, h) - place_sum.z;
-    place_sum.xy = float2(ndc.x * tan_y * float(w) / float(h), -ndc.y * tan_y);
+    place_sum.xy = ndc * float2(1.0, -1.0) * half_of(float2(w, h));
     // The place follows at the same rate as the light.
     float4 before = cells[WHERE + cell];
     if (was.a > 0.0 && before.w > 0.0 && all(isfinite(before))) place_sum = lerp(before, place_sum, KEEP_NEW);
@@ -198,6 +316,135 @@ void mean(uint one : SV_GroupIndex) {
     cells[WHOLE] = float4(was.a > 0.0 ? lerp(cells[WHOLE].rgb, whole / CELLS, rate) : whole / CELLS, dot(now, LUMA));
 }
 
+// What the cells show now goes into what is around, each of its directions on the screen from the cells there. What is not on the screen
+// stays as it was seen last, for as long as the camera has not gone far beside how far off it was.
+static const float FOLLOWS = 0.15;
+// How far the eye goes (metres) before what is around is looked at from its new place: each time it gets a little less sharp.
+static const float MOVES = 0.2;
+// Nearer than this (metres), and no wider than so many cells to either side, something may stand alone.
+static const float ALONE = 8.0;
+static const int ALONE_CELLS = 26;
+// How far off the middle of a cell is, as 1/z.
+float middle_of(int2 cell) { return cells[DEPTHS + (uint(cell.y) * CX + uint(cell.x)) * 75 + 37].y; }
+// As much of one of the spots that `place` keeps, 15 x 15 to a cell.
+float spot_of(int2 spot) {
+    uint2 all_of = uint2(clamp(spot, int2(0, 0), int2(CX, CY) * 15 - 1)), c = all_of / 15, i = all_of % 15;
+    return cells[DEPTHS + (c.y * CX + c.x) * 75 + (i.y / 3 * 5 + i.x / 3) * 3 + i.y % 3][i.x % 3];
+}
+// So many spots to either side the picture's own shaking may bring what was at a spot: half a texel, which is at most two spots.
+static const int SHAKES = 2;
+// Not farther apart than this (in powers of two) is as far off as before.
+static const float ALIKE = 0.15;
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void remember(uint3 at : SV_DispatchThreadID) {
+    if (!has_view() || cells[CELLS].a == 0.0 || at.x >= SIDES * SIDES) return;
+    float4 was = cells[SENT + at.x];
+    float off = cells[FAR_OFF + at.x].x;
+    float3 way = unfold((float2(at.x % SIDES, at.x / SIDES) + 0.5) / SIDES * 2.0 - 1.0);
+    float3 from = cells[VIEW + 3].xyz - cells[WAS_AT].xyz;
+    float moved = 0.0;
+    if (cells[WAS_AT].w > 0.0 && length(from) > MOVES) {
+        // The eye is elsewhere, and what is around stays where it is: what there is in this direction from here. (Else the road that was beside the
+        // eye goes up with it, and stands before the sky.)
+        moved = length(from);
+        float t = 0.1, away;
+        older = OLDER;
+        was = along_ray(from, way, t, away);
+        older = 0;
+        off = away > 300.0 ? away : min(t, 1000.0);
+    }
+    float sure = was.w * exp2(-moved / clamp(0.5 * off, 1.0, 50.0));
+    // (Another place altogether.)
+    if (moved > 20.0 || !all(isfinite(was)) || !isfinite(off)) { sure = 0.0; was = 0.0; off = 0.0; }
+    float3 v = to_view(way);
+    float2 ndc = v.xy / max(v.z, 1e-3) / half_of(float2(16.0, 9.0));
+    if (v.z > 0.05 && all(abs(ndc) < 0.97)) {
+        float2 on = (ndc * float2(0.5, -0.5) + 0.5) * float2(CX, CY);
+        int2 c = int2(on);
+        // How far off: by the very spot of the cell, as 1/z.
+        int2 spot = c * 15 + int2(min(uint2(frac(on) * 15.0), 14u));
+        float near = spot_of(spot);
+        // At the edge of a beam before the sky the spot is on the beam in one frame and beside it in the next, as the picture is moved a little for the
+        // upscaler, and all light from there came and went with it: while what was there is still seen right beside the spot, it stays.
+        if (sure > 0.5 && off > 0.0) {
+            float last = 1.0 / (off * v.z), least = 1.0 / (1000.0 * v.z), apart = abs(log2(max(near, least) / last));
+            if (apart > ALIKE) for (int sy = -SHAKES; sy <= SHAKES; sy++) for (int sx = -SHAKES; sx <= SHAKES; sx++) {
+                float other_spot = spot_of(spot + int2(sx, sy)), so = abs(log2(max(other_spot, least) / last));
+                if (so < min(apart, ALIKE)) { apart = so; near = other_spot; }
+            }
+        }
+        // What stands alone before all else, as the player does, is not what is around: in its place what is beside it, the nearer of both.
+        if (near > 1.0 / ALONE) {
+            int2 sides = -1;
+            for (int s = 0; s < 2; s++) for (int x = 1; x <= ALONE_CELLS && sides[s] < 0; x++) {
+                int at_x = c.x + (s ? x : -x);
+                if (at_x < 0 || at_x >= CX) break;
+                if (middle_of(int2(at_x, c.y)) * 1.5 < near) sides[s] = at_x;
+            }
+            if (all(sides >= 0)) {
+                c.x = middle_of(int2(sides.x, c.y)) > middle_of(int2(sides.y, c.y)) ? sides.x : sides.y;
+                near = middle_of(c);
+            }
+        }
+        float4 sum = 0.0;
+        float count = 1e-3;
+        for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+            int2 q = c + int2(x, y);
+            if (any(q < 0) || q.x >= CX || q.y >= CY) continue;
+            uint i = uint(q.y) * CX + uint(q.x);
+            // (Lamps as bright as they are: here they stay in their place, whatever the picture does. Little of what is not as far off.)
+            float w = all(q == c) ? 1.0 : exp2(-4.0 * abs(log2(middle_of(q) / near)));
+            sum += w * float4(cells[WHOLE + 1 + i].rgb, 0.0);
+            count += w;
+        }
+        sum /= count;
+        sum.w = min(1.0 / max(near * v.z, 1e-6), 1000.0);
+        // (The less is known, the more the new counts.)
+        float rate = lerp(1.0, FOLLOWS, sure);
+        was.rgb = lerp(was.rgb, sum.rgb, rate);
+        // (How far off it is is no matter of taste: with the old for long, all that is behind that would be dark.)
+        off = lerp(off, sum.w, max(rate, smoothstep(0.03, 0.15, abs(log2(max(sum.w, 1e-3) / max(off, 1e-3))))));
+        sure = 1.0;
+    } else {
+        sure *= 0.9995;
+        if (sure < 0.01) {
+            // Nobody has looked there: it goes on as what is beside it, and the farther from that the more like the whole.
+            int2 q = int2(at.x % SIDES, at.x / SIDES);
+            float4 beside = 0.0;
+            float count = 0.0;
+            for (int k = 0; k < 4; k++) {
+                uint i = element(q + int2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0));
+                float far = cells[FAR_OFF + i].x;
+                if (far > 0.0) { beside += float4(cells[SENT + i].rgb, far); count += 1.0; }
+            }
+            if (count > 0.0) { beside /= count; was.rgb = lerp(beside.rgb, cells[WHOLE].rgb, 0.03); off = beside.w; }
+            sure = 0.0;
+        }
+    }
+    cells[SENT + at.x] = float4(was.rgb, sure);
+    cells[FAR_OFF + at.x] = float4(off, 0.0, 0.0, 0.0);
+}
+// All that for the next frame, which may look at it from elsewhere.
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void surround(uint3 at : SV_DispatchThreadID) {
+    if (!has_view() || cells[CELLS].a == 0.0 || at.x >= SIDES * SIDES) return;
+    if (at.x == 0 && (cells[WAS_AT].w == 0.0 || length(cells[VIEW + 3].xyz - cells[WAS_AT].xyz) > MOVES)) cells[WAS_AT] = float4(cells[VIEW + 3].xyz, 1.0);
+    cells[SENT + OLDER + at.x] = cells[SENT + at.x];
+    cells[FAR_OFF + OLDER + at.x] = cells[FAR_OFF + at.x];
+}
+
+// The camera of the picture whose light is resolved, before all else, or that there is none to go by.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void view() {
+    cells[VIEW] = float4(right, near_plane);
+    cells[VIEW + 1] = float4(up, half_x);
+    cells[VIEW + 2] = float4(back, half_y);
+    cells[VIEW + 3] = float4(eye, has & 1 ? 1.0 : 0.0);
+}
+
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
@@ -219,10 +466,11 @@ void place(uint3 at : SV_DispatchThreadID) {
             d[k / 3][k % 3] = depth.Load(int3(clamp(q, int2(0, 0), int2(size) - 1), 0));
         }
         // As 1/z, which is what the keep adds up.
-        [unroll] for (uint j = 0; j < 3; j++) cells[DEPTHS + cell * 75 + i + j] = float4(max(max(d[j], 1e-7) / near, 0.001), 0.0);
+        [unroll] for (uint j = 0; j < 3; j++) cells[DEPTHS + cell * 75 + i + j] = float4(max(max(d[j], 1e-7) / near_of(), 0.001), 0.0);
     }
 }
 
+// The cells' light at a place, put at `at0`.
 #define LIGHT_TILE 64u
 groupshared float4 gs_where[LIGHT_TILE];
 groupshared float3 gs_light[LIGHT_TILE];
@@ -271,12 +519,16 @@ void light_at_shared(float3 p, uint at0, bool active, uint lid) {
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
-    // Uniform across the dispatch: safe before shared-memory barriers.
+    // The CPU can record a keep ahead of a gather that executes first. (The same for the whole dispatch: safe before the group's barriers.)
     if (WaveReadLaneFirst(cells[CELLS].a) == 0.0) return;
     float2 size = float2(width, height);
     uint point_at = at.y * PX + at.x;
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     light_at_shared(p, point_at * 3, true, lid);
+    // A point shows one surface, its tile may hold more: the bar of a door or a trunk and
+    // what is behind. Seen by the point in one frame and missed in the next, a bar took the
+    // light of the room behind it, beside the lamps, and flashed as the camera moved. The
+    // nearest and the farthest surface of the tile get their light too.
     float3 nearest = p, farthest = p;
     float bend = 0.0;
     float before[18];
@@ -327,7 +579,8 @@ void gather(uint3 at : SV_DispatchThreadID, uint lid : SV_GroupIndex) {
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (point_at == 0) put(POINTS_READY, float4(1, 0, 0, 0));
 }
-
+// The listed surfaces' light, shared out evenly: done in the gather by the thread that found
+// it, one bar made all the threads that run together wait for a second walk over the cells.
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
 void gather_more(uint3 gid : SV_GroupID, uint lid : SV_GroupIndex) {
@@ -372,6 +625,53 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 }
 
 RWTexture2D<float3> reflected : register(u0);
+// One word a ray: the normal it is mirrored at in the lower 24 bits; 1 in the upper two: it found something, whose light the image has.
+Texture2D<uint> rays : register(t1);
+#define KEEPS_SKY 1
+// Which surfaces are indoors, by the title's own word: `CS_RayPrePass_Opaque` takes bit 3 of the scene's stencil as bit 28 of the word it writes for
+// the texel (the glass layer's program, bit 6 of the surface's material byte), and the title lights a surface by the probes of rooms or by those of
+// outdoors by the same bit. So it follows the surface, not the hour, the weather or where the camera stands.
+#define RAY_NONE 0xffffffffu
+#define RAY_ROOM (1u << 28)
+// How far outdoors a texel is: 0 a room's surface, 1 any other. Evened out over a hundredth of the picture's height among surfaces that face the same
+// way, so the floor of a doorway has no line across it, and a wall takes nothing from the street behind its edge.
+float outdoors(int2 p, int2 size) {
+    uint own = rays.Load(int3(p, 0));
+    if (own == RAY_NONE) return 1.0;
+    float3 n = oct24(own);
+    float reach = max(float(size.y) / 100.0, 2.0);
+    // (Two sums, so a texel with only one kind around it is that kind exactly.)
+    float room = own & RAY_ROOM ? 1.0 : 0.0, open_air = own & RAY_ROOM ? 0.0 : 1.0;
+    [unroll] for (int i = 0; i < 12; i++) {
+        float a = i * 2.399963;
+        int2 q = p + int2(round(float2(cos(a), sin(a)) * sqrt((i + 0.5) / 12.0) * reach));
+        if (any(q < 0) || any(q >= size)) continue;
+        uint ray = rays.Load(int3(q, 0));
+        if (ray == RAY_NONE) continue;
+        float w = saturate(dot(oct24(ray), n) * 4.0 - 3.0);
+        room += ray & RAY_ROOM ? w : 0.0;
+        open_air += ray & RAY_ROOM ? 0.0 : w;
+    }
+    if (room <= 0.0) return 1.0;
+    if (open_air <= 0.0) return 0.0;
+    return open_air / (room + open_air);
+}
+// How much of what the title's program gave a texel stays as it is, by what the player wants of the sky outdoors: none of it indoors, or without
+// the title's word.
+float sky_stays(int2 p, int2 size) { return (how & KEEPS_SKY) && (has & 2) ? outdoors(p, size) : 0.0; }
+// And how much of the sky itself: glass outdoors mirrors the open sky where the street across it would be.
+float sky_left() { return 1.0 - float(how >> 8 & 255) / 255.0; }
+float3 sound(float3 v) { return any(isnan(v)) || any(isinf(v)) ? 0.0 : max(v, 0.0); }
+// Without the estimate for reflections: what the title's program gave a ray that found nothing stays outdoors, where it is the sky's light, and
+// indoors it is nothing. What a ray found stays as it is.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_outdoors(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h || rays.Load(int3(at.xy, 0)) >> 30 == 1) return;
+    reflected[at.xy] = sound(reflected[at.xy]) * sky_stays(at.xy, int2(w, h)) * sky_left();
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `other` the share of the
@@ -383,11 +683,18 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
+    uint word = has & 2 ? rays.Load(int3(at.xy, 0)) : 0;
+    float stays = word >> 30 == 1 ? 0.0 : sky_stays(at.xy, int2(w, h));
+    if (stays >= 1.0) {
+        reflected[at.xy] = sound(reflected[at.xy]) * sky_left();
+        return;
+    }
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
+    if ((has & 2) && has_view() && word >> 30 == 1) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -395,6 +702,10 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     float3 v = normalize(c);
+    if ((has & 2) && has_view() && (word & 0xffffff) != 0) {
+        float3 own = to_view(oct24(word));
+        if (dot(own, v) < 0.0) n = own;
+    }
     float3 ray = v - 2.0 * dot(v, n) * n;
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
     int2 g0 = int2(floor(g));
@@ -417,13 +728,23 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE);
+    float sky = 0.0;
+    if (has_view() && cells[WAS_AT].w > 0.0) {
+        float t = 0.15 + 0.05 * c.z, away;
+        float4 sent = along_ray(to_world(c), to_world(ray), t, away);
+        found = lerp(found, sent.rgb, saturate(sent.w));
+        // (Past all that was seen there is the sky, and the program has that as it is.)
+        sky = smoothstep(300.0, 900.0, away);
+    }
+    found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
+    float3 open = was;
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, other);
+    reflected[at.xy] = lerp(lerp(lerp(found, was, other), open, sky), open * sky_left(), stays);
 }
 
 // The same image where the scene's depth was not among the program's tables
@@ -439,6 +760,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
+    float stays = has & 2 && rays.Load(int3(at.xy, 0)) >> 30 == 1 ? 0.0 : sky_stays(at.xy, int2(w, h));
+    float3 open = sound(reflected[at.xy]) * sky_left();
     float3 found = room.rgb;
     if (points[POINTS_READY].x > 0.0) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
@@ -452,7 +775,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, other);
+    reflected[at.xy] = lerp(lerp(found, was, other), open, stays);
 }
 
 RWTexture2D<uint> light : register(u0);
@@ -487,7 +810,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     // How open it is.
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float px = min(radius * size.y / (2.0 * half_of(size).y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
@@ -614,4 +937,68 @@ float4 mirror(Corner at) : SV_Target {
     float3 c = max(colour.Load(int3(int2(at.at.xy), 0)).rgb, 0.0);
     if (decode > 0.0) c = pow(c, 2.2);
     return float4(c * at.around, 0.0);
+}
+
+// The engine's own probes. Its program for rays that found nothing gives each the sky's light; here they get the light of what was seen where
+// they go, and the engine makes of it what it makes of rays that found something. Everything by address: which list of rays (`count` is its
+// number), how many are in it, where it begins, the list, a word for each ray, twelve bytes for each probe, and the light of each ray.
+float3 unpack(uint v) { return float3(v & 511, v >> 9 & 511, v >> 18 & 511) * exp2(float(v >> 27) - 24.0); }
+#define RAYS_RS "RootConstants(num32BitConstants=24, b0), UAV(u1), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u3)"
+ByteAddressBuffer lists : register(t3);
+ByteAddressBuffer in_list : register(t4);
+ByteAddressBuffer begins : register(t5);
+ByteAddressBuffer listed : register(t6);
+ByteAddressBuffer ray_words : register(t7);
+ByteAddressBuffer probes : register(t8);
+RWByteAddressBuffer ray_light : register(u3);
+// A direction of an octahedron whose parts are all alike in size, 13 bits a number.
+float3 even_way(uint word) {
+    float2 e = float2(word & 8191, word >> 13 & 8191) * (2.0 / 8191.0) - 1.0;
+    float d = 1.0 - abs(e.x) - abs(e.y), r = 1.0 - abs(d);
+    float turn = r > 0.0 ? ((abs(e.y) - abs(e.x)) / r + 1.0) * 0.785398163 : 0.0;
+    float2 flat = float2(cos(turn), sin(turn)) * r * sqrt(max(2.0 - r * r, 0.0));
+    return float3(e.x < 0.0 ? -flat.x : flat.x, e.y < 0.0 ? -flat.y : flat.y, d < 0.0 ? r * r - 1.0 : 1.0 - r * r);
+}
+[RootSignature(RAYS_RS)]
+[numthreads(32, 1, 1)]
+void answer(uint3 at : SV_DispatchThreadID) {
+    uint list = lists.Load(count / 2 * 4) >> (count % 2 * 16) & 0xffff;
+    if (at.x >= in_list.Load(list * 4) || cells[CELLS].a == 0.0 || cells[WAS_AT].w == 0.0) return;
+    uint which = listed.Load((begins.Load(list * 4) + at.x) * 4);
+    uint probe = which & 0xffff, ray = probe * 128 + (which >> 16);
+    uint2 of = probes.Load2(probe * 12);
+    float2 ndc = (float2(of.x & 8191, of.x >> 13 & 8191) + 0.5) / float2(width, height) * 2.0 - 1.0;
+    // (What is remembered is around where the eye was in the frame before.)
+    float3 from = (ndc.x * half_x * right - ndc.y * half_y * up - back) * asfloat(of.y) + eye - cells[VIEW + 3].xyz;
+    float t = 0.05 + 0.02 * asfloat(of.y), away;
+    float3 way = even_way(ray_words.Load(ray * 4));
+    float4 sent = along_ray(from, way, t, away);
+    // Where nobody has looked it is as beside that, but no window or lamp: half of it, and no more than of the light around.
+    float3 guess = 0.5 * min(sent.rgb, cells[CELLS].rgb);
+    float known = saturate(sent.w * 4.0);
+    float3 found = lerp(guess, sent.rgb, known) * level;
+    if (!all(isfinite(found))) return;
+    // (Past all that was seen there is the sky, which the engine's program has. Where nobody has looked, if there is some of it beside that.)
+    float sky = smoothstep(lerp(50.0, 300.0, known), lerp(300.0, 900.0, known), away);
+    float3 open = unpack(ray_light.Load(ray * 4));
+    if (out_of_sight && way.z > 0.0) {
+        // From under a roof all rays that go up from the street out there end at the roof's edge. They got the light of what is seen right below it,
+        // and the street became darker and brighter as one drove out. What the light around such a probe is tells rooms from streets: under the open
+        // sky things send out a good part of what the sky does, in a room by day next to nothing of it.
+        float far = length(from);
+        float3 to = from / far, side = normalize(abs(to.z) < 0.9 ? cross(to, float3(0, 0, 1)) : float3(1, 0, 0)), above = cross(side, to);
+        float4 around = 0.0;
+        for (uint k = 0; k < 12; k++) {
+            float turn = 2.399963 * k, wide = 0.35 * sqrt((k + 0.5) / 12.0);
+            uint i = element(int2(folded(to + wide * (cos(turn) * side + sin(turn) * above))));
+            float4 one = cells[SENT + i];
+            // (Only what is about as far off: right beside a wall in here is the street in the sun.)
+            float w = one.w * exp2(-10.0 * abs(log2(max(cells[FAR_OFF + i].x, 1e-3) / far)));
+            around += w * float4(one.rgb, 1.0);
+        }
+        float lit = dot(around.rgb, LUMA) / max(around.w, 1e-3) / max(dot(open, LUMA), 1e-6);
+        // (By night the lamps' light is more than the sky's, and stays.)
+        found = lerp(found, max(found, open), smoothstep(0.1, 0.25, lit) * saturate(way.z * 5.0));
+    }
+    ray_light.Store(ray * 4, pack(lerp(found, open, sky)));
 }

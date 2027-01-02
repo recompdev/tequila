@@ -636,6 +636,20 @@ impl View {
         Some(View { turned, back, eye: offset.map(|v| -v), jitter, projection })
     }
 
+    /// Its axes in the world: right, up, and back from what it looks at.
+    pub(super) fn axes(&self) -> [[f32; 3]; 3] {
+        std::array::from_fn(|axis| std::array::from_fn(|i| self.turned[i][axis]))
+    }
+
+    pub(super) fn eye(&self) -> [f32; 3] {
+        self.eye
+    }
+
+    /// Its near plane, and half the picture's width and height at a distance of one.
+    pub(super) fn reach(&self) -> [f32; 3] {
+        [self.projection[3][2], self.projection[0][0].recip(), self.projection[1][1].recip()]
+    }
+
     /// From the world to the camera, with where it is.
     pub(super) fn of_world(&self) -> Matrix {
         let mut m = self.turned;

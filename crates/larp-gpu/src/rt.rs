@@ -224,6 +224,12 @@ fn off() -> bool {
     })
 }
 
+/// Whether every ray the title traces finds nothing: its programs are made without inline ray
+/// queries ([`tell_translator`]), or the structures they trace are empty.
+pub(crate) fn finds_nothing() -> bool {
+    larp_shader::emit::ray_query_stub() || off()
+}
+
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
 const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 
@@ -238,10 +244,17 @@ fn ready() -> Option<&'static Ready> {
         .get_or_init(|| {
             let r = make_ready();
             if r.is_none() {
-                tracing::warn!(
-                    "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
-                     dispatches of the programs translated with host queries are dropped"
-                );
+                if larp_shader::emit::ray_query_stub() {
+                    tracing::info!(
+                        "host ray tracing: off, the title's build, rehydrate and copy calls make no structures; the \
+                         programs that trace rays run, and every ray misses"
+                    );
+                } else {
+                    tracing::warn!(
+                        "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
+                         dispatches of the programs translated with host queries are dropped"
+                    );
+                }
             }
             r
         })
@@ -5154,6 +5167,73 @@ pub(crate) fn walks_bound(hash: &str) {
         said.push(hash.to_owned());
         tracing::warn!(hash, "host ray tracing: a program with query sites runs with its walks (its translation says why)");
     }
+}
+
+/// Whether the card needs the translations without ray queries: `LARP_RT_STUB` (`1`/`on`,
+/// `0`/`off`) if it says so, or the card's ray-tracing tier (10 times its number) is below 1.1.
+/// There the driver refuses every pipeline whose program has an inline ray query, and each of
+/// the title's 64 programs that trace rays would be dropped, with whatever else it does: the
+/// light of the near lamps, the lists of rays that missed. From VODKA's pull request 1407.
+fn stub_for(tier: i32, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => tier < D3D12_RAYTRACING_TIER_1_1.0,
+    }
+}
+
+/// Tells the translator whether `device` runs inline ray queries. Before the first
+/// translation, and before any key of one is made.
+pub(crate) fn tell_translator(device: &ID3D12Device) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let on = stub_for(tier, std::env::var("LARP_RT_STUB").ok().as_deref());
+    larp_shader::emit::set_ray_query_stub(on);
+    if on {
+        tracing::info!(
+            tier = format_args!("{}.{}", tier / 10, tier % 10),
+            programs = larp_shader::emit::sites::PROGRAMS,
+            "host ray tracing: this card runs no inline ray queries: the programs that trace rays are made \
+             without them, so they run and every ray misses (LARP_RT_STUB=0: as before, they are dropped)"
+        );
+    }
+}
+
+/// Programs whose rays all miss ([`tell_translator`]) that a dispatch has bound, and the
+/// dispatches. The first of each program is said once.
+static MISSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static MISSED_RUNS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn rays_missed(hash: &str) {
+    MISSED_RUNS.fetch_add(1, Ordering::Relaxed);
+    if opt::said_here(opt::SAID_MISSED, hash) {
+        return;
+    }
+    let mut said = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, programs = said.len(), "host ray tracing: a program runs with every ray missing");
+    }
+}
+
+/// Of [`rays_missed`]: the programs, and the dispatches so far.
+pub(crate) fn rays_missed_counts() -> (usize, u64) {
+    (MISSED.lock().unwrap_or_else(|e| e.into_inner()).len(), MISSED_RUNS.load(Ordering::Relaxed))
+}
+
+#[test]
+fn queries_are_left_out_below_tier_1_1() {
+    assert!(stub_for(0, None) && stub_for(10, None));
+    assert!(!stub_for(11, None) && !stub_for(12, None));
+    assert!(stub_for(11, Some(" ON ")) && !stub_for(10, Some("0")) && stub_for(10, Some("maybe")));
 }
 
 /// A program that reads title memory by address and traces no host structure is bound for a

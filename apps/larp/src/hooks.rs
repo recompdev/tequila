@@ -3440,6 +3440,29 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The sun's shadows get all four of their layers, to 160 metres, where the console's profile allows three and what is further than 40
+/// stands in the sun: for a host where rays find nothing (with rays, which can trace them instead, the profile's number stays), as the
+/// player has it (`sun_shadow_layers`). From Darner (`engine/small.rs` at 738fa445, GPL-3.0-or-later). Call before the title runs.
+pub fn sun_shadow_layers(blake3_hex: &str, base: usize) {
+    if !larp_gpu::estimate::rays_find_nothing() {
+        return;
+    }
+    if !larp_hle::settings::sun_shadow_layers() {
+        tracing::info!("hook: the sun's shadows keep the profile's layers (sun_shadow_layers = off)");
+        return;
+    }
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.sun_shadow_layers) else {
+        tracing::warn!("hook: none for this build (sun shadow layers): the sun's shadows end where the profile has them");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: the sun's shadows have all their layers (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the sun's shadow layers at title+{:#x} not patched: {e}; they end where the profile has them", l.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were. Eligibility is shared with the
 /// adaptive limits hook. Diagnostics also follow add entry, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

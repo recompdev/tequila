@@ -100,7 +100,9 @@ struct Traced {
 
 /// A site's structure and ray ([`Lower::site_ray`]).
 struct Ray {
-    handle: V,
+    /// The host structure's handle; `None` with the queries left out ([`super::ray_query_stub`]):
+    /// nothing is traced, so no structure is bound.
+    handle: Option<V>,
     tmax: V,
     origin: [V; 3],
     direction: [V; 3],
@@ -213,6 +215,18 @@ impl<'a> Lower<'a> {
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Some(handle) = handle else {
+            // Every ray misses; lanes outside the guard keep their registers (`write_placed`).
+            let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+            let extended = site.extended_fields();
+            return Ok(Traced {
+                hit: fls,
+                t: site.needs_t().then_some(no_t),
+                front: extended.then_some(fls),
+                bary: extended.then_some([no_t; 2]),
+                committed: if extended { vec![zero; usize::from(sites::EXTENDED_FIELD_REGS)] } else { Vec::new() },
+            });
+        };
         let mask_reg = self.mask_register(inst, site)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
@@ -567,11 +581,15 @@ impl<'a> Lower<'a> {
     }
 
     /// The structure the view of site `s` names: the host's, bound at `t<SLOT_RTAS + k>`
-    /// ([`Self::view_index`]); the user-data dword tells the host which view that is.
-    fn rtas_slot(&mut self, s: Synthetic, site: &sites::Site) -> Result<V, Why> {
+    /// ([`Self::view_index`]); the user-data dword tells the host which view that is. `None`
+    /// with the queries left out ([`super::ray_query_stub`]).
+    fn rtas_slot(&mut self, s: Synthetic, site: &sites::Site) -> Result<Option<V>, Why> {
+        if super::ray_query_stub() {
+            return Ok(None);
+        }
         let (k, slot, dword) = self.view_index(s, site)?;
         self.host_word(RootType::Other(USER_RTAS + k), slot, dword);
-        Ok(self.s.rtas_handle(SLOT_RTAS + k as u8))
+        Ok(Some(self.s.rtas_handle(SLOT_RTAS + k as u8)))
     }
 
     /// The place (block, index) of the instruction at console offset `offset`.
@@ -610,6 +628,13 @@ impl<'a> Lower<'a> {
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
         let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let Some(handle) = handle else {
+            // No query: the steps after this one read none of these ([`super::ray_query_stub`]).
+            let (rq, traced) = (self.s.m.i32(0), self.s.m.bool(false));
+            self.write_placed(inst, s.proceed_count(), rq, None);
+            self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
+            return Ok(());
+        };
         let mask_reg = self.mask_register(inst, site)?;
         let i32t = self.s.t.i32;
         let c = self.cur;
@@ -648,6 +673,13 @@ impl<'a> Lower<'a> {
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
         let (rq, traced, _) = self.open_query(s)?;
+        if super::ray_query_stub() {
+            // Never a candidate: the body is not entered.
+            let zero = self.s.m.i32(0);
+            self.write_placed(inst, s.proceed_count(), zero, None);
+            self.write_placed(inst, s.proceed(), zero, None);
+            return Ok(());
+        }
         let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
         let c = self.cur;
         let count = inst.read(s.proceed_count()).ok_or("an unread ray-query candidate count")?;
@@ -723,6 +755,20 @@ impl<'a> Lower<'a> {
         let (rq, _, _) = self.open_query(s)?;
         let (i1, f32t) = (self.s.t.i1, self.s.t.f32);
         let guard = self.guard(b, i)?;
+        if super::ray_query_stub() {
+            // Not reached ([`Self::ray_proceed`]); zeros keep the registers defined.
+            let zero = self.s.m.i32(0);
+            for &(reg, _) in body.candidates {
+                self.write_placed(inst, Reg::V(reg), zero, guard);
+            }
+            for reg in s.candidate_fields() {
+                self.write_placed(inst, reg, zero, guard);
+            }
+            for &(reg, _) in body.scalars {
+                self.write_placed(inst, Reg::S(reg), zero, None);
+            }
+            return Ok(());
+        }
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -777,6 +823,9 @@ impl<'a> Lower<'a> {
     fn ray_commit(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let body = site.body.as_ref().ok_or("a commit at a site without a body")?;
         let (rq, _, _) = self.open_query(s)?;
+        if super::ray_query_stub() {
+            return Ok(());
+        }
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
         let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
@@ -810,6 +859,9 @@ impl<'a> Lower<'a> {
         let (rq, traced, ray) = self.open_query(s)?;
         let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let guard = self.guard(b, i)?;
+        if super::ray_query_stub() {
+            return self.ray_missed(inst, s, site, guard);
+        }
         let c = self.cur;
         let run = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, traced),
@@ -912,6 +964,28 @@ impl<'a> Lower<'a> {
             }
         }
         for (reg, v) in regs.into_iter().zip(vals) {
+            self.write_placed(inst, reg, v, guard);
+        }
+        Ok(())
+    }
+
+    /// X' with the queries left out: the miss it gives where the committed status is none.
+    fn ray_missed(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<(), Why> {
+        let zero = self.s.m.i32(0);
+        let mut written = Vec::new();
+        for &(reg, meaning) in site.outputs {
+            let v = match meaning {
+                Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
+                Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
+                    let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                    self.i32_of(v)?
+                }
+                Meaning::T | Meaning::Offset | Meaning::Stack | Meaning::Facing => return Err("an output the committed hit cannot give"),
+            };
+            written.push((Reg::V(reg), v));
+        }
+        written.extend(s.committed_fields().into_iter().map(|reg| (reg, zero)));
+        for (reg, v) in written {
             self.write_placed(inst, reg, v, guard);
         }
         Ok(())
