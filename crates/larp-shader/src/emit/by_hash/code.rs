@@ -3009,9 +3009,12 @@ const _: () = {
     // half a pixel wider than it is (`w += 0.5 * saturate(w)`, for this frame and for the last one), and the
     // pixel programs take pixels back out of it by a noise that changes with every frame, against its
     // coverage. The console's own TAA smooths that; DLSS, FSR and XeSS get loose pixels for a wire and make
-    // a frayed, crawling rope of them. Here a cable keeps its own width, and its coverage counts twice: from
-    // a half on no pixel goes, and what is thinner still, far away, fades as the title has it. The mirror's,
-    // the forward pass's (which blends by the coverage) and the shadows' programs stay as they are.
+    // a frayed, crawling rope of them. Here a cable keeps its own width but is never drawn thinner than one
+    // pixel: a thinner strip misses the centers of pixels, and the wire comes out as dashes. Its coverage,
+    // which goes by the width it really has, counts twice: from a half on no pixel goes, and what is thinner
+    // still, far away, fades as the title has it. `w` is half the strip's width in pixels, so the least is
+    // 0.5. The mirror's, the forward pass's (which blends by the coverage) and the shadows' programs stay as
+    // they are.
     // After PengVIn c9d6c639 (crates/pengvin-gpu/src/d3d12x/cables.rs), GPL-3.0-or-later, which patches the
     // pipelines' own copies of these programs and keeps every pixel (far away that is a dark band, of cables
     // thinner than a pixel); the places were found anew in these.
@@ -3039,7 +3042,7 @@ const _: () = {
         from: 0x538,
         to: 0x53c,
         every_host: true,
-        words: &[0x563E_2C80], // v_fmac_f32 v31, 0, v22 (0.5: this frame's width)
+        words: &[0x203E_3EF0], // v_max_f32 v31, 0.5, v31 (v_fmac_f32 v31, 0.5, v22: this frame's width)
     },
     Code {
         len: 2880,
@@ -3047,7 +3050,7 @@ const _: () = {
         from: 0x724,
         to: 0x728,
         every_host: true,
-        words: &[0x5624_3E80], // v_fmac_f32 v18, 0, v31 (0.5: the last frame's)
+        words: &[0x2024_24F0], // v_max_f32 v18, 0.5, v18 (v_fmac_f32 v18, 0.5, v31: the last frame's)
     },
     Code {
         len: 4096,
@@ -3055,7 +3058,7 @@ const _: () = {
         from: 0x530,
         to: 0x534,
         every_host: true,
-        words: &[0x5640_2680], // v_fmac_f32 v32, 0, v19
+        words: &[0x2040_40F0], // v_max_f32 v32, 0.5, v32
     },
     Code {
         len: 4096,
@@ -3063,7 +3066,7 @@ const _: () = {
         from: 0x768,
         to: 0x76c,
         every_host: true,
-        words: &[0x5668_3480], // v_fmac_f32 v52, 0, v26
+        words: &[0x2068_68F0], // v_max_f32 v52, 0.5, v52
     },
     // Light probes: the program that places them and sends out their rays. It asks whether one of the eight cells about a point is free, in two places,
     // and gives the flags 8 if so. The title's compiler has written that question out for every way the eight can be inside, outside, used and free, which

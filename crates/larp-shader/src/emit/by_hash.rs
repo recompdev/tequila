@@ -3148,7 +3148,7 @@ mod aberration_tests {
 mod cable_tests {
     use super::{CODE, Code};
 
-    /// A power cable keeps its own width in this frame and in the last, and its coverage counts twice: one word each, on
+    /// A power cable keeps its own width, but at least a pixel, in this frame and in the last, and its coverage counts twice: one word each, on
     /// every host, and nothing else of these programs is touched.
     #[test]
     fn cables_keep_their_width_and_most_of_their_pixels() {
@@ -3157,8 +3157,8 @@ mod cable_tests {
         const PROGRAMS: [(usize, u64, &[(usize, u32, u32)]); 4] = [
             (2240, 0x9843_5f7c_a605_b139, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
             (2240, 0x3391_05b6_bb65_7ffe, &[(0x50, S_WAITCNT_LGKMCNT, 0x060e_0f07)]),
-            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x563e_2c80), (0x724, 0x5624_3ef0, 0x5624_3e80)]),
-            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x5640_2680), (0x768, 0x5668_34f0, 0x5668_3480)]),
+            (2880, 0x1ad5_558d_f03f_1eee, &[(0x538, 0x563e_2cf0, 0x203e_3ef0), (0x724, 0x5624_3ef0, 0x2024_24f0)]),
+            (4096, 0xa3b5_3569_7c89_38e3, &[(0x530, 0x5640_26f0, 0x2040_40f0), (0x768, 0x5668_34f0, 0x2068_68f0)]),
         ];
         for (len, fnv, words) in PROGRAMS {
             let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
@@ -3170,8 +3170,10 @@ mod cable_tests {
                     let register = ours >> 17 & 0xff;
                     assert_eq!((ours >> 25, ours & 0x1ff, ours >> 9 & 0xff), (3, 0x100 | register, register), "{fnv:#018x}");
                 } else {
-                    // v_fmac_f32: 0 in the place of 0.5; what it adds to stays as it is.
-                    assert_eq!((title >> 9, title & 0x1ff, ours & 0x1ff), (ours >> 9, 0xf0, 0x80), "{fnv:#018x}");
+                    // v_fmac_f32 of 0.5 into the width; ours is v_max_f32 of 0.5 and that same register.
+                    let register = title >> 17 & 0xff;
+                    assert_eq!((title >> 25, title & 0x1ff), (0x2b, 0xf0), "{fnv:#018x}");
+                    assert_eq!(ours, 0x10 << 25 | register << 17 | register << 9 | 0xf0, "{fnv:#018x}");
                 }
             }
         }
