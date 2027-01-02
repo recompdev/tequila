@@ -2616,6 +2616,7 @@ impl Hub {
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            raise_poll_thread_priority();
             let ticker = Ticker::new();
             loop {
                 ticker.wait(POLL);
@@ -3847,6 +3848,27 @@ fn raw_keys_reach_gameinput_without_pad_mapping_when_mnk_is_off() {
     assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
 }
 
+/// Raise the dedicated `gameinput: poll` thread to `THREAD_PRIORITY_ABOVE_NORMAL`
+/// so high-rate input polling (camera / steering) is not starved by worker threads
+/// during heavy CPU load or shader/pipeline compilation bursts.
+#[cfg(windows)]
+fn raise_poll_thread_priority() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for this thread.
+    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 };
+    if !ok {
+        tracing::debug!("gameinput: could not raise poll thread priority to ABOVE_NORMAL");
+    }
+    ok
+}
+
+#[cfg(not(windows))]
+fn raise_poll_thread_priority() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod extended_scan_tests {
     use super::extended_scan_code;
@@ -3885,5 +3907,21 @@ mod extended_scan_tests {
         ] {
             assert_eq!(extended_scan_code(vk, raw), raw, "vk {vk:#x}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn poll_thread_priority_raises_to_above_normal() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        std::thread::spawn(|| {
+            assert!(super::raise_poll_thread_priority());
+            // SAFETY: valid current-thread pseudo-handle.
+            let actual = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(actual, THREAD_PRIORITY_ABOVE_NORMAL);
+        })
+        .join()
+        .unwrap();
     }
 }
