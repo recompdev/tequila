@@ -74,7 +74,130 @@ const ACT: usize = 2;
 static MODE: AtomicUsize = AtomicUsize::new(OFF);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static TSC_PER_US: AtomicU64 = AtomicU64::new(1);
+/// Packed `(groups_48bit | ((log2(count) + 1) << 48))` of the last map span
+/// whose `[groups, groups + count * GROUP)` range was verified committed and
+/// readable via `VirtualQuery`, avoiding syscalls on steady-state lookups.
+static VERIFIED_MAP: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryBasicInformation {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition_id: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+const _: () = assert!(size_of::<MemoryBasicInformation>() == 48);
+
+const MEM_COMMIT: u32 = 0x1000;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+const PAGE_GUARD: u32 = 0x100;
+
+fn is_readable_protect(protect: u32) -> bool {
+    if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
+fn read_mem(address: usize, bytes: &mut [u8]) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn ReadProcessMemory(
+            process: *mut c_void,
+            src: *const c_void,
+            dst: *mut c_void,
+            len: usize,
+            copied: *mut usize,
+        ) -> i32;
+    }
+    if address == 0 || address.checked_add(bytes.len()).is_none() {
+        return false;
+    }
+    let mut copied = 0;
+    // SAFETY: `bytes` is writable for its full length.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == bytes.len()
+}
+
+fn map_range_readable(groups: usize, count: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(
+            address: *const c_void,
+            buffer: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
+    }
+    if count == 0 || count > MAP_MOST || !count.is_power_of_two() || groups == 0 {
+        return false;
+    }
+    let Some(span) = (count as usize).checked_mul(GROUP) else {
+        return false;
+    };
+    let Some(end) = groups.checked_add(span) else {
+        return false;
+    };
+    let mut cursor = groups;
+    while cursor < end {
+        let mut mbi = MemoryBasicInformation::default();
+        // SAFETY: `mbi` is writable for its full size; `VirtualQuery` does not dereference `cursor`.
+        let got = unsafe { VirtualQuery(cursor as *const c_void, &mut mbi, size_of::<MemoryBasicInformation>()) };
+        if got < size_of::<MemoryBasicInformation>()
+            || mbi.state != MEM_COMMIT
+            || !is_readable_protect(mbi.protect)
+            || mbi.region_size == 0
+        {
+            return false;
+        }
+        let Some(next) = mbi.base_address.checked_add(mbi.region_size) else {
+            return false;
+        };
+        if next <= cursor {
+            return false;
+        }
+        cursor = next;
+    }
+    true
+}
+
+fn map_tag(groups: usize, count: u32) -> Option<u64> {
+    let ptr = groups as u64;
+    if ptr >> 48 != 0 || !count.is_power_of_two() {
+        return None;
+    }
+    Some(ptr | ((u64::from(count.trailing_zeros()) + 1) << 48))
+}
 
 /// Since the start: frames (flips), lookups, their cost in TSC ticks
 /// (summed over the job workers), keys absent (left out with `1`, would be
@@ -100,6 +223,7 @@ thread_local! {
 /// The 5 s line's window, on the flip's thread.
 struct Window {
     at: Instant,
+    tsc: u64,
     frames: u64,
     lookups: u64,
     ticks: u64,
@@ -150,7 +274,7 @@ unsafe fn key_of_from_pool_table(pools_ptr: usize, object: usize) -> Option<(u32
     // SAFETY: by the contract; each descriptor field read only when the
     // descriptor is not 0, the generation word only when its array is not 0.
     unsafe {
-        let pool: u8 = load(object + POOL_AT);
+        let pool: u8 = load::<u8>(object + POOL_AT) & 0x1F;
         let descriptor: usize = global(pools_ptr + size_of::<u64>() * pool as usize);
         if descriptor == 0 {
             return None;
@@ -163,7 +287,7 @@ unsafe fn key_of_from_pool_table(pools_ptr: usize, object: usize) -> Option<(u32
         }
         let index = (object.wrapping_sub(first) as u64 / stride) as u32 & 0x1FFFF;
         let word: u32 = load(generations + size_of::<u32>() * index as usize);
-        Some((index | (pool as u32 & 0x1F) << 17 | (word & 0x7FE_0000) << 5, pool, index, word))
+        Some((index | (pool as u32) << 17 | (word & 0x7FE_0000) << 5, pool, index, word))
     }
 }
 
@@ -224,41 +348,106 @@ unsafe fn held_in_map(count: u32, groups: usize, key: u32) -> Option<bool> {
     }
 }
 
+/// Reads `(MAP_COUNT, MAP_GROUPS)` twice with acquire fences and rejects any
+/// torn or invalid header so a concurrent resize cannot pair a new count with
+/// an old buffer pointer.
+///
+/// # Safety
+/// The map's globals are the title's, in the image at `base`.
+unsafe fn read_map_header(base: usize) -> Option<(u32, usize)> {
+    // SAFETY: by the contract.
+    unsafe {
+        let count1: u32 = global(base + MAP_COUNT);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let groups1: usize = global(base + MAP_GROUPS);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let count2: u32 = global(base + MAP_COUNT);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let groups2: usize = global(base + MAP_GROUPS);
+        if count1 != count2
+            || groups1 != groups2
+            || count1 == 0
+            || count1 > MAP_MOST
+            || !count1.is_power_of_two()
+            || groups1 == 0
+        {
+            return None;
+        }
+        Some((count1, groups1))
+    }
+}
+
+/// Ensures `[groups, groups + count * GROUP)` is committed and readable,
+/// caching the verified `(groups, count)` pair to stay syscall-free on the
+/// hot path and re-checking the map header after `VirtualQuery` before caching.
+///
+/// # Safety
+/// The map's globals are the title's, in the image at `base`.
+unsafe fn ensure_map_readable(base: usize, count: u32, groups: usize) -> bool {
+    let tag = map_tag(groups, count);
+    if let Some(tag) = tag
+        && VERIFIED_MAP.load(Ordering::Relaxed) == tag
+    {
+        return true;
+    }
+    if !map_range_readable(groups, count) {
+        return false;
+    }
+    // SAFETY: by the contract.
+    if unsafe { read_map_header(base) } != Some((count, groups)) {
+        return false;
+    }
+    if let Some(tag) = tag {
+        VERIFIED_MAP.store(tag, Ordering::Relaxed);
+    }
+    true
+}
+
 /// # Safety
 /// The map's globals are the title's, in the image at `base`.
 unsafe fn held(base: usize, key: u32) -> Option<bool> {
-    // SAFETY: by the contract.
+    // SAFETY: by the contract; header stability and readable span are verified
+    // before probing, and any negative result re-verifies header stability so a
+    // mid-probe resize falls through as unchecked (`None`).
     unsafe {
-        let count: u32 = global(base + MAP_COUNT);
-        let groups: usize = global(base + MAP_GROUPS);
-        held_in_map(count, groups, key)
+        let (count, groups) = read_map_header(base)?;
+        if !ensure_map_readable(base, count, groups) {
+            return None;
+        }
+        let found = held_in_map(count, groups, key)?;
+        if !found && read_map_header(base) != Some((count, groups)) {
+            return None;
+        }
+        Some(found)
     }
 }
 
 /// For the line of an absent key: the generation (10 bits) of the first
-/// live slot holding the same pool and index, if any.
-///
-/// # Safety
-/// As [`held_in_map`].
+/// live slot holding the same pool and index, if any. Reads each group via
+/// `ReadProcessMemory` so a concurrent unmap on this cold path cannot fault.
 unsafe fn same_slot_gen_in_map(count: u32, groups: usize, key: u32) -> Option<u32> {
     if count == 0 || count > MAP_MOST || !count.is_power_of_two() || groups == 0 {
         return None;
     }
-    // SAFETY: checked `count` and `groups`.
-    unsafe {
-        for group in 0..count as usize {
-            let at = groups + GROUP * group;
-            for i in 0..16 {
-                if load::<u8>(at + i) & 0x80 == 0 {
-                    let other: u32 = load(at + 0x10 + 8 * i);
-                    if other & 0x3F_FFFF == key & 0x3F_FFFF && other != key {
-                        return Some(other >> 22);
-                    }
+    let mut group_buf = [0u8; GROUP];
+    for group in 0..count as usize {
+        let Some(at) = groups.checked_add(GROUP.checked_mul(group)?) else {
+            return None;
+        };
+        if !read_mem(at, &mut group_buf) {
+            return None;
+        }
+        for i in 0..16 {
+            if group_buf[i] & 0x80 == 0 {
+                let off = 0x10 + 8 * i;
+                let other = u32::from_le_bytes(group_buf[off..off + 4].try_into().ok()?);
+                if other & 0x3F_FFFF == key & 0x3F_FFFF && other != key {
+                    return Some(other >> 22);
                 }
             }
         }
-        None
     }
+    None
 }
 
 /// # Safety
@@ -266,8 +455,7 @@ unsafe fn same_slot_gen_in_map(count: u32, groups: usize, key: u32) -> Option<u3
 unsafe fn same_slot_generation(base: usize, key: u32) -> Option<u32> {
     // SAFETY: by the contract.
     unsafe {
-        let count: u32 = global(base + MAP_COUNT);
-        let groups: usize = global(base + MAP_GROUPS);
+        let (count, groups) = read_map_header(base)?;
         same_slot_gen_in_map(count, groups, key)
     }
 }
@@ -372,19 +560,23 @@ pub(super) fn flipped() {
         return;
     };
     let now = Instant::now();
+    let now_tsc = tsc();
     let (lookups, ticks, absent) =
         (LOOKUPS.load(Ordering::Relaxed), TICKS.load(Ordering::Relaxed), ABSENT.load(Ordering::Relaxed));
     let Some(w) = window.as_mut() else {
-        *window = Some(Window { at: now, frames, lookups, ticks, absent });
+        *window = Some(Window { at: now, tsc: now_tsc, frames, lookups, ticks, absent });
         return;
     };
-    if now.duration_since(w.at) < LINE_EVERY {
+    let elapsed = now.duration_since(w.at);
+    if elapsed < LINE_EVERY {
         return;
     }
     let is_report = MODE.load(Ordering::Relaxed) == REPORT;
     if is_report || absent > w.absent {
         let n = (frames - w.frames).max(1);
-        let us = (ticks - w.ticks) as f64 / TSC_PER_US.load(Ordering::Relaxed) as f64;
+        let elapsed_us = (elapsed.as_micros() as u64).max(1);
+        let tsc_per_us = (now_tsc.wrapping_sub(w.tsc) as f64 / elapsed_us as f64).max(1.0);
+        let us = (ticks - w.ticks) as f64 / tsc_per_us;
         tracing::info!(
             "view finish guard ({}): {n} frames: lookups a frame {:.0}, pre-check cost {:.1} us a frame (summed over the \
              job workers); absent {} in these 5 s, {absent} since the start ({}); absent once and held at a second look {}; \
@@ -399,7 +591,7 @@ pub(super) fn flipped() {
             FOUND_AFTER_ABSENT.load(Ordering::Relaxed),
         );
     }
-    *w = Window { at: now, frames, lookups, ticks, absent };
+    *w = Window { at: now, tsc: now_tsc, frames, lookups, ticks, absent };
 }
 
 /// Places the guard by default (`1`); `LARP_VIEW_FINISH_GUARD=0|off|false`
@@ -428,9 +620,6 @@ pub(super) unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::error!("{text}");
         return;
     }
-    let (t0, i0) = (tsc(), Instant::now());
-    std::thread::sleep(Duration::from_millis(20));
-    TSC_PER_US.store((tsc().wrapping_sub(t0) / (i0.elapsed().as_micros() as u64).max(1)).max(1), Ordering::Relaxed);
     BASE.store(base, Ordering::Relaxed);
     // SAFETY: the known build mapped at `base`, before the title runs; the
     // entry bytes are compared by the detour.
@@ -583,7 +772,7 @@ mod tests {
         desc[STRIDE_AT..STRIDE_AT + 4].copy_from_slice(&stride.to_le_bytes());
         desc[GENERATIONS_AT..GENERATIONS_AT + 8].copy_from_slice(&(generations.as_ptr() as usize).to_le_bytes());
 
-        let mut pools = [0usize; 8];
+        let mut pools = [0usize; 32];
         pools[pool_idx as usize] = desc.as_ptr() as usize;
         let expected_key = index | (u32::from(pool_idx) << 17) | (generation << 22);
         assert_eq!(
@@ -591,12 +780,31 @@ mod tests {
             Some((expected_key, pool_idx, index, generation << 17))
         );
 
+        // High bits in the pool byte must be masked with `& 0x1F` before indexing the 32-entry table.
+        object[POOL_AT] = pool_idx | 0xE0;
+        assert_eq!(
+            unsafe { key_of_from_pool_table(pools.as_ptr() as usize, obj_addr) },
+            Some((expected_key, pool_idx, index, generation << 17))
+        );
+        object[POOL_AT] = pool_idx;
+
         // Zero stride or null descriptor returns None instead of faulting.
         desc[STRIDE_AT..STRIDE_AT + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(unsafe { key_of_from_pool_table(pools.as_ptr() as usize, obj_addr) }, None);
         desc[0..8].copy_from_slice(&base_addr.to_le_bytes());
         pools[pool_idx as usize] = 0;
         assert_eq!(unsafe { key_of_from_pool_table(pools.as_ptr() as usize, obj_addr) }, None);
+    }
+
+    #[test]
+    fn map_range_readable_validates_committed_span_and_rejects_unmapped() {
+        let buf = empty_groups(4);
+        assert!(map_range_readable(buf.as_ptr() as usize, 4));
+        assert!(!map_range_readable(0, 4));
+        assert!(!map_range_readable(0x1000, 4));
+        assert!(!map_range_readable(buf.as_ptr() as usize, 3));
+        assert!(!map_range_readable(buf.as_ptr() as usize, MAP_MOST << 1));
+        assert_eq!(unsafe { same_slot_gen_in_map(4, 0x1000, 1) }, None);
     }
 
     #[test]
