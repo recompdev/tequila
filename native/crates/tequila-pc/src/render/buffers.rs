@@ -1062,6 +1062,8 @@ pub(crate) struct Buffers {
     /// Lent to one [`Self::streamed_out`] at a time. Another meanwhile makes its own.
     streamed: Mutex<Vec<(usize, Record)>>,
     profile: Option<Box<Profile>>,
+    /// Looks for writes without a lock.
+    unsaid: Option<super::unsaid::Unsaid>,
     /// Is told of the view record a buffer of constants was made with (the device wrote it, not the function that says so for the others).
     constants: Box<dyn Fn(usize) + Send + Sync>,
     /// Is told of bytes that the card finds somewhere else from now on ([`Space::hold`]): views of them may be there already.
@@ -1315,6 +1317,7 @@ impl Buffers {
             opt2: buffers_opt2(),
             streamed: Mutex::default(),
             profile: super::screen::on("LARP_PC_BUFFER_PROFILE").then(Box::default),
+            unsaid: super::unsaid::Unsaid::configured(),
             constants,
             moved,
             counts: Counts::default(),
@@ -1563,6 +1566,9 @@ impl Buffers {
             self.invalidate(address, len);
             return true;
         }
+        if let Some(unsaid) = &self.unsaid {
+            unsaid.refreshed(address, len);
+        }
         let mut data = vec![0u8; length];
         if !files::copied(cpu, &mut data) {
             return false;
@@ -1685,6 +1691,7 @@ impl Buffers {
                 Err(why) => self.why(&why),
             }
         }
+        self.noted(object, None);
         if s.bind & CONSTANTS != 0 {
             // SAFETY: the caller's: such an object has its record's address there.
             let record = unsafe { get::<usize>(object + 0x38) };
@@ -1700,6 +1707,41 @@ impl Buffers {
     /// # Safety
     /// `lock` is a lock of the engine's (64 bytes), its object and the memory it hands out alive for the call.
     pub(crate) unsafe fn unlocked(&self, lock: usize) {
+        // SAFETY: the caller's.
+        let object = unsafe { get::<usize>(lock + 0x30) };
+        let makers = self.unsaid.as_ref().and_then(|u| u.forget(object));
+        // SAFETY: the caller's.
+        unsafe { self.take_unlock(lock) };
+        if makers.is_some() {
+            self.noted(object, makers);
+        }
+    }
+
+    /// For [`super::unsaid`]: the card has this buffer as the processor does. Not where the card may write, nor what it reads in place.
+    fn noted(&self, object: usize, makers: Option<Vec<usize>>) {
+        let Some(unsaid) = &self.unsaid else { return };
+        let Some((address, len)) = self.held(object).filter(|&(address, _)| !memory::in_pool(address)) else { return };
+        // SAFETY: the engine's object, which is held, in a call of the engine's about it.
+        let s = unsafe { self.seen(object) };
+        if s.bind & 0x80 == 0 {
+            unsaid.sent(object, address, len, [s.bind, s.flags], makers.unwrap_or_else(|| super::engine::callers(super::hooks::base().unwrap_or(0))));
+        }
+    }
+
+    /// At the end of a frame: sends what the engine changed without a lock, if that is looked for.
+    pub(crate) fn frame(&self) {
+        if let Some(unsaid) = &self.unsaid {
+            unsaid.frame(|address, bytes| {
+                self.invalidate(address, bytes.len() as u64);
+                // SAFETY: the bytes lent for this call.
+                unsafe { self.put(address, bytes.as_ptr() as usize, bytes.len() as u64) };
+            });
+        }
+    }
+
+    /// # Safety
+    /// As [`Self::unlocked`].
+    unsafe fn take_unlock(&self, lock: usize) {
         const TO_READ: u8 = 1;
         // SAFETY: the caller's.
         let (from, object, mode) = unsafe { (get::<usize>(lock), get::<usize>(lock + 0x30), get::<u8>(lock + 0x3c)) };
@@ -1828,11 +1870,15 @@ impl Buffers {
     /// # Safety
     /// As [`Self::created`].
     pub(crate) unsafe fn filled(&self, object: usize) {
+        let makers = self.unsaid.as_ref().and_then(|u| u.forget(object));
         if let Some((address, len)) = self.held(object) {
             self.invalidate(address, len);
             self.counts.filled.fetch_add(1, Relaxed);
             // SAFETY: the memory of a live buffer of the engine's.
             unsafe { self.put(address, address as usize, len) };
+        }
+        if makers.is_some() {
+            self.noted(object, makers);
         }
     }
 
@@ -1874,6 +1920,9 @@ impl Buffers {
             }
             record
         };
+        if let Some(unsaid) = &self.unsaid {
+            unsaid.forget(object);
+        }
         // Space may block on backing changes. No book lock crosses this call.
         self.invalidate(address, len);
         if self.book(object).by_object.get(&object) != Some(&record) {
@@ -1901,6 +1950,9 @@ impl Buffers {
     /// Never wait for a readback or take Space's backing lock under a book lock.
     fn retire(&self, object: usize, old: Option<Record>) -> bool {
         rings::gone(object);
+        if let Some(unsaid) = &self.unsaid {
+            unsaid.forget(object);
+        }
         old.iter().for_each(|record| tap::gone(object, record));
         let Some(Record { address, len, shown, .. }) = old else { return false };
         self.invalidate(address, len);

@@ -709,6 +709,7 @@ impl Renderer {
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
+        self.buffers.frame();
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();

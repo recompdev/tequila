@@ -231,6 +231,10 @@ six frames after the last one went (frames that count, see below). It is card me
   its own, under the lock all others wait at: when a street came into sight, 283 of them took 12 ms of a frame of 38. Now it is only written down, and a thread
   that does nothing else takes it to the queue a moment later, or whoever submits lists before that. Of a place that was asked for twice the last counts.
 * A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`).
+* **Writes nobody tells of.** Code of the engine's that writes a buffer through a pointer it kept, with no lock, leaves old bytes on the card.
+  `LARP_PC_BUFFER_UNSAID=1` (off by default) looks for such writes (`unsaid.rs`): at each frame's end it compares up to about 8 MiB of the buffers of at
+  most 256 KiB with what was sent, names in the log one that differs and who made it, and sends its bytes. It leaves out what the card may write
+  and what it reads in place. It costs time in every frame and is for finding the place in the engine, not for playing.
 * **Light-grid indices.** The writer appends four-byte indices from the start of the list and records their count at grid offset
   `+0x24`. Its lock describes the whole allocation, up to 2,211,840 bytes for the 32 × 32 × 36 grid. At the list unlock
   (`+0xA05D80`), `engine/buffer_eh.rs` gives the renderer the written byte count for lists up to one eighth full. An empty list
