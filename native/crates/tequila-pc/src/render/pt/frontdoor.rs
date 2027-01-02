@@ -66,7 +66,7 @@ pub(super) fn starting(on: bool) {
 #[cfg(retail_pt_hooks)]
 #[inline]
 pub(super) fn backend_active() -> bool {
-    STATE.load(Relaxed) & (RUNNING | STARTING) != 0
+    running_state(STATE.load(Relaxed)) & (RUNNING | STARTING) != 0
 }
 static STATE: AtomicU8 = AtomicU8::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -150,8 +150,23 @@ pub fn is_active() -> bool {
     runtime_mode() != 0
 }
 #[inline]
+fn running_state(state: u8) -> u8 {
+    // Preserve the request and retirement bits so fallback needs no reset.
+    if state & AO != 0 && crate::render::vipt::pruning() {
+        static NOTICE: OnceLock<()> = OnceLock::new();
+        NOTICE.get_or_init(|| tracing::info!("VIPT: standalone_rtao held while VIPT owns indirect lighting"));
+        state & !AO
+    } else {
+        state
+    }
+}
+
+pub(crate) fn vipt_holds_rtao() -> bool {
+    STATE.load(Relaxed) & AO != 0 && crate::render::vipt::pruning()
+}
+#[inline]
 pub fn rtao_running() -> bool {
-    STATE.load(Relaxed) & AO != 0
+    running_state(STATE.load(Relaxed)) & AO != 0
 }
 #[inline]
 pub fn gi_only_running() -> bool {
@@ -159,7 +174,7 @@ pub fn gi_only_running() -> bool {
 }
 #[inline]
 pub fn owns_indirect() -> bool {
-    STATE.load(Relaxed) & RUNNING != 0
+    running_state(STATE.load(Relaxed)) & RUNNING != 0
 }
 #[inline]
 pub fn switch_pending() -> bool {
@@ -225,7 +240,9 @@ pub fn rtao_held() -> Option<&'static str> {
     if !q.ao || switch_pending() || rtao_running() {
         return None;
     }
-    Some(if owns_indirect() {
+    Some(if STATE.load(Relaxed) & AO != 0 && crate::render::vipt::pruning() {
+        "Paused while VIPT is active."
+    } else if owns_indirect() {
         "Paused while path tracing is active."
     } else {
         q.error.unwrap_or(NEED_UPSCALER)
@@ -492,7 +509,7 @@ pub fn report_exit() {
 }
 
 pub(super) fn indirect_owner() -> Option<config::Owner> {
-    match STATE.load(Relaxed) & RUNNING {
+    match running_state(STATE.load(Relaxed)) & RUNNING {
         mode @ (1 | 2) => Some(config::Owner::PathTracing(mode)),
         GI => Some(config::Owner::GiOnly),
         AO => Some(config::Owner::Rtao),

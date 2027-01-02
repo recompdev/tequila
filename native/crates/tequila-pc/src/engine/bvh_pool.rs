@@ -51,10 +51,9 @@ unsafe extern "system" fn size_structures(tier: u32) {
 /// # Safety
 /// The title is mapped at base, hash verified, before startup.
 pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
-    if hash != image::BUILD
-        || base == 0
-        || !eligible(card_bytes, super::enabled("LARP_BVH_LARGE_POOL"))
-    {
+    let enabled = super::enabled("LARP_BVH_LARGE_POOL");
+    if hash != image::BUILD || base == 0 || !eligible(card_bytes, enabled) {
+        tracing::info!("BVH pool: tier=retail, enabled={enabled}, {} MiB dedicated", card_bytes >> 20);
         return;
     }
     for &(rva, bytes) in GUARDS {
@@ -75,7 +74,7 @@ pub(super) unsafe fn install(hash: &str, base: usize, card_bytes: u64) {
         )
     } {
         Ok(()) => tracing::info!(
-            "BVH pool: 1024 moving objects, {} MiB of dedicated memory",
+            "BVH pool: tier={LARGE_POOL_TIER}, 1024 moving objects, {} MiB of dedicated memory",
             card_bytes >> 20
         ),
         Err(why) => tracing::warn!("BVH pool: keeping the original pool: {why}"),

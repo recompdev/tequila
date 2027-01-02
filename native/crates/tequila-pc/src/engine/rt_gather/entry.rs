@@ -278,6 +278,9 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
         if kind != 0x10 && (level > 3 || m.u64(model + 0x50 + u64::from(level) * 8) == 0) {
             return Arm::Nothing;
         }
+        if world.high_detail_lod0_m > 0.0 && kind != 0x10 && level > 0 && distance2 <= world.high_detail_lod0_m * world.high_detail_lod0_m && m.u64(model + 0x50) != 0 {
+            level = 0;
+        }
         return Arm::Given(Given {
             arm: Unported::SimpleModel,
             record,
@@ -316,6 +319,11 @@ pub fn entry_held<M: Memory, T: Title>(m: &M, title: &T, world: &World, s: u64, 
     if m.u64(model + 0x50 + 8 * u64::from(level)) == 0 {
         return Arm::Nothing;
     }
+    let level = if world.high_detail_lod0_m > 0.0 && level > 0 && distance2 <= world.high_detail_lod0_m * world.high_detail_lod0_m && m.u64(model + 0x50) != 0 {
+        0
+    } else {
+        level
+    };
     Arm::General(Entry {
         entity: e,
         record,

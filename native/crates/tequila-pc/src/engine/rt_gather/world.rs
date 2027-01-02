@@ -32,6 +32,10 @@ pub struct World {
     pub piece_switch: u8,
     /// Each strand is asked for itself whether it is posed (`parts::poses`).
     pub own_poses: bool,
+    /// Unmerge foliage strands within this radius in metres (zero disables it).
+    pub high_detail_m: f32,
+    /// Independently promote nearby models to LOD0 when available.
+    pub high_detail_lod0_m: f32,
     /// Addresses of the title's table of heights and of the count of its
     /// entries (read when a call needs them, not at the walk's entry).
     pub heights: u64,
@@ -103,6 +107,8 @@ impl World {
             height_step: 4.0,
             piece_switch: 1,
             own_poses: true,
+            high_detail_m: 0.0,
+            high_detail_lod0_m: 0.0,
             heights: 0xC_0000,
             heights_count: 0xC_1000,
             cell_weights: [4096.0, 4096.0, 0.0, 0.0],

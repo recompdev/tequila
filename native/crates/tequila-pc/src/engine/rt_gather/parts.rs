@@ -120,7 +120,10 @@ pub fn parts<M: Memory>(m: &M, w: &World, s: u64, e: &Entry, t: f32, calls: &mut
             if taken {
                 // Too thin for the entity's reach: no instance at all.
                 if !(d2 * t > size * size) {
-                    let level = if level == 0xFF { e.level } else { level.into() };
+                    let mut level = if level == 0xFF { e.level } else { level.into() };
+                    if w.high_detail_lod0_m > 0.0 && d2 <= w.high_detail_lod0_m * w.high_detail_lod0_m && level > 0 && m.u64(e.model + 0x50) != 0 {
+                        level = 0;
+                    }
                     calls.push(PartCall { record: e.record, index: i, level, a6: e.handle_flag as u8, a7: e.flags_12a >> 4 & 1 });
                 }
                 continue;

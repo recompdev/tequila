@@ -1,4 +1,4 @@
-//! `LARP_PRO_LEAF_SHADOWS=1` (off by default): the sun's ray-traced shadows of leaves as on the PS5 Pro (`Ememas07/tequila` #76 by 3DpCode, after
+//! `LARP_PRO_LEAF_SHADOWS` (off by default; set `1` to enable): the sun's ray-traced shadows of leaves as on the PS5 Pro (`Ememas07/tequila` #76 by 3DpCode, after
 //! AyyLMAO's reading of the console's programs, GPL-3.0-or-later).
 //!
 //! They run in the place of the pack's own twenty (`shaders/leaf-shadows`, made by its `build.py`), so the pack stays as it is and so do

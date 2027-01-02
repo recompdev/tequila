@@ -76,6 +76,20 @@ fn far_or_small_strands_are_left_out() {
 }
 
 #[test]
+fn high_detail_keeps_near_strands_apart() {
+    let mut m = live();
+    m.put_u8(S + 0x40A, 1).put_u8(E + 0x2D0, 8).put_u8(E + 0x33C, 0x40);
+    let e = general(&m, &Fake::default());
+    let merged = |w: &World| strands(&m, w, &head(), &reach(5.0), S, &e).unwrap().merged;
+    let mut w = World { high_detail_m: 48.0, ..World::test() };
+    assert!(merged(&w));
+    w.camera[0] = 80.0; // 30 m from the box.
+    assert!(!merged(&w));
+    w.high_detail_m = 0.0;
+    assert!(merged(&w));
+}
+
+#[test]
 fn a_scene_that_merges_takes_the_body_when_the_strands_are_small_enough() {
     let mut m = live();
     m.put_u8(S + 0x40A, 1).put_u8(E + 0x2D0, 8).put_u8(E + 0x33C, 0x40);

@@ -728,6 +728,54 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vipt", store: Store::Menu, values: OFF_ON, first: None },
     Start { key: "vipt_profile", store: Store::Menu, values: &[("normal", "Normal"), ("light", "Light"), ("high", "High"), ("max", "Max")], first: None },
     Start { key: "vipt_split", store: Store::Menu, values: OFF_ON, first: None },
+    Start {
+        key: "vipt_vanilla_sun",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("on", "menu.choice.on")],
+        first: Some("LARP_VIPT_VANILLA_SUN"),
+    },
+    Start {
+        key: "vipt_bounces",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("2", "2"), ("4", "4"), ("6", "6"), ("stock", "menu.choice.vipt_stock")],
+        first: Some("LARP_VIPT_BOUNCES"),
+    },
+    Start {
+        key: "vipt_half_paths",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("off", "menu.choice.off"), ("on", "menu.choice.on")],
+        first: Some("LARP_VIPT_HALF_PATHS"),
+    },
+    Start {
+        key: "vipt_cells",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("16k", "16k"), ("32k", "32k"), ("64k", "64k"), ("stock", "menu.choice.vipt_stock")],
+        first: Some("LARP_VIPT_CELLS"),
+    },
+    Start {
+        key: "vipt_fused_guides",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("on", "menu.choice.on")],
+        first: Some("LARP_VIPT_FUSED_GUIDES"),
+    },
+    Start {
+        key: "rt_high_detail",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("16m", "16 m"), ("24m", "24 m"), ("48m", "48 m")],
+        first: Some("LARP_RT_HIGH_DETAIL"),
+    },
+    Start {
+        key: "vipt_local_shadows",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("on", "menu.choice.on")],
+        first: Some("LARP_VIPT_LOCAL_SHADOWS"),
+    },
+    Start {
+        key: "vipt_local_shadow_cap",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("4", "4"), ("6", "6"), ("8", "8"), ("10", "10"), ("12", "12"), ("17", "17")],
+        first: Some("LARP_VIPT_LOCAL_SHADOW_CAP"),
+    },
     // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
     Start {
         key: "ray_reconstruction",
@@ -739,7 +787,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("auto", "Auto (D)"), ("f", "F"), ("e", "E"), ("d", "D")],
+        values: &[("auto", "Auto"), ("f", "F"), ("e", "E"), ("d", "D")],
         first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
@@ -988,8 +1036,7 @@ fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
         assert_eq!(row.values[shown_of(&classic, Some(value), usize::MAX)].0, token);
     }
     assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "f", "e", "d"]);
-    // The row names the model that Auto takes. (It said E for long after Auto was D, so players picked E to have what Auto has.)
-    assert_eq!(row.values[0].1, format!("Auto ({})", crate::render::dlss::auto_rays_letter()));
+    assert_eq!(row.values[0].1, "Auto");
 }
 
 /// The row token a launcher's `value` for the row's variable means.
@@ -1126,6 +1173,14 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "vipt",
     "vipt_profile",
     "vipt_split",
+    "vipt_vanilla_sun",
+    "vipt_bounces",
+    "vipt_half_paths",
+    "vipt_cells",
+    "vipt_fused_guides",
+    "rt_high_detail",
+    "vipt_local_shadows",
+    "vipt_local_shadow_cap",
 ];
 
 /// Whether row `key` changes at once (see [`LIVE_ROWS`]); the trigger row only

@@ -75,7 +75,16 @@ void glassPut(uint3 id : SV_DispatchThreadID)
     uint2 size = world.Load2(G(16));
     if (any(id.xy >= size)) return;
     uint2 v = world.Load2(G(256) + PIXELS * 20u + ((world.Load(G(0)) & 1u) * PIXELS + id.y * size.x + id.x) * 8u);
-    if (v.y >> 26 == 0u) return;
+    if (v.y >> 26 == 0u)
+    {
+        // When full-screen VIPT prunes vanilla `PANES_RAW`, clear non-glass pixels so nothing stale remains.
+        if (((world.Load(112) >> 16) & 2u) != 0u)
+        {
+            if (MAIN(42).x != 0u) itsPacked[id.xy] = 0.0;
+            else itsFloat[id.xy] = 0.0;
+        }
+        return;
+    }
     if (MAIN(42).x != 0u) itsPacked[id.xy] = asfloat(v.x).xxxx;
     else
     {

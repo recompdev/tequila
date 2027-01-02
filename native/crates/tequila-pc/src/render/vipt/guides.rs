@@ -1,7 +1,7 @@
-//! What Ray Reconstruction is told of the surfaces where the light is ours (`shaders/vipt/guides.hlsl`): how far our mirrored rays went, the varnish of
-//! paint and wet things, sheen, the sun's shadows in water. It reads the guides [`rr::guides`](super::super::rr) made and writes others, so those stay as
-//! they are; behind that, in the same list, on the engine's queue. (NVIDIA's call may run beside the next frame, which writes the memory of the paths.)
+//! VIPT's Ray Reconstruction guides. Convert the title's surfaces directly when possible,
+//! otherwise override RR's intermediate guides. Both paths retain outputs across NGX lists.
 use std::ffi::CStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::super::passes::{Batch, Is, Pass, plain, texture, turn_batch};
-use super::super::rr::View;
+use super::super::rr::{self, View};
 use super::{HERE, Leaves, Recording, held, is_shared, programs, settings, world};
 
 const READ: usize = 7;
@@ -45,18 +45,46 @@ pub(in crate::render) struct Given<'a> {
     pub(in crate::render) view: Option<&'a View>,
 }
 
-pub(super) struct Made {
+const READ_FUSED: usize = 12;
+const WRITTEN_FUSED: usize = 7;
+const WORDS_FUSED: usize = 20;
+const OUTPUTS_FUSED: [(&CStr, DXGI_FORMAT); WRITTEN_FUSED] = [
+    OUTPUTS[0], OUTPUTS[1], OUTPUTS[2], OUTPUTS[4], OUTPUTS[MASK], OUTPUTS[COLOUR], OUTPUTS[7],
+];
+
+static FUSED_GUIDES: AtomicBool = AtomicBool::new(true);
+static FUSED_GUIDES_SET: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn ask_fused_guides(on: bool) {
+    FUSED_GUIDES.store(on, Ordering::Relaxed);
+    FUSED_GUIDES_SET.store(true, Ordering::Release);
+}
+
+pub(in crate::render) fn fused_enabled() -> bool {
+    if FUSED_GUIDES_SET.load(Ordering::Acquire) {
+        return FUSED_GUIDES.load(Ordering::Relaxed);
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| super::super::dlss_inputs::says("LARP_VIPT_FUSED_GUIDES"));
+    *ON
+}
+
+pub(super) struct Made<const N: usize = WRITTEN> {
     /// Which of [`world::SIZES`] the program is for.
     level: usize,
     pass: Pass,
     size: [u32; 2],
     /// (Shared with [`Told`]: the library reads them in a list that is begun later.)
-    textures: Arc<[ID3D12Resource; WRITTEN]>,
+    textures: Arc<[ID3D12Resource; N]>,
 }
 // SAFETY: D3D12's objects are free-threaded.
-unsafe impl Send for Made {}
+unsafe impl<const N: usize> Send for Made<N> {}
+
+type FusedMade = Made<WRITTEN_FUSED>;
+static FUSED_MADE: Mutex<Option<FusedMade>> = Mutex::new(None);
+static FUSED_OLD: Mutex<Vec<Leaves<FusedMade>>> = Mutex::new(Vec::new());
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
+static RESPECT_SPLIT: LazyLock<bool> = LazyLock::new(|| super::super::dlss_inputs::says("LARP_VIPT_SPLIT_GUIDES"));
 static CHARACTER_GUIDES: LazyLock<bool> = LazyLock::new(|| super::super::dlss_inputs::says("LARP_VIPT_CHARACTER_GUIDES"));
 /// What lists on their way may still use, and those that are to come.
 static OLD: Mutex<Vec<Leaves<Made>>> = Mutex::new(Vec::new());
@@ -67,17 +95,30 @@ fn retire(made: Option<Made>) {
 /// Nobody needs them now.
 pub(super) fn leave() {
     retire(held(&MADE).take());
+    let fused = held(&FUSED_MADE).take();
+    held(&FUSED_OLD).extend(fused.map(Leaves::new));
 }
 /// Lets go of what the card is through with. Whether anything is left.
 pub(super) fn frame(through: impl Fn(Instant) -> bool) -> bool {
-    let mut old = held(&OLD);
-    old.retain_mut(|m| !m.may_go(|m| is_shared(&mut m.textures), Instant::now(), &through));
-    !old.is_empty() || held(&MADE).is_some()
+    fn pending<const N: usize>(retired: &Mutex<Vec<Leaves<Made<N>>>>, through: impl Fn(Instant) -> bool) -> bool {
+        let mut old = held(retired);
+        old.retain_mut(|m| !m.may_go(|m| is_shared(&mut m.textures), Instant::now(), &through));
+        !old.is_empty()
+    }
+    let old = pending(&OLD, &through);
+    let fused = pending(&FUSED_OLD, &through);
+    old || fused || held(&MADE).is_some() || held(&FUSED_MADE).is_some()
 }
 
 fn make(device: &ID3D12Device, level: usize, size: [u32; 2]) -> Result<Made, String> {
     let pass = Pass::with_buffers(device, programs::code("guides", level)?, WORDS as u32, READ as u32, WRITTEN as u32, 1)?;
-    let textures = OUTPUTS.iter().map(|(_, format)| texture(device, size, *format)).collect::<Result<Vec<_>, _>>()?;
+    // OUTPUTS[ROUGHNESS] is never written (flag bit 4 is unset) and never passed to DLSS; allocate a 1x1 dummy
+    // instead of a full-res R16_FLOAT surface while preserving the u3 descriptor table layout.
+    let textures = OUTPUTS
+        .iter()
+        .enumerate()
+        .map(|(i, (_, format))| texture(device, if i == ROUGHNESS { [1, 1] } else { size }, *format))
+        .collect::<Result<Vec<_>, _>>()?;
     let textures: [_; WRITTEN] = textures.try_into().map_err(|_| "not as many textures as there are guides")?;
     Ok(Made { level, pass, size, textures: Arc::new(textures) })
 }
@@ -120,7 +161,7 @@ pub(in crate::render) struct Told {
     pub(in crate::render) colour: ID3D12Resource,
     pub(in crate::render) mask: ID3D12Resource,
     /// Nothing of this goes before the list of the library's call is begun.
-    _hold: Arc<[ID3D12Resource; WRITTEN]>,
+    _hold: Arc<[ID3D12Resource]>,
 }
 
 /// Make the overlap decision and record both guide production and NGX evaluation
@@ -154,9 +195,8 @@ pub(in crate::render) unsafe fn tell(device: &ID3D12Device, batch: &Batch, trace
     let reads = [Some(albedo), Some(specular), Some(normals), None, Some(hit), given.mask, Some(given.colour)].map(|t| t.map(|t| (t, seen(t))));
     let writes: [_; WRITTEN] = std::array::from_fn(|i| (&made.textures[i], OUTPUTS[i].1));
     turn_batch(list, &made.textures.each_ref().map(|t| (t, Is::Home, Is::Written)));
-    super::tracer::all_is_seen(list);
+    super::tracer::compute_is_seen(list);
     // LARP_VIPT_SPLIT_GUIDES=0 restores the full-screen override for comparison.
-    static RESPECT_SPLIT: LazyLock<bool> = LazyLock::new(|| super::super::dlss_inputs::says("LARP_VIPT_SPLIT_GUIDES"));
     let words = words(render, given.mask.is_some(), given.view, *RESPECT_SPLIT, *CHARACTER_GUIDES);
     made.pass.run_with(device, batch, &words, &reads, &writes, &[tracer.world_at()], render.map(|s| s.div_ceil(8)));
     turn_batch(list, &made.textures.each_ref().map(|t| (t, Is::Written, Is::Home)));
@@ -164,6 +204,56 @@ pub(in crate::render) unsafe fn tell(device: &ID3D12Device, batch: &Batch, trace
     // (How rough it is stands with the normals.)
     let names = (0..WRITTEN).filter(|i| ![ROUGHNESS, MASK, COLOUR].contains(i)).map(|i| (OUTPUTS[i].0, made.textures[i].clone())).collect();
     Some(Told { names, colour: made.textures[COLOUR].clone(), mask: made.textures[MASK].clone(), _hold: made.textures.clone() })
+}
+
+fn make_fused(device: &ID3D12Device, level: usize, size: [u32; 2]) -> Result<FusedMade, String> {
+    let pass = Pass::with_buffers(device, programs::code("guidesFused", level)?, WORDS_FUSED as u32, READ_FUSED as u32, WRITTEN_FUSED as u32, 1)?;
+    let textures = OUTPUTS_FUSED.iter().map(|(_, format)| texture(device, size, *format)).collect::<Result<Vec<_>, _>>()?;
+    let textures = textures.try_into().map_err(|_| "wrong number of fused guides")?;
+    Ok(FusedMade { level, pass, size, textures: Arc::new(textures) })
+}
+
+/// # Safety
+/// The list is open and the title's inputs are at home. Refusals precede all GPU commands.
+pub(in crate::render) unsafe fn tell_fused(
+    device: &ID3D12Device,
+    batch: &Batch,
+    tracer: &Recording<'_>,
+    found: &rr::Found,
+    render: [u32; 2],
+    beside: &rr::Beside,
+) -> Option<Told> {
+    if render.contains(&0) || world::pixels(render) > world::SIZES[tracer.level] {
+        return None;
+    }
+    let inputs = rr::fused_inputs(found, render, beside)?;
+    let mut slot = held(&FUSED_MADE);
+    if slot.as_ref().is_none_or(|m| m.size != render || m.level != tracer.level) {
+        held(&FUSED_OLD).extend(slot.take().map(Leaves::new));
+        *slot = make_fused(device, tracer.level, render).inspect_err(|why| tracing::warn!("VIPT: falling back to two guide passes: {why}")).ok();
+    }
+    let made = slot.as_mut()?;
+    // View::of validates that the columns of of_world() are the rows of back used by RR.
+    let vipt = words(render, false, found.view.as_ref(), *RESPECT_SPLIT, *CHARACTER_GUIDES);
+    let mut constants = [0; WORDS_FUSED];
+    constants[..WORDS].copy_from_slice(&vipt);
+    constants[2] = inputs.flags;
+    constants[3] = vipt[2] & !1; // No separate engine hit SRV.
+    constants[15] = 0.5f32.to_bits();
+    constants[16] = inputs.stamp;
+
+    let list = batch.list;
+    let textures = &made.textures;
+    let writes: [_; WRITTEN_FUSED] = std::array::from_fn(|i| (&textures[i], OUTPUTS_FUSED[i].1));
+    turn_batch(list, &textures.each_ref().map(|t| (t, Is::Home, Is::Written)));
+    super::tracer::compute_is_seen(list);
+    made.pass.run_with(device, batch, &constants, &inputs.reads, &writes, &[tracer.world_at()], render.map(|s| s.div_ceil(8)));
+    turn_batch(list, &textures.each_ref().map(|t| (t, Is::Written, Is::Home)));
+    HERE.counts.count(&HERE.counts.guides);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("VIPT: single-pass fused DLSS RR guides active"));
+    let names = [0, 1, 2, 3, 6].into_iter().map(|i| (OUTPUTS_FUSED[i].0, textures[i].clone())).collect();
+    Some(Told { names, colour: textures[5].clone(), mask: textures[4].clone(), _hold: textures.clone() })
 }
 
 #[test]
@@ -200,7 +290,7 @@ fn split_keeps_the_engine_s_hit_and_history_until_the_first_vipt_tile() {
     let mask = input(DXGI_FORMAT_R8_UNORM, &[128]);
     let reads = [Some(&zero), Some(&zero), Some(&zero), None, Some(&hit), Some(&mask), Some(&bright)].map(|t| t.map(|(r, f)| (r, *f)));
     let writes: [_; WRITTEN] = std::array::from_fn(|i| (&made.textures[i], OUTPUTS[i].1));
-    let glow = 65536 + world::SIZES[0] * 24; // OFF_GLOW, shared.hlsli
+    let glow = world::tests::standard_offset("OFF_GLOW");
     let paths = buffer(glow + 256);
     gpu.write_buffer(&paths, 16, &size.map(u32::to_le_bytes).concat());
     gpu.write_buffer(&paths, glow, &[0, 0, 0, 0, 0, 0, 0, 0x48].repeat(size[0] as usize)); // 8 m

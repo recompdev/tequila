@@ -62,7 +62,8 @@ const PROGRAMS: &[(&str, &str, &str, &[&str])] = &[
     ("stages", "cellsSettle", "cellsSettle", &[]),
     ("stages", "hints", "hints", &[]),
     ("stages", "aim", "aim", &[]),
-    ("stages", "shoot", "shoot", &[]),
+    ("stages", "shoot", "shoot", &["-DSHOOT"]),
+    ("stages", "shoot", "shootPic", &["-DSHOOT", "-DNO_CELL", ONE_WALK]),
     ("stages", "shade", "shade", &["-DLIGHT_ONES"]),
     ("stages", "shadeHeavy", "shadeHeavy", &["-DHEAVY", ONE_WALK]),
     ("stages", "leafSun", "leafSun", &[]),
@@ -83,6 +84,7 @@ const PROGRAMS: &[(&str, &str, &str, &[&str])] = &[
     ("glass", "waterMix", "waterMix", &["-DWATER"]),
     ("drawn", "lampsDrawn", "lampsDrawn", &[]),
     ("guides", "main", "guides", &[]),
+    ("guides_fused", "main", "guidesFused", &[]),
     // On what the engine's own programs are given: before them, what they know is taken over.
     ("scene", "records", "records", &[]),
     ("sun", "sunRecords", "sunRecords", &[]),

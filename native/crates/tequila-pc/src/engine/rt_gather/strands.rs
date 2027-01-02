@@ -108,6 +108,9 @@ pub fn strands<M: Memory>(m: &M, w: &World, head: &Head, reach: &Reach, s: u64, 
     if distance * reach.v5c0 > size {
         return None;
     }
+    if w.high_detail_m > 0.0 && distance <= w.high_detail_m {
+        return Some(apart);
+    }
     if m.u8(s + at::MERGE) == 0 {
         return Some(apart);
     }

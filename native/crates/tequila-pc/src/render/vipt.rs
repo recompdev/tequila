@@ -34,7 +34,10 @@ pub(in crate::render) mod settings;
 mod world;
 
 pub(in crate::render) use tracer::Tracer;
-pub(crate) use settings::{ask, ask_profile, ask_split, off_for_now, on, owe, seen, split};
+pub(crate) use guides::ask_fused_guides;
+pub(crate) use settings::{
+    ask, ask_bounces, ask_cells, ask_half_paths, ask_profile, ask_split, ask_vanilla_sun, off_for_now, on, owe, seen, split,
+};
 use settings::{PROFILES, Profile};
 
 /// So many frames may lie between what one list of the engine's says and another uses: those of two frames are recorded side by side.
@@ -115,6 +118,15 @@ pub(super) struct Counts {
     pub(super) lamps: AtomicU64,
     /// Pictures Ray Reconstruction was told of our light for.
     pub(super) guides: AtomicU64,
+    /// Mirrors, probes, water, glass and lamps, in that order. Count actual omissions only.
+    pub(super) pruned: [AtomicU64; 5],
+    pub(super) mirror_seen: AtomicU64,
+    pub(super) tiles_zeroed: AtomicU64,
+    pub(super) probes_marked: AtomicU64,
+    /// Where `Steps::paths` ran: engine async compute queue, dedicated BESIDE compute queue, or inline graphics queue.
+    pub(super) paths_compute: AtomicU64,
+    pub(super) paths_beside: AtomicU64,
+    pub(super) paths_graphics: AtomicU64,
 }
 
 impl Counts {
@@ -165,6 +177,39 @@ struct Jumped {
 /// When that goes, in milliseconds after such a jump.
 const FOLLOWS: [u64; 6] = [0, 1500, 4000, 8000, 14000, 22000];
 
+#[derive(Clone, Copy)]
+pub(super) struct ClearedTiles {
+    pub(super) frame: u64,
+    pub(super) views: [Option<(u64, u64)>; 2],
+}
+
+impl ClearedTiles {
+    pub(super) fn contains(&self, address: u64) -> bool {
+        self.views.iter().flatten().any(|&(base, bytes)| {
+            base != 0 && address.checked_sub(base).is_some_and(|offset| {
+                matches!(offset, 0 | 32 | 64 | 96) && offset + 12 <= bytes
+            })
+        })
+    }
+
+    pub(super) fn skip(&self, program: Option<u64>, address: u64, frames: u64) -> bool {
+        self.frame == frames && program.is_some_and(|h| places::hash::MIRROR_TRACES.contains(&h))
+            && self.contains(address) && pruning() && HERE.replaces_light(frames)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClearedProbes {
+    pub(super) frame: u64,
+    pub(super) base: u64,
+    pub(super) count: u32,
+}
+
+struct FrameCleared {
+    tiles: [Option<ClearedTiles>; 2],
+    probes: [Option<ClearedProbes>; 2],
+}
+
 pub(super) struct Here {
     /// An engine is there, and nothing that lasts stands against it.
     open: AtomicBool,
@@ -183,6 +228,8 @@ pub(super) struct Here {
     split: AtomicBool,
     /// The last frame whose light was ours, plus one (0: the engine's is).
     ran: AtomicU64,
+    /// Full picture confirmed at the frame boundary, never just a pending toggle.
+    driving: AtomicBool,
     /// The same for what water mirrors.
     water: AtomicU64,
     /// The size of the last picture DLSS made larger (width above, height below), and the last frame Ray Reconstruction made, plus one.
@@ -191,6 +238,7 @@ pub(super) struct Here {
     /// Why the light is not ours, although it is asked for.
     why: Mutex<Option<String>>,
     pub(super) counts: Counts,
+    cleared: Mutex<FrameCleared>,
     looks: Mutex<Option<looks::Look>>,
 }
 
@@ -264,6 +312,10 @@ pub(crate) fn runs() -> bool {
     HERE.ran.load(Relaxed) != 0
 }
 
+pub(super) fn pruning() -> bool {
+    HERE.driving.load(Relaxed) && open() && runs() && !HERE.split() && settings::prune()
+}
+
 /// What windows mirror is ours in the whole picture: the engine's rays for that are drawn over.
 pub(super) fn has_the_panes() -> bool {
     runs() && !HERE.split()
@@ -301,6 +353,7 @@ impl Here {
             jumped: Mutex::new(None),
             split: AtomicBool::new(false),
             ran: AtomicU64::new(0),
+            driving: AtomicBool::new(false),
             water: AtomicU64::new(0),
             picture: AtomicU64::new(0),
             denoised: AtomicU64::new(0),
@@ -314,7 +367,15 @@ impl Here {
                 sun: AtomicU64::new(0),
                 lamps: AtomicU64::new(0),
                 guides: AtomicU64::new(0),
+                pruned: [const { AtomicU64::new(0) }; 5],
+                mirror_seen: AtomicU64::new(0),
+                tiles_zeroed: AtomicU64::new(0),
+                probes_marked: AtomicU64::new(0),
+                paths_compute: AtomicU64::new(0),
+                paths_beside: AtomicU64::new(0),
+                paths_graphics: AtomicU64::new(0),
             },
+            cleared: Mutex::new(FrameCleared { tiles: [None; 2], probes: [None; 2] }),
             looks: Mutex::new(None),
         }
     }
@@ -467,6 +528,9 @@ impl Here {
             self.reset_world();
         }
         self.open.store(open, Relaxed);
+        let frame = r.space.frames() + 1;
+        let recent = |at: u64| at != 0 && frame.abs_diff(at) <= 1;
+        self.driving.store(open && !self.split() && recent(self.ran.load(Relaxed)) && recent(self.denoised.load(Relaxed)), Relaxed);
         let has_tracer = current.is_some();
         drop(current);
         if settings::owes() {
@@ -493,7 +557,9 @@ impl Here {
 
     /// The engine's own light stays, for this reason. (None: it is off.)
     fn stands_back(&self, why: String) {
+        self.driving.store(false, Relaxed);
         self.ran.store(0, Relaxed);
+        crate::engine::csm_tuning::sync_vipt_state();
         let mut last = held(&self.why);
         let why = (!why.is_empty()).then_some(why);
         if *last != why {
@@ -602,6 +668,22 @@ impl Here {
         }
     }
 
+    pub(super) fn note_tiles(&self, tiles: ClearedTiles) {
+        held(&self.cleared).tiles[(tiles.frame & 1) as usize] = Some(tiles);
+    }
+
+    pub(super) fn note_probes(&self, probes: ClearedProbes) {
+        held(&self.cleared).probes[(probes.frame & 1) as usize] = Some(probes);
+    }
+
+    pub(super) fn tiles_for(&self, frame: u64) -> Option<ClearedTiles> {
+        held(&self.cleared).tiles[(frame & 1) as usize].filter(|t| t.frame == frame)
+    }
+
+    pub(super) fn probes_for(&self, frame: u64) -> Option<ClearedProbes> {
+        held(&self.cleared).probes[(frame & 1) as usize].filter(|p| p.frame == frame)
+    }
+
     /// Now and then, what the programs counted is copied for the log.
     pub(super) fn look_back(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, tracer: &Tracer, frames: u64) {
         looks::ask(&self.looks, device, list, tracer, frames);
@@ -611,8 +693,9 @@ impl Here {
     fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         let c = &self.counts;
+        let (bounces, half, cells) = settings::paths_tuning(self.profile());
         format!(
-            "; VIPT: {} frames of ours, {} of the game's, {} begun anew; sun {}, glass {}, water {}, draws of lamps {}, pictures with our guides {}",
+            "; VIPT: {} frames of ours, {} of the game's, {} begun anew; sun {}, glass {}, water {}, draws of lamps {}, pictures with our guides {}, pruned=(m={}, p={}, w={}, g={}, l={}) rtao_held={} prune={} mirror_seen={} tiles_zeroed={} probes_marked={} paths_q=(c={}, b={}, g={}) tune=(b={}, half={}, cells={}k, vanilla_sun={}) scoped_barriers={} skip_even={}",
             n(&c.ours),
             n(&c.theirs),
             n(&c.anew),
@@ -621,6 +704,11 @@ impl Here {
             n(&c.water),
             n(&c.lamps),
             n(&c.guides),
+            n(&c.pruned[0]), n(&c.pruned[1]), n(&c.pruned[2]), n(&c.pruned[3]), n(&c.pruned[4]),
+            super::pt::vipt_holds_rtao(), pruning(), n(&c.mirror_seen), n(&c.tiles_zeroed), n(&c.probes_marked),
+            n(&c.paths_compute), n(&c.paths_beside), n(&c.paths_graphics),
+            bounces, half, cells, settings::vanilla_sun(),
+            settings::scoped_barriers(), settings::skip_even(),
         )
     }
 }

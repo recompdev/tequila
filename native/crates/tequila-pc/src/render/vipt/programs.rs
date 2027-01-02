@@ -255,10 +255,10 @@ void outLamps(uint3 id : SV_DispatchThreadID)
 {
     uint i = id.y * 65536u + id.x;
     uint4 v = 0u;
-    if (i * 16u < 884736u) v = world.Load4(OFF_GRID + i * 16u);
-    else if (i * 16u < 884736u + 16384u + 16u) v = world.Load4(OFF_READY + i * 16u - 884736u);
+    if (i * 16u < (OFF_SLOT - OFF_GRID)) v = world.Load4(OFF_GRID + i * 16u);
+    else if (i * 16u < (OFF_SLOT - OFF_GRID) + MAX_LAMPS * 64u + 16u) v = world.Load4(OFF_READY + i * 16u - (OFF_SLOT - OFF_GRID));
     // (Lamps are told of in the order they are done with, which is anybody's: whether each is.)
-    else if (i < 60000u && i >= 59000u) { [loop] for (uint j = 0; j < world.Load(OFF_READY + 16388u); j++) if (lampFar(j) == i - 59000u) v.x++; }
+    else if (i < 114000u && i >= 113000u) { [loop] for (uint j = 0; j < world.Load(OFF_READY + 32772u); j++) if (lampFar(j) == i - 113000u) v.x++; }
     dump.Store4(i * 16u, v);
 }
 "#;

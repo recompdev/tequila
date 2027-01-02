@@ -1936,7 +1936,9 @@ list of ours where they stand.
 | `upscaler_mode` | `LARP_UPSCALER_SCALE` | how much of the output's width and height is drawn: `quality` (two thirds) if not set |
 | `fsr_version` | `LARP_FSR_VERSION` | which FSR upscales: `auto` (the library's choice: FSR 4 where the card has it) if not set, or `3.1`. Where the one tried first is refused, the library's choice and then each FSR 3 follow. Frame generation is not touched by it. With `fsr4_int8` the player's library is asked: one with FSR 4 alone goes on with that |
 | `ray_reconstruction` | `LARP_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
-| `rr_preset` | `LARP_RR_PRESET` | the model for that, a letter: D if not set; E stands in for F where the driver is older than 580.00 |
+| `rr_preset` | `LARP_RR_PRESET` | Auto selects F. Drivers older than 580.00 use E for F. Choose D explicitly if you see trailing lights. |
+| `LARP_VIPT_PRUNE` | | On by default. Holds standalone RTAO and omits confirmed empty mirror traces while VIPT owns the full picture. Set to 0 before launch to compare. The VIPT log reports cumulative skipped dispatches as `pruned=N`. |
+| `LARP_VIPT_SUN_SCRAMBLE` | | On by default. Set to 0 before launch for the original repeating Hilbert sequence without the ray visibility filter. |
 | `dlss_preset` | `LARP_DLSS_PRESET` | DLSS model A–O or an unsigned 32-bit number. Automatic selection tries M with K as fallback, or K on older cards |
 | `fsr4_int8` | `LARP_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `%LOCALAPPDATA%\darner\fsr4-int8`, in a copy of AMD's folder; not with `LARP_FSR_PATH` |
 | `upscaler_sharpening` | `LARP_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |

@@ -133,6 +133,23 @@ pub(crate) fn general(m: &Sparse, t: &Fake) -> Entry {
 }
 
 #[test]
+fn high_detail_promotes_only_near_general_models_with_lod_zero() {
+    let mut m = scene(6, 2);
+    let strands = World { high_detail_m: 24.0, ..World::test() };
+    let level = |m: &Sparse, w: &World, distance: f32| {
+        let t = Fake { centre: [w.camera[0] + distance, 0.0, 0.0, 0.0], ..Fake::default() };
+        let Arm::General(e) = entry(m, &t, w, S, L) else { panic!("expected general model") };
+        e.level
+    };
+    assert_eq!(level(&m, &strands, 10.0), 2);
+    let w = World { high_detail_lod0_m: 24.0, ..World::test() };
+    assert_eq!(level(&m, &w, 24.0), 0);
+    assert_eq!(level(&m, &w, 25.0), 2);
+    m.put_u64(MODEL + 0x50, 0);
+    assert_eq!(level(&m, &w, 10.0), 2);
+}
+
+#[test]
 fn an_entity_of_another_frame_or_without_slot_is_not_in_the_scene() {
     let t = Fake::default();
     let mut m = scene(5, 0);

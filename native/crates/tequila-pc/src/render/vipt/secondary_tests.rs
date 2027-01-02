@@ -452,6 +452,6 @@ fn the_title_leaves_the_same_lamps_to_us() {
     let Some(bench) = Bench::new() else { return };
     let lights = || read(2, 0, RAW, [1024 * 128, 0, 0]);
     let defined = &["-DLAMPS", "-DTABLES"][..];
-    bench.same("known lamps", &Case { file: "instead", entry: "lampsKnown", defined, groups: [16, 1, 1], views: &[lights()], words: &[], scene: &["knownScene"], rows: &[("OFF_GONE", 4096, 16)] });
-    bench.same("the same lamps", &Case { file: "instead", entry: "lampsSame", defined: &["-DSAME"], groups: [4, 1, 1], views: &[], words: &[], scene: &["sameScene"], rows: &[] });
+    bench.same("known lamps", &Case { file: "instead", entry: "lampsKnown", defined, groups: [16, 1, 1], views: &[lights()], words: &[], scene: &["knownScene"], rows: &[("OFF_GONE", 8192, 16)] });
+    bench.same("the same lamps", &Case { file: "instead", entry: "lampsSame", defined: &["-DSAME"], groups: [8, 1, 1], views: &[], words: &[], scene: &["sameScene"], rows: &[] });
 }

@@ -1193,39 +1193,15 @@ fn words(render: [u32; 2], view: Option<&View>, flags: u32, distance: [u32; 2], 
     w
 }
 
-#[cfg(test)]
-fn guides<'a>(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Result<Guides<'a>, String> {
-    guides_in(device, &Batch::new(list), found, render, beside, None, None)
+struct GuideInputs<'a> {
+    reads: [Option<super::passes::Seen<'a>>; READS as usize],
+    words: [u32; WORDS],
+    unread: Option<&'a Arc<Tex>>,
+    untraced: bool,
 }
 
-/// Records the guides and any replacement distance together. All textures are at home before and after.
-pub(super) fn guides_in<'a>(
-    device: &ID3D12Device,
-    batch: &Batch,
-    found: &'a Found,
-    render: [u32; 2],
-    beside: &Beside<'a>,
-    raw: Option<super::raw::Distance>,
-    sanitize: Option<(&Arc<Tex>, &mut Option<dlss_inputs::Clean>)>,
-) -> Result<Guides<'a>, String> {
-    ahead(device)?;
-    if found.guides.get().is_none() {
-        // Only downsize u4 for a fixed mask-off policy. A temporarily missing
-        // title mask must not force reallocation when it returns next frame.
-        let small_mask = dlss_inputs::rr_gpu_opt() && Masks::now() == Masks::None && beside.masks.iter().all(Option::is_none);
-        let key = (render, small_mask);
-        let cached = held(&GUIDES).acquire(|size| *size == key);
-        let lease = match cached {
-            Some(lease) => lease,
-            None => {
-                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, if small_mask && f == FORMATS[4] { [1, 1] } else { render }, f));
-                let made = [a?, b?, c?, d?, e?];
-                held(&GUIDES).install(key, made)
-            }
-        };
-        let _ = found.guides.set(lease);
-    }
-    let guides = found.guides.get().ok_or("no guides")?.as_ref();
+// Share format selection, mask policy and snapshot validation without acquiring any guide UAVs.
+fn guide_inputs<'a>(found: &'a Found, render: [u32; 2], beside: &Beside<'a>, raw: Option<&super::raw::Distance>) -> GuideInputs<'a> {
     let seen = |t: &'_ Arc<Tex>, format: u32| t.view_format(format, false, 0).map(|f| DXGI_FORMAT(f as i32)).unwrap_or_else(|| plain(DXGI_FORMAT(t.format as i32)));
     let [colour, facing, head_on] = &found.surfaces;
     let planes = near_and_far(beside.planes);
@@ -1236,7 +1212,7 @@ pub(super) fn guides_in<'a>(
     let unread = beside.masks[0].filter(|_| light.is_none());
     let masked = unread.is_none() && (light.is_some() || through.is_some() || policy.by_brightness());
     let distance = found.mirrored.as_ref().filter(|_| raw.is_none());
-    let untraced = raw.as_ref().is_some_and(|r| r.untraced() && super::dlss::pipe_opt());
+    let untraced = raw.is_some_and(|r| r.untraced() && super::dlss::pipe_opt());
     let size = distance.map_or([0; 2], |d| d.2);
     let flags = [
         (distance.is_some(), HAS_DISTANCE),
@@ -1270,10 +1246,68 @@ pub(super) fn guides_in<'a>(
     if reads[1] == reads[2] {
         flags |= ROUGH_IN_NORMAL;
     }
-    let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let mut words = words(render, found.view.as_ref(), flags, size, planes.unwrap_or_default());
     let rays = raw.is_some();
     found.snapshots.bind(&mut reads, &mut words, rays);
+    GuideInputs { reads, words, unread, untraced }
+}
+
+pub(super) struct FusedInputs<'a> {
+    pub(super) reads: [Option<super::passes::Seen<'a>>; 12],
+    pub(super) flags: u32,
+    pub(super) stamp: u32,
+}
+
+pub(super) fn fused_inputs<'a>(found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Option<FusedInputs<'a>> {
+    let GuideInputs { reads, words, unread, .. } = guide_inputs(found, render, beside, None);
+    if unread.is_some() {
+        return None;
+    }
+    // Omit scene hit and scene grid. VIPT supplies the scene distance directly.
+    let keep = HAS_MASK | HAS_LIGHT | HAS_THROUGH | ROUGH_IN_NORMAL | FIREFLY_BIAS_FIX | RAW_RAYS | reflections::WATER | reflections::WATER_RAYS;
+    let flags = (words[15] & keep) | (u32::from(reads[6].is_some()) << 20) | ((words[21] & 3) << 24);
+    Some(FusedInputs { reads: [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 13].map(|i| reads[i]), flags, stamp: words[20] })
+}
+
+#[cfg(test)]
+fn guides<'a>(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &'a Found, render: [u32; 2], beside: &Beside<'a>) -> Result<Guides<'a>, String> {
+    guides_in(device, &Batch::new(list), found, render, beside, None, None, false)
+}
+
+/// Records the guides and any replacement distance together. All textures are at home before and after.
+#[expect(clippy::too_many_arguments, reason = "guide inputs and the consumer motion policy")]
+pub(super) fn guides_in<'a>(
+    device: &ID3D12Device,
+    batch: &Batch,
+    found: &'a Found,
+    render: [u32; 2],
+    beside: &Beside<'a>,
+    raw: Option<super::raw::Distance>,
+    sanitize: Option<(&Arc<Tex>, &mut Option<dlss_inputs::Clean>)>,
+    skip_motion: bool,
+) -> Result<Guides<'a>, String> {
+    ahead(device)?;
+    if found.guides.get().is_none() {
+        // Only downsize u4 for a fixed mask-off policy. A temporarily missing
+        // title mask must not force reallocation when it returns next frame.
+        let small_mask = dlss_inputs::rr_gpu_opt() && Masks::now() == Masks::None && beside.masks.iter().all(Option::is_none);
+        let key = (render, small_mask);
+        let cached = held(&GUIDES).acquire(|size| *size == key);
+        let lease = match cached {
+            Some(lease) => lease,
+            None => {
+                let [a, b, c, d, e] = FORMATS.map(|f| texture(device, if small_mask && f == FORMATS[4] { [1, 1] } else { render }, f));
+                let made = [a?, b?, c?, d?, e?];
+                held(&GUIDES).install(key, made)
+            }
+        };
+        let _ = found.guides.set(lease);
+    }
+    let guides = found.guides.get().ok_or("no guides")?.as_ref();
+    let GuideInputs { reads, mut words, unread, untraced } = guide_inputs(found, render, beside, raw.as_ref());
+    let masked = words[15] & HAS_MASK != 0;
+    let rays = raw.is_some();
+    let writes = [0, 1, 2, 3, 4].map(|i| (&guides[i], FORMATS[i]));
     let tries = super::raw::tries();
     if rays && !tries.guides {
         words[15] &= !(reflections::WATER | reflections::WATER_RAYS);
@@ -1306,7 +1340,7 @@ pub(super) fn guides_in<'a>(
         words[15] |= reflections::SCENE_RAYS;
     }
     // (With raw rays the model finds the movement of what is mirrored by the distances. The water's alone would give all else the ground's.)
-    if (!super::raw::goes() || moves)
+    if !skip_motion && (!super::raw::goes() || moves)
         && let Some(motion) = reflections::record_motion(device, batch, found, words, reads, guides) {
         let _ = found.motion.set(motion);
     }

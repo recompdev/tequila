@@ -76,7 +76,7 @@ fn each_of_the_game_s_programs_has_one_part() {
     all.dedup();
     assert_eq!(all.len(), many);
     assert!(JOBS.iter().all(|b| knows(b.0.hash)) && knows(hash::SUN_LAST));
-    // No CPU-side suppression of the engine's probe and mirror chains.
+    // No beside jobs on these hashes. Empty mirror dispatches are checked separately.
     assert!(!hash::OF_PROBES.iter().any(|h| knows(*h)) && !hash::MIRROR_TRACES.iter().any(|h| knows(*h)) && !knows(0));
 }
 
@@ -437,9 +437,9 @@ const TOUCHED: &[(&str, &str, &str)] = &[
     // Name, read, written.
     ("settings", "view sun lamps clouds", "level change slots cells_head rays_head passes"),
     ("farKeep", "view level surfaces", "lots pens"),
-    ("farAge", "view level surfaces sun lamps", "lots pens far"),
-    ("farAdd", "view sun far", "lots lamps"),
-    ("ready", "view level sun lamps", "ready"),
+    ("farAge", "view level surfaces sun lamps", "far"),
+    ("farAdd", "view sun far taken", "lots pens lamps slots"),
+    ("ready", "view level sun lamps", "ready lot_tick"),
     ("hints", "view level change", "hints"),
     ("grid", "view level sun lamps ready", "grid"),
     ("cellsFind", "view keys asked lit", "cells_head todo"),
@@ -540,7 +540,8 @@ fn steps_wait_for_what_they_share_and_for_nothing_twice() {
     let tracer = Tracer::of_some(&gpu.device, 0, &[], 1 << 20).unwrap();
     let heap = heap(&gpu.device);
     let [whole, both] = [false, true].map(|split| settings::words(&PROFILES[1], false, split, FIXES));
-    for (what, before, now) in [("paths", 43, 39), ("split", 43, 39), ("glass", 9, 7), ("water", 9, 7), ("sun", 2, 2)] {
+    let paths = if settings::overlap() { 38 } else { 39 };
+    for (what, before, now) in [("paths", 43, paths), ("split", 43, paths), ("glass", 9, 7), ("water", 9, 7), ("sun", 2, 2)] {
         let told = [false, true].map(|fast| {
             // SAFETY: a list that is closed and never run.
             unsafe {
@@ -553,7 +554,7 @@ fn steps_wait_for_what_they_share_and_for_nothing_twice() {
                 match what {
                     "paths" => steps.paths(&whole, [160, 90], false),
                     "split" => steps.paths(&both, [160, 90], false),
-                    "sun" => steps.sun([160, 90]),
+                    "sun" => steps.sun([160, 90], true),
                     _ => steps.panes(what == "water", [160, 90]),
                 }
                 list.Close().unwrap();
@@ -684,7 +685,7 @@ impl Scene {
         for i in (0..512).step_by(2) {
             let (head, body) = (off("OFF_FAR_HEAD") + i * 32, off("OFF_FAR_BODY") + i * 384);
             let [x, y, z] = [s.between(-200.0, 200.0), s.between(20.0, 300.0), s.between(0.0, 20.0)];
-            s.lamp([body, body + 96, body + 128], [x, y, z], 255);
+            s.lamp([body, body + 96, body + 128], [x, y, z], 248 + i as u32);
             let (ago, key) = (s.any() % 3, s.any() | 1);
             s.put(head, &[key, TICK - ago, 20, 0]);
             s.reals(head + 16, &[x + PLACE[0], y + PLACE[1], z + PLACE[2]]);
@@ -949,7 +950,8 @@ fn passes_side_by_side_have_nothing_to_do_with_each_other() {
     let head: &[&str] = &["settings", "farKeep", "farAge", "farAdd", "ready"];
     let found = [head, &["hints", "cellsFind"]].concat();
     let aimed = [&found[..], &["grid", "cellsAim"]].concat();
-    let pairs: [(&[u32; 16], &[&str], [&str; 2]); 8] = [
+    let pairs: [(&[u32; 16], &[&str], [&str; 2]); 9] = [
+        (&paths, &head[..1], ["farKeep", "farAge"]),
         (&paths, &head[..1], ["farKeep", "cellsFind"]),
         (&paths, &head[..2], ["farAge", "hints"]),
         (&paths, &found, ["grid", "cellsAim"]),
@@ -1040,8 +1042,8 @@ fn frames_are_the_same_side_by_side() {
         ("sun", off("OFF_SUN"), pixels * 4),
         ("ways kept", off("OFF_PATHS"), pixels * 32),
         ("haze", off("OFF_FOG"), 64 + 64 * 36 * 24 * 16),
-        ("lamp grid", off("OFF_GRID"), 884_736),
-        ("lamps", off("OFF_READY"), 17_664),
+        ("lamp grid", off("OFF_GRID"), 1_769_472),
+        ("lamps", off("OFF_READY"), 35_072),
         ("glass", off("OFF_GLASS") + 256 + pixels * 12, pixels * 24),
         ("water", off("OFF_WATER") + 256, pixels * 16),
     ];
@@ -1059,7 +1061,7 @@ fn frames_are_the_same_side_by_side() {
             });
             let mut all = stage.gpu.read_buffer(stage.tracer.buffer(), 0, world::size_for(world::SIZES[0]));
             // (The row of lamps whose light bounces is filled by whichever thread comes first.)
-            let row = off("OFF_READY") + 16384;
+            let row = off("OFF_READY") + 32768;
             let many = word(&all, row + 4);
             all[row + 16..row + 16 + 4 * many].as_chunks_mut::<4>().0.sort_unstable();
             all

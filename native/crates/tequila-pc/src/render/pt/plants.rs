@@ -54,15 +54,20 @@ pub fn set_plant_shadows_enabled(on: bool) {
 }
 
 pub fn sun_needs_every_plant() -> bool {
-    plant_shadows_enabled() && switches::pt_sun_plant_shadows_enabled()
+    plant_shadows_enabled()
+        && (switches::pt_sun_plant_shadows_enabled()
+            || (crate::render::vipt::runs() && !crate::render::vipt::settings::vanilla_sun()))
 }
 
 pub fn note_filled_scene(scene: FilledScene) {
     WIND_ACTIVE.store(scene.wind, Relaxed);
-    SCENES.fetch_add(1, Relaxed);
+    let n = SCENES.fetch_add(1, Relaxed) + 1;
     WIND_SCENES.fetch_add(u64::from(scene.wind), Relaxed);
     DYNAMIC.note(scene.dynamic_structures);
     INSTANCES.note(scene.instances);
+    if n == 1 || n == 60 || n.is_multiple_of(600) {
+        report();
+    }
 }
 
 pub fn clear_wind_override() {

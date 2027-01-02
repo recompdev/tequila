@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use super::dlss_inputs::{self, Masks, Numbers, done_with, room, says};
@@ -851,20 +851,20 @@ fn models(asked: Option<u32>, older: bool) -> Vec<u32> {
     }
 }
 
-/// Ray Reconstruction's model for a mode ([`quality`]'s number). Nothing chosen (0): D, avoiding the road and tail-light ghosting reported with E and F.
-/// E and F remain selectable explicitly; a driver before 580.00 has no F.
-fn rays_model(asked: u32, _performance: bool, has_f: bool) -> u32 {
+/// Only Auto follows the renderer and driver. Explicit presets pass through unchanged.
+fn rays_model(asked: u32, pt: bool, has_f: bool) -> u32 {
     match asked {
-        0 => RAYS_D,
-        RAYS_F if !has_f => RAYS_E,
-        asked => asked,
+        0 if !pt => RAYS_D,
+        0 if has_f => RAYS_F,
+        0 => RAYS_E,
+        model => model,
     }
 }
 
-/// The model that Auto is, for the menu.
-#[cfg(test)]
-pub(crate) fn auto_rays_letter() -> String {
-    letter(rays_model(0, false, true))
+fn effective_rays_model() -> u32 {
+    let asked = rr::model();
+    let pt = super::vipt::on() || super::vipt::runs() || super::pt::is_active();
+    rays_model(asked, pt, asked == 0 && pt && has_f())
 }
 
 /// Whether the driver has model F. (One that does not say its number is taken to.)
@@ -880,7 +880,7 @@ fn has_f() -> bool {
         };
         let version = version();
         if let Some(v) = version.filter(|&v| v < 58_000) {
-            tracing::warn!("Ray Reconstruction: driver {}.{:02} has no model F (580.00 has): model E stands in for it", v / 100, v % 100);
+            tracing::warn!("Ray Reconstruction: driver {}.{:02} has no model F (580.00 has): PT Auto uses model E", v / 100, v % 100);
         }
         version.is_none_or(|v| v >= 58_000)
     })
@@ -908,12 +908,9 @@ impl Request {
 
 /// Makes a feature with the first of its models that the library takes. The library is ours, and `list` is open.
 fn feature(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool) -> Result<Feature, String> {
-    let performance = matches!(request.quality, 0 | 3);
     if rays {
-        let asked = rr::model();
-        let model = |performance| rays_model(asked, performance, has_f());
-        // (In the order of their numbers: performance, balanced, quality, ultra performance, ultra quality, full size.)
-        return feature_with(ngx, list, request, true, Some(asked), model(performance), [true, false, false, true, false, false].map(model));
+        let model = effective_rays_model();
+        return feature_with(ngx, list, request, true, Some(model), model, [model; 6]);
     }
     let asked = asked_model();
     let older = super::figures::card_name().is_some_and(|name| is_older(&name)) && !super::unlock::int8_wanted();
@@ -1001,7 +998,7 @@ fn feature_with(ngx: &Ngx, list: *mut c_void, request: Request, rays: bool, aske
     tracing::info!("{}: made for {render:?} to {output:?}, mode {quality}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
     if rays && model == RAYS_E {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!("Ray Reconstruction: preset E leaves the last picture of a fast vehicle behind it, and spots of light in its shadow; Auto (D) does not (rr_preset)"));
+        SAID.call_once(|| tracing::warn!("Ray Reconstruction: try rr_preset=D if preset E leaves trails behind fast vehicles"));
     }
     Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model: asked, accepted: model, rays, quality })
 }
@@ -1292,6 +1289,7 @@ fn release_rr(unwanted: u32, short: bool, release_on_pressure: bool) -> bool {
 }
 
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
+#[expect(clippy::too_many_arguments, reason = "guide inputs and the consumer motion policy")]
 pub(super) fn rays_guides<'a>(
     renderer: &super::recorder::Renderer,
     batch: &Batch,
@@ -1300,11 +1298,12 @@ pub(super) fn rays_guides<'a>(
     render: [u32; 2],
     jitter: [f32; 2],
     sanitize: Option<(&Arc<super::textures::Tex>, &mut Option<dlss_inputs::Clean>)>,
+    skip_motion: bool,
 ) -> Result<rr::Guides<'a>, String> {
     let beside = rr::Beside { color, masks: masks.each_ref().map(Option::as_ref), planes, inverted };
     let depth = found.depth.view_format(0, false, 0).map(|f| (&found.depth.resource, DXGI_FORMAT(f as i32)));
     let raw = depth.and_then(|d| raw::has_distance((d, found.depth.id), (found.view.as_ref(), jitter), render, renderer.space.frames()));
-    let guides = rr::guides_in(&renderer.device, batch, found, render, &beside, raw, sanitize)?;
+    let guides = rr::guides_in(&renderer.device, batch, found, render, &beside, raw, sanitize, skip_motion)?;
     if let Some(depth) = depth {
         let [.., facing, far] = guides.seen();
         if super::pt::is_active() && let Some(view) = &found.view {
@@ -1377,12 +1376,14 @@ fn tell(ngx: &Ngx, list: &ID3D12GraphicsCommandList7, f: &Feature, told: &Told) 
 }
 
 /// What Ray Reconstruction is told on top of that. `paths`: where the light of the picture is VIPT's.
-fn tell_guides(f: &Feature, found: &rr::Found, guides: &rr::Guides, paths: Option<&vipt::guides::Told>, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+fn tell_guides(f: &Feature, found: &rr::Found, guides: Option<&rr::Guides>, paths: Option<&vipt::guides::Told>, evaluate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let map = Map(f.params as *mut Params);
-    let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
-    names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+    if let Some(guides) = guides {
+        let names = [c"DLSS.Input.DiffuseAlbedo", c"DLSS.Input.SpecularAlbedo", c"GBuffer.Normals", c"DLSSD.SpecularHitDistance"];
+        names.iter().zip(&guides.surfaces).for_each(|(name, guide)| map.resource(name, guide.as_raw()));
+        map.resource(c"GBuffer.SpecularMvec", found.specular_motion().map_or(std::ptr::null_mut(), |t| t.as_raw()));
+    }
     map.resource(c"GBuffer.Roughness", std::ptr::null_mut());
-    map.resource(c"GBuffer.SpecularMvec", found.specular_motion().map_or(std::ptr::null_mut(), |t| t.as_raw()));
     if let Some(paths) = paths {
         paths.names.iter().for_each(|(name, texture)| map.resource(name, texture.as_raw()));
         // (With how far these rays went and the camera it finds itself how mirrored things move.)
@@ -1597,7 +1598,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
     static RELEASE: OnceLock<bool> = OnceLock::new();
     let idle = release_rr(asked.unwanted, super::card::short(), *RELEASE.get_or_init(|| says("LARP_PC_RR_RELEASE_ON_SHORT")));
-    if idle || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    if idle || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(effective_rays_model()))) {
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
     }
@@ -1671,16 +1672,28 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let vipt_picture = vipt::guides::for_picture(frame);
     let prepare = |batch: &Batch| {
+        if let (Some(tracer), Some(found)) = (vipt_picture.as_ref(), found.as_ref())
+            && vipt::guides::fused_enabled() && !super::pt::is_active() && !raw::goes()
+        {
+            let beside = rr::Beside { color: &color, masks: masks.each_ref().map(Option::as_ref), planes, inverted: said.inverted };
+            // SAFETY: the same open list and home inputs used by rays_guides below.
+            if let Some(paths) = unsafe { vipt::guides::tell_fused(&renderer.device, batch, tracer, found, render, &beside) } {
+                let clean = dlss_inputs::clean_vectors(&renderer.device, batch, (&vectors, area));
+                return (clean, Some(Ok(None)), Some(paths));
+            }
+        }
         let standalone = || dlss_inputs::clean(&renderer.device, batch, [(&color, render), (&vectors, area)]);
         let joint = found.is_some() && dlss_inputs::joint_guides();
         let mut clean = if joint { None } else { Some(standalone()) };
         let guides = found.as_ref().map(|found| {
             let inputs = (&color, &masks, planes, said.inverted);
-            rays_guides(&renderer, batch, found, inputs, render, jitter, joint.then_some((&vectors, &mut clean)))
+            rays_guides(&renderer, batch, found, inputs, render, jitter, joint.then_some((&vectors, &mut clean)), vipt_picture.is_some())
         });
         // A guide allocation can fail before sanitization starts. SR still needs its inputs.
         let clean = clean.unwrap_or_else(standalone);
-        if found.is_some() && raw::goes() && !said.vectors_jittered && area == render {
+        // Full-screen VIPT replaces raw reflections directly (`putGleamRaw`); skip redundant full-res `raw_seen::keep`.
+        let vipt_full = vipt_picture.is_some() && !vipt::split();
+        if found.is_some() && raw::goes() && !vipt_full && !said.vectors_jittered && area == render {
             let seen = |t: &'_ Arc<super::textures::Tex>| dlss_inputs::of_numbers(t.format);
             if let (Some(c), Some(v), Some(d)) = (seen(&color), seen(&vectors), depth.view_format(0, false, 0)) {
                 let drawn = raw_seen::Drawn {
@@ -1701,7 +1714,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             // SAFETY: an open list of ours; the textures are at home in it.
             unsafe { vipt::guides::tell(&renderer.device, batch, vipt_picture.as_ref()?, render, &given) }
         });
-        (clean, guides, paths)
+        (clean, guides.map(|result| result.map(Some)), paths)
     };
     // Ray Reconstruction as it goes on from picture to picture, beside the engine's next frame ([`overlap`]).
     let goes_on = vipt_picture.is_some() == asked.of_paths && asked.other.is_none() && asked.last == Some(true) && asked.steady >= STEADY && !reset && !raw::begins();
@@ -1719,7 +1732,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         let mut vectors_copy = None;
         // SAFETY: the caller's.
         unsafe {
-            r.aside(&used, |list| {
+            r.aside_guides(&used, vipt_picture.is_some(), |list| {
                 let _one = held(&ONE);
                 let batch = Batch::new(list);
                 let (clean, guides, paths) = prepare(&batch);
@@ -1739,7 +1752,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     // The overlap cache also holds previous pictures' targets. Publish only
                     // snapshots actually recorded here. Never drop a different reader's copy.
                     let reads = [
-                        clean[0].is_none().then_some(color.id),
+                        (paths.is_none() && clean[0].is_none()).then_some(color.id),
                         depth_copy.is_none().then_some(depth.id),
                         (clean[1].is_none() && vectors_copy.is_none()).then_some(vectors.id),
                         exposure.as_ref().map(|t| t.id),
@@ -1785,13 +1798,13 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     depth: &depth,
                     vectors: &vectors,
                     exposure: exposure.as_ref(),
-                    mask: paths.as_ref().map(|p| &p.mask).or(guides.mask),
+                    mask: paths.as_ref().map(|p| &p.mask).or_else(|| guides.as_ref().and_then(|g| g.mask)),
                     out: between.unwrap_or(&out.resource),
                     render,
                     numbers: &numbers,
                     reset: turned,
                 };
-                let told = tell_guides(f, found, &guides, paths.as_ref(), || tell(ngx, list, f, &told));
+                let told = tell_guides(f, found, guides.as_ref(), paths.as_ref(), || tell(ngx, list, f, &told));
                 sharpen::finish(&renderer.device, list, prepared.as_ref(), &out, told.is_ok());
                 done = Some(told);
             };
@@ -1903,7 +1916,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         // The plain shader clamps +Inf to 65000. Sanitize before interpolation
         // as well as before NGX, including a fallback if the plain pass fails.
         let (clean, guides, paths) = prepare(&batch);
-        let source = clean[0].as_ref().unwrap_or(&color.resource);
+        // If NGX refuses RR, plain/SR must still see finite colour. The fused pass
+        // has already produced it in RGBA16F, regardless of the engine's format.
+        let fused = matches!(&guides, Some(Ok(None)));
+        let source = clean[0].as_ref().or_else(|| paths.as_ref().filter(|_| fused).map(|p| &p.colour)).unwrap_or(&color.resource);
         let target = between.unwrap_or(&out.resource);
         // What both of its kinds are told; the answer of the library.
         let mut history_reset = true;
@@ -1931,8 +1947,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     }
                     let f = asked.rays.as_ref().ok_or("it is not made")?;
                     let turned = std::mem::replace(&mut asked.of_paths, paths.is_some()) != paths.is_some();
-                    let (colour, mask) = paths.as_ref().map_or((source, guides.mask), |p| (&p.colour, Some(&p.mask)));
-                    tell_guides(f, found, &guides, paths.as_ref(), || make(f, asked.last != Some(true) || raw::begins() || turned, mask, colour))
+                    let (colour, mask) = paths.as_ref().map_or((source, guides.as_ref().and_then(|g| g.mask)), |p| (&p.colour, Some(&p.mask)));
+                    tell_guides(f, found, guides.as_ref(), paths.as_ref(), || make(f, asked.last != Some(true) || raw::begins() || turned, mask, colour))
                 })();
                 match made {
                     Ok(()) => {
@@ -1957,7 +1973,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let need_sr = asked.feature.is_none() && !refused;
             if plainly || cold || plain_menu || need_sr {
                 let format = |f| super::passes::plain(DXGI_FORMAT(f as i32));
-                if dlss_inputs::large(&renderer.device, list, (source, format(color.format)), (target, format(out.format)), render, output) {
+                let source_format = if fused { DXGI_FORMAT_R16G16B16A16_FLOAT } else { format(color.format) };
+                if dlss_inputs::large(&renderer.device, list, (source, source_format), (target, format(out.format)), render, output) {
                     // (What comes next begins anew.)
                     asked.last = None;
                     raw_shadows::took(false, 0);
@@ -2031,7 +2048,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         done = Some(made);
     };
     // SAFETY: the caller's.
-    unsafe { r.aside(&used, record) };
+    unsafe { r.aside_guides(&used, vipt_picture.is_some(), record) };
     done_with(&mut asked.used, used);
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
@@ -2501,8 +2518,18 @@ mod tests {
         assert_eq!(newer.map(is_ada), [true, false, true, false]);
         assert!(!["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 2070", "Quadro RTX 4000", "NVIDIA RTX PRO 6000 Blackwell"].into_iter().any(is_ada));
         assert!(["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU", "NVIDIA L40S"].into_iter().all(is_ada));
-        let asked = |model| [(false, true), (true, true), (true, false)].map(|(performance, has_f)| rays_model(model, performance, has_f));
-        assert_eq!([asked(0), asked(RAYS_F), asked(4)], [[4, 4, 4], [6, 6, 5], [4, 4, 4]]);
+    }
+
+    #[test]
+    fn auto_rays_follows_pt_and_explicit_presets_stay_fixed() {
+        for has_f in [false, true] {
+            assert_eq!(rays_model(0, false, has_f), RAYS_D);
+            assert_eq!(rays_model(0, true, has_f), if has_f { RAYS_F } else { RAYS_E });
+            for preset in [RAYS_D, RAYS_E, RAYS_F] {
+                assert_eq!(rays_model(preset, false, has_f), preset);
+                assert_eq!(rays_model(preset, true, has_f), preset);
+            }
+        }
     }
 
     /// Run alone with LARP_PC_DLSS_RESET_RETIRE=0 and 1. Measure the two reported
@@ -2930,8 +2957,7 @@ mod tests {
                 (ngx.destroy)(made.params as *mut Params);
             }
         }
-        // What Auto takes leaves nothing behind.
-        assert_eq!(rays_model(0, false, true), RAYS_D);
+        // Keep D as the low-ghosting reference independent of Auto.
         assert!(found[0].iter().all(|left| left.abs() < 5.0), "{found:?}");
     }
 
