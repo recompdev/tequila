@@ -8,10 +8,12 @@ const source = fs.readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8
 const main = ts.createSourceFile('main.ts', source, ts.ScriptTarget.Latest, true)
 const render = main.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'renderGyroSettings')
 assert.ok(render)
-const js = ts.transpileModule(render.getText(main), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+const range = main.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'rangeHtml')
+assert.ok(range)
+const js = ts.transpileModule(range.getText(main) + '\n' + render.getText(main), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
 
-function markup(settings) {
-  const context = { icons: { chevron: '' }, settingValue: key => settings[key] ?? 'default' }
+function markup(settings, GLASS = false) {
+  const context = { GLASS, icons: { chevron: '' }, settingValue: key => settings[key] ?? 'default' }
   return vm.runInNewContext(js + '\nrenderGyroSettings()', context)
 }
 
@@ -35,4 +37,26 @@ test('all three active modes keep the same six motion spaces and sensitivity ste
     assert.match(html, /value="0.75" selected/)
     assert.match(html, /value="1.25" selected/)
   }
+})
+
+test('both launcher looks use their own sensitivity slider appearance without changing ranges', () => {
+  const settings = { gyro_activation: 'always', gyro_sensitivity_x: '2.1', gyro_sensitivity_y: '3.2' }
+  const glass = markup(settings, true)
+  const classic = markup(settings, false)
+  assert.match(glass, /class="rangeTrack" style="--p:21%"/)
+  assert.doesNotMatch(classic, /class="rangeTrack"/)
+  assert.match(classic, /style="--fill:21%"/)
+  for (const html of [glass, classic]) {
+    assert.match(html, /data-gyro-range="gyro_sensitivity_x" min="0" max="10" step="0.1" value="2.1"/)
+    assert.match(html, /data-gyro-range="gyro_sensitivity_y" min="0" max="10" step="0.1" value="3.2"/)
+  }
+})
+
+test('gyro settings are routed through the shared keyboard and controller page even without bindings', () => {
+  const keybinds = main.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'renderKeybindsTab')
+  assert.ok(keybinds)
+  const text = keybinds.getText(main)
+  assert.match(text, /\$\{renderGyroSettings\(\)\}[\s\S]*if \(bindingsLoading && !bindingsState\)/)
+  assert.equal([...text.matchAll(/renderGyroSettings\(\)/g)].length, 1)
+  assert.match(source, /if \(id === 'keybinds'\) return renderKeybindsTab\(\)/)
 })

@@ -3150,7 +3150,7 @@ function renderGyroSettings(): string {
   }
   const number = (key: string, label: string, desc: string, fallback: number) => {
     const val = settingValue(key) === 'default' ? fallback : Number(settingValue(key))
-    return row(key, label, desc, `<div class="kb-sens-control"><input type="range" class="range" aria-label="${label}" data-gyro-range="${key}" min="0" max="10" step="0.1" value="${val}" style="--fill:${val * 10}%">
+    return row(key, label, desc, `<div class="kb-sens-control">${rangeHtml(val * 10, `class="range" aria-label="${label}" data-gyro-range="${key}" min="0" max="10" step="0.1" value="${val}"`)}
       <input type="number" id="setting-${key}" class="input num" data-gyro-num="${key}" min="0" max="10" step="0.1" value="${val.toFixed(1)}"></div>`)
   }
   const gyroStops: [string, string][] = ['0', '0.1', '0.2', '0.3', '0.4', '0.5', '0.75', '1', '1.25', '1.5', '2', '2.5', '3', '4', '5', '7.5', '10'].map(v => [v, v])
@@ -4019,7 +4019,8 @@ function renderKeybindsTab(): string {
             <button type="button" class="btn sm" data-action="refresh-controller-status">${icons.refresh}<span>Refresh</span></button>
           </div>
         </div>${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>`
+    </div>
+    ${renderGyroSettings()}`
 
   if (bindingsLoading && !bindingsState) {
     return `${launchControls}<div class="empty-state">Loading bindings.ini…</div>`
@@ -4125,7 +4126,6 @@ function renderKeybindsTab(): string {
 
     ${launchControls}
 
-    ${renderGyroSettings()}
     <div class="adv-section">
       <h3 class="adv-section-title">Mouse, Aim &amp; Sprint</h3>
       <div class="flat-rows">
@@ -9059,7 +9059,7 @@ function wireEvents(): void {
       }
     } else if (target.dataset.gyroRange) {
       const val = Number(target.value)
-      target.style.setProperty('--fill', String(val * 10) + '%')
+      fillRange(target as HTMLInputElement, val * 10)
       const num = document.querySelector<HTMLInputElement>('input[data-gyro-num="' + target.dataset.gyroRange + '"]')
       if (num) num.value = val.toFixed(1)
     } else if (target.dataset.kbRange && bindingsState) {
