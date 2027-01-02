@@ -153,7 +153,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Starting the game
 
-Tequila 2.0 runs Native only. It builds a Windows program on your PC from your own copy of the game. If your PC cannot run Native, see the [releases page](https://github.com/recompdev/tequila/releases) for **2.0.0-legacy**, the last version with the Classic renderer.
+Tequila 2.0 runs Native only. It builds a Windows program on your PC from your own copy of the game. If your PC cannot run Native, download [**2.0.0-legacy**](https://github.com/Ememas07/tequila/releases/tag/v2.0.0-legacy), the last version with the Classic renderer.
 
 - Choose **Play** in either launcher layout. Existing saves, `settings.ini`, key bindings and mods are kept. The Classic launcher look is still available under Settings.
 - **The first start prepares the game once.** The **Play** tab shows both steps and the time left:

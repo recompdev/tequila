@@ -1914,10 +1914,9 @@ const LEFT_OUT: [&str; 4] = [
 /// the player or a virus scanner, and is not downloaded at every start.
 const LOOKED_AT: &str = ".tequila-files-checked";
 
-/// The release this launcher came from. 2.0.0-legacy has a tag that no launcher reads as a version.
+/// The release this launcher came from.
 fn own_tag(version: &str) -> String {
-    let prefix = if version.ends_with("-legacy") { "manual-" } else { "v" };
-    format!("{prefix}{version}")
+    format!("v{version}")
 }
 
 fn lacks_files(root: &Path) -> bool {
@@ -3177,7 +3176,10 @@ mod tests {
     fn a_release_finds_its_own_files() {
         assert_eq!(own_tag("2.0.0"), "v2.0.0");
         assert_eq!(own_tag("2.0.0-rc2"), "v2.0.0-rc2");
-        assert_eq!(own_tag("2.0.0-legacy"), "manual-2.0.0-legacy");
+        assert_eq!(own_tag("2.0.0-legacy"), "v2.0.0-legacy");
+        // What "Get 2.0.0-legacy" opens is that release's own page.
+        let legacy = crate::COMMUNITY_LINKS.iter().find(|(name, _)| *name == "legacy").unwrap().1;
+        assert_eq!(legacy, format!("https://github.com/{DEV_REPO}/releases/tag/{}", own_tag("2.0.0-legacy")));
         for name in LEFT_OUT {
             assert!(allowed_release_entry(name).is_some(), "{name}");
         }

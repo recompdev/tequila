@@ -866,7 +866,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("fluxer", "https://fluxer.gg/bRXXJq3X"),
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     // The last version with Classic, for cards that cannot run the native one.
-    ("legacy", "https://github.com/recompdev/tequila/releases"),
+    // It is in the other repository alone, and the list of releases here does not name it.
+    ("legacy", "https://github.com/Ememas07/tequila/releases/tag/v2.0.0-legacy"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     ("discord-dev", "https://discord.com/developers/applications"),
     // Shown on the Mods page in Chinese only (src/mods/community.js).
