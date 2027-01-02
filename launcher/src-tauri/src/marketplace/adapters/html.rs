@@ -20,8 +20,8 @@ use super::{Listing, nothing, web_url};
 use crate::marketplace::{
     fetch::{FetchError, Page},
     text::{
-        describe, file_at, file_name_of, is_mod_file, parse_day, parse_size, plain, sha256_in,
-        shorten, split_version, words,
+        describe, file_at, file_name_of, is_mod_file, parse_day, parse_size, percent_decoded, plain,
+        sha256_in, shorten, split_version, words,
     },
     types::{Delivery, ModFile, ModKey, StoredMod, short_hash},
 };
@@ -32,6 +32,8 @@ const LEVELS: usize = 7;
 const FEWEST_BOXES: usize = 3;
 /// What an address calls the number of a page. (`p` is a post of WordPress, `pagenum` is of its JetEngine lists.)
 const PAGE_NAMES: &[&str] = &["page", "paged", "pg", "pagenum"];
+/// The same as a part of the path, before the number: `/page/2/`, and `/pagenum/2/` of JetEngine's filters.
+const PATH_PAGE_NAMES: &[&str] = &["page", "pagenum"];
 const MOST_TEXT: usize = 200_000;
 
 /// Every selector here is a constant, and the tests run each of them.
@@ -543,7 +545,7 @@ fn lone_files(source: &str, html: &Html, base: &Url) -> Vec<StoredMod> {
         })
 }
 
-/// The number of a page of a list, as `?page=2`, `/page/2/` or `/page-2`.
+/// The number of a page of a list, as `?page=2`, `/page/2/`, `/pagenum/2/` or `/page-2`.
 fn page_number(url: &Url) -> Option<u32> {
     let asked = url
         .query_pairs()
@@ -552,26 +554,51 @@ fn page_number(url: &Url) -> Option<u32> {
     let parts: Vec<&str> = url.path().split('/').collect();
     asked
         .or_else(|| {
-            let mut pairs = parts.windows(2).filter(|pair| pair[0] == "page");
+            let mut pairs = parts.windows(2).filter(|pair| PATH_PAGE_NAMES.contains(&pair[0]));
             pairs.find_map(|pair| pair[1].parse().ok())
         })
         .or_else(|| parts.iter().find_map(|part| part.strip_prefix("page-")?.parse().ok()))
 }
 
-/// The path of a list without the number of its page.
+/// The path of a list without the number of its page. (Decoded: the same list is linked with `%3A`, `%3a` and `:`.)
 fn list_path(url: &Url) -> String {
     let mut path = String::new();
     let mut parts = url.path().split('/').filter(|part| !part.is_empty()).peekable();
     let is_number = |text: &str| text.parse::<u32>().is_ok();
     while let Some(part) = parts.next() {
-        if part == "page" && parts.peek().is_some_and(|next| is_number(next)) {
+        if PATH_PAGE_NAMES.contains(&part) && parts.peek().is_some_and(|next| is_number(next)) {
             parts.next();
         } else if !part.strip_prefix("page-").is_some_and(is_number) {
             path.push('/');
-            path.push_str(part);
+            path.push_str(&percent_decoded(part));
         }
     }
     path
+}
+
+/// The address of another page of a list whose path says the number, or would say it.
+fn with_page_in_path(here: &Url, number: u32) -> Option<Url> {
+    if here.query_pairs().any(|(name, _)| PAGE_NAMES.contains(&name.as_ref())) {
+        return None;
+    }
+    let mut parts: Vec<String> = here.path().split('/').map(str::to_owned).collect();
+    let named = parts
+        .windows(2)
+        .position(|pair| PATH_PAGE_NAMES.contains(&pair[0].as_str()) && pair[1].parse::<u32>().is_ok());
+    if let Some(at) = named {
+        parts[at + 1] = number.to_string();
+    } else if parts.iter().any(|part| part == "jsf") {
+        // JetEngine's filters in the path: its first page has no number.
+        while parts.last().is_some_and(String::is_empty) {
+            parts.pop();
+        }
+        parts.extend(["pagenum".to_owned(), number.to_string(), String::new()]);
+    } else {
+        return None;
+    }
+    let mut url = here.clone();
+    url.set_path(&parts.join("/"));
+    Some(url)
 }
 
 fn is_later_page(url: &Url) -> bool {
@@ -586,12 +613,14 @@ fn next_page(html: &Html, base: &Url, here: &Url) -> Option<String> {
             && url != here
             && page_number(url).is_none_or(|number| number > own_number.unwrap_or(1))
     };
-    let marked = html
+    let own_path = list_path(here);
+    let marked: Vec<Url> = html
         .select(&css(r#"link[rel="next"][href], a[rel~="next"][href], a.next[href], .next a[href]"#))
         .filter_map(|link| link_of(base, link))
-        .find(good);
-    if let Some(url) = marked {
-        return Some(url.into());
+        .filter(good)
+        .collect();
+    if let Some(url) = marked.iter().find(|url| list_path(url) == own_path) {
+        return Some(url.to_string());
     }
     let label_of = |element: ElementRef| {
         Some(text(element))
@@ -627,8 +656,14 @@ fn next_page(html: &Html, base: &Url, here: &Url) -> Option<String> {
     // An address that says its number is surer than what stands on the link.
     let same_list = all
         .iter()
-        .find(|(_, url)| page_number(url) == Some(after) && list_path(url) == list_path(here));
+        .find(|(_, url)| page_number(url) == Some(after) && list_path(url) == own_path);
     if let Some((_, url)) = same_list {
+        return Some(url.to_string());
+    }
+    // (Only now: WordPress marks the next page of its own list, without the order and the filters of the one shown.
+    // After the last page of a list of JetEngine it would go on in that other one.)
+    let in_filters = here.path().contains("/pagenum/");
+    if let Some(url) = marked.first().filter(|_| !in_filters) {
         return Some(url.to_string());
     }
     let arrows = [
@@ -660,6 +695,9 @@ fn next_page(html: &Html, base: &Url, here: &Url) -> Option<String> {
                 || label.parse() == Ok(after)
         });
     more.then(|| {
+        if let Some(url) = with_page_in_path(here, after) {
+            return url.into();
+        }
         let kept: Vec<(String, String)> = here
             .query_pairs()
             .filter(|(name, _)| !PAGE_NAMES.contains(&name.as_ref()))
@@ -1277,6 +1315,38 @@ mod tests {
         is(&jet(2), buttons, Some(jet(3)));
         is(&jet(3), buttons, None);
         is(&format!("{list}?paged=2"), buttons, Some(format!("{list}?paged=3")));
+        is("https://example.com/mods/page/2/", buttons, Some("https://example.com/mods/page/3/".to_owned()));
+    }
+
+    #[test]
+    fn a_list_of_jetengine_with_its_filters_in_the_path_is_read_on() {
+        let list = "https://example.com/de/mods/jsf/jet-engine%3aarchive/sort/orderby%3adate%3border%3adesc/";
+        let at = |n: u32| format!("{list}pagenum/{n}/");
+        let next = |here: &str, body: &str| {
+            let url = Url::parse(here).unwrap();
+            next_page(&Html::parse_document(body), &url, &url)
+        };
+        // WordPress marks the next page of its own list, which has another order.
+        let wordpress = |n: u32| format!(r#"<link rel="next" href="https://example.com/de/mods/page/{n}/">"#);
+        let links: String = (1..=3).map(|n| format!(r#"<a href="{}">{n}</a>"#, at(n))).collect();
+        assert_eq!(next(list, &(wordpress(2) + &links)), Some(at(2)));
+        assert_eq!(next(&at(2), &(wordpress(3) + &links)), Some(at(3)));
+        assert_eq!(next(&at(3), &links), None);
+        assert_eq!(next(&at(3), &(wordpress(4) + &links)), None);
+        // The same list, with its signs written in another way.
+        let plain = at(2).replace("%3a", ":").replace("%3b", ";");
+        let found = next(list, &(wordpress(2) + &format!(r#"<a href="{plain}">2</a>"#))).unwrap();
+        assert!(found.ends_with("/pagenum/2/"), "{found}");
+        // Never back, also by an arrow.
+        assert_eq!(next(&at(3), &format!(r#"<a class="next" href="{}">Next</a>"#, at(2))), None);
+        // Buttons without an address.
+        let buttons = "<button>1</button><button>2</button><button>3</button>";
+        assert_eq!(next(list, buttons), Some(at(2)));
+        assert_eq!(next(&at(2), buttons), Some(at(3)));
+        assert_eq!(next(&at(3), buttons), None);
+        // Without links of its own, what WordPress marks is still followed.
+        assert_eq!(next("https://example.com/de/mods/", &wordpress(2)).as_deref(), Some("https://example.com/de/mods/page/2/"));
+        assert!(is_later_page(&Url::parse(&at(67)).unwrap()));
     }
 
     #[test]
