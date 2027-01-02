@@ -182,6 +182,8 @@ impl Entry {
 
     fn shown(&self, enabled: bool) -> InstalledMarketplaceMod {
         InstalledMarketplaceMod {
+            managed: false,
+            rollback_package_id: None,
             key: self.key.clone(),
             source_name: self.source_name.clone(),
             title: self.title.clone(),
@@ -389,6 +391,27 @@ pub fn install(
             });
             in_the_way.push(path);
         }
+    }
+    // Install doubles as adoption only for a complete, verified, unowned match.
+    // Never claim disabled copies, another source's files or a partial match.
+    if old.is_none()
+        && !items.is_empty()
+        && new.file.sha256.as_ref() == Some(&new.archive_sha256)
+        && report.conflicts.len() == items.len()
+        && report.conflicts.iter().zip(&entry.files).all(|(conflict, file)| {
+            conflict.owner.is_none() && conflict.path == file.path
+        })
+        && in_the_way.iter().zip(&entry.files).all(|(path, file)| {
+            hash_file(path).is_ok_and(|hash| hash == file.sha256)
+        })
+    {
+        report.conflicts.clear();
+        report.notes.push("Linked the identical installed files without replacing them.".into());
+        report.installed = Some(entry.shown(true));
+        manifest.mods.push(entry);
+        remember_defaults(places, unpacked)?;
+        write_json(&places.manifest, &manifest)?;
+        return Ok(report);
     }
     if !report.conflicts.is_empty() && !overwrite {
         report.notes.clear();
@@ -847,6 +870,30 @@ mod tests {
             latest: true,
         };
         (StoredMod::new(key(id), format!("Mod {id}")), file)
+    }
+
+    #[test]
+    fn verified_manual_install_links_without_replacing_files() -> Result<()> {
+        let bench = Bench::new();
+        let one = sample::dll(&[]);
+        let two = sample::dll(&["KERNEL32.dll"]);
+        let path = zip(&bench.tmp.path().join("manual.zip"), &[("One.asi", &one)]);
+        let (own, mut file) = stored(1, "1");
+        file.sha256 = Some(hash_file(&path)?);
+        let put = || install(&bench.places, &New {
+            own: &own, source_name: "Test", file: &file,
+            archive_sha256: hash_file(&path)?, now: 1,
+        }, &unpack(&path, "manual.zip")?, false);
+        bench.write("mods/One.asi", &two);
+        assert!(!put()?.conflicts.is_empty());
+        bench.write("mods/One.asi", &one);
+        let before = bench.tree();
+        assert!(put()?.notes.iter().any(|note| note.starts_with("Linked")));
+        assert_eq!(before, bench.tree());
+        assert_eq!(entries(&bench.places)?.len(), 1);
+        assert!(bench.put(1, "2", &[("One.asi", &two)], false)?.installed.is_some());
+        assert_eq!(bench.read("mods/One.asi"), two);
+        Ok(())
     }
 
     #[test]

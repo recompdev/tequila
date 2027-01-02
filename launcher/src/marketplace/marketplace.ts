@@ -144,6 +144,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
   /** Mods seen so far, so that an installed one has its card. */
   const known = new Map<string, MarketplaceMod>()
 
+  const rollingBack = new Set<string>()
   const jobs = new Map<string, Progress>()
   const answers = new Map<string, Answer>()
   /** Why the last change of a mod failed, and what to try again. */
@@ -759,7 +760,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       const rows = report.conflicts.map(({ path, owner }) =>
         `<li data-no-i18n>${esc(owner ? fill(t(strings.conflictOwner), path, owner) : path)}</li>`)
       html += note(
-        `<strong>${strings.conflictTitle}</strong><ul class="mods-notes">${rows.join('')}</ul><span>${strings.conflictText}</span>`,
+        `<strong>${strings.conflictTitle}</strong><ul class="mods-notes">${rows.join('')}</ul><span>${report.modManager ? strings.libraryConflictText : strings.conflictText}</span>`,
         button('replace', strings.replace, 'primary') + button('dismiss', strings.cancel),
       )
     } else if (report?.notes.length) {
@@ -792,6 +793,12 @@ export function createMarketPage(host: MarketHost): MarketPage {
       </div>`
     }
 
+    if (have?.managed) {
+      const button = update ? `<button type="button" class="btn sm primary" data-market="install" data-key="${esc(key)}">${esc(fill(strings.updateTo, update.version ?? ''))}</button>` : ''
+      const rollback = have.rollbackPackageId
+        ? `<button type="button" class="btn sm" data-market="rollback" data-key="${esc(key)}" ${rollingBack.has(key) ? 'disabled' : ''}>${strings.rollBack}</button>` : ''
+      return html + `<div class="market-own"><span>${esc(have.version ?? '')} · Mod Manager</span><div class="market-buttons">${button}${rollback}</div></div>`
+    }
     if (have) {
       html += `
       <div class="market-own">
@@ -969,6 +976,7 @@ export function createMarketPage(host: MarketHost): MarketPage {
       }
     }
     await readInstalled()
+    if (report?.installed) redraw()
     afterChange(key)
   }
 
@@ -1072,6 +1080,8 @@ export function createMarketPage(host: MarketHost): MarketPage {
     await Promise.all([browse(), readInstalled()])
     redraw()
     await syncAll(sources().filter(own => own.stale))
+    await checkUpdates(false).catch(() => undefined)
+    redraw()
   }
 
   /** Another choice of what is shown starts at its beginning. */
@@ -1226,6 +1236,26 @@ export function createMarketPage(host: MarketHost): MarketPage {
         case 'page':
           await invoke('marketplace_open_page', { key })
           break
+        case 'rollback': {
+          const id = installed.get(key)?.rollbackPackageId
+          if (!id || !modPanel(key) || rollingBack.has(key) || jobs.has(key)) break
+          rollingBack.add(key)
+          drawActions()
+          try {
+            await invoke('manage_library', { config: host.config(), op: 'rollback', id, value: '', sources: [], overwrite: false })
+            answers.delete(key)
+            failures.delete(key)
+            await readInstalled()
+            await checkUpdates(false)
+          } catch (error) {
+            fail(key, error)
+          } finally {
+            rollingBack.delete(key)
+            redraw()
+            afterChange(key)
+          }
+          break
+        }
         case 'folder':
           await invoke('marketplace_open_folder', { config: host.config(), key })
           break

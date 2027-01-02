@@ -1402,3 +1402,66 @@ fn old_names_of_the_regional_source_give_way_and_chosen_ones_stay() {
         assert_eq!(names, [if renamed { sources::REGIONAL_NAME } else { name }, name]);
     }
 }
+
+#[test]
+fn github_release_to_library_and_back_through_marketplace() -> Result<()> {
+    for (kind, versions) in market::tests::cases() {
+        let bench = Bench::new();
+        let mut key = ModKey::new("", "repository");
+        for (i, v) in versions.iter().enumerate() {
+            let dll = if i == 0 {
+                sample::dll(&[])
+            } else {
+                sample::dll(&["KERNEL32.dll"])
+            };
+            let (source, asset, path) = market::tests::fixture(bench.tmp.path(), kind, v, &dll)?;
+            key = ModKey::new(&source.id, "repository");
+            cache::write_json(
+                &bench.sources.path,
+                &serde_json::json!({
+                    "version":1,"sources":[source]
+                }),
+            )?;
+            let mut own = StoredMod::new(key.clone(), source.name.clone());
+            let Delivery::Direct { url } = &asset.delivery else {
+                unreachable!()
+            };
+            let mut file = text::file_at(url, asset.name.clone());
+            file.sha256 = asset.sha256;
+            file.version = text::split_version(&format!("v{v}")).0;
+            let mut wrong = file.clone();
+            wrong.name = format!("Other-{v}-x64.zip");
+            wrong.id = "bad".into();
+            wrong.sha256 = Some("0".repeat(64));
+            own.files = vec![wrong, file.clone()];
+            adapters::finish(&mut own);
+            bench.sources.cache.update(&source.id, |index| {
+                index.tried_at = Some(now());
+                index.mods = vec![own];
+            })?;
+            if i == 1 {
+                let check = bench.updates();
+                assert_eq!(check.updates.len(), 1);
+                assert_eq!(check.updates[0].file_id, file.id);
+            }
+            let report = bench.install(
+                &key,
+                Wish {
+                    file_id: None,
+                    path: Some(path),
+                    overwrite: false,
+                },
+                &|| panic!("unexpected browser"),
+            )?;
+            assert!(report.installed.unwrap().managed);
+            let listed = linked_list(&bench.places, &bench.sources)?;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].version.as_deref(), Some(*v));
+            assert!(installer::entries(&bench.places)?.is_empty());
+            assert!(bench.updates().updates.is_empty());
+        }
+        mods::library::action(&bench.places.root, "rollback", kind.info().0, "")?;
+        assert_eq!(bench.updates().updates[0].key, key);
+    }
+    Ok(())
+}

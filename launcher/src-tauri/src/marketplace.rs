@@ -10,6 +10,7 @@ mod cache;
 mod fetch;
 pub(crate) mod installer;
 mod layout;
+use mods::library::market;
 mod robots;
 mod sources;
 mod text;
@@ -99,6 +100,9 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
                 .join(" ");
             if words.iter().all(|word| text.contains(word.as_str())) {
                 let mut item = item.clone();
+                if let Some(kind) = market::Kind::source(&view.config) {
+                    item.file_size_bytes = own.files.iter().find(|f| kind.version(f).is_some()).and_then(|f| f.size_bytes);
+                }
                 item.picture_on_page = picture_on_page(own);
                 found.push(item);
             }
@@ -161,6 +165,14 @@ fn read_mod(sources: &Sources, http: &Http, key: &ModKey, refresh: bool) -> Resu
     let mut own = find(&index, &key.id)
         .context("This mod is no longer in the list of its source")?
         .clone();
+    if let Some(kind) = market::Kind::source(&sources.get(&key.source)?) {
+        own.files.retain(|file| kind.version(file).is_some());
+        for file in &mut own.files {
+            file.variant.clear();
+        }
+        own.item.file_size_bytes = None;
+        adapters::finish(&mut own);
+    }
     let page = own.item.page_url.clone().filter(|_| own.has_page);
     let Some(url) = page else { return Ok(own) };
     let fresh = own
@@ -266,6 +278,21 @@ fn update_of(entry: &installer::Entry, own: &StoredMod) -> Option<ModUpdate> {
 fn check_updates(sources: &Sources, http: &dyn Fn(&str) -> Result<Http>, places: &Places) -> Result<UpdateCheck> {
     let mut check = UpdateCheck::default();
     let all = sources.list()?;
+    for source in all.iter().filter(|s| s.enabled) {
+        let Some(kind) = market::Kind::source(source) else { continue };
+        let Some(have) = kind.installed(&places.root, source)? else { continue };
+        let read = || -> Result<StoredMod> {
+            let http = http(&source.url)?;
+            if sources.view(source.clone()).stale {
+                sources.sync(&http, &source.id, false)?;
+            }
+            read_mod(sources, &http, &have.key, false)
+        };
+        match read() {
+            Ok(own) => check.updates.extend(kind.update(&have, &own.files)),
+            Err(_) => check.failed.push(have.title),
+        }
+    }
     for entry in installer::entries(places)? {
         let Some(source) = all
             .iter()
@@ -406,6 +433,18 @@ fn install_mod(
     } else {
         file.name.clone()
     };
+    if let Some(kind) = market::Kind::source(&source) {
+        ensure!(source.enabled && *key == ModKey::new(&source.id, "repository"), "Source changed");
+        let _held = mods::hold_changes();
+        job.check()?;
+        report(Stage::Installing);
+        ensure_no_bisect(&places.root)?;
+        let done = kind.install(&places.root, &source, &file, &archive, wish.overwrite)?;
+        if done.installed.is_some() {
+            let _ = fs::remove_file(&archive);
+        }
+        return Ok(done);
+    }
     let unpacked = layout::unpack(&archive, &name)?;
     let new = installer::New {
         own: &own,
@@ -807,13 +846,27 @@ pub fn marketplace_cancel_download(key: ModKey) -> bool {
     transfer::cancel(&key)
 }
 
+fn linked_list(places: &Places, sources: &Sources) -> Result<Vec<InstalledMarketplaceMod>> {
+    let mut list = installer::list(places)?;
+    for source in sources.list()?.iter().filter(|s| s.enabled) {
+        if let Some(kind) = market::Kind::source(source)
+            && let Some(item) = kind.installed(&places.root, source)?
+            && !list.iter().any(|other| other.key == item.key)
+        {
+            list.push(item);
+        }
+    }
+    Ok(list)
+}
+
 #[tauri::command]
 pub async fn marketplace_list_installed(
     state: State<'_, Launcher>,
     config: Config,
 ) -> Reply<Vec<InstalledMarketplaceMod>> {
     let places = state.market_places(&config);
-    off_thread(move || installer::list(&places?)).await
+    let sources = state.market_sources();
+    off_thread(move || linked_list(&places?, &sources)).await
 }
 
 #[tauri::command]
@@ -822,6 +875,7 @@ pub async fn marketplace_uninstall(
     config: Config,
     key: ModKey,
 ) -> Reply<Vec<InstalledMarketplaceMod>> {
+    let sources = state.market_sources();
     let places = state.market_places(&config);
     off_thread(move || {
         let places = places?;
@@ -830,7 +884,7 @@ pub async fn marketplace_uninstall(
         let _held = mods::hold_changes();
         ensure_no_bisect(&places.root)?;
         installer::uninstall(&places, &key)?;
-        installer::list(&places)
+        linked_list(&places, &sources)
     })
     .await
 }
@@ -842,13 +896,14 @@ pub async fn marketplace_toggle_mod(
     key: ModKey,
     enabled: bool,
 ) -> Reply<Vec<InstalledMarketplaceMod>> {
+    let sources = state.market_sources();
     let places = state.market_places(&config);
     off_thread(move || {
         let places = places?;
         let _held = mods::hold_changes();
         ensure_no_bisect(&places.root)?;
         installer::set_enabled(&places, &key, enabled)?;
-        installer::list(&places)
+        linked_list(&places, &sources)
     })
     .await
 }
