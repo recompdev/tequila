@@ -40,6 +40,19 @@ RWTexture2D<float4> itsPacked : register(u1, space2);
 #define itsFloat its
 #define itsPacked its
 #endif
+uint pack9e5(float3 rgb)
+{
+    float3 c = min(max(rgb, 0.0), 65408.0);
+    float m = max(1.52587891e-05, max(c.x, max(c.y, c.z)));
+    uint e = (asuint(m) + 125845504u) & 2139095040u;
+    float b = asfloat(e);
+    uint r = asuint(b + c.x) & 511u;
+    return ((e << 4) + 268435456u) | (asuint(b + c.z) << 18) | ((asuint(b + c.y) & 511u) << 9) | r;
+}
+float3 unpack9e5(uint v) { return float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * exp2(float(v >> 27) - 24.0); }
+// A ray that met nothing says that it went 10000 far ("lead", path.hlsl), and none goes half as far
+// to a place that it meets (PROFILES, settings.rs). Without FIX_SHORE "glassTrace" says less than this.
+#define MET_NOTHING 9000.0
 [numthreads(8, 8, 1)]
 void waterPut(uint3 id : SV_DispatchThreadID)
 {
@@ -59,6 +72,16 @@ void waterPut(uint3 id : SV_DispatchThreadID)
     if (slot == 0u || slot >= 999999u) return;
     RWTexture2D<float4> its = ResourceDescriptorHeap[slot];
 #endif
+    // Trees, houses and shores far off are in what the title mirrors, but not in the rays' scene: ours
+    // found the bare sky there and laid it over them. Where a ray met nothing the title's stays then.
+    // (Close by ours does, as it is finer. The bit above how far it went is LIT, glass.hlsl.)
+    float z = f16tof32(v.y & 65535u), away = raw.x == 0xffffffffu ? 0.0 : f16tof32(raw.y & 0x7fffu);
+    float theirs = away >= MET_NOTHING ? smoothstep(10.0, 40.0, z) : 0.0;
+    if (theirs > 0.0)
+    {
+        float3 was = packed ? unpack9e5(asuint(itsPacked[id.xy].x)) : itsFloat[id.xy].rgb;
+        if (all(isfinite(was))) v.x = pack9e5(lerp(unpack9e5(v.x), max(was, 0.0), theirs));
+    }
     if (packed) itsPacked[id.xy] = asfloat(v.x).xxxx;
     else
     {

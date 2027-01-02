@@ -39,6 +39,8 @@ uint splitEdge(uint width, float split) { return uint(split * float(width)) & ~7
 #define FIX_BACK 0x8000u // what is turned away from the sun keeps the title's shade
 #define FIX_SHEER 0x10000u // and so does what is thin, whichever way it is turned
 #define FIX_CRISP 0x20000u // the shade of leaves close by is the rays' own
+#define FIX_SHORE 0x40000u // water keeps what the title mirrors in it where our ray met nothing
+#define FIX_HOLES 0x80000u // the sun's rays know the holes of leaves where the title's far sun pass did not run
 
 // The respray preview sets the transmission bit on vehicle paint too.
 // Stencil 0x4a is a vehicle (low three bits == 2) with bits 6 and 3 set.

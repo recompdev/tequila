@@ -1,6 +1,6 @@
 //! What is put right on top of VIPT 0.4.2 (`FIX_ROUND` and on of `shared.hlsli`): the sums behind it, worked out here as the programs do, and that the
 //! sources still have them so, each behind its own bit.
-use super::settings::FIXES;
+use super::settings::{FIXES, PROFILES};
 
 macro_rules! source {
     ($name:literal) => {
@@ -233,4 +233,33 @@ fn the_marks_of_a_lamp_do_not_meet() {
     // Nobody reads that word but through these two.
     let readers: usize = SOURCES.iter().map(|s| code(*s).matches("32u + 28u").count()).sum();
     assert_eq!(readers, 2);
+}
+
+/// How far a ray of the water's went lies in fifteen bits below a mark. One that met nothing is told from all that met something, and without the bit from none.
+#[test]
+fn water_knows_which_of_its_rays_met_nothing() {
+    // (`f16tof32` for what is neither nought nor endless.)
+    let far = |bits: u32| (1.0 + (bits & 0x3ff) as f32 / 1024.0) * 2f32.powi((bits >> 10 & 31) as i32 - 15);
+    let (nothing, without, nought) = (0x70e2u32, 0x6ce2u32, 9000.0);
+    assert_eq!((far(nothing), far(without)), (10000.0, 5000.0));
+    for mark in [0, 0x8000] {
+        assert!(far((nothing | mark) & 0x7fff) >= nought && far((without | mark) & 0x7fff) < nought);
+    }
+    assert!(PROFILES.iter().all(|p| p.reach < far(without)));
+    let of = |name| SOURCES.into_iter().find(|s| s.0 == name).unwrap();
+    says(of("path.hlsl"), "away = 10000.0; face = -d;");
+    says(of("glass.hlsl"), "#define LIT 0x8000u");
+    says(of("glass.hlsl"), "away = min(away, FIX(FIX_SHORE) ? 65000.0 : 5000.0);");
+    says(of("pane.hlsl"), "#define MET_NOTHING 9000.0");
+    says(of("pane.hlsl"), "raw.x == 0xffffffffu ? 0.0 : f16tof32(raw.y & 0x7fffu);");
+}
+
+/// The sun's rays ask whose frame the records are of before they go by them, as the other passes do.
+#[test]
+fn the_sun_goes_by_records_of_now() {
+    says(TRACE, "if (FIX(FIX_HOLES) && (fresh.x == 0u || gTick - world.Load(OFF_SILH + 16u) > 1u)) fresh = world.Load2(32);");
+    // (Who names them says when, at that very place.)
+    let sun = SOURCES.into_iter().find(|s| s.0 == "sun.hlsl").unwrap();
+    assert_eq!(defined("OFF_SILH") + 16, 9808);
+    says(sun, "world.Store(9808, world.Load(0));");
 }

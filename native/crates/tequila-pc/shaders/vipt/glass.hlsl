@@ -340,7 +340,10 @@ void glassTrace(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
                 tides(s, open_);
             }
             light += (more + crest(s) * open_) / fresnel(s.nv);
-            world.Store2(rawAt(index), uint2(pack9(light * gCam.exposure), f32tof16(min(away, 65000.0)) | gLitThing | dark << 16 | uint(round(sqrt(fresnel(s.nv)) * 127.0)) << 25));
+            // ("waterPut" knows by it that the ray met nothing: 10000 then, "lead". Without that no more than 5000,
+            // still farther than any place that is met, so that for "glassMix" both are the same.)
+            away = min(away, FIX(FIX_SHORE) ? 65000.0 : 5000.0);
+            world.Store2(rawAt(index), uint2(pack9(light * gCam.exposure), f32tof16(away) | gLitThing | dark << 16 | uint(round(sqrt(fresnel(s.nv)) * 127.0)) << 25));
 #else
             world.Store2(rawAt(index), uint2(pack9(light * gCam.exposure), asuint(away)));
 #endif
