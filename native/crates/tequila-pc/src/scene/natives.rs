@@ -82,12 +82,24 @@ pub(super) enum Native {
     SetCamRot,
     SetCamFov,
     SetCamActive,
+    SetFocusPosAndVel,
+    ClearFocus,
+    FreezeEntityPosition,
+    SetCurrWeatherState,
+    DoesCamExist,
+    ClearAllPedPopulation,
+    ClearAmbientRoadPopulation,
+    FillPedPopulation,
+    IsPedPopulationFilled,
+    FillVehiclePopulation,
+    SetWanderingPedDensityThisFrame,
+    IsScreenFadedIn,
 }
 
 /// Each native: its slot, its name, the id its handler registers (`mov rcx,
 /// id`), and the handler's offset in the image. The last four of the engine's
 /// own teleport were read in their handlers, which have the usual shape.
-const NATIVES: [(Native, &str, u64, usize); 34] = [
+const NATIVES: [(Native, &str, u64, usize); 46] = [
     (Native::PlayerPedId, "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480),
     (Native::GetEntityCoords, "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3c0_9d00),
     (Native::RequestCollisionAtCoord, "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9e80),
@@ -137,6 +149,19 @@ const NATIVES: [(Native, &str, u64, usize); 34] = [
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),
     (Native::SetCamFov, "SET_CAM_FOV", 0x7726_2BD6_D899_91A6, 0x3CD_6640),
     (Native::SetCamActive, "SET_CAM_ACTIVE", 0x9EC7_FF37_78D6_A435, 0x3CD_64A0),
+    // (These twelve as larp frontier's flown benchmark calls them, the earlier layer's crates/larp-script/src/gameplay/bench.rs.)
+    (Native::SetFocusPosAndVel, "SET_FOCUS_POS_AND_VEL", 0x99BA_BF1D_DA09_1077, 0x446_A220),
+    (Native::ClearFocus, "CLEAR_FOCUS", 0x1B6C_1041_7933_5083, 0x445_C750),
+    (Native::FreezeEntityPosition, "FREEZE_ENTITY_POSITION", 0x294E_68AB_8261_0485, 0x3C0_8A00),
+    (Native::SetCurrWeatherState, "SET_CURR_WEATHER_STATE", 0x5E21_92A2_05C1_C357, 0x3E9_2010),
+    (Native::DoesCamExist, "DOES_CAM_EXIST", 0x89B0_28FB_EAC5_2BA8, 0x3CD_0250),
+    (Native::ClearAllPedPopulation, "_CLEAR_ALL_PED_POPULATION", 0x6191_1F28_A157_AEF7, 0x4BC_7700),
+    (Native::ClearAmbientRoadPopulation, "_CLEAR_AMBIENT_ROAD_POPULATION", 0xAA02_2C2D_AAC9_1D0E, 0x44F_D090),
+    (Native::FillPedPopulation, "INSTANTLY_FILL_PED_POPULATION", 0xF06B_837E_B8A6_338C, 0x4BC_F1D0),
+    (Native::IsPedPopulationFilled, "IS_INSTANTLY_FILL_PED_POPULATION_FINISHED", 0x0133_3AB0_F11C_0F28, 0x4BC_F900),
+    (Native::FillVehiclePopulation, "INSTANTLY_FILL_VEHICLE_POPULATION", 0xCFD9_4ED0_E00F_F24B, 0x4A8_8660),
+    (Native::SetWanderingPedDensityThisFrame, "SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x1DF5_91DA_54F2_AAC0, 0x4BD_BD40),
+    (Native::IsScreenFadedIn, "IS_SCREEN_FADED_IN", 0x0430_B50D_C806_5BD9, 0x3CD_48C0),
 ];
 
 /// The offsets `i` in `code` where `48 B9 <8-byte id>` (`mov rcx, id`) starts,

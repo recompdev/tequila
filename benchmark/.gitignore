@@ -1,0 +1,7 @@
+# What a benchmark makes or takes from this PC
+/benchmark.ini
+/run/
+/bench/recordings/roads.csv
+/bench/recordings/map.png
+/bench/recordings/*/
+__pycache__/

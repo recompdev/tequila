@@ -1,0 +1,7 @@
+*.cmd text eol=crlf
+*.sh text eol=lf
+bench/scenes/** text eol=lf
+bench/scenes/**/*-traffic.txt linguist-generated -diff
+bench/scenes/**/*-car.txt linguist-generated -diff
+bench/scenes/**/*-path.txt linguist-generated -diff
+bench/recordings/*.csv text eol=lf linguist-generated -diff

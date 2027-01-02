@@ -21,7 +21,7 @@
 //! functions each one calls and their arguments, the flags and values used.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::scripthook::{self, Native};
@@ -29,7 +29,9 @@ use crate::scripthook::{self, Native};
 mod camera;
 
 mod direct;
+pub(crate) mod drive;
 mod more;
+pub(crate) mod replay;
 pub(crate) mod rows;
 mod tracker;
 pub(crate) mod vehicles;
@@ -459,6 +461,22 @@ pub fn spawn_vehicle(key: u64) {
         set_spawn_stage(Some(SpawnStage::Asked));
         SPAWN.store(key, Ordering::Relaxed);
     }
+}
+
+/// Explosions asked for by a scene: where, which kind and how strong.
+static BLASTS: Mutex<Vec<([f32; 3], u64, f32)>> = Mutex::new(Vec::new());
+
+/// An explosion there at the next script update, for a test scene.
+pub(crate) fn blast(at: [f32; 3], kind: u64, scale: f32) {
+    BLASTS.lock().unwrap_or_else(|e| e.into_inner()).push((at, kind, scale));
+}
+
+/// Shots asked for by a scene: from where, to where and of which weapon.
+static BULLETS: Mutex<Vec<([f32; 3], [f32; 3], u32)>> = Mutex::new(Vec::new());
+
+/// A shot from there to there at the next script update, for a test scene.
+pub(crate) fn bullet(from: [f32; 3], to: [f32; 3], weapon: u32) {
+    BULLETS.lock().unwrap_or_else(|e| e.into_inner()).push((from, to, weapon));
 }
 
 /// Asks for weapon `id` (`WEAPON_CLASSES`) to be given to the player.
@@ -1511,6 +1529,8 @@ pub(crate) fn tick() {
     let give = GIVE.swap(0, Ordering::Relaxed);
     let loadout = LOADOUT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     let pick = WEATHER_PICK.swap(usize::MAX, Ordering::Relaxed);
+    let blasts = std::mem::take(&mut *BLASTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let bullets = std::mem::take(&mut *BULLETS.lock().unwrap_or_else(|e| e.into_inner()));
     hold_rain();
     hold_wind();
     hold_time();
@@ -1518,7 +1538,7 @@ pub(crate) fn tick() {
     hold_sea();
     let t = guard.get_or_insert_with(Thread::default);
     (|mut t: &mut Thread| {
-        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && !loadout && pick == usize::MAX {
+        if on == 0 && t.done == 0 && asked == 0 && t.landing.is_none() && WEATHER.load(Ordering::Relaxed) == 0 && t.more.idle() && t.spawning.is_none() && t.untrack.is_none() && spawn == 0 && give == 0 && drive::idle() && replay::idle() && !loadout && pick == usize::MAX && blasts.is_empty() && bullets.is_empty() {
             return;
         }
         let Some(p) = call(N::PlayerPedId, &[]) else { return };
@@ -1551,6 +1571,15 @@ pub(crate) fn tick() {
         if give != 0 {
             note(direct::give_weapon(give).to_owned());
         }
+        for &(at, kind, scale) in &blasts {
+            let p = v3(at);
+            call(N::AddExplosion, &[p[0], p[1], kind, f(scale), 1, 0, f(0.5)]);
+        }
+        for &(from, to, weapon) in &bullets {
+            // (Of little harm, nobody's, heard, and as fast as the weapon has it.)
+            let (from, to) = (v3(from), v3(to));
+            call(N::ShootSingleBulletBetweenCoords, &[from[0], from[1], to[0], to[1], 1, 0, u64::from(weapon), 0, 0, 1, f(-1.0), 0]);
+        }
         if loadout {
             give_loadout_step();
         }
@@ -1572,6 +1601,12 @@ pub(crate) fn tick() {
         t.done = on;
         more::frame(&mut t.more, &c, on, now);
         direct::frame(&mut t, &c, now);
+        drive::tick();
+        drive::frame(&c, now);
+        drive::follow(&c, now);
+        drive::trip(&c, now);
+        drive::walk_on(&c, now);
+        replay::frame(&mut t, &c, now);
         direct::untrack(&mut t, now);
         if pick < WEATHER_STEPS {
             // A weather picked with left or right on a weather row.
@@ -2300,14 +2335,34 @@ enum N {
     GetEntityModel,
     GetClosestVehicle,
     SetPedIntoVehicle,
+    GetPedInVehicleSeat,
     SetVehicleIsStolen,
     SetVehicleHasBeenOwnedByPlayer,
     SetVehicleInfluencesWantedLevel,
     GetClockHours,
     GetClockMinutes,
+    TaskEnterVehicle,
+    TaskVehicleDriveToCoord,
+    TaskGoStraightToCoord,
+    ClearPedTasks,
+    SetMillisecondsPerGameMinute,
+    SetClockDate,
+    SetEntityAsMissionEntity,
+    SetEntityCoordsNoOffset,
+    SetEntityCompletelyDisableCollision,
+    SetVehicleSpecialLights,
+    SetEntityNoCollisionEntity,
+    SetEntityAngularVelocity,
+    GetFrameTime,
+    SetVehicleBrakeLights,
+    GetGameTimer,
+    SetDisableSuperdummy,
+    SetEntityFadeIn,
+    SetSirenWithNoDriver,
+    ShootSingleBulletBetweenCoords,
 }
 
-const COUNT: usize = 166;
+const COUNT: usize = 186;
 
 /// Each [`N`]'s RVA in 1.0.2.1 and the hash its guard names, in [`N`]'s order.
 const TABLE: [Native; COUNT] = [
@@ -2472,11 +2527,31 @@ const TABLE: [Native; COUNT] = [
     Native { rva: 0x3c0a460, hash: 0x6def2c9a2589560c }, // GetEntityModel
     Native { rva: 0x4a824c0, hash: 0xc9bae7e4ad0ba2fc }, // GetClosestVehicle
     Native { rva: 0x4bf8ea0, hash: 0x61e3f9c208a4f29d }, // SetPedIntoVehicle
+    Native { rva: 0x4a85110, hash: 0x8f49ac9944bf22dd }, // GetPedInVehicleSeat
     Native { rva: 0x4a93af0, hash: 0x200da36593cd037e }, // SetVehicleIsStolen
     Native { rva: 0x4a935a0, hash: 0x12c6863a44a5c057 }, // SetVehicleHasBeenOwnedByPlayer
     Native { rva: 0x4a93970, hash: 0x02afe25d3e7bd0bf }, // SetVehicleInfluencesWantedLevel
     Native { rva: 0x3cd0e10, hash: 0x3d4e6e6637d30df7 }, // GetClockHours
     Native { rva: 0x3cd0e60, hash: 0x47dc2440b1e9ddce }, // GetClockMinutes
+    Native { rva: 0x4bfa020, hash: 0xb92f63573df1af55 }, // TaskEnterVehicle
+    Native { rva: 0x44c9120, hash: 0x9a6288581d5d55d0 }, // TaskVehicleDriveToCoord
+    Native { rva: 0x44c5be0, hash: 0xb0e190742894a84b }, // TaskGoStraightToCoord
+    Native { rva: 0x44bd630, hash: 0xe9500d321e10c3ed }, // ClearPedTasks
+    Native { rva: 0x3cd7780, hash: 0xb7253097fb1124c7 }, // SetMillisecondsPerGameMinute
+    Native { rva: 0x3cd68f0, hash: 0xa9d6be1dfd52cf6d }, // SetClockDate
+    Native { rva: 0x3c12f00, hash: 0xf7d1a79123e63d77 }, // SetEntityAsMissionEntity
+    Native { rva: 0x3c136d0, hash: 0x53e25c7adc65ccae }, // SetEntityCoordsNoOffset
+    Native { rva: 0x3c13540, hash: 0xb7ec78a51fa7f137 }, // SetEntityCompletelyDisableCollision
+    Native { rva: 0x4a94780, hash: 0x1b9107b9a2ddff65 }, // SetVehicleSpecialLights
+    Native { rva: 0x3c14850, hash: 0x7ddc3c721fc840f9 }, // SetEntityNoCollisionEntity
+    Native { rva: 0x3c12e90, hash: 0x6c024422f1cac1ea }, // SetEntityAngularVelocity
+    Native { rva: 0x3e85740, hash: 0xeb31c3c7a18dfdd6 }, // GetFrameTime
+    Native { rva: 0x4a92030, hash: 0x50da6ad7e0691af6 }, // SetVehicleBrakeLights
+    Native { rva: 0x3e85810, hash: 0x582c0998b0981713 }, // GetGameTimer
+    Native { rva: 0x4a8eff0, hash: 0x2646bdfde8e92878 }, // SetDisableSuperdummy
+    Native { rva: 0x3c139a0, hash: 0xbbfb173656e19306 }, // SetEntityFadeIn
+    Native { rva: 0x4bf9430, hash: 0x4691430de010f97c }, // SetSirenWithNoDriver
+    Native { rva: 0x3e844a0, hash: 0x389f90d37989ab34 }, // ShootSingleBulletBetweenCoords
 ];
 
 
@@ -2756,7 +2831,7 @@ mod tests {
     #[test]
     fn script_functions_are_distinct_and_match_the_impulse_ones() {
         assert_eq!(TABLE.len(), COUNT);
-        assert_eq!(N::GetClockMinutes as usize, COUNT - 1);
+        assert_eq!(N::ShootSingleBulletBetweenCoords as usize, COUNT - 1);
         for (i, a) in TABLE.iter().enumerate() {
             for b in &TABLE[i + 1..] {
                 assert_ne!(a.rva, b.rva);

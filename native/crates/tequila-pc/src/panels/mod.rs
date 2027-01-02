@@ -8,6 +8,7 @@
 pub(crate) mod awards;
 mod awards_glyphs;
 pub(crate) mod building;
+pub(crate) mod curtain;
 pub(crate) mod f1;
 pub(crate) use f1::set_by_rows;
 mod figures;
@@ -601,6 +602,7 @@ struct Panels {
     next: Option<Instant>,
     notices: Notices,
     trophies: trophy::Trophies,
+    curtain: curtain::Curtain,
     /// What limits the frames is painted.
     limits: bool,
     /// The frame rate is, while there are no figures.
@@ -644,6 +646,7 @@ impl Panels {
                 self.turn(Some(event), Instant::now());
             }
             self.stale |= self.trophies.turn(self.picture, open(), Instant::now());
+            self.stale |= self.curtain.turn(self.picture);
             self.lay();
         }
     }
@@ -781,6 +784,8 @@ impl Panels {
         }
         let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).chain(self.leaving.pane()).cloned().collect();
         panes.extend(self.trophies.pane(&panes, self.picture));
+        // (Under everything else: a menu that is opened meanwhile is seen.)
+        self.curtain.pane().into_iter().for_each(|pane| panes.insert(0, pane));
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);

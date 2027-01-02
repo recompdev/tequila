@@ -1,0 +1,48 @@
+# The same as scene.txt in a strong wind, for motion.py --windy: nothing is frozen, palms and trees sway while the camera moves.
+# (The second leg goes nowhere: a stop by `camera` could count as a cut, which would throw the history away.)
+freeze off
+touch off
+trainer never_wanted on
+trainer everyone_ignores on
+trainer hide_hud on
+weatherstays on
+weather 1632247697
+date 21 6 2026
+clockrate 60000000
+clock 17:00
+player hide
+empty on
+go palms -403.13 -48.20 2.00 9
+trainer wind
+trainer wind
+trainer wind
+trainer wind
+trainer wind
+wait 6
+
+# Forward along the avenue at 95 km/h, as in a car
+camera -396.75 -87.70 3.80 8 9.2
+ready 10
+wait 2
+zone forward
+fly 1.5 -403.13 -48.20 3.80 8 9.2
+fly 2.5 -403.13 -48.20 3.80 8 9.2
+
+# A turn of the camera past palms, 30 degrees a second
+camera -403.13 -48.20 3.80 8 69
+ready 10
+wait 2
+zone turn
+fly 1.5 -403.13 -48.20 3.80 8 24
+fly 2.5 -403.13 -48.20 3.80 8 24
+
+# Sideways past trees at 30 km/h: what is near uncovers what is behind it
+camera -413.00 -46.00 3.80 6 345
+ready 10
+wait 2
+zone sideways
+fly 1.5 -401.00 -42.80 3.80 6 345
+fly 2.5 -401.00 -42.80 3.80 6 345
+freeze off
+camera off
+wait 1

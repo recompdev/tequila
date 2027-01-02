@@ -147,6 +147,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 - **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
 - **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.6.0 keeps them.
 - **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
+- **Measuring performance:** see [docs/benchmark.md](docs/benchmark.md).
 - **Translations & localization:** see [TRANSLATING.md](TRANSLATING.md) for editing Launcher and in-game F9/F10 locale files (including live-testing without rebuilding).
 
 ---

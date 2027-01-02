@@ -1,0 +1,56 @@
+# Made by parts.py from parts.txt. Do not edit by hand.
+freeze off
+touch off
+trainer never_wanted on
+trainer everyone_ignores on
+trainer hide_hud on
+weatherstays on
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 22:00
+player hide
+go city-walk 1977.00 688.00 3.20 182
+camera 1977.00 688.00 6.20 80 182
+population crowd 7 4
+seed 7
+traffic city-walk-traffic.txt
+arrive
+player show
+camera 1976.874 691.598 5.10 -7 182.00
+ready 10
+clock 22:00
+clockrate 60000000
+walk city-walk-path.txt
+lookon
+at 1
+measure city-walk 27
+shot city-walk
+walk off
+camera off
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 20:05
+player hide
+go sunset-drive -4855.89 3499.40 43.78 98
+camera -4855.89 3499.40 46.78 80 98
+population crowd 7 1
+seed 7
+car 0x910b1f8191b0be04
+wait 1
+traffic sunset-drive-traffic.txt
+arrive
+player show
+camera off
+ready 10
+clock 20:05
+clockrate 2400
+drive sunset-drive-car.txt 170
+at 2
+measure sunset-drive 30
+shot sunset-drive
+drive off
+wait 1

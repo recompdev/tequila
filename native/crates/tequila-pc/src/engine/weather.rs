@@ -856,6 +856,55 @@ enum HeldType {
     Story,
 }
 
+/// A test scene holds the weather: no lock is an orphaned one.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The type that the scene holds, or -1 until its lock is seen.
+static KEPT_TYPE: AtomicI32 = AtomicI32::new(-1);
+
+/// Whether a lock on the weather stays however long it stands ([`watchdog_policy`]), and whoever
+/// ends it ([`put_kept_back`]).
+pub fn keep(on: bool) {
+    KEPT_TYPE.store(-1, Ordering::Relaxed);
+    KEPT.store(on, Ordering::Relaxed);
+}
+
+/// The scene asked for another weather: what it locked now is what stays.
+pub fn kept_anew() {
+    KEPT_TYPE.store(-1, Ordering::Relaxed);
+}
+
+/// While a scene keeps the weather: one of the title's scripts that ended the lock (it does so
+/// after an autosave, too) changes nothing, as the lock is there again before the schedule runs.
+unsafe fn put_kept_back(t: &At) {
+    if !KEPT.load(Ordering::Relaxed) {
+        return;
+    }
+    let g = &t.w.globals;
+    unsafe {
+        t.lock_mutex();
+        let force = get::<i32>(t.g(g.force_type_idx));
+        let kept = KEPT_TYPE.load(Ordering::Relaxed);
+        if kept < 0 {
+            if is_type(t, force) {
+                KEPT_TYPE.store(force, Ordering::Relaxed);
+            }
+        } else if force != kept || get::<u8>(t.g(g.freeze_weather)) == 0 {
+            put::<i32>(t.g(g.force_type_idx), kept);
+            put::<u8>(t.g(g.freeze_weather), 1);
+            put::<u8>(t.g(g.release_pending), 0);
+            put::<i32>(t.g(g.over_type_idx), -1);
+            put::<i32>(t.g(g.override_type_idx), -1);
+            clear_transition(t);
+            Shown::only(kept).write(t);
+            FADE.store(NO_FADE, Ordering::Release);
+            RELEASED.store(0, Ordering::Release);
+            tracing::info!("weather: the scene's lock on #{kept} was ended (now #{force}): put back");
+        }
+        t.unlock_mutex();
+    }
+}
+
 /// Free-roam orphaned-lock watchdog policy (Fix 7). Returns `Some((grace_sec, reason))`
 /// when the watchdog should accumulate time toward releasing a stuck hold, or `None`
 /// when the current weather state is legitimately owned (mission, preset, special
@@ -1831,6 +1880,8 @@ extern "system" fn hook_update_dynamic() {
 }
 
 fn update_dynamic(t: &At, now: Instant) {
+    // SAFETY: on the title thread, before its own dynamic update.
+    unsafe { put_kept_back(t) };
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.
     unsafe {
         let g = &t.w.globals;
@@ -1986,7 +2037,7 @@ fn update_dynamic(t: &At, now: Instant) {
                 cur_ci,
                 on_mission,
                 active_presets,
-                release_in_flight || (!limits && script_trans_active),
+                release_in_flight || (!limits && script_trans_active) || KEPT.load(Ordering::Relaxed),
                 &hold,
                 held,
                 recent_mission,

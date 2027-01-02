@@ -1,0 +1,35 @@
+# The picture in motion at night, for motion.py --night: thin ropes of light on palms and neon signs, while the world is frozen.
+freeze off
+touch off
+trainer never_wanted on
+trainer everyone_ignores on
+trainer hide_hud on
+weatherstays on
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 22:00
+player hide
+empty on
+go ropes 1977.00 688.00 3.20 182
+wait 3
+freeze on
+
+# Forward along the street at 50 km/h
+camera 1977.60 712.50 5.10 4 182
+ready 10
+wait 2
+zone forward
+fly 1.5 1976.874 691.598 5.10 4 182
+fly 2.5 1976.874 691.598 5.10 4 182
+
+# A turn past the ropes, 20 degrees a second
+camera 1976.874 691.598 5.10 4 212
+ready 10
+wait 2
+zone turn
+fly 1.5 1976.874 691.598 5.10 4 182
+fly 2.5 1976.874 691.598 5.10 4 182
+freeze off
+camera off
+wait 1

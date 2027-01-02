@@ -450,7 +450,7 @@ impl Go {
         let elapsed = (self.ms)().saturating_sub(c.since);
         if elapsed >= CAMERA_MOST_MS {
             self.phase = Phase::Done;
-            return Some(Err(format!("go {}: the camera stayed {m:.1} m from the player for {elapsed} ms", self.stop.name)));
+            return Some(Err(format!("go {}: the camera stayed {m:.1} m from the player for {elapsed} ms (a save in the middle of a mission or its cutscene keeps the camera: load one made while roaming freely)", self.stop.name)));
         }
         if c.near == 0 {
             if !c.walked {

@@ -7,11 +7,63 @@
 #   camera X Y Z PITCH HEADING [FIELD-OF-VIEW]
 #                               pictures from a camera of the scene's own there (degrees; heading 0 is north, 90 west; field of view 50)
 #                               until the next `go` or `camera off`: the same view in every run, for comparing two builds
+#   fly SECONDS X Y Z PITCH HEADING [FIELD-OF-VIEW]
+#                               the scene's camera goes there evenly, from where it stands; one after another is a flight. At its end the log says how its
+#                               frames came ("scene: score": frames a second, 1 % low, median, the longest, how evenly)
+#   focus [on|off]              the world is loaded around the scene's camera (the player stays where they are, held), or around the player again
+#   zone NAME                   what the log calls the flights from here on
+#   population natural|off|fixed [SEED]
+#                               who is in the streets: whom the title puts there, nobody, or the same as in the last run with this seed, as near as it can
+#                               be had
+#   touch on|off                off: keys and mouse do not take the scene over, and a flight that is measured is not begun again
+#   explode KIND SCALE SECONDS EVERY NEAR FAR DOWN
+#                               beside the steps that follow: an explosion every so many seconds, NEAR to FAR metres in front of the picture and DOWN
+#                               metres below it, always at the same places in the same order
+#   gunfire WEAPON SECONDS EVERY X Y Z X Y Z
+#                               beside the steps that follow: a shot every so many seconds, in bursts back and forth between the two places, the
+#                               same in every run. WEAPON is a hash, in hexadecimal: the player has to have been given it (`weapon`)
+#   hold CONTROL VALUE SECONDS  beside the steps that follow: one of the title's controls is held (INPUT_ATTACK 1 5)
+#   trainer KEY [on|off]        a switch or an action of the trainer's
+#   seed NUMBER                 the title's random numbers go on from there, and the streets stay as they are
+#   beside KEY                  a vehicle of this model (its key, in hexadecimal) is put beside the player, who is not put in it; after a `seed`
+#                               of the same colour and parts in every run
+#   car KEY                     the player is given a vehicle of this model, where they stand and the way they look, and sits in it
+#   enter                       the player walks to the vehicle that `beside` put there and gets in
+#   drive FILE KMH [timed] | off
+#                               the player's car goes along the line in FILE, at up to so many km/h. A point a line: x y z in metres and,
+#                               if every line has it, the km/h there. The title's controls and physics steer it; where it gets stuck or lies on its
+#                               side it is put back on the line. timed: by the clock, not by how it gets through: the same second is the
+#                               same place in every run, whatever the frame rate. Seven numbers a line, SECONDS X Y Z PITCH ROLL YAW, are a drive
+#                               that was recorded: the car goes that way again by the clock, together with the `traffic` recorded with it
+#   at SECONDS                  not before the drive has gone on for so long
+#   trip PLACES KMH STYLE OUT   the title's own driver takes the player's car to the places in the first file, one after another (X Y Z [KMH] a line), in
+#                               one of the title's driving styles (a number; 786603 keeps to the lights and stops for others); the way is written to
+#                               OUT, as a line for `drive`
+#   arrive                      not before what `enter`, `drive` or `trip` began is over
+#                               (The files of these steps are looked for beside the scene.)
+#   traffic FILE | off          vehicles that go their ways by the clock of the `drive`, the same in every run: `car MODEL [siren|parked]` begins one, lines of
+#                               SECONDS X Y Z PITCH ROLL YAW say where it is when. `light SECONDS X Y CYCLE AT RED`: from then on the traffic lights of
+#                               the junction at X Y are AT milliseconds into a cycle of CYCLE. With a recorded drive nothing is in anything's way.
+#                               `parked`: it stands at its first place all the time, and the title's own parked ones are out of sight
+#                               Along a line of its own the player's car goes through vehicles instead, so that no crash makes a run another one
+#   walk FILE                   the player walks by the clock of `lookon`, and the picture is taken from a camera that goes along: a line for
+#                               each moment, SECONDS X Y Z and the camera's X Y Z PITCH HEADING, evenly between them. Who is held up walks
+#                               faster until they are where they are to be. Until `walk off` or the next `go`
+#   lookon                      the traffic sets off without the player's car, and `at` goes by its clock: for a part on foot, until the next
+#                               `drive` or `traffic`
+#   record FILE                 while a `trip` or a `drive` goes on: the player's car, every vehicle around it and the traffic lights, eleven times a
+#                               second. benchmark/bench/make_ride.py makes the files for `drive` and `traffic` of it
+#   population crowd SEED [TIMES]
+#                               (TIMES as many as the title would have, 0 to 10) the people and the parked cars from the seed as with `fixed`, but no vehicle under way: `traffic` brings those
+#   date DAY MONTH YEAR         the date of the world, and with it the season
+#   clockrate MS                how long a minute of the world clock lasts, in milliseconds
+#   weatherstays on|off         the weather of the last `weather` stays, also where the title's scripts give it back to the forecast
+#   weapon ID                   the player gets the weapon with this hash, in hexadecimal
 #   clock H:MM                  the world clock
-#   weather NAME|0xHASH         a weather by the title's name, like am_sunny, or by its hash
+#   weather NAME|0xHASH         a weather by the title's name, like am_sunny, or by its hash (0x, or a plain number)
 #   wait SECONDS                nothing for that long
 #   ready SECONDS               until the PC renderer has every pipeline it asked for, at most that long
-#   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log
+#   measure NAME SECONDS        how many frames a second those seconds have (1 to 60), in the log, with their 1 % low as for a flight
 #   shot NAME                   a frame shown from now on, written in full size to NAME.png in the shots folder
 #   freeze [on|off]             stands the world still (time and wind stopped, the frame still drawn) or lets it run; it waits for a save
 #                               the title is writing

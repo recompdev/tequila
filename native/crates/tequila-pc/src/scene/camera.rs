@@ -120,6 +120,10 @@ struct Ours {
     camera: i32,
     /// How often it was shown again because something else had stopped it.
     again: u32,
+    /// For how many ticks the picture has been from elsewhere (below 0: so many more are let pass, after a jump).
+    off: i32,
+    /// Where it was put last.
+    at: [f32; 3],
 }
 
 /// The same prologue as [`MAKE`]'s, then on to `body`, which is behind its check.
@@ -194,7 +198,7 @@ impl Ours {
         if camera < 0 {
             return Err("the title made no camera".into());
         }
-        let ours = Ours { base, director, camera, again: 0 };
+        let ours = Ours { base, director, camera, again: 0, off: -LATE_TICKS, at: pose.at };
         ours.place(n, pose);
         n.call(Native::SetCamActive, &mut cells(&[camera as u32 as u64, 1]), 2, 0);
         STOPS.store(0, Ordering::Relaxed);
@@ -228,12 +232,35 @@ fn locked<R>(base: usize, f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// How often the title took the picture from the scene's camera, since the scene began.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// A picture from further off (metres) is not the scene's camera's; and it is only believed after so many ticks together, for a camera that has
+/// just been made or put elsewhere shows a frame or two later.
+const OFF_M: f32 = 10.0;
+const OFF_TICKS: i32 = 4;
+const LATE_TICKS: i32 = 10;
+
+pub(super) fn times_taken() -> u32 {
+    TAKEN.load(Ordering::Relaxed)
+}
+
+fn metres(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+/// Whether the title has taken the picture: the camera is gone, or what is shown has been from elsewhere for a while.
+fn taken(off: &mut i32, there: bool, away: f32) -> bool {
+    *off = if away > OFF_M { *off + 1 } else { 0 };
+    !there || *off >= OFF_TICKS
+}
+
 /// Shows the picture from there. To be asked on every tick of the title's script thread.
 pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
-    let mut ours = OURS.lock().unwrap_or_else(PoisonError::into_inner);
-    let ours = match &mut *ours {
+    let mut kept = OURS.lock().unwrap_or_else(PoisonError::into_inner);
+    let ours = match &mut *kept {
         Some(o) => o,
-        None => ours.insert(Ours::new(n, pose)?),
+        None => kept.insert(Ours::new(n, pose)?),
     };
     ours.place(n, pose);
     // SAFETY: a word of the live director.
@@ -246,6 +273,26 @@ pub(super) fn show(n: &Natives<'_>, pose: &Pose) -> Result<(), String> {
         }
         // SAFETY: as in `new`.
         unsafe { ours.on_or_off(SHOW) };
+    }
+    // The title does away with a camera now and then (with the hour, a script of its own that ends), says nothing, and shows the player's view.
+    let there = n.call(Native::DoesCamExist, &mut cells(&[u64::from(ours.camera as u32)]), 1, 1).0[0] & 0xFF != 0;
+    let r = n.call(Native::GetFinalRenderedCamCoord, &mut cells(&[]), 0, 2);
+    let shown = [r.0[0] as u32, (r.0[0] >> 32) as u32, r.0[1] as u32].map(f32::from_bits);
+    let away = metres(shown, pose.at);
+    if metres(ours.at, pose.at) > OFF_M {
+        ours.off = -LATE_TICKS;
+    }
+    ours.at = pose.at;
+    if taken(&mut ours.off, there, away) {
+        if there {
+            drop(kept);
+            end(n);
+            kept = OURS.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+        *kept = Some(Ours::new(n, pose)?);
+        let times = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+        let how = if there { "showed something else" } else { "had done away with it" };
+        tracing::warn!("scene: the title had taken the picture from the scene's camera ({how}, {away:.0} m off); given back, {times} time(s) now");
     }
     Ok(())
 }
@@ -329,6 +376,20 @@ mod tests {
         assert_eq!(MAKE_BODY - MAKE, 6 + 7 + 2);
         assert_eq!((SITES[4].2, STOP_HEAD[8..].to_vec()), (&STOP_HEAD[..], vec![0x48, 0x83, 0xec, 0x28]));
         assert_eq!(KIND, super::super::joaat("default_scripted_camera"));
+    }
+
+    #[test]
+    fn a_picture_from_elsewhere_is_taken_back_after_a_few_ticks_and_a_camera_that_is_gone_at_once() {
+        let mut off = 0;
+        assert!(!taken(&mut off, true, 0.3) && taken(&mut off, false, 0.3));
+        // One frame from elsewhere is none, and a picture that is right in between begins the count again.
+        let mut off = 0;
+        assert!((0..OFF_TICKS - 1).all(|_| !taken(&mut off, true, 4000.0)));
+        assert!(!taken(&mut off, true, 0.3) && !taken(&mut off, true, 4000.0));
+        let after = |mut off: i32| (0..100).position(|_| taken(&mut off, true, 4000.0));
+        assert_eq!(after(0), Some(OFF_TICKS as usize - 1));
+        // One that was just made, or put 4 km further, shows some frames later: that is no theft.
+        assert_eq!(after(-LATE_TICKS), Some((LATE_TICKS + OFF_TICKS) as usize - 1));
     }
 
     #[test]

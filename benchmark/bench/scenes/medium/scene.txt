@@ -1,0 +1,178 @@
+# Made by parts.py from parts.txt. Do not edit by hand.
+freeze off
+touch off
+trainer never_wanted on
+trainer everyone_ignores on
+trainer hide_hud on
+weatherstays on
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 22:00
+player hide
+go city-walk 1977.00 688.00 3.20 182
+camera 1977.00 688.00 6.20 80 182
+population crowd 7 4
+seed 7
+traffic city-walk-traffic.txt
+arrive
+player show
+camera 1976.874 691.598 5.10 -7 182.00
+ready 10
+clock 22:00
+clockrate 60000000
+walk city-walk-path.txt
+lookon
+at 1
+measure city-walk 42
+shot city-walk
+walk off
+camera off
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 20:05
+player hide
+go sunset-drive -4855.89 3499.40 43.78 98
+camera -4855.89 3499.40 46.78 80 98
+population crowd 7 1
+seed 7
+car 0x910b1f8191b0be04
+wait 1
+traffic sunset-drive-traffic.txt
+arrive
+player show
+camera off
+ready 10
+clock 20:05
+clockrate 2400
+drive sunset-drive-car.txt 170
+at 2
+measure sunset-drive 40
+shot sunset-drive
+drive off
+
+weather 596821932
+date 21 6 2026
+clockrate 60000000
+clock 23:00
+player hide
+go rain-drive -427.61 127.82 2.66 2
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+trainer weather_rain
+wait 0.15
+camera -427.61 127.82 5.66 80 2
+population crowd 7 1
+seed 7
+car 0x910b1f8191b0be04
+wait 1
+traffic rain-drive-traffic.txt
+arrive
+player show
+camera off
+ready 10
+clock 23:00
+clockrate 60000000
+drive rain-drive-car.txt 170
+at 2
+measure rain-drive 25
+shot rain-drive
+drive off
+
+weather 3592150529
+date 21 6 2026
+clockrate 60000000
+clock 23:00
+player hide
+go fog-drive -428.22 180.72 2.60 359
+trainer weather_rain
+wait 0.15
+camera -428.22 180.72 5.60 80 359
+population crowd 7 1
+seed 7
+car 0x910b1f8191b0be04
+wait 1
+traffic fog-drive-traffic.txt
+arrive
+player show
+camera off
+ready 10
+clock 23:00
+clockrate 60000000
+drive fog-drive-car.txt 170
+at 2
+measure fog-drive 25
+shot fog-drive
+drive off
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 22:00
+player hide
+go camera-flight 1952.00 540.00 3.20 350
+camera 1952.00 540.00 6.20 80 350
+population crowd 7 4
+seed 7
+traffic camera-flight-traffic.txt
+arrive
+player show
+camera 1950 430 10 -8 0
+focus on
+ready 10
+clock 22:00
+clockrate 60000000
+lookon
+zone camera-flight
+fly 8 1962 540 7 -5 5
+fly 8 1978 660 12 -8 10
+fly 9 2000 800 22 -14 20
+shot camera-flight
+focus off
+camera off
+
+weather 1950836919
+date 21 6 2026
+clockrate 60000000
+clock 22:00
+player hide
+go explosions -1952.59 2768.27 24.44 55
+camera -1952.59 2768.27 27.44 80 55
+population crowd 7 1
+seed 7
+car 0x910b1f8191b0be04
+wait 1
+traffic explosions-traffic.txt
+arrive
+player show
+camera off
+ready 10
+clock 22:00
+clockrate 60000000
+drive explosions-car.txt 170
+at 1
+explode 7 1 25 1.5 45 80 1
+at 2
+measure explosions 25
+shot explosions
+drive off
+wait 1

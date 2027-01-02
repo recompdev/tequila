@@ -57,12 +57,43 @@ const VEHICLE_CHEAT_CODE: &str = "48 83 EC 28 48 B9 ?? ?? ?? ?? ?? ?? ?? ?? E8";
 /// model is not in yet, so the model is asked for and held here until it is.
 const SPAWN_CODE: &str = "56 48 81 EC E0 07 00 00";
 const SPAWN_CALLS: [usize; 4] = [0x22, 0x81, 0x89, 0x251];
+/// Where the spawn function reads the vehicle it made last (`mov ecx, [id]`), which it takes away before it makes the next, and the vehicle's id for none.
+const SPAWN_LAST: usize = 0x3b;
+const SPAWN_LAST_CODE: &str = "8B 0D ?? ?? ?? ?? E8";
+const NO_VEHICLE: u32 = 0x1_ffff;
+/// Right after that it finds this vehicle by what it calls it, and takes it away if it is still there: `find` and `take` are the two calls' targets.
+const SPAWN_TAKES_CODE: &str = "8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 14 48 89 C1 31 D2 E8 ?? ?? ?? ?? 81 0D";
+const SPAWN_FINDS: usize = SPAWN_LAST + 6;
+const SPAWN_TAKES: usize = SPAWN_LAST + 21;
+const TAKE_CODE: &str = "56 48 83 EC 20 48 89 CE 8B 89 9C 00 00 00 E8 ?? ?? ?? ?? 48 85 C0 74 12 F0 0F BA A8 A4 06 00 00 00";
+
+/// Where the title asks whether a vehicle has a place in one of its lists, a shorter one than that of all vehicles (150 places, where that has 700):
+/// almost every car needs one. What is asked for waits while there is none.
+const PLACES: usize = 0x184_a826;
+const PLACES_CODE: &str = "F6 C1 02 74 17 48 8B 05 ?? ?? ?? ?? 8B 48 0C 2B 48 10 B0 17 39 F9 0F 82";
+/// Before that it adds ten to the one place a vehicle needs, unless it is for a mission.
+const PLACES_KEPT: usize = 0x184_a350;
+const PLACES_KEPT_CODE: &str = "83 F8 01 74 09 85 C0 75 08 83 C5 14 EB 03 83 C5 0A";
+/// What gives an entity from its handle, as GET_ENTITY_POPULATION_TYPE calls it, and where that type is in the entity: four bits from bit 18 on. 6 is an
+/// entity the title does not take away by itself (IS_ENTITY_A_MISSION_ENTITY takes 6 and 7), and no script has to own it.
+const ENTITY_OF: usize = 0x7b_a630;
+const ENTITY_OF_CODE: &str = "56 48 83 EC 20 E8 ?? ?? ?? ?? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA F1 D2 1D 29";
+/// The other way round, as GET_VEHICLE_PED_IS_USING ends with its vehicle: the entity, where to, and the 2 it gives (a new one if it has none).
+const HANDLE_OF: usize = 0x2a_6520;
+const HANDLE_OF_CODE: &str = "41 56 56 57 53 48 83 EC 38 C5 F8 57 C0 48 89 D6 48 89 CF C5 F8 29 44 24 20 41 83 F8 02 74 20";
+const POPULATION: usize = 0xe8;
+const POPULATION_BITS: u32 = 0xf << 18;
+const PERMANENT: u32 = 6 << 18;
 /// The index the lookup leaves for a key it doesn't know.
 const NO_INDEX: u32 = 0x3f_ffff;
 /// How long a model is waited for.
 const LOAD_WAIT: Duration = Duration::from_secs(10);
 /// How long a spawned vehicle is looked for near the player.
 const SPAWN_LOOK: Duration = Duration::from_secs(10);
+/// The same where it did not come and is made again (one that comes is there after 0.3 s), and how often it is made in all.
+/// Each time one of the traffic makes way: on a PC where it never came beside 104 or 119 of them, it always came beside 97.
+const SPAWN_LOOK_AGAIN: Duration = Duration::from_millis(1500);
+const SPAWN_TRIES: u32 = 40;
 const SPAWN_REACH: f32 = 30.0;
 /// GET_CLOSEST_VEHICLE's flags as the title's scripts pass them (0 faults).
 const CLOSEST_FLAGS: u64 = 70;
@@ -85,6 +116,8 @@ pub(super) struct Spawning {
     /// other than these that turns up is the new one, whatever its model reads.
     before: (Option<[u64; 2]>, Option<[u64; 2]>),
     logged: bool,
+    /// How often it was made and not found.
+    tries: u32,
     until: Instant,
     next: Instant,
 }
@@ -188,6 +221,30 @@ fn spawner() -> Option<Spawner> {
     Some(Spawner { spawn: target, index_of: calls[0], request: calls[1], loaded: calls[2], release: calls[3] })
 }
 
+/// Has the title load the model `key` and keep it until the request goes to [`let_go`]. None: it has no such model.
+pub(super) fn ask(key: u64) -> Option<Box<[u64; 4]>> {
+    check();
+    let sp = CHEATS_OK.load(Ordering::Relaxed).then(spawner).flatten()?;
+    let mut index = NO_INDEX;
+    // SAFETY: as in `spawn`.
+    let index_of: extern "system" fn(u64, *mut u32, u64) = unsafe { std::mem::transmute(sp.index_of) };
+    index_of(key, &mut index, 0);
+    if !index & NO_INDEX == 0 {
+        return None;
+    }
+    let mut request = Box::new([0u64; 4]);
+    // SAFETY: as in `spawn`.
+    let ask: extern "system" fn(*mut u64, u32) -> usize = unsafe { std::mem::transmute(sp.request) };
+    ask(request.as_mut_ptr(), index);
+    Some(request)
+}
+
+pub(super) fn let_go(request: Box<[u64; 4]>) {
+    if let Some(sp) = spawner() {
+        release(sp, Some(request));
+    }
+}
+
 /// Asks for a vehicle of model `key` (one of `super::vehicles::CLASSES`): its model is
 /// asked to load, and the vehicle made once it is in ([`frame`]).
 pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
@@ -212,7 +269,7 @@ pub(super) fn spawn(t: &mut Thread, key: u64) -> &'static str {
     let ask: extern "system" fn(*mut u64, u32) -> usize = unsafe { std::mem::transmute(sp.request) };
     ask(request.as_mut_ptr(), index);
     let now = Instant::now();
-    t.spawning = Some(Spawning { key, request: Some(request), before: (None, None), logged: false, until: now + LOAD_WAIT, next: now });
+    t.spawning = Some(Spawning { key, request: Some(request), before: (None, None), logged: false, tries: 0, until: now + LOAD_WAIT, next: now });
     super::set_spawn_stage(Some(super::SpawnStage::Loading));
     "trainer.done.spawning"
 }
@@ -332,6 +389,99 @@ fn guard_closest_filter() {
             unsafe { AddVectoredExceptionHandler(1, Some(skip_vehicle)) };
         }
     });
+}
+
+/// The spawn's own variable for the vehicle it made last.
+fn last_at(sp: Spawner) -> Option<usize> {
+    let at = sp.spawn + SPAWN_LAST;
+    if !code_at(at - base(), SPAWN_LAST_CODE) {
+        return None;
+    }
+    read::<i32>(at + 2).map(|to| (at + 6).wrapping_add_signed(to as isize))
+}
+
+/// The vehicle the title made last stays when it makes the next one, whose place it would take otherwise. What the title calls it.
+pub(super) fn keep_the_last() -> Option<u32> {
+    let id = last_at(spawner()?)?;
+    let last = read::<u32>(id)?;
+    // SAFETY: the spawn's own variable, found through its checked code and written as it writes it; on the script thread.
+    unsafe { (id as *mut u32).write_unaligned(last | NO_VEHICLE) };
+    (last & NO_VEHICLE != NO_VEHICLE).then_some(last)
+}
+
+/// The title takes this one away before it makes the next.
+pub(super) fn make_way(last: u32) -> bool {
+    let Some(id) = spawner().and_then(last_at) else { return false };
+    // SAFETY: as in `keep_the_last`, with a value that was in it.
+    unsafe { (id as *mut u32).write_unaligned(last) };
+    true
+}
+
+/// The places of the title's list for cars: how many there are, and how many are taken. None: not where it should be.
+pub(super) fn places() -> Option<(u32, u32)> {
+    if !code_at(PLACES, PLACES_CODE) || !code_at(PLACES_KEPT, PLACES_KEPT_CODE) {
+        return None;
+    }
+    let at = base() + PLACES + 12;
+    let list = read::<usize>(at.wrapping_add_signed(read::<i32>(at - 4)? as isize)).filter(|&p| plausible(p))?;
+    Some((read::<u32>(list + 0xc)?, read::<u32>(list + 0x10)?))
+}
+
+/// The title takes this one away now, as its own spawn does before it makes the next. (It is gone some frames later.)
+pub(super) fn take_away(name: u32) -> bool {
+    let Some(sp) = spawner().filter(|sp| code_at(sp.spawn + SPAWN_LAST - base(), SPAWN_TAKES_CODE)) else { return false };
+    let to = |call: usize| read::<i32>(sp.spawn + call + 1).map(|to| (sp.spawn + call + 5).wrapping_add_signed(to as isize));
+    let (Some(find), Some(take)) = (to(SPAWN_FINDS), to(SPAWN_TAKES)) else { return false };
+    if !code_at(take.wrapping_sub(base()), TAKE_CODE) {
+        return false;
+    }
+    // SAFETY: the two calls of the title's own spawn, found through its checked code and made as it makes them: the second only with what the
+    // first found; on the script thread, with what the title called a vehicle it made.
+    unsafe {
+        let find: extern "system" fn(u32) -> usize = std::mem::transmute(find);
+        let take: extern "system" fn(usize, u32) -> usize = std::mem::transmute(take);
+        let vehicle = find(name);
+        if vehicle != 0 {
+            take(vehicle, 0);
+        }
+        vehicle != 0
+    }
+}
+
+/// Who put the entity that is here in the title's memory into the world: 5 for the traffic.
+pub(super) fn population(entity: usize) -> u32 {
+    read::<u32>(entity + POPULATION).map_or(0, |p| (p & POPULATION_BITS) >> 18)
+}
+
+/// Has the title leave an entity be, however far away and unseen it is. The type it was of; none: not done.
+pub(super) fn stays(e: [u64; 2]) -> Option<u32> {
+    let of = base() + ENTITY_OF;
+    if e[0] == 0 || !code_at(ENTITY_OF, ENTITY_OF_CODE) {
+        return None;
+    }
+    // SAFETY: checked by its code bytes; on the script thread, with a handle the title gave, as its own functions call it.
+    let of: extern "system" fn(*const [u64; 2]) -> usize = unsafe { std::mem::transmute(of) };
+    let at = Some(of(&e)).filter(|&p| plausible(p))? + POPULATION;
+    let was = read::<u32>(at)?;
+    // SAFETY: a field of the entity that was just read, on the thread the title changes it on.
+    unsafe { (at as *mut u32).write_unaligned(was & !POPULATION_BITS | PERMANENT) };
+    Some((was & POPULATION_BITS) >> 18)
+}
+
+/// The handle of the entity that is here in the title's memory.
+pub(super) fn handle_of(entity: usize) -> Option<[u64; 2]> {
+    if !plausible(entity) || !code_at(HANDLE_OF, HANDLE_OF_CODE) || !code_at(ENTITY_OF, ENTITY_OF_CODE) {
+        return None;
+    }
+    let mut e = [0u64; 2];
+    // SAFETY: both checked by their code bytes; on the script thread, with an entity of the title's own pool that is in use, as its own functions call them.
+    let back = unsafe {
+        let handle_of: extern "system" fn(usize, *mut [u64; 2], u32) = std::mem::transmute(base() + HANDLE_OF);
+        let entity_of: extern "system" fn(*const [u64; 2]) -> usize = std::mem::transmute(base() + ENTITY_OF);
+        handle_of(entity, &mut e, 2);
+        if e[0] == 0 { 0 } else { entity_of(&e) }
+    };
+    (back == entity).then_some(e)
 }
 
 fn release(sp: Spawner, request: Option<Box<[u64; 4]>>) {
@@ -473,7 +623,9 @@ pub(super) fn run(key: &str) -> Option<&'static str> {
 /// is made theirs (not stolen, nothing reported) and they are put in it.
 pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
     let Some(s) = t.spawning.as_mut() else { return };
-    if now < s.next {
+    // (The traffic's are many: looked at in every frame, each found in the one it is made in.)
+    let traffic = super::replay::making().is_some();
+    if now < s.next && !traffic {
         return;
     }
     s.next = now + Duration::from_millis(300);
@@ -500,13 +652,21 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
         // SAFETY: as in `spawn`.
         let make: extern "system" fn(u64) = unsafe { std::mem::transmute(sp.spawn) };
         s.before = (c.veh, nearest(c));
+        super::drive::before_made();
+        super::replay::before_made();
+        if !traffic {
+            super::replay::the_last_car_goes(s.tries > 0);
+        }
         make(s.key);
         let r = s.request.take();
         release(sp, r);
-        s.until = now + SPAWN_LOOK;
+        s.until = now + if s.tries == 0 { SPAWN_LOOK } else { SPAWN_LOOK_AGAIN };
         super::set_spawn_stage(Some(super::SpawnStage::Placing));
-        tracing::info!("trainer: the vehicle's model is in; spawned");
-        return;
+        if !traffic {
+            tracing::info!("trainer: the vehicle's model is in; spawned beside {} others", super::replay::in_all());
+            return;
+        }
+        s.logged = true;
     }
     let model = |v: [u64; 2]| ent(N::GetEntityModel, v, &[]).map_or(0, |r| r[0]);
     let near = nearest(c);
@@ -525,11 +685,9 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
     // the nearest). Never one that was there before the spawn: a saved car of the same
     // model parked nearest was taken for the new one, moved under the player, and the new
     // one left in the air (a player, 2026-12-17).
-    let old = |v: &[u64; 2]| Some(*v) == s.before.0 || Some(*v) == s.before.1;
-    let found = [c.veh, near]
-        .into_iter()
-        .flatten()
-        .find(|v| model(*v) == s.key && !old(v))
+    let old = |v: &[u64; 2]| Some(*v) == s.before.0 || Some(*v) == s.before.1 || super::replay::has(*v);
+    let found = super::replay::just_made(s.key)
+        .or_else(|| [c.veh, near].into_iter().flatten().find(|v| model(*v) == s.key && !old(v)))
         // The nearest is one that was there before (a saved car of the same model, driven
         // just before): search around the player for a new one of the model.
         .or_else(|| {
@@ -538,20 +696,43 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
                 closest_to([at[0], at[1]], AROUND_REACH).filter(|v| model(*v) == s.key && !old(v))
             })
         })
-        .or_else(|| c.veh.filter(|v| Some(*v) != s.before.0))
-        .or_else(|| near.filter(|v| Some(*v) != s.before.1));
+        .or_else(|| c.veh.filter(|v| Some(*v) != s.before.0 && !super::replay::has(*v)))
+        .or_else(|| near.filter(|v| Some(*v) != s.before.1 && !super::replay::has(*v)))
+        // (Any other than the one asked for would be a stranger in the traffic.)
+        .filter(|v| super::replay::making().is_none() || model(*v) == s.key);
     let Some(v) = found else {
-        if now >= s.until {
+        let waited = SPAWN_LOOK.saturating_sub(s.until.saturating_duration_since(now));
+        if !super::replay::make_room(now, waited) || now >= s.until {
+            let (key, tries) = (s.key, s.tries + 1);
             t.spawning = None;
             super::set_spawn_stage(None);
-            tracing::info!("trainer: the spawned vehicle was not found near the player");
+            let all = super::replay::in_all();
+            // (With a traffic there are vehicles that can make way for it. The traffic's own are asked for again there.)
+            if super::replay::making().is_none() && super::replay::count() > 0 && tries < SPAWN_TRIES {
+                spawn(t, key);
+                if let Some(s) = t.spawning.as_mut() {
+                    s.tries = tries;
+                    tracing::info!("trainer: the vehicle did not come, {all} vehicles in all; one of the traffic makes way, and it is made once more (try {})", tries + 1);
+                    return;
+                }
+            }
+            tracing::info!("trainer: the spawned vehicle was not found near the player, {all} vehicles in all; of the places for cars (all, taken): {:?}", places());
             super::note("trainer.done.spawn_not_found".to_owned());
         }
         return;
     };
     // The title's spawn leaves it up in the air, its physics asleep: on the road nearest the
     // player (when one is near), on its wheels, woken, and nudged down so that it lands.
-    if let Some(home) = super::more::coords(c.ped)
+    // (The traffic's go where nobody is: the player's own car may stand on that road.)
+    let here = super::replay::making().is_none() && super::drive::here();
+    if here {
+        // Where the player stands and the way they look: a scene's car begins on its way.
+        if let (Some(home), Some(turn)) = (super::more::coords(c.ped), ent(N::GetEntityRotation, c.ped, &[2])) {
+            super::put(v, [home[0], home[1], home[2] + 0.5]);
+            ent(N::SetEntityRotation, v, &[0, turn[1] & 0xffff_ffff, 2, 1]);
+        }
+    } else if super::replay::making().is_none()
+        && let Some(home) = super::more::coords(c.ped)
         && let Some(n) = super::more::road_node(home)
         && (n[0] - home[0]).hypot(n[1] - home[1]) < ROAD_NEAR
     {
@@ -565,13 +746,28 @@ pub(super) fn frame(t: &mut Thread, c: &Ctx, now: Instant) {
     ent(N::SetVehicleHasBeenOwnedByPlayer, v, &[1]);
     ent(N::SetVehicleInfluencesWantedLevel, v, &[0]);
     call(N::CancelAllPoliceReports, &[]);
-    if c.veh != Some(v) {
+    if super::replay::made(v) {
+        super::replay::called(v, keep_the_last());
+        t.spawning = None;
+        super::set_spawn_stage(None);
+        return;
+    } else if super::drive::beside(v) {
+        // At the player's right hand, the driver's door towards them, whichever way the title turned it.
+        let at = ent(N::GetOffsetFromEntityInWorldCoords, c.ped, &super::v3([2.3, 0.6, 0.0])).map(|r| super::to_v3(&r));
+        if let (Some(at), Some(turn)) = (at, ent(N::GetEntityRotation, c.ped, &[2])) {
+            super::put(v, at);
+            ent(N::SetEntityRotation, v, &[0, turn[1] & 0xffff_ffff, 2, 1]);
+            ent(N::SetVehicleOnGroundProperly, v, &[0, 0, 0]);
+        }
+        tracing::info!("trainer: the vehicle is left beside the player");
+    } else if c.veh != Some(v) {
         call(N::SetPedIntoVehicle, &[c.ped[0], c.ped[1], v[0], v[1], u64::MAX]);
     }
     t.spawning = None;
     t.untrack = Some((now + UNTRACK_FOR, now));
     super::set_spawn_stage(None);
-    tracing::info!("trainer: the spawned vehicle is the player's");
+    let at = super::more::coords(v).unwrap_or_default();
+    tracing::info!("trainer: the spawned vehicle is the player's, at {:.0} {:.0} {:.0}, {} left of the traffic", at[0], at[1], at[2], super::replay::count());
     super::note("trainer.done.spawned".to_owned());
 }
 
@@ -611,6 +807,13 @@ mod tests {
         check();
         let found = [&CASH_OK, &WEAPONS_OK, &CHEATS_OK].map(|ok| ok.load(Ordering::Relaxed));
         assert_eq!(found, [true; 3], "the wallet, the weapons, the vehicles");
+        // (The list itself is made as the game starts.)
+        assert!(code_at(PLACES, PLACES_CODE) && code_at(PLACES_KEPT, PLACES_KEPT_CODE));
+        let spawn = spawner().unwrap().spawn;
+        assert!(code_at(spawn + SPAWN_LAST - base, SPAWN_TAKES_CODE));
+        let call = |at: usize| (spawn + at + 5).wrapping_add_signed(read::<i32>(spawn + at + 1).unwrap() as isize) - base;
+        assert_eq!((call(SPAWN_FINDS), call(SPAWN_TAKES)), (0x4dd_0bd0, 0x9e_a7e0));
+        assert!(code_at(call(SPAWN_TAKES), TAKE_CODE));
         assert!(UNCHECKED.iter().all(|u| code_at(u.fault, u.code) && code_at(u.reject, u.reject_code)));
         assert!(super::super::WIND_VECTOR_CODE.iter().all(|&(rva, code)| code_at(rva, code)));
         assert!(crate::engine::cutscene_bars::is_in(&image));
