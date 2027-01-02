@@ -17,6 +17,7 @@ mod nvprofile;
 mod past_fixes;
 mod reflex;
 mod shader;
+mod vehicles;
 
 use std::path::PathBuf;
 
@@ -157,6 +158,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check standalone vehicle packages or prepare a loose generation.
+    Vehicles {
+        /// Package root (defaults to vehicles beside Tequila).
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        /// Loose 1.0.2.1 vehicle base data.
+        #[arg(long)]
+        stock: Option<PathBuf>,
+        /// Compile the validated fleet without starting the game.
+        #[arg(long)]
+        prepare: bool,
+        /// Generation cache to use with --prepare.
+        #[arg(long, requires = "prepare")]
+        output: Option<PathBuf>,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -313,6 +329,7 @@ fn main() -> Result<()> {
         error.exit()
     });
     match cli.command {
+        Command::Vehicles { directory, stock, prepare, output } => vehicles::inspect(directory, stock, prepare, output),
         Command::Inspect {
             file,
             imports,
@@ -427,6 +444,15 @@ mod tests {
         let cli = Cli::try_parse_from(run).unwrap();
         assert!(matches!(cli.command, Command::Run { console: Console::SeriesS, stream_budget: Some(3000), card_budget: None, title_args, .. } if title_args == ["-skipToIIS"]));
         assert!(Cli::try_parse_from(["tequila", "run", "C:/game/g.exe"]).is_err());
+    }
+
+    #[test]
+    fn vehicle_preparation_is_a_separate_command() {
+        let cli = Cli::try_parse_from(["tequila", "vehicles", "--directory", "cars", "--stock", "base", "--prepare", "--output", "cache"]).unwrap();
+        assert!(matches!(cli.command, Command::Vehicles { directory: Some(dir), stock: Some(base), prepare: true, output: Some(out) }
+            if dir == PathBuf::from("cars") && base == PathBuf::from("base") && out == PathBuf::from("cache")));
+        assert!(Cli::try_parse_from(["tequila", "vehicles", "--output", "cache"]).is_err());
+        assert!(Cli::try_parse_from(["tequila", "vehicles", "--execute"]).is_err());
     }
 
     #[test]

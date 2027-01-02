@@ -12,6 +12,7 @@ name = "tequila"
 path = "src/main.rs"
 
 [dependencies]
+tequila-vehicles = { path = "../../crates/tequila-vehicles" }
 larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true

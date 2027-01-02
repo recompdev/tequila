@@ -500,6 +500,14 @@ fn configure_fastermp(
     Ok(())
 }
 
+// The child resolves a relative LARP_MODS_DIR from its working directory.
+fn mods_off(root: &Path, native: &Path, named: Option<&Path>) -> bool {
+    larp_modman::env_off()
+        || larp_modman::is_all_off(&root.join("mods"))
+        || larp_modman::is_all_off(&native.join("mods"))
+        || named.filter(|dir| !dir.as_os_str().is_empty()).is_some_and(|dir| larp_modman::is_all_off(&native.join(dir)))
+}
+
 impl Native<'_> {
     fn go(&self, standalone: bool) -> Result<i32> {
         let (game, folder, config) = (self.run.game, self.folder, self.config);
@@ -644,12 +652,12 @@ impl Native<'_> {
     }
 
     fn play(&self, program: &Path, job: &prepare::Job, later: Option<bool>, luid: u64, overlays: &str) -> Result<i32> {
+        let named = std::env::var_os("LARP_MODS_DIR").map(PathBuf::from);
         let mut run = Command::new(program);
         self.around(&mut run, luid);
         run.env("TEQUILA_MOD_OVERLAYS",overlays);
         configure_fastermp(
-            &mut run, self.run.game, self.beside, self.folder, &self.logs.log,
-            std::env::var_os("LARP_MODS_DIR").map(PathBuf::from), larp_modman::env_off(),
+            &mut run, self.run.game, self.beside, self.folder, &self.logs.log, named.clone(), larp_modman::env_off(),
         )?;
         run.args(self.run.arguments);
         if later.is_some() && std::env::var_os("LARP_PC_RENDER_PREPARE").is_none() {
@@ -664,6 +672,10 @@ impl Native<'_> {
         }
         let tether = follow::Tether::new()?;
         tether.tie(&mut run);
+        // Keep both guards across the game's own restarts. Preparation and
+        // helper processes never mount vehicles or record profile identities.
+        let disabled = mods_off(self.beside, self.folder, named.as_deref());
+        let vehicles = crate::vehicles::start(self.beside, self.config, disabled)?;
         let mut running = run.spawn().with_context(|| format!("starting {}", program.display()))?;
         println!("native         {} (its log: {})", program.display(), log.display());
         if self.beside.join("dxgi.dll").is_file() && !self.folder.join("dxgi.dll").is_file() {
@@ -673,6 +685,7 @@ impl Native<'_> {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,
         };
+        drop(vehicles);
         if later == Some(true) {
             let mut other = job.command("native-later")?;
             self.around(&mut other, luid);
@@ -1061,6 +1074,25 @@ mod tests {
     fn one_worker_is_not_taken_for_all_of_them() {
         assert_eq!([None, Some(""), Some("0"), Some("1"), Some("8")].map(threads), [1, 1, 1, 2, 8]);
         assert_eq!([None, Some("default"), Some("off"), Some("On"), Some("1")].map(|v| card::options("", v, None).cvv), [false, false, false, true, true]);
+    }
+
+    #[test]
+    fn mod_markers_follow_the_native_working_directory() {
+        let Scratch(ref root) = Scratch::new("mod-markers");
+        let native = root.join("native");
+        let extra = native.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join(larp_modman::OFF_MARKER), []).unwrap();
+        assert_eq!(mods_off(root, &native, None), larp_modman::env_off());
+        assert!(mods_off(root, &native, Some(Path::new("extra"))));
+        assert!(mods_off(root, &native, Some(&extra)));
+        for dir in [native.join("mods"), root.join("mods")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join(larp_modman::OFF_MARKER);
+            std::fs::write(&marker, []).unwrap();
+            assert!(mods_off(root, &native, None));
+            std::fs::remove_file(marker).unwrap();
+        }
     }
 
     #[test]

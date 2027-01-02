@@ -118,12 +118,8 @@ fn blocked(p: &Profile, mods: &[PathBuf], hosts: &[PathBuf]) -> Option<String> {
 
 pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
     let mods = root.join("mods");
-    if larp_modman::env_off()
-        || larp_modman::is_all_off(&mods)
-        || larp_modman::is_all_off(&folder.join("mods"))
-        || std::env::var_os("LARP_MODS_DIR")
-            .is_some_and(|s| larp_modman::is_all_off(&folder.join(s)))
-    {
+    let named = std::env::var_os("LARP_MODS_DIR").map(PathBuf::from);
+    if super::mods_off(root, folder, named.as_deref()) {
         return String::new();
     }
     let (profiles, issues) = larp_modman::compat::profiles(&mods);
@@ -136,8 +132,8 @@ pub(super) fn prepare(root: &Path, folder: &Path, kind: &str) -> String {
     let recipe = fs::read_to_string(folder.join("render.pack.from")).unwrap_or_default();
     let mut loaded = vec![mods, folder.join("mods")];
     loaded.extend(
-        std::env::var_os("LARP_MODS_DIR")
-            .filter(|v| !v.is_empty())
+        named
+            .filter(|v| !v.as_os_str().is_empty())
             .map(|s| folder.join(s)),
     );
     let hosts = [
