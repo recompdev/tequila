@@ -1,10 +1,11 @@
 // The Mods page: a button for Tequila Mod Tool, which does the mod management,
-// and one row to install and switch VISE Runner. The Rust side is
-// src-tauri/src/mods.rs.
+// one row to install and switch VISE Runner, and a list of the other installed
+// mods. The Rust side is src-tauri/src/mods.rs.
 
 import { invoke } from '@tauri-apps/api/core'
 import { getLanguage, t } from '../i18n'
 import { communityNoticeHtml } from './community.js'
+import { otherModsHtml } from './installed.js'
 import strings from './strings.json'
 
 interface Package {
@@ -146,6 +147,10 @@ export function createModsPage(host: ModsHost): ModsPage {
     return html
   }
 
+  /** What is switched on does not load at the next start. */
+  const isPaused = (lib: Library) =>
+    !!list?.allOff || !!list?.envOff || (!tool?.bisect_active && (lib.safe || lib.active === 'Vanilla'))
+
   function viseRow(): string {
     const lib = list?.library
     if (!lib) {
@@ -157,7 +162,7 @@ export function createModsPage(host: ModsHost): ModsPage {
     const external = !p && lib.hosts.includes(VISE)
     const update = !!p && !!release && p.version !== release.version
     const lock = locked()
-    const paused = !!list?.allOff || !!list?.envOff || (!tool?.bisect_active && (lib.safe || lib.active === 'Vanilla'))
+    const paused = isPaused(lib)
     const lost = (lib.deleted[VISE] ?? []).map(f => f.split('/').pop())
     const changed = (lib.modified?.[VISE] ?? []).map(f => f.split('/').pop())
     const missing = p ? lib.missing[VISE] ?? [] : []
@@ -222,6 +227,7 @@ export function createModsPage(host: ModsHost): ModsPage {
       ${notices()}
       <section class="card" aria-label="VISE Runner">${viseRow()}</section>
       ${confirmNote()}
+      ${list?.library ? otherModsHtml(list.library.packages, VISE, isPaused(list.library), esc) : ''}
       <p class="mods-trust">Install trusted mods only. Native plugins run with the game and can access your PC.</p>
       ${communityNoticeHtml(getLanguage())}
     </div>`

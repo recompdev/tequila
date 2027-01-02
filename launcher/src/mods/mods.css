@@ -1,11 +1,33 @@
-/* Mods page: the Mod Tool buttons and the VISE Runner row. Rows, callouts,
-   buttons and badges use the shared classes of tequila-ui.css. `.mods-problem`
-   and `.mods-notes` are also used by the Marketplace. */
+/* Mods page: the Mod Tool buttons, the VISE Runner row and the other mods.
+   Rows, callouts, buttons and badges use the shared classes of tequila-ui.css.
+   `.mods-problem` and `.mods-notes` are also used by the Marketplace. */
 
 .mods-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.mods-installed-title {
+  margin: 0;
+  padding: 14px 20px 4px;
+}
+
+.mods-installed-list {
+  margin: 0;
+  padding: 0 0 6px;
+  list-style: none;
+}
+
+/* Liquid Glass starts its rows further in */
+[data-look="liquid-glass"] .mods-installed-title {
+  padding-inline: clamp(19px, 2vw, 32px);
+}
+
+/* One class more than glass.css has for the height of every row */
+#app-frame .mods-page .mods-installed-list .runtime-row {
+  min-height: 44px;
+  padding-block: 8px;
 }
 
 .mods-trust {
