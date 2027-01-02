@@ -182,6 +182,8 @@ impl Entry {
 
     fn shown(&self, enabled: bool) -> InstalledMarketplaceMod {
         InstalledMarketplaceMod {
+            managed: false,
+            rollback_package_id: None,
             key: self.key.clone(),
             source_name: self.source_name.clone(),
             title: self.title.clone(),

@@ -133,6 +133,8 @@
 
   "candidate": "{0} came to your Downloads folder. Is this the mod?",
   "candidateYes": "Install it",
+  "rollBack": "Roll back",
+  "libraryConflictText": "Replace these files? To restore the previous copies, choose Roll back in this mod’s Marketplace details.",
   "conflictTitle": "These files are there already:",
   "conflictOwner": "{0} (from {1})",
   "conflictText": "Replace them? The old copies are moved to mods\\removed.",
