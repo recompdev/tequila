@@ -155,7 +155,7 @@ pub(super) fn page_of_key(key: &str) -> Option<usize> {
         | "hdr_scotopic_shift" | "hdr_local_exposure_shadow" | "hdr_local_exposure_highlight" | "hdr_local_exposure_detail"
         | "hdr_bloom" | "hdr_lens_flares" | "hdr_dynamic_gradient" | "hdr_vignette"
         | "color_temperature" | "depth_of_field" | "vignette" | "aim_vignette" | "dark_edges"
-        | "darkening_strength" | "heat_haze" | "yellow_filter" | "lens_flare" | "motion_blur"
+        | "darkening_strength" | "heat_haze" | "distance_blur" | "yellow_filter" | "lens_flare" | "motion_blur"
         | "motion_blur_limit" | "motion_blur_scale" | "taa" | "rain_fix" | "weather" => HDR_FX_PAGE,
 
         // 6. Camera & World
@@ -243,7 +243,7 @@ const HDR_FX_ORDER: &[&str] = &[
     "hdr_bloom", "hdr_lens_flares", "hdr_dynamic_gradient", "hdr_vignette",
     "hdr_brightness_multiplier", "exposure", "gamma", "color_temperature",
     "depth_of_field", "vignette", "aim_vignette", "dark_edges", "darkening_strength",
-    "heat_haze", "yellow_filter", "lens_flare", "motion_blur", "motion_blur_limit",
+    "heat_haze", "distance_blur", "yellow_filter", "lens_flare", "motion_blur", "motion_blur_limit",
     "motion_blur_scale", "taa", "rain_fix", "weather",
 ];
 const CAMERA_WORLD_ORDER: &[&str] = &[

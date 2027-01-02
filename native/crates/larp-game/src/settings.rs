@@ -128,6 +128,8 @@ pub enum Target {
     ScreenEffect(ScreenEffect),
     /// How much of the darker screen edges and of the overlay there is, 0 to 1. Default (or less than 0) leaves it to their own options.
     Darkening,
+    /// How much the air blurs what is far away, 1 (the title's own) to 0.
+    DistanceBlur,
     /// Something of the light ([`Light`]).
     Light(Light),
     /// What is added to the texture level of every sampler of surfaces: levels, or one of [`MIP_AUTO`], [`MIP_AUTO_SOFT`] and [`MIP_STABLE`].
@@ -309,6 +311,7 @@ impl Target {
             Target::FirstPersonFov | Target::ThirdPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
+            Target::DistanceBlur => Some("100%"),
             Target::Light(of) => Some(of.usual()),
             Target::MipBias => Some("stable"),
             Target::WeatherLook => Some("game"),
@@ -377,6 +380,7 @@ impl Target {
             | Target::ThirdPersonFov
             | Target::ScreenEffect(_)
             | Target::Darkening
+            | Target::DistanceBlur
             | Target::Light(_)
             | Target::MipBias
             | Target::WeatherLook
@@ -2197,6 +2201,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_LENS_FLARE"),
+    },
+    Setting {
+        key: "distance_blur",
+        page: Page::Picture,
+        label: "Distance blur",
+        about: "How much the air blurs what is far away. 100% is the game's own look, off keeps the distance sharp. Fog and depth of field stay. (1.0.2.1)",
+        target: Target::DistanceBlur,
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_DISTANCE_BLUR"),
     },
     Setting {
         key: "weather",

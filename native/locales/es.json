@@ -1999,6 +1999,8 @@
     "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
     "setting.display_mode.about": "Sin bordes: llena el monitor con Direct Flip y Alt+Tab instantáneo (predet.). Ventana: ventana estándar. Alt+Enter alterna.",
     "setting.display_mode.label": "Modo de ventana",
+    "setting.distance_blur.about": "Cuánto desenfoca el aire lo que está lejos. 100% es el aspecto propio del juego; desactivado mantiene nítida la distancia. La niebla y la profundidad de campo no cambian. (1.0.2.1)",
+    "setting.distance_blur.label": "Desenfoque a distancia",
     "setting.distant_rt_shadows.about": "Off: far lights throw no shadows by rays, which is a little faster.",
     "setting.distant_rt_shadows.label": "Distant RT shadows",
     "setting.dlss_preset.about": "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",

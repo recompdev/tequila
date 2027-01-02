@@ -1431,6 +1431,7 @@ Enter saves a keyboard change and Esc cancels the preview.
 | --- | --- | --- |
 | `color_temperature` | `0%` | From `-100%` (blue) to `+100%` (yellow), in 1% steps. The present shader adjusts the scene in linear light, preserving grey luminance in SDR and HDR. Separate UI and panels retain their colours. `LARP_COLOR_TEMPERATURE` overrides the file. |
 | `darkening_strength` | `custom` | From `0%` to `100%` in 1% steps. Scales the screen gradient and overlay together. Reset to `custom` to use the two individual switches. `LARP_DARKENING_STRENGTH` overrides the file. |
+| `distance_blur` | `100%` | How much the air blurs what is far away: the game's own look, `75%`, `50%`, `25%` or `off`. Fog and depth of field are not changed. `LARP_DISTANCE_BLUR` overrides the file (`1` the game's own, `0` none). |
 | `sharper_textures` | `off` | When on, the engine requests up to one finer mip level according to the render scale and continues loading detail above 28 m/s. This can increase streaming traffic and video memory use. |
 
 ### Neural rendering

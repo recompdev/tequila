@@ -1998,6 +1998,8 @@
         "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
         "setting.display_mode.about": "Borderless: fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed: standard movable window with a frame. Alt+Enter toggles while playing.",
         "setting.display_mode.label": "Window mode",
+        "setting.distance_blur.about": "How much the air blurs what is far away. 100% is the game's own look, off keeps the distance sharp. Fog and depth of field stay. (1.0.2.1)",
+        "setting.distance_blur.label": "Distance blur",
         "setting.distant_rt_shadows.about": "Off: far lights throw no shadows by rays, which is a little faster.",
         "setting.distant_rt_shadows.label": "Distant RT shadows",
         "setting.dlss_preset.about": "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",

@@ -2000,6 +2000,8 @@
         "setting.directional_shadow_quality.label": "太陽陰影品質",
         "setting.display_mode.about": "無邊框：使用 Direct Flip 填滿螢幕並支援瞬時 Alt+Tab（預設）。視窗：標準可移動視窗。遊戲中可按 Alt+Enter 切換。",
         "setting.display_mode.label": "視窗模式",
+        "setting.distance_blur.about": "空氣使遠處景物模糊的程度。100% 為遊戲原本的畫面，關閉則遠景保持清晰。霧和景深不變。(1.0.2.1)",
+        "setting.distance_blur.label": "遠景模糊",
         "setting.distant_rt_shadows.about": "Off: far lights throw no shadows by rays, which is a little faster.",
         "setting.distant_rt_shadows.label": "Distant RT shadows",
         "setting.dlss_preset.about": "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
