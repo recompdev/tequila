@@ -1280,3 +1280,48 @@ fn f10_controls_set_vibration_and_key_strength_and_keep_them() {
     unsafe { std::env::remove_var("LARP_CONTROLS_INI") };
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn f10_gyro_activates_persists_and_hides_via_controls_page() {
+    let _one = settings::alone();
+    let root = folder("gyro-f10");
+    let file = root.join("settings.ini");
+    std::fs::write(&file, "[controller]\nbind_a = pad:b\n").unwrap();
+    settings::load(file.clone());
+    let previous = tequila_input::gyro::settings();
+    tequila_input::gyro::set_settings(Default::default());
+    let mut own = Tequila { size: [1280,720], ..Tequila::default() };
+    fn press(own: &mut Tequila, what: u32) {
+        own.input(what, &[]);
+        own.input(0, &[]);
+    }
+    press(&mut own, f1::TOGGLE);
+    for _ in 0..menu::CONTROLS_PAGE { press(&mut own, menu::RIGHT); }
+    assert_eq!(own.menu.page, menu::CONTROLS_PAGE);
+    let find = |what| controls::all().iter().position(|row| *row == controls::Control::Gyro(what)).unwrap();
+    let activation = find(controls::Gyro::Activation);
+    let count_off = controls::all().len();
+    own.menu.cursor[menu::CONTROLS_PAGE] = activation;
+    press(&mut own, menu::CONFIRM);
+    press(&mut own, menu::RIGHT);
+    press(&mut own, menu::CONFIRM);
+    assert_eq!(tequila_input::gyro::settings().mode,1);
+    assert!(controls::all().len() > count_off);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("gyro_activation = always"));
+    own.menu.cursor[menu::CONTROLS_PAGE] = find(controls::Gyro::Horizontal);
+    press(&mut own, menu::CONFIRM);
+    press(&mut own, menu::RIGHT);
+    press(&mut own, menu::CONFIRM);
+    assert!((tequila_input::gyro::settings().sensitivity-2.1).abs() < 1e-6);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("gyro_sensitivity_x = 2.1"));
+    own.menu.cursor[menu::CONTROLS_PAGE] = activation;
+    press(&mut own, menu::CONFIRM);
+    press(&mut own, menu::LEFT);
+    press(&mut own, menu::CONFIRM);
+    assert_eq!(controls::all().len(),count_off);
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains("gyro_activation = off") && kept.contains("bind_a = pad:b"));
+    press(&mut own, f1::TOGGLE);
+    tequila_input::gyro::set_settings(previous);
+    std::fs::remove_dir_all(root).unwrap();
+}

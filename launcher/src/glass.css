@@ -95,7 +95,7 @@ html[data-theme=paper] #app-frame .setup-tag-info{color:#065f9a}
 #app-frame .rangeTrack{width:clamp(166px,16vw,275px);flex:0 1 auto}
 .rangeTrack input[type=range]::-webkit-slider-thumb{appearance:none;width:15px;height:15px;margin-top:-5px;border:0}
 .rangeTrack:has(input:disabled){opacity:.6}
-#app-frame .rangeTrack+input:is([data-range-value],[data-kb-num]){
+#app-frame .rangeTrack+input:is([data-range-value],[data-kb-num],[data-gyro-num]){
  flex:none;min-width:72px;padding:7px;text-align:center;border-radius:12px;
  border:1px solid var(--line);background:var(--field);color:var(--fg);
  box-shadow:inset 0 1px 4px #0a103431;font:620 14px/16px var(--font-sans),sans-serif

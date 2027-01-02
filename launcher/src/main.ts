@@ -3139,6 +3139,34 @@ function fastStreamSize(): string {
   return fastStream ? `Size on disk: ${formatBytes(fastStream.bytes)}` : ''
 }
 
+function renderGyroSettings(): string {
+  const row = (key: string, label: string, desc: string, control: string) => `<div class="setting-row" data-row-key="${key}">
+    <div class="setting-info"><div class="setting-label-row"><label class="setting-label" for="setting-${key}">${label}</label></div>
+    <p class="setting-desc">${desc}</p></div><div class="setting-control-cell wide">${control}</div></div>`
+  const choice = (key: string, label: string, desc: string, opts: [string, string][], fallback: string) => {
+    const picked = settingValue(key) === 'default' ? fallback : settingValue(key)
+    return row(key, label, desc, `<div class="select-wrap"><select id="setting-${key}" class="select-native" data-setting="${key}">
+      ${opts.map(([v,l]) => `<option value="${v}"${picked === v ? ' selected' : ''}>${l}</option>`).join('')}</select><span class="select-chevron">${icons.chevron}</span></div>`)
+  }
+  const number = (key: string, label: string, desc: string, fallback: number) => {
+    const val = settingValue(key) === 'default' ? fallback : Number(settingValue(key))
+    return row(key, label, desc, `<div class="kb-sens-control">${rangeHtml(val * 10, `class="range" aria-label="${label}" data-gyro-range="${key}" min="0" max="10" step="0.1" value="${val}"`)}
+      <input type="number" id="setting-${key}" class="input num" data-gyro-num="${key}" min="0" max="10" step="0.1" value="${val.toFixed(1)}"></div>`)
+  }
+  const gyroStops: [string, string][] = ['0', '0.1', '0.2', '0.3', '0.4', '0.5', '0.75', '1', '1.25', '1.5', '2', '2.5', '3', '4', '5', '7.5', '10'].map(v => [v, v])
+  const mode = settingValue('gyro_activation')
+  const enabled = mode !== 'off' && mode !== 'default'
+  return `<div class="adv-section"><h3 class="adv-section-title">Gyro aiming</h3>
+    <div class="flat-rows">${choice('gyro_activation','Gyro activation','Motion aiming uses the controller sensor. Launcher changes apply at next start.',[['off','Off'],['always','Always'],['aiming','Only while aiming'],['on_foot','Only while on foot']], 'off')}
+    ${enabled ? choice('gyro_space','Motion space','How controller motion is mapped to camera movement.',[['player','Player'],['world','World'],['local_yaw','Local yaw'],['local_roll','Local roll'],['local_yaw_roll','Local yaw + roll'],['laser_pointer','Laser pointer']], 'player')
+      + number('gyro_sensitivity_x','Horizontal sensitivity','Yaw multiplier.',2)
+      + number('gyro_sensitivity_y','Vertical sensitivity','Pitch multiplier.',2)
+      + choice('gyro_deadzone','Gyro deadzone','Degrees per second ignored near rest.',gyroStops,'0')
+      + choice('gyro_tightening','Gyro tightening','Reduces very small movements to suppress jitter.',gyroStops,'1.5')
+      + choice('gyro_touch_pause','Touchpad pause','Rest a finger on the touchpad to pause motion aiming.',[['on','On'],['off','Off']], 'on') : ''}
+    </div></div>`
+}
+
 function renderPathSettingRow(key: keyof Paths): string {
   const field = pathFields.find(f => f.key === key)!
   const val = config.paths[key]
@@ -3991,7 +4019,8 @@ function renderKeybindsTab(): string {
             <button type="button" class="btn sm" data-action="refresh-controller-status">${icons.refresh}<span>Refresh</span></button>
           </div>
         </div>${renderFieldByKey('padMenu')}${renderPadChordRow()}${dualsenseFields.map(renderFieldByKey).join('')}</div>
-    </div>`
+    </div>
+    ${renderGyroSettings()}`
 
   if (bindingsLoading && !bindingsState) {
     return `${launchControls}<div class="empty-state">Loading bindings.ini…</div>`
@@ -8903,6 +8932,11 @@ function wireEvents(): void {
       if (!(target as HTMLInputElement).reportValidity()) return
       saveTitleSetting('frame_rate', target.value === '' ? 'default' : String(Number(target.value)))
       refreshSettingsViewPreservingFocus()
+    } else if (target.dataset.gyroNum || target.dataset.gyroRange) {
+      const key = (target.dataset.gyroNum || target.dataset.gyroRange)!
+      const val = Number(target.value)
+      if (target.value !== '' && Number.isFinite(val)) saveTitleSetting(key, Math.min(10, Math.max(0, val)).toFixed(1))
+      refreshSettingsViewPreservingFocus()
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
@@ -9023,6 +9057,11 @@ function wireEvents(): void {
         saveTitleSetting(key, `${idx * 5}%`, undefined, 180)
         syncSliderInPlace(key)
       }
+    } else if (target.dataset.gyroRange) {
+      const val = Number(target.value)
+      fillRange(target as HTMLInputElement, val * 10)
+      const num = document.querySelector<HTMLInputElement>('input[data-gyro-num="' + target.dataset.gyroRange + '"]')
+      if (num) num.value = val.toFixed(1)
     } else if (target.dataset.kbRange && bindingsState) {
       const key = target.dataset.kbRange as 'aimSensitivity' | 'sensitivity'
       const parsed = Number.parseFloat(target.value)

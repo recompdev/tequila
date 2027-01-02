@@ -32,17 +32,24 @@ pub(super) enum Control {
     PadMenuKey,
     Strength(Strength),
     Pad(Pad),
+    Gyro(Gyro),
     Bind(usize),
     Reset,
 }
 
 pub(super) fn all() -> Vec<Control> {
+    controls_for(tequila_input::gyro::settings().mode != 0)
+}
+
+fn controls_for(gyro_enabled: bool) -> Vec<Control> {
     use Control::*;
     let binds = (0..mnk::CONTROLS.len()).map(Bind);
     [Aim, Stick, InvertY, Sprint, Driving, Center, Actions, Wheel, Layout, Prompts, PadMenu, PadMenuKey]
         .into_iter()
         .chain(self::Strength::ALL.map(Strength))
         .chain(self::Pad::ALL.map(Pad))
+        .chain([Gyro(self::Gyro::Activation)])
+        .chain(self::Gyro::DEPENDENT.into_iter().filter(|_| gyro_enabled).map(Gyro))
         .chain(binds)
         .chain([Reset])
         .collect()
@@ -93,6 +100,80 @@ impl Strength {
 
     fn set(self, percent: f32) -> Result<PathBuf, String> {
         if self.of_keys() { mouse::set_strength_option(self.row(), percent) } else { mouse::set_vibration_option(self.row(), &vibration::text(percent)) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Gyro { Activation, Space, Horizontal, Vertical, Deadzone, Tightening, TouchPause, Calibration }
+
+impl Gyro {
+    const DEPENDENT: [Self; 7] = [Self::Space, Self::Horizontal, Self::Vertical, Self::Deadzone, Self::Tightening, Self::TouchPause, Self::Calibration];
+    const MODES: [&'static str; 4] = ["Off", "Always", "Only while aiming", "Only while on foot"];
+    const MODE_KEYS: [&'static str; 4] = ["off", "always", "aiming", "on_foot"];
+    const SPACES: [&'static str; 6] = ["Player", "World", "Local yaw", "Local roll", "Local yaw + roll", "Laser pointer"];
+    const THRESHOLDS: [&'static str; 17] = ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0", "4.0", "5.0", "7.5", "10.0"];
+    const SPACE_KEYS: [&'static str; 6] = ["player", "world", "local_yaw", "local_roll", "local_yaw_roll", "laser_pointer"];
+    fn choices(self) -> (Vec<String>, usize) {
+        let g = tequila_input::gyro::settings();
+        let number = |v: f32| ((0..=100).map(|i| format!("{:.1}", i as f32/10.0)).collect(), (v * 10.0).round().clamp(0.0,100.0) as usize);
+        let threshold = |v: f32| {
+            let at = Self::THRESHOLDS.iter().enumerate().min_by(|(_, a), (_, b)| {
+                (a.parse::<f32>().unwrap_or(0.0)-v).abs().total_cmp(&(b.parse::<f32>().unwrap_or(0.0)-v).abs())
+            }).map_or(0, |(i, _)| i);
+            (Self::THRESHOLDS.map(str::to_owned).to_vec(), at)
+        };
+        match self {
+            Self::Activation => (Self::MODES.map(str::to_owned).to_vec(), usize::from(g.mode.min(3))),
+            Self::Space => (Self::SPACES.map(str::to_owned).to_vec(), usize::from(g.space.min(5))),
+            Self::Horizontal => number(g.sensitivity),
+            Self::Vertical => number(g.sensitivity_y),
+            Self::Deadzone => threshold(g.deadzone),
+            Self::Tightening => threshold(g.tighten),
+            Self::TouchPause => (vec!["Off".into(),"On".into()], usize::from(g.touch_pause)),
+            Self::Calibration => (Vec::new(),0),
+        }
+    }
+    fn choose(self, n: usize) -> String {
+        use tequila_input::gyro;
+        let mut g = gyro::settings();
+        if self == Self::Calibration { gyro::request_calibration(); return "Place controller still on a flat surface.".into(); }
+        let number = n.min(100) as f32 / 10.0;
+        let (key,value) = match self {
+            Self::Activation => { g.mode=n.min(3) as u8; ("gyro_activation",Self::MODE_KEYS[g.mode as usize].to_owned()) },
+            Self::Space => { g.space=n.min(5) as u8; ("gyro_space", Self::SPACE_KEYS[g.space as usize].to_owned()) },
+            Self::Horizontal => { g.sensitivity=number; ("gyro_sensitivity_x", format!("{number:.1}")) },
+            Self::Vertical => { g.sensitivity_y=number; ("gyro_sensitivity_y", format!("{number:.1}")) },
+            Self::Deadzone => { let v = Self::THRESHOLDS[n.min(Self::THRESHOLDS.len()-1)]; g.deadzone=v.parse().unwrap(); ("gyro_deadzone", v.to_owned()) },
+            Self::Tightening => { let v = Self::THRESHOLDS[n.min(Self::THRESHOLDS.len()-1)]; g.tighten=v.parse().unwrap(); ("gyro_tightening", v.to_owned()) },
+            Self::TouchPause => { g.touch_pause=n!=0; ("gyro_touch_pause", on_off(g.touch_pause).to_owned()) },
+            Self::Calibration => unreachable!(),
+        };
+        match crate::settings::keep_gyro(key,&value) {
+            Ok(()) => { gyro::set_settings(g); format!("Saved gyro setting ({value}).") },
+            Err(e) => format!("Could not save gyro setting ({e}).")
+        }
+    }
+    fn calibration_status() -> &'static str {
+        match tequila_input::gyro::calibration_status() {
+            1 => "Calibrating...",
+            2 => "Calibrated",
+            3 => "Pad disconnected",
+            4 => "No motion sensor",
+            5 => "Controller moved",
+            _ => "Press Enter",
+        }
+    }
+    fn view(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Activation => ("Gyro activation", "now", "Motion aiming from the controller sensor. Off by default; active in your chosen mode."),
+            Self::Space => ("Gyro motion space", "now", "Choose the sensor projection for direct camera movement."),
+            Self::Horizontal => ("Gyro horizontal sensitivity", "now", "Yaw multiplier."),
+            Self::Vertical => ("Gyro vertical sensitivity", "now", "Pitch multiplier."),
+            Self::Deadzone => ("Gyro deadzone", "now", "Motion threshold in degrees per second."),
+            Self::Tightening => ("Gyro tightening", "now", "Suppress tiny movements to limit jitter."),
+            Self::TouchPause => ("Gyro touchpad pause", "now", "Touch the controller touchpad to pause motion."),
+            Self::Calibration => ("Recalibrate gyro", "now", "Place controller still on a flat surface and press Enter."),
+        }
     }
 }
 
@@ -334,6 +415,7 @@ impl Control {
                 (steps.iter().map(|&n| strength::shown(n)).collect(), nearest(&steps, of.now()))
             }
             Self::Pad(pad) => (pad.words().iter().map(|&w| pad.said(w)).collect(), pad.at()),
+            Self::Gyro(g) => g.choices(),
             Self::PadMenuKey | Self::Bind(_) | Self::Reset => (Vec::new(), 0),
         }
     }
@@ -369,6 +451,7 @@ impl Control {
                 Some((_, Err(e))) => format!("Could not save controls.ini ({e})."),
                 None => String::new(),
             },
+            Self::Gyro(g) => g.choose(n),
             Self::Pad(pad) => {
                 pad.choose(n);
                 String::new()
@@ -391,6 +474,7 @@ impl Control {
                 0 => "Off".into(),
                 buttons => combination(buttons),
             },
+            Self::Gyro(Gyro::Calibration) => Gyro::calibration_status().into(),
             _ => {
                 let (choices, at) = self.choices();
                 choices.get(at).cloned().unwrap_or_default()
@@ -466,6 +550,7 @@ impl Control {
                 "now",
                 t("menu.f10.ctrl.background.about", "The controller keeps playing while another window is in front. Keyboard and mouse still need the game's window."),
             ),
+            Self::Gyro(g) => g.view(),
             Self::Bind(i) => (mnk::CONTROLS[i].label, "rebind", mnk::CONTROLS[i].about),
             Self::Reset => (t("menu.f10.ctrl.reset.label", "Reset controls to defaults"), "now", t("menu.f10.ctrl.reset.about", "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.")),
         };
@@ -499,7 +584,7 @@ impl Menu {
             self.clear_hotkey();
         } else if act & CONFIRM != 0 {
             let of_the_pad = match control {
-                Control::Pad(_) | Control::PadMenu | Control::PadMenuKey => true,
+                Control::Pad(_) | Control::Gyro(_) | Control::PadMenu | Control::PadMenuKey => true,
                 Control::Strength(of) => !of.of_keys(),
                 _ => false,
             };
@@ -516,6 +601,7 @@ impl Menu {
                     tequila_input::set_capturing_chord(true);
                     self.capture = Some(Capture::new(Instant::now()));
                 }
+                Control::Gyro(Gyro::Calibration) => self.note = Some(Gyro::Calibration.choose(0)),
                 Control::Bind(control) => self.rebind = Some(Rebind { control, waits: true, ignored: Vec::new() }),
                 Control::Reset => {
                     self.note = Some(match mnk::reset_defaults() {
@@ -662,6 +748,8 @@ impl Menu {
             Control::Strength(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.controls_ini").to_owned(), Tone::Now),
             Control::Pad(pad) if pad.row().is_some() => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_saved").to_owned(), Tone::Now),
             Control::Pad(_) => (larp_core::i18n::text("menu.f10.ctrl.effect.pad_session").to_owned(), Tone::Now),
+            Control::Gyro(Gyro::Calibration) => ("Calibration is for the active controller only. Keep the pad still.".into(), Tone::Now),
+            Control::Gyro(_) => ("Applies immediately and saves to settings.ini.".into(), Tone::Now),
             Control::Bind(i) => (larp_core::i18n::format("menu.f10.ctrl.effect.bind", &[&mnk::CONTROLS[i].default_text]), Tone::Now),
             _ => (larp_core::i18n::text("menu.f10.ctrl.effect.mnk").to_owned(), Tone::Now),
         };
@@ -691,4 +779,30 @@ impl Menu {
 fn tail(text: &str, most: usize) -> String {
     let long = text.chars().count();
     if long <= most { text.to_owned() } else { format!("...{}", text.chars().skip(long + 3 - most).collect::<String>()) }
+}
+
+
+#[cfg(test)]
+mod gyro_menu_tests {
+    use super::*;
+
+    #[test]
+    fn gyro_default_f10_hides_dependent_rows_and_restores_them_when_enabled() {
+        let off = controls_for(false);
+        let on = controls_for(true);
+        let base = off.iter().position(|row| *row == Control::Gyro(Gyro::Activation)).unwrap();
+        assert_eq!(on[base], off[base]);
+        assert_eq!(on.len(), off.len() + Gyro::DEPENDENT.len());
+        assert_eq!(off.iter().filter(|c| matches!(c, Control::Gyro(_))).count(), 1);
+        for (i, gyro) in Gyro::DEPENDENT.into_iter().enumerate() {
+            assert_eq!(on[base + i + 1], Control::Gyro(gyro));
+        }
+        assert_eq!(&off[base + 1..], &on[base + 1 + Gyro::DEPENDENT.len()..]);
+        assert_eq!(Gyro::MODES.len(), 4);
+        assert_eq!(Gyro::SPACES.len(), 6);
+        assert_eq!(Gyro::Horizontal.choices().0[21], "2.1");
+        assert_eq!(Gyro::Deadzone.choices().0[6], "0.75");
+        assert_eq!(Gyro::Tightening.choices().0[8], "1.25");
+        assert!(Gyro::Calibration.choices().0.is_empty());
+    }
 }

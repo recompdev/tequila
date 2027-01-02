@@ -17,7 +17,7 @@ mod shape;
 pub(crate) mod sound;
 pub(crate) mod trials;
 
-pub use controller::{bind_pad, keep_macro};
+pub use controller::{bind_pad, keep_macro, keep_gyro};
 #[allow(unused_imports)]
 pub(crate) use held::{begins_async, trees_mended};
 
@@ -441,7 +441,7 @@ fn options_with(path: &Path, file: &file::File, legacy: bool) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
-            if e.key == sound::NAME || pad_menu::is(e.key) {
+            if e.key == sound::NAME || pad_menu::is(e.key) || e.key.starts_with("gyro_") {
                 continue;
             }
             if anothers_key(e.key) {

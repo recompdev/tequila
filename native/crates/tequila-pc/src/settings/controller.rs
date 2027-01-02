@@ -25,6 +25,10 @@ pub fn keep_macro(m: usize, text: &str) -> Result<(), String> {
     keep(&format!("macro_{}", m + 1), text.trim())
 }
 
+pub fn keep_gyro(key: &str, value: &str) -> Result<(), String> {
+    keep(key, value)
+}
+
 fn keep(key: &str, value: &str) -> Result<(), String> {
     let path = super::state().as_ref().map(|s| s.path.clone()).ok_or("there are no settings")?;
     let _one = super::one_writes();
