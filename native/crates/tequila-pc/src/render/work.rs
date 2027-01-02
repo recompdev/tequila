@@ -10,10 +10,12 @@
 //! The lists run on queues that do not wait for each other, and two of those may never write one buffer at a time, wherever in it ("simultaneous access"
 //! in D3D12's words). So each list has a buffer of its own for its two answers ([`Room`]), made by whoever asks and never by a thread that records.
 //!
-//! What other programs draw is not in it. `LARP_CARD_BUSY=driver`: the driver is asked too, once a second, whether anybody sees the figure or not.
+//! What other programs draw is not in it, and neither are the pictures DLSS and XeSS generate: their libraries hand lists of their own to the card. So
+//! with one of those the driver is asked as well while somebody looks ([`Beside`]), on a thread of its own, and the larger of the two figures counts.
+//! `LARP_CARD_BUSY=driver`: the driver is asked too, once a second, whether anybody sees the figure or not.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -367,6 +369,54 @@ pub(super) fn busier(driver: Option<f32>, own: Option<f32>) -> Option<f32> {
     driver.into_iter().chain(own).reduce(f32::max)
 }
 
+/// The driver's figure, for a present that never waits for the driver: a thread of its own asks it once a second while somebody wants to know.
+struct Beside {
+    /// The last answer, in bits; [`Self::UNKNOWN`] while there is none.
+    said: AtomicU32,
+    /// Milliseconds of [`time`] until which somebody wants to know.
+    until: AtomicU64,
+}
+
+static BESIDE: Beside = Beside::new();
+
+impl Beside {
+    /// (No number, so no percentage either.)
+    const UNKNOWN: u32 = u32::MAX;
+    const EVERY: Duration = Duration::from_secs(1);
+
+    const fn new() -> Beside {
+        Beside { said: AtomicU32::new(Self::UNKNOWN), until: AtomicU64::new(0) }
+    }
+
+    /// Somebody wants to know at `now`: what was said last.
+    fn wanted(&self, now: u64) -> Option<f32> {
+        self.until.store(now + ASKED.as_millis() as u64, Relaxed);
+        Some(self.said.load(Relaxed)).filter(|&said| said != Self::UNKNOWN).map(f32::from_bits)
+    }
+
+    /// A second is over: the driver is asked if somebody still wants to know, and an old answer is none.
+    fn second(&self, now: u64, ask: impl FnOnce() -> Option<f32>) {
+        let said = if now < self.until.load(Relaxed) { ask() } else { None };
+        self.said.store(said.map_or(Self::UNKNOWN, f32::to_bits), Relaxed);
+    }
+}
+
+/// How busy the card was by the driver's last word. Nothing in the first second somebody asks, and where there is no thread for it.
+pub(super) fn driver_beside() -> Option<f32> {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let said = BESIDE.wanted(time());
+    STARTED.call_once(|| {
+        let asks = || loop {
+            BESIDE.second(time(), super::driver_profile::busy);
+            std::thread::sleep(Beside::EVERY);
+        };
+        if let Err(why) = std::thread::Builder::new().name("pc-card-busy".into()).spawn(asks) {
+            tracing::warn!("PC renderer: the driver is not asked how busy the card is: {why}");
+        }
+    });
+    said
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testgpu::{Gpu, committed};
@@ -411,6 +461,23 @@ mod tests {
         assert_eq!((busier(Some(98.0), Some(25.0)), busier(None, Some(25.0)), busier(Some(40.0), None), busier(None, None)), (Some(98.0), Some(25.0), Some(40.0), None));
         sums.forget();
         assert_eq!((sums.share(usual), sums.rate), (None, 1000.0));
+    }
+
+    #[test]
+    fn the_driver_is_asked_only_while_somebody_wants_to_know() {
+        let beside = Beside::new();
+        beside.second(5_000, || unreachable!("nobody asked"));
+        assert_eq!(beside.wanted(5_100), None, "nothing is known in the first second");
+        beside.second(6_000, || Some(98.0));
+        // (What DLSS generates is in the driver's figure only.)
+        assert_eq!(busier(beside.wanted(6_100), Some(86.0)), Some(98.0));
+        // A driver that does not answer leaves our own figure.
+        beside.second(7_000, || None);
+        assert_eq!(busier(beside.wanted(7_100), Some(86.0)), Some(86.0));
+        // Nobody looks any more: no question, and what was said then is not shown to who looks next.
+        beside.second(8_000, || Some(97.0));
+        beside.second(7_100 + ASKED.as_millis() as u64, || unreachable!("nobody asked for long"));
+        assert_eq!(beside.wanted(60_000), None);
     }
 
     /// Queues beside each other: what runs at the same time counts once, in whatever order it is heard of.

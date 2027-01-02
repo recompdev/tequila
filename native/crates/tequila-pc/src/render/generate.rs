@@ -163,6 +163,12 @@ pub(super) fn by_itself() -> u32 {
     BY_ITSELF.load(Relaxed)
 }
 
+/// Pictures are asked for that a library makes with lists of its own, which no clock of ours is in. (AMD's are made in ours.)
+pub(super) fn by_others_lists() -> bool {
+    let (count, who) = asked();
+    count > 0 && who != Generator::Fsr
+}
+
 /// DLSS's pictures are asked for, and the player's library makes them with Intel's XeSS instead.
 pub(super) fn by_xemfg() -> bool {
     let (count, who) = asked();
